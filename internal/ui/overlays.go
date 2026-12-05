@@ -15,15 +15,42 @@ import (
 )
 
 // aiEditReviewBanner renders Passenger's calm violet review strip when an MCP
-// AI Agent has modified the active file, offering 1-click Diff, Accept, or Revert.
+// AI Agent has modified the active file, offering 1-click Diff, Queue, Accept, or Revert.
 func (a *App) aiEditReviewBanner(c *ui.Context, p theme.Palette, tab *editorTab) {
+	allEdited := a.eng.AgentEditedFiles()
 	ui.Row(c.Key("ai-edit-banner")).Height(32).Padding(0, 12).Gap(8).AlignItems(ui.Center).
 		Background(p.AIViolet.Alpha(0.11)).
 		BorderWidth(0, 0, 1, 0).BorderColor(p.AIViolet.Alpha(0.28)).Children(func() {
 		theme.DrawIcon(c, theme.IconAI, 13, p.AIViolet)
-		ui.Text(c, "AI Agent 已修改此文件").FontSize(11.5).Bold().TextColor(p.AIViolet)
-		ui.Text(c, "可实时对比差异、保留或一键还原").FontSize(11).TextColor(p.TextMuted).Grow(1)
+		title := "AI Agent 已修改此文件"
+		if len(allEdited) > 1 {
+			pos := 1
+			for i, f := range allEdited {
+				if f == tab.doc.AbsPath {
+					pos = i + 1
+					break
+				}
+			}
+			title = fmt.Sprintf("AI Agent 已修改 %d 个文件 (%d/%d)", len(allEdited), pos, len(allEdited))
+		}
+		ui.Text(c, title).FontSize(11.5).Bold().TextColor(p.AIViolet)
+		ui.Text(c, "可实时对比差异、保留或一键还原").FontSize(11).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 
+		if len(allEdited) > 1 {
+			if wincPillBtn(c, p, "ai-rev-next", "下一个", false) {
+				nextIdx := 0
+				for i, f := range allEdited {
+					if f == tab.doc.AbsPath {
+						nextIdx = (i + 1) % len(allEdited)
+						break
+					}
+				}
+				a.openFileTab(allEdited[nextIdx])
+			}
+			if wincPillBtn(c, p, "ai-rev-queue", "全部审阅", false) {
+				a.aiReviewOpen = true
+			}
+		}
 		if wincPillBtn(c, p, "ai-rev-diff", "对比差异", false) {
 			a.page = 1
 			if a.gitStatus.IsRepo {
@@ -41,6 +68,91 @@ func (a *App) aiEditReviewBanner(c *ui.Context, p theme.Palette, tab *editorTab)
 				a.statusMsg = "已还原 " + tab.doc.RelPath + " 至 AI 修改前"
 			}
 		}
+	})
+}
+
+// aiReviewModal renders Passenger's Multi-File AI Edit Review Queue for inspecting,
+// jumping between, accepting, or reverting all AI-modified files in one place.
+func (a *App) aiReviewModal(c *ui.Context, p theme.Palette) {
+	if !a.aiReviewOpen {
+		return
+	}
+	files := a.eng.AgentEditedFiles()
+	wincFloatingCard(c, p, &a.aiReviewOpen, 580, func() {
+		ui.Column(c).FillWidth().Children(func() {
+			ui.Row(c).Height(38).Padding(0, 14).Gap(8).AlignItems(ui.Center).
+				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+				theme.DrawIcon(c, theme.IconAI, 14, p.AIViolet)
+				ui.Textf(c, "AI 改动审阅队列 (%d 个文件)", len(files)).FontSize(12.5).Bold().TextColor(p.Text).Grow(1)
+				if wincIconBtn(c, p, "airev-close", theme.IconClose, 22, false, false, "关闭") {
+					a.aiReviewOpen = false
+				}
+			})
+
+			if len(files) == 0 {
+				ui.Column(c).FillWidth().Padding(24).Center().Gap(6).Children(func() {
+					ui.Text(c, "所有 AI 改动已审阅完毕").FontSize(12.5).TextColor(p.TextMuted)
+				})
+				return
+			}
+
+			ui.Scroll(c).MaxHeight(300).FillWidth().Children(func() {
+				ui.Column(c).Padding(8).Gap(4).Children(func() {
+					for i, abs := range files {
+						fAbs := abs
+						rel, err := filepath.Rel(a.eng.RootDir(), fAbs)
+						if err != nil {
+							rel = fAbs
+						}
+						rel = filepath.ToSlash(rel)
+						row := ui.Row(c.Key(fmt.Sprintf("airev-%d-%s", i, rel))).Height(32).Padding(0, 10).Gap(8).
+							AlignItems(ui.Center).Radius(theme.RadiusRow)
+						if row.Hovered() {
+							row.Background(p.Hover)
+						}
+						row.Children(func() {
+							theme.DrawFileIcon(c, filepath.Base(rel), p)
+							ui.Text(c, rel).FontSize(12).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+							if wincPillBtn(c, p, fmt.Sprintf("airev-diff-%d", i), "差异", false) {
+								a.openFileTab(fAbs)
+								a.page = 1
+								if a.gitStatus.IsRepo {
+									a.loadGitDiff(rel, false)
+								}
+								a.aiReviewOpen = false
+							}
+							if wincPillBtn(c, p, fmt.Sprintf("airev-acc-%d", i), "接受", false) {
+								a.eng.ClearAgentEdited(fAbs)
+								a.statusMsg = "已接受 AI 对 " + rel + " 的修改"
+							}
+							if wincDangerBtn(c, p, fmt.Sprintf("airev-rev-%d", i), "还原") {
+								_ = a.eng.RevertAgentEdit(fAbs)
+								a.statusMsg = "已还原 " + rel
+							}
+						})
+						if row.Clicked() {
+							a.openFileTab(fAbs)
+							a.aiReviewOpen = false
+						}
+					}
+				})
+			})
+
+			ui.Row(c).Height(46).Padding(0, 14).Gap(8).AlignItems(ui.Center).Background(p.GroupBg).
+				BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
+				if wincDangerBtn(c, p, "airev-revert-all", "全部还原 (Revert All)") {
+					n, _ := a.eng.RevertAllAgentEdits()
+					a.aiReviewOpen = false
+					a.statusMsg = fmt.Sprintf("已还原 %d 个 AI 修改的文件", n)
+				}
+				ui.Box(c).Grow(1)
+				if wincPillBtn(c, p, "airev-accept-all", "全部接受 (Accept All)", true) {
+					n := a.eng.AcceptAllAgentEdits()
+					a.aiReviewOpen = false
+					a.statusMsg = fmt.Sprintf("已接受全部 %d 个 AI 修改的文件", n)
+				}
+			})
+		})
 	})
 }
 
@@ -365,6 +477,26 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 			ID: "run-pprof-cpu", Category: "Go", Title: "运行当前包 CPU pprof 性能采样",
 			Shortcut: "",
 			Run:      func() { a.runCurrentPkgProfile("cpu") },
+		},
+		{
+			ID: "ws-symbols", Category: "导航", Title: "全工程符号搜索 (Workspace Symbols)",
+			Shortcut: "⌘⌥O",
+			Run:      func() { a.openWorkspaceSymbols() },
+		},
+		{
+			ID: "bookmarks", Category: "导航", Title: "打开书签列表 (Bookmarks)",
+			Shortcut: "⌘F3",
+			Run:      func() { a.bookmarksOpen = true },
+		},
+		{
+			ID: "split-editor", Category: "视图", Title: "切换左右分屏编辑器 (Split Editor)",
+			Shortcut: "⌘\\",
+			Run:      func() { a.toggleSplitPane() },
+		},
+		{
+			ID: "ai-review-queue", Category: "AI / MCP", Title: "打开多文件 AI 改动审阅队列",
+			Shortcut: "",
+			Run:      func() { a.aiReviewOpen = true },
 		},
 		{
 			ID: "open-mcp", Category: "AI / MCP", Title: "打开 Passenger MCP 网关与审计日志",

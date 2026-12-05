@@ -18,10 +18,11 @@ import (
 	"time"
 )
 
-// LaunchConfig configures a Delve DAP debug session.
+// LaunchConfig configures a Delve DAP debug session (launch or attach).
 type LaunchConfig struct {
-	Mode        string   `json:"mode"`                   // "debug" (default) or "test"
+	Mode        string   `json:"mode"`                   // "debug" (default), "test", or "attach"
 	Program     string   `json:"program"`                // package path or dir (default ".")
+	ProcessID   int      `json:"process_id,omitempty"`   // target PID when Mode == "attach"
 	Args        []string `json:"args,omitempty"`         // program args (e.g. ["-test.run", "^TestFoo$"])
 	BuildFlags  string   `json:"build_flags,omitempty"`  // extra go build flags (e.g. "-mod=readonly")
 	StopOnEntry bool     `json:"stop_on_entry,omitempty"`
@@ -226,7 +227,8 @@ func Start(ctx context.Context, rootDir string, cfg LaunchConfig, breakpoints ma
 		return nil, fmt.Errorf("dap initialize: %w", err)
 	}
 
-	// 2. launch (async: dlv emits `initialized` event before completing `launch`)
+	// 2. launch or attach (async: dlv emits `initialized` event before completing)
+	reqCmd := "launch"
 	launchArgs := map[string]any{
 		"request":     "launch",
 		"mode":        cfg.Mode,
@@ -234,16 +236,26 @@ func Start(ctx context.Context, rootDir string, cfg LaunchConfig, breakpoints ma
 		"cwd":         absRoot,
 		"stopOnEntry": cfg.StopOnEntry,
 	}
-	if len(cfg.Args) > 0 {
-		launchArgs["args"] = cfg.Args
-	}
-	if strings.TrimSpace(cfg.BuildFlags) != "" {
-		launchArgs["buildFlags"] = cfg.BuildFlags
+	if cfg.Mode == "attach" || cfg.ProcessID > 0 {
+		reqCmd = "attach"
+		launchArgs = map[string]any{
+			"request":   "attach",
+			"mode":      "local",
+			"processId": cfg.ProcessID,
+			"cwd":       absRoot,
+		}
+	} else {
+		if len(cfg.Args) > 0 {
+			launchArgs["args"] = cfg.Args
+		}
+		if strings.TrimSpace(cfg.BuildFlags) != "" {
+			launchArgs["buildFlags"] = cfg.BuildFlags
+		}
 	}
 
 	launchDone := make(chan error, 1)
 	go func() {
-		_, lErr := c.request(ctx, "launch", launchArgs)
+		_, lErr := c.request(ctx, reqCmd, launchArgs)
 		launchDone <- lErr
 	}()
 

@@ -5,11 +5,19 @@ ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_DIR="$ROOT_DIR/dist/Gode.app"
 BIN_DIR="$APP_DIR/Contents/MacOS"
 RES_DIR="$APP_DIR/Contents/Resources"
+ASSETS_DIR="$ROOT_DIR/assets"
 VERSION="${VERSION:-0.3.0}"
 
 echo "Building Gode v$VERSION for macOS..."
-mkdir -p "$BIN_DIR" "$RES_DIR"
+mkdir -p "$BIN_DIR" "$RES_DIR" "$ASSETS_DIR"
+
+if [ ! -f "$ASSETS_DIR/Gode.icns" ]; then
+  echo "Generating Gode.icns..."
+  (cd "$ROOT_DIR" && go run ./scripts/gen_icon.go "$ASSETS_DIR/icon_1024.png" "$ASSETS_DIR/Gode.icns")
+fi
+
 (cd "$ROOT_DIR" && go build -ldflags="-s -w" -o "$BIN_DIR/Gode" ./cmd/gode)
+cp "$ASSETS_DIR/Gode.icns" "$RES_DIR/Gode.icns"
 
 cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -19,6 +27,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
   <key>CFBundleDevelopmentRegion</key>
   <string>en</string>
   <key>CFBundleExecutable</key>
+  <string>Gode</string>
+  <key>CFBundleIconFile</key>
   <string>Gode</string>
   <key>CFBundleIdentifier</key>
   <string>dev.gode.ide</string>

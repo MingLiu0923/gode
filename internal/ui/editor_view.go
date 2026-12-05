@@ -52,7 +52,38 @@ func (a *App) editorIslandCard(c *ui.Context, p theme.Palette, tab *editorTab) {
 				})
 			})
 		} else if a.page == 0 {
-			if a.splitOpen && a.splitEditor != nil && a.splitAbs != "" {
+			if isMediaPreviewFile(tab.doc.AbsPath) {
+				a.mediaPreviewPane(c, p, tab)
+			} else if isMarkdownFile(tab.doc.AbsPath) {
+				ui.Row(c).Height(28).Padding(0, 12).Gap(6).AlignItems(ui.Center).
+					Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+					ui.Text(c, "Markdown").FontSize(11).Bold().TextColor(p.TextDim)
+					ui.Box(c).Grow(1)
+					if wincPillBtn(c, p, "md-src", "源码", a.mdPreviewMode == 0) {
+						a.mdPreviewMode = 0
+					}
+					if wincPillBtn(c, p, "md-prev", "预览", a.mdPreviewMode == 1) {
+						a.mdPreviewMode = 1
+					}
+					if wincPillBtn(c, p, "md-split", "分栏", a.mdPreviewMode == 2) {
+						a.mdPreviewMode = 2
+					}
+				})
+				switch a.mdPreviewMode {
+				case 1:
+					a.markdownPreviewScroll(c, p, tab.doc.Buffer.String())
+				case 2:
+					ui.Split(c, &a.splitWidth, func() {
+						ui.Column(c).Fill().Children(func() { a.editorPane(c, p, tab) })
+					}, func() {
+						ui.Column(c).Fill().BorderWidth(0, 0, 0, 1).BorderColor(p.Border).Children(func() {
+							a.markdownPreviewScroll(c, p, tab.doc.Buffer.String())
+						})
+					}).Grow(1).FillWidth()
+				default:
+					a.editorPane(c, p, tab)
+				}
+			} else if a.splitOpen && a.splitEditor != nil && a.splitAbs != "" {
 				ui.Split(c, &a.splitWidth, func() {
 					ui.Column(c).Fill().Children(func() {
 						a.editorPane(c, p, tab)
@@ -136,6 +167,9 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 		}
 		marks = append(marks, editor.GutterMark{Line: bp.Line - 1, Color: col})
 	}
+	for _, bmLn := range a.bookmarksForFile(tab.doc.AbsPath) {
+		marks = append(marks, editor.GutterMark{Line: bmLn - 1, Color: p.Accent})
+	}
 
 	var bgs []editor.LineBackground
 	var dbgInlay *editor.Inlay
@@ -168,6 +202,35 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 				Text:     "   " + strings.Join(parts, ", "),
 				Trailing: true,
 				Ellipsis: "…",
+			}
+		}
+	}
+	// Subtle lavender line highlights for unreviewed AI-edited lines
+	for _, span := range a.eng.AgentEditedLineRanges(tab.doc.AbsPath) {
+		bgs = append(bgs, editor.LineBackground{
+			First: span[0],
+			Last:  span[1],
+			Color: p.AIViolet.Alpha(0.11),
+		})
+	}
+	// Go test -coverprofile line coverage shading when toggled on
+	if a.testShowCovOverlay {
+		if rep := a.eng.LastTestReport(); rep != nil && len(rep.Coverage) > 0 {
+			relSlash := filepath.ToSlash(tab.doc.RelPath)
+			for fKey, lineMap := range rep.Coverage {
+				if fKey == relSlash || strings.HasSuffix(filepath.ToSlash(fKey), "/"+relSlash) {
+					for ln, cov := range lineMap {
+						if ln <= 0 {
+							continue
+						}
+						col := p.Error.Alpha(0.10)
+						if cov {
+							col = p.GitAdd.Alpha(0.10)
+						}
+						bgs = append(bgs, editor.LineBackground{First: ln - 1, Last: ln - 1, Color: col})
+					}
+					break
+				}
 			}
 		}
 	}

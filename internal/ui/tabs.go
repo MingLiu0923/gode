@@ -166,6 +166,12 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					if m.Item("在右侧分屏打开").Trailing("⌘\\").Chosen() {
 						a.openInSplit(abs)
 					}
+					if m.Item("向左移动标签").Trailing("⇧⌘[").Disabled(idx <= 0).Chosen() {
+						a.moveTab(abs, -1)
+					}
+					if m.Item("向右移动标签").Trailing("⇧⌘]").Disabled(idx >= len(a.openOrder)-1).Chosen() {
+						a.moveTab(abs, 1)
+					}
 					m.Separator()
 					if m.Item("复制相对路径").Chosen() {
 						c.WriteClipboard(relSlash)
@@ -213,6 +219,21 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 			// Live Passenger Agent Pill appears in the top bar ONLY when active or awaiting approval!
 			if a.eng.CurrentAgentTool() != "" || a.eng.PendingPermission() != nil {
 				a.agentTopBarPill(c, p)
+			}
+			// Multi-File AI Edit Review Queue Pill appears whenever any file has unreviewed AI edits!
+			if aiFiles := a.eng.AgentEditedFiles(); len(aiFiles) > 0 {
+				btn := ui.Row(c.Key("top-ai-queue")).Height(24).Padding(0, 8).Gap(5).AlignItems(ui.Center).
+					Radius(theme.RadiusTab).Background(p.AIViolet.Alpha(0.14)).BorderWidth(1).BorderColor(p.AIViolet.Alpha(0.32))
+				if btn.Hovered() {
+					btn.Background(p.AIViolet.Alpha(0.22))
+				}
+				btn.Children(func() {
+					theme.DrawIcon(c, theme.IconAI, 11.5, p.AIViolet)
+					ui.Textf(c, "AI 改动 (%d)", len(aiFiles)).FontSize(11).Bold().TextColor(p.AIViolet)
+				})
+				if btn.Clicked() {
+					a.aiReviewOpen = true
+				}
 			}
 
 			// Contextual Delve Debug controls
@@ -264,6 +285,21 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 			}
 		})
 	})
+}
+
+func (a *App) moveTab(absPath string, delta int) {
+	idx := -1
+	for i, p := range a.openOrder {
+		if p == absPath {
+			idx = i
+			break
+		}
+	}
+	target := idx + delta
+	if idx < 0 || target < 0 || target >= len(a.openOrder) {
+		return
+	}
+	a.openOrder[idx], a.openOrder[target] = a.openOrder[target], a.openOrder[idx]
 }
 
 func (a *App) closeOtherTabs(keepAbs string) {

@@ -15,10 +15,12 @@ import (
 
 // TestRequest configures a structured `go test -json` run.
 type TestRequest struct {
-	Package     string `json:"package,omitempty"`      // default "./..."
-	Run         string `json:"run,omitempty"`          // -run regex
-	Race        bool   `json:"race,omitempty"`         // -race
-	ModReadonly bool   `json:"mod_readonly,omitempty"` // -mod=readonly
+	Package     string       `json:"package,omitempty"`      // default "./..."
+	Run         string       `json:"run,omitempty"`          // -run regex
+	Race        bool         `json:"race,omitempty"`         // -race
+	Coverage    bool         `json:"coverage,omitempty"`     // -coverprofile
+	ModReadonly bool         `json:"mod_readonly,omitempty"` // -mod=readonly
+	OnLine      func(string) `json:"-"`                      // optional live streaming callback
 }
 
 // TestCaseResult is the structured result of one Go test.
@@ -32,11 +34,13 @@ type TestCaseResult struct {
 
 // TestReport summarizes a `go test -json` execution.
 type TestReport struct {
-	Passed   int              `json:"passed"`
-	Failed   int              `json:"failed"`
-	Skipped  int              `json:"skipped"`
-	BuildErr string           `json:"build_error,omitempty"`
-	Cases    []TestCaseResult `json:"cases"`
+	Passed      int                     `json:"passed"`
+	Failed      int                     `json:"failed"`
+	Skipped     int                     `json:"skipped"`
+	BuildErr    string                  `json:"build_error,omitempty"`
+	Cases       []TestCaseResult        `json:"cases"`
+	Coverage    map[string]map[int]bool `json:"coverage,omitempty"`     // file suffix/path -> 1-based line -> covered
+	CoveragePct float64                 `json:"coverage_pct,omitempty"` // overall statement coverage %
 }
 
 type goTestEvent struct {
@@ -63,17 +67,30 @@ func RunTests(ctx context.Context, rootDir string, req TestRequest) (*TestReport
 	if strings.TrimSpace(req.Run) != "" {
 		args = append(args, "-run", req.Run)
 	}
+	var coverFile string
+	if req.Coverage {
+		if tmpDir, err := os.MkdirTemp("", "gode-cov-*"); err == nil {
+			defer os.RemoveAll(tmpDir)
+			coverFile = filepath.Join(tmpDir, "cover.out")
+			args = append(args, "-coverprofile="+coverFile)
+		}
+	}
 	args = append(args, pkg)
 
 	cmd := exec.CommandContext(ctx, "go", args...)
 	cmd.Dir = rootDir
 	cmd.Env = os.Environ()
 
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, err
+	}
+	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 
-	_ = cmd.Run() // non-zero exit is expected when tests fail
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
 
 	report := &TestReport{}
 	type key struct{ pkg, test string }
@@ -83,19 +100,27 @@ func RunTests(ctx context.Context, rootDir string, req TestRequest) (*TestReport
 	results := make(map[key]*TestCaseResult)
 	var pkgErrs strings.Builder
 
-	sc := bufio.NewScanner(&stdout)
+	sc := bufio.NewScanner(stdoutPipe)
 	sc.Buffer(make([]byte, 0, 64*1024), 2*1024*1024)
 	for sc.Scan() {
 		line := strings.TrimSpace(sc.Text())
 		if !strings.HasPrefix(line, "{") {
 			if line != "" {
 				pkgErrs.WriteString(line + "\n")
+				if req.OnLine != nil {
+					req.OnLine(line)
+				}
 			}
 			continue
 		}
 		var ev goTestEvent
 		if json.Unmarshal([]byte(line), &ev) != nil {
 			continue
+		}
+		if req.OnLine != nil && ev.Action == "output" {
+			if trimmed := strings.TrimRight(ev.Output, "\r\n"); trimmed != "" {
+				req.OnLine(trimmed)
+			}
 		}
 		if ev.Test == "" {
 			if ev.Action == "output" && (strings.Contains(ev.Output, "FAIL") || strings.Contains(ev.Output, "build failed") || strings.Contains(ev.Output, "# ")) {
@@ -119,6 +144,15 @@ func RunTests(ctx context.Context, rootDir string, req TestRequest) (*TestReport
 				Status:  ev.Action,
 				Elapsed: ev.Elapsed,
 			}
+		}
+	}
+	_ = cmd.Wait()
+
+	if coverFile != "" {
+		if data, rErr := os.ReadFile(coverFile); rErr == nil {
+			covMap, pct := ParseCoverProfile(string(data))
+			report.Coverage = covMap
+			report.CoveragePct = pct
 		}
 	}
 
@@ -150,6 +184,65 @@ func RunTests(ctx context.Context, rootDir string, req TestRequest) (*TestReport
 		report.BuildErr = errText
 	}
 	return report, nil
+}
+
+// ParseCoverProfile parses Go's standard `-coverprofile` output into a per-file
+// 1-based line coverage map (`file -> line -> covered`) and total statement percentage.
+func ParseCoverProfile(raw string) (map[string]map[int]bool, float64) {
+	files := make(map[string]map[int]bool)
+	var totalStmts, coveredStmts int
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "mode:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		stmts, err1 := strconv.Atoi(fields[1])
+		count, err2 := strconv.Atoi(fields[2])
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		colon := strings.LastIndexByte(fields[0], ':')
+		if colon <= 0 {
+			continue
+		}
+		fileRef := fields[0][:colon]
+		span := fields[0][colon+1:]
+		parts := strings.SplitN(span, ",", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		sLine, _ := strconv.Atoi(strings.SplitN(parts[0], ".", 2)[0])
+		eLine, _ := strconv.Atoi(strings.SplitN(parts[1], ".", 2)[0])
+		if sLine <= 0 || eLine < sLine {
+			continue
+		}
+		totalStmts += stmts
+		covered := count > 0
+		if covered {
+			coveredStmts += stmts
+		}
+		m, ok := files[fileRef]
+		if !ok {
+			m = make(map[int]bool)
+			files[fileRef] = m
+		}
+		for ln := sLine; ln <= eLine; ln++ {
+			if covered {
+				m[ln] = true
+			} else if _, exists := m[ln]; !exists {
+				m[ln] = false
+			}
+		}
+	}
+	var pct float64
+	if totalStmts > 0 {
+		pct = float64(coveredStmts) * 100.0 / float64(totalStmts)
+	}
+	return files, pct
 }
 
 // ProfileRequest configures a CPU or Memory pprof capture.

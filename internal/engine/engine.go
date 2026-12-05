@@ -1408,7 +1408,7 @@ func readLinePreview(absPath string, zeroLine int) string {
 
 func isIgnoredBinaryExt(ext string) bool {
 	switch strings.ToLower(ext) {
-	case ".exe", ".dll", ".so", ".dylib", ".a", ".o", ".zip", ".tar", ".gz", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".pdf", ".wasm", ".db", ".sqlite":
+	case ".exe", ".dll", ".so", ".dylib", ".a", ".o", ".zip", ".tar", ".gz", ".ico", ".pdf", ".wasm", ".db", ".sqlite":
 		return true
 	default:
 		return false

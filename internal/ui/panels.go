@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -327,6 +328,16 @@ func (a *App) debugPanelView(c *ui.Context, p theme.Palette, dbg *dap.Snapshot) 
 				}
 				if wincPillBtn(c, p, "dbg-pkg-main", "调试工作区主程序 (debug)", false) {
 					a.launchDebugCurrentPkg("debug")
+				}
+			})
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Padding(4, 0, 0, 0).Children(func() {
+				pidInp := ui.TextInput(c, &a.attachPIDInput).Width(130).Placeholder("Attach PID...")
+				if (wincPillBtn(c, p, "dbg-attach-pid", "Attach 进程", false) || pidInp.Submitted()) && strings.TrimSpace(a.attachPIDInput) != "" {
+					if pid, err := strconv.Atoi(strings.TrimSpace(a.attachPIDInput)); err == nil && pid > 0 {
+						a.attachDebugPID(pid)
+					} else {
+						a.statusMsg = "请输入有效的数字 PID"
+					}
 				}
 			})
 		})
@@ -780,6 +791,30 @@ func (a *App) launchDebugCurrentPkg(mode string) {
 				a.statusMsg = "启动调试失败: " + err.Error()
 			} else {
 				a.statusMsg = fmt.Sprintf("正在调试 %s (%s)", pkg, mode)
+			}
+		})
+	}()
+}
+
+func (a *App) attachDebugPID(pid int) {
+	a.showBottom = true
+	a.bottomTab = bottomDebug
+	a.statusMsg = fmt.Sprintf("正在 Attach Delve 到进程 PID %d...", pid)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		_, err := a.eng.DebugLaunch(ctx, dap.LaunchConfig{
+			Mode:      "attach",
+			ProcessID: pid,
+		})
+		if a.win == nil {
+			return
+		}
+		a.win.Update(func() {
+			if err != nil {
+				a.statusMsg = fmt.Sprintf("Attach PID %d 失败: %v", pid, err)
+			} else {
+				a.statusMsg = fmt.Sprintf("已附加 Delve 调试进程 PID %d", pid)
 			}
 		})
 	}()

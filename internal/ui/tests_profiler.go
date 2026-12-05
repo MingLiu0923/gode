@@ -63,14 +63,39 @@ func (a *App) testsPanelView(c *ui.Context, p theme.Palette) {
 			filterChip("skip", "跳过", skipped, p.TextDim)
 
 			ui.Box(c).Grow(1)
-			ui.Checkbox(c, &a.testRace, "-race")
-			if wincPillBtn(c, p, "tests-run-pkg", "▶ 运行当前包", true) {
-				a.runTestsFiltered(a.currentPkgPattern(), "")
+			if rep != nil && len(rep.Coverage) > 0 {
+				covLabel := fmt.Sprintf("覆盖率 %.1f%%", rep.CoveragePct)
+				if wincPillBtn(c, p, "tests-cov-overlay", covLabel, a.testShowCovOverlay) {
+					a.testShowCovOverlay = !a.testShowCovOverlay
+				}
 			}
-			if wincPillBtn(c, p, "tests-run-all", "▶ 运行全部 (./...)", false) {
-				a.runTestsFiltered("./...", "")
+			ui.Checkbox(c, &a.testRace, "-race")
+			ui.Checkbox(c, &a.testCoverage, "-cover")
+			if a.testRunning {
+				if wincDangerBtn(c, p, "tests-cancel", "⏹ 停止") {
+					if a.testCancel != nil {
+						a.testCancel()
+					}
+					a.testRunning = false
+					a.statusMsg = "已取消正在运行的 Go 测试"
+				}
+			} else {
+				if wincPillBtn(c, p, "tests-run-pkg", "▶ 运行当前包", true) {
+					a.runTestsFiltered(a.currentPkgPattern(), "")
+				}
+				if wincPillBtn(c, p, "tests-run-all", "▶ 运行全部 (./...)", false) {
+					a.runTestsFiltered("./...", "")
+				}
 			}
 		})
+
+		if a.testRunning && a.testStreamLine != "" {
+			ui.Row(c).Height(22).Padding(0, 12).Gap(8).AlignItems(ui.Center).
+				Background(p.Accent.Alpha(0.08)).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+				ui.Text(c, "● 正在执行测试").FontSize(10.5).Bold().TextColor(p.Accent)
+				ui.Text(c, a.testStreamLine).FontSize(10.5).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+			})
+		}
 
 		if rep == nil {
 			ui.Column(c).Grow(1).Center().Gap(8).Children(func() {
@@ -496,27 +521,50 @@ func (a *App) runTestsFiltered(pkg, runRegex string) {
 	if pkg == "" {
 		pkg = "./..."
 	}
+	if a.testCancel != nil {
+		a.testCancel()
+	}
 	race := a.testRace
+	cov := a.testCoverage
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	a.testCancel = cancel
+	a.testRunning = true
+	a.testStreamLine = fmt.Sprintf("go test %s...", pkg)
 	a.showBottom = true
 	a.bottomTab = bottomTests
 	a.statusMsg = fmt.Sprintf("正在运行 go test %s...", pkg)
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		rep, err := a.eng.RunTests(ctx, gotools.TestRequest{
-			Package: pkg,
-			Run:     runRegex,
-			Race:    race,
+			Package:  pkg,
+			Run:      runRegex,
+			Race:     race,
+			Coverage: cov,
+			OnLine: func(line string) {
+				if a.win != nil {
+					a.win.Update(func() {
+						a.testStreamLine = line
+					})
+				}
+			},
 		})
 		if a.win == nil {
+			a.testRunning = false
 			return
 		}
 		a.win.Update(func() {
+			a.testRunning = false
+			a.testStreamLine = ""
 			if err != nil {
 				a.statusMsg = "测试运行失败: " + err.Error()
 			} else {
 				a.selectedTestKey = ""
-				a.statusMsg = fmt.Sprintf("Tests %s: %d 通过, %d 失败", pkg, rep.Passed, rep.Failed)
+				if cov && len(rep.Coverage) > 0 {
+					a.testShowCovOverlay = true
+					a.statusMsg = fmt.Sprintf("Tests %s: %d 通过, %d 失败 · 覆盖率 %.1f%%", pkg, rep.Passed, rep.Failed, rep.CoveragePct)
+				} else {
+					a.statusMsg = fmt.Sprintf("Tests %s: %d 通过, %d 失败", pkg, rep.Passed, rep.Failed)
+				}
 			}
 		})
 	}()

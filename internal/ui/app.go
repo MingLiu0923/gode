@@ -135,6 +135,19 @@ type App struct {
 	dirtyCloseAbs     string
 	gotoLineOpen      bool
 	gotoLineInput     string
+	aiReviewOpen      bool
+	wsSymbolsOpen     bool
+	wsSymbolsQuery    string
+	wsSymbolsItems    []engine.SymbolEntry
+	wsSymbolsIdx      int
+	wsSymbolsLoading  bool
+	wsSymbolsErr      string
+	bookmarks         []bookmarkEntry
+	bookmarksOpen     bool
+	attachPIDInput    string
+	mediaCache        map[string]*mediaAsset
+	svgSourceMode     bool
+	mdPreviewMode     int // 0=Source, 1=Preview, 2=Split
 	searchDialogOpen  bool
 	searchQuery       string
 	searchMask        string
@@ -186,9 +199,14 @@ type App struct {
 	smartStepTargets    []dap.StepInTarget
 
 	// Phase 4: Dedicated Tests tree, Profiler (pprof), and Passenger MCP Guard state
-	testFilter      string
-	testRace        bool
-	selectedTestKey string
+	testFilter         string
+	testRace           bool
+	testCoverage       bool
+	testShowCovOverlay bool
+	testRunning        bool
+	testCancel         context.CancelFunc
+	testStreamLine     string
+	selectedTestKey    string
 	profileKind     string
 	selectedProfIdx int
 	permTickID      string
@@ -791,6 +809,9 @@ func (a *App) bindEditorCallbacks(tab *editorTab) {
 		if m.Item("切换当前行断点").Trailing(a.shortcutHint(keymap.ActionToggleBreakpoint)).Chosen() {
 			_, _ = a.eng.ToggleBreakpoint(context.Background(), doc.AbsPath, pos.Line+1, "", "user")
 		}
+		if m.Item("添加 / 移除书签").Trailing("F3").Chosen() {
+			a.toggleBookmark()
+		}
 		if doc.LanguageID == "go" {
 			if m.Item("运行当前包测试").Chosen() {
 				a.runTestsFiltered(a.currentPkgPattern(), "")
@@ -1061,6 +1082,21 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 			a.openSymbolPicker()
 		}
 	}
+	// Go-to-Workspace-Symbol: ⌘⌥O (GoLand)
+	if c.Shortcut(ui.Cmd|ui.Alt, ui.KeyO) {
+		if a.wsSymbolsOpen {
+			a.wsSymbolsOpen = false
+		} else {
+			a.openWorkspaceSymbols()
+		}
+	}
+	// Bookmarks: F3 toggle on current line, ⌘F3 open Bookmarks picker
+	if c.Shortcut(0, ui.KeyF3) && tab != nil {
+		a.toggleBookmark()
+	}
+	if c.Shortcut(ui.Cmd, ui.KeyF3) {
+		a.bookmarksOpen = !a.bookmarksOpen
+	}
 	// In-File Find (⌘F) & Replace (⌥⌘F)
 	if triggered(keymap.ActionFind) {
 		a.openFindBar(false)
@@ -1097,6 +1133,13 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 		a.showSidebar = true
 		a.sidebarTab = 2
 		a.refreshGit()
+	}
+	// Move active tab left / right (⇧⌘[ / ⇧⌘])
+	if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyBracketLeft) && tab != nil {
+		a.moveTab(tab.doc.AbsPath, -1)
+	}
+	if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyBracketRight) && tab != nil {
+		a.moveTab(tab.doc.AbsPath, 1)
 	}
 	// Split Editor toggle (⌘\) & Go to Line (⌘L)
 	if c.Shortcut(ui.Cmd, ui.KeyBackslash) {
@@ -1332,6 +1375,15 @@ func (a *App) view(c *ui.Context) {
 	}
 	if a.smartStepOpen {
 		a.smartStepModal(c, p)
+	}
+	if a.aiReviewOpen {
+		a.aiReviewModal(c, p)
+	}
+	if a.wsSymbolsOpen {
+		a.workspaceSymbolsModal(c, p)
+	}
+	if a.bookmarksOpen {
+		a.bookmarksModal(c, p)
 	}
 	if a.eng.PendingPermission() != nil {
 		a.mcpPermissionModal(c, p)

@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/egoist/mygo/ui/editor"
@@ -238,4 +239,81 @@ func (e *Engine) RevertAgentEdit(absPath string) error {
 	e.syncDocToLSP(doc)
 	e.ClearAgentEdited(clean)
 	return nil
+}
+
+// AgentEditedFiles returns all clean absolute paths currently awaiting AI review.
+func (e *Engine) AgentEditedFiles() []string {
+	e.mu.RLock()
+	out := make([]string, 0, len(e.aiEdited))
+	for k, v := range e.aiEdited {
+		if v {
+			out = append(out, k)
+		}
+	}
+	e.mu.RUnlock()
+	sort.Strings(out)
+	return out
+}
+
+// AcceptAllAgentEdits marks all pending AI-edited files as accepted.
+func (e *Engine) AcceptAllAgentEdits() int {
+	e.mu.Lock()
+	n := len(e.aiEdited)
+	e.aiEdited = make(map[string]bool)
+	e.mu.Unlock()
+	if n > 0 {
+		e.notifyChange()
+	}
+	return n
+}
+
+// RevertAllAgentEdits restores every open AI-edited buffer back to its Original baseline.
+func (e *Engine) RevertAllAgentEdits() (int, error) {
+	files := e.AgentEditedFiles()
+	reverted := 0
+	var lastErr error
+	for _, abs := range files {
+		if err := e.RevertAgentEdit(abs); err != nil {
+			lastErr = err
+			e.ClearAgentEdited(abs)
+		} else {
+			reverted++
+		}
+	}
+	return reverted, lastErr
+}
+
+// AgentEditedLineRanges computes contiguous 0-based line spans in doc.Buffer that
+// differ from doc.Original, enabling lavender AI-edit line highlights in the editor.
+func (e *Engine) AgentEditedLineRanges(absPath string) [][2]int {
+	clean := filepath.Clean(absPath)
+	e.mu.RLock()
+	if !e.aiEdited[clean] {
+		e.mu.RUnlock()
+		return nil
+	}
+	doc, ok := e.docs[clean]
+	e.mu.RUnlock()
+	if !ok || doc == nil || doc.Original == nil {
+		return nil
+	}
+	oldLines := strings.Split(doc.Original.String(), "\n")
+	newLines := strings.Split(doc.Buffer.String(), "\n")
+	var spans [][2]int
+	inSpan := false
+	start := 0
+	for i, nl := range newLines {
+		changed := i >= len(oldLines) || oldLines[i] != nl
+		if changed && !inSpan {
+			inSpan = true
+			start = i
+		} else if !changed && inSpan {
+			spans = append(spans, [2]int{start, i - 1})
+			inSpan = false
+		}
+	}
+	if inSpan {
+		spans = append(spans, [2]int{start, len(newLines) - 1})
+	}
+	return spans
 }
