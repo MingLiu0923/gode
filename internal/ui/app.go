@@ -813,11 +813,24 @@ func (a *App) bindEditorCallbacks(tab *editorTab) {
 			a.toggleBookmark()
 		}
 		if doc.LanguageID == "go" {
-			if m.Item("运行当前包测试").Chosen() {
-				a.runTestsFiltered(a.currentPkgPattern(), "")
-			}
-			if m.Item("使用 Delve 调试当前包").Chosen() {
-				a.launchDebugCurrentPkg("test")
+			if isPackageMainFile(tab) {
+				pkg := "."
+				if dir := filepath.ToSlash(filepath.Dir(filepath.ToSlash(doc.RelPath))); dir != "." && dir != "" {
+					pkg = "./" + dir
+				}
+				if m.Item("运行 main 程序 (go run)").Chosen() {
+					a.runMainInTerminal(pkg)
+				}
+				if m.Item("使用 Delve 调试 main 程序").Chosen() {
+					a.launchDebugPackage("debug", pkg)
+				}
+			} else {
+				if m.Item("运行当前包测试").Chosen() {
+					a.runTestsFiltered(a.currentPkgPattern(), "")
+				}
+				if m.Item("使用 Delve 调试当前包").Chosen() {
+					a.launchDebugCurrentPkg("test")
+				}
 			}
 		}
 		m.Separator()

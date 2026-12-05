@@ -257,8 +257,21 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				}
 				wincSep(c, p)
 			} else if tab != nil && filepath.Ext(tab.doc.RelPath) == ".go" {
-				if wincColoredIconBtn(c, p, "dbg-start", theme.IconPlay, 24, p.Success, "启动 Delve 调试当前包") {
-					a.launchDebugCurrentPkg("test")
+				if isPackageMainFile(tab) {
+					if wincColoredIconBtn(c, p, "run-main", theme.IconPlay, 24, p.Success, "在终端运行当前 main 程序 (go run)") {
+						pkg := "."
+						if dir := filepath.ToSlash(filepath.Dir(filepath.ToSlash(tab.doc.RelPath))); dir != "." && dir != "" {
+							pkg = "./" + dir
+						}
+						a.runMainInTerminal(pkg)
+					}
+					if wincColoredIconBtn(c, p, "dbg-main", theme.IconDebug, 24, p.Accent, "使用 Delve 调试当前 main 程序") {
+						a.launchDebugCurrentPkg("debug")
+					}
+				} else {
+					if wincColoredIconBtn(c, p, "dbg-start", theme.IconPlay, 24, p.Success, "启动 Delve 调试当前包测试") {
+						a.launchDebugCurrentPkg("test")
+					}
 				}
 			}
 

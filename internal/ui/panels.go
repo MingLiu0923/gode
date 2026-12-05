@@ -765,6 +765,31 @@ func fuzzyMatchSubseq(text, query string) bool {
 	return qi == len(query)
 }
 
+func (a *App) runMainInTerminal(pkg string) {
+	if pkg == "" {
+		pkg = "."
+	}
+	a.showBottom = true
+	a.bottomTab = bottomTerminal
+	label := "run · " + filepath.Base(pkg)
+	if pkg == "." {
+		label = "run · " + filepath.Base(a.eng.RootDir())
+	}
+	sess := a.spawnTerminalSession(label)
+	cmd := "go run "
+	if strings.Contains(a.eng.LSPStatus(), "-mod=readonly") {
+		cmd += "-mod=readonly "
+	}
+	cmd += pkg + "\n"
+	if sess != nil && sess.term != nil {
+		go func(t *terminal.Terminal, line string) {
+			time.Sleep(180 * time.Millisecond)
+			t.Send([]byte(line))
+		}(sess.term, cmd)
+	}
+	a.statusMsg = "正在终端运行: " + strings.TrimSpace(cmd)
+}
+
 func (a *App) launchDebugCurrentPkg(mode string) {
 	pkg := "."
 	if tab := a.currentTab(); tab != nil && tab.doc.RelPath != "" && !strings.HasPrefix(tab.doc.RelPath, "..") {
@@ -772,6 +797,13 @@ func (a *App) launchDebugCurrentPkg(mode string) {
 		if dir != "." && dir != "" {
 			pkg = "./" + dir
 		}
+	}
+	a.launchDebugPackage(mode, pkg)
+}
+
+func (a *App) launchDebugPackage(mode, pkg string) {
+	if pkg == "" {
+		pkg = "."
 	}
 	a.showBottom = true
 	a.bottomTab = bottomDebug

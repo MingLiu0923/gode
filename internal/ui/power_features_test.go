@@ -30,6 +30,7 @@ func TestPowerFeaturesEndToEnd(t *testing.T) {
 	}
 
 	mustWrite("go.mod", []byte("module example.com/pwr\n\ngo 1.24\n"))
+	mustWrite("cmd/app/main.go", []byte("package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfmt.Println(\"hello\")\n}\n"))
 	mustWrite("a.go", []byte("package pwr\n\nfunc A() int {\n\treturn 1\n}\n"))
 	mustWrite("b.go", []byte("package pwr\n\nfunc B() int {\n\treturn 2\n}\n"))
 	mustWrite("README.md", []byte("# Gode Docs\n\n- Bullet item\n\n```go\nfmt.Println(\"hi\")\n```\n"))
@@ -136,5 +137,16 @@ func TestPowerFeaturesEndToEnd(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText("切换 SVG 源码") {
 		t.Fatalf("expected SVG media preview with source toggle")
+	}
+
+	// 6. package main func main() renders GoLand-style ▶ Run main & Debug main CodeLens blocks!
+	mainAbs := filepath.Clean(filepath.Join(ws, "cmd", "app", "main.go"))
+	app.openFileTab(mainAbs)
+	tt.Frame()
+	if tab := app.currentTab(); tab == nil || len(tab.editor.Blocks()) == 0 {
+		t.Fatalf("expected Run/Debug CodeLens block above func main()")
+	}
+	if !tt.HasText("▶ Run main") || !tt.HasText("Debug main") {
+		t.Fatalf("expected '▶ Run main' and 'Debug main' CodeLens chips above func main()")
 	}
 }

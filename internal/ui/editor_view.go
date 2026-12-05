@@ -327,6 +327,25 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 	a.eng.SetActiveCursor(tab.doc.AbsPath, pos.Line+1, pos.Col+1)
 }
 
+func isPackageMainFile(tab *editorTab) bool {
+	if tab == nil || tab.doc == nil || tab.doc.LanguageID != "go" {
+		return false
+	}
+	n := min(tab.doc.Buffer.LineCount(), 40)
+	for i := 0; i < n; i++ {
+		line := strings.TrimSpace(tab.doc.Buffer.Line(i))
+		if line == "" || strings.HasPrefix(line, "//") || strings.HasPrefix(line, "/*") || strings.HasPrefix(line, "*") {
+			continue
+		}
+		if strings.HasPrefix(line, "package ") {
+			fields := strings.Fields(line)
+			return len(fields) >= 2 && fields[1] == "main"
+		}
+		return false
+	}
+	return false
+}
+
 func (a *App) syncTestCodeLensBlocks(tab *editorTab, p theme.Palette) {
 	if tab == nil || tab.doc == nil {
 		return
@@ -339,7 +358,9 @@ func (a *App) syncTestCodeLensBlocks(tab *editorTab, p theme.Palette) {
 	tab.blocksDark = p.Dark
 	tab.blocksEnabled = a.cfg.TestCodeLens
 
-	if !a.cfg.TestCodeLens || !strings.HasSuffix(tab.doc.RelPath, "_test.go") {
+	isTestFile := strings.HasSuffix(tab.doc.RelPath, "_test.go")
+	isMainFile := !isTestFile && isPackageMainFile(tab)
+	if !a.cfg.TestCodeLens || (!isTestFile && !isMainFile) {
 		tab.editor.SetBlocks(nil)
 		return
 	}
@@ -356,9 +377,10 @@ func (a *App) syncTestCodeLensBlocks(tab *editorTab, p theme.Palette) {
 		if s.Kind != "fn" {
 			continue
 		}
-		isTest := strings.HasPrefix(s.Name, "Test") || strings.HasPrefix(s.Name, "Example") || strings.HasPrefix(s.Name, "Fuzz")
-		isBench := strings.HasPrefix(s.Name, "Benchmark")
-		if !isTest && !isBench {
+		isMain := isMainFile && s.Name == "main"
+		isTest := isTestFile && (strings.HasPrefix(s.Name, "Test") || strings.HasPrefix(s.Name, "Example") || strings.HasPrefix(s.Name, "Fuzz"))
+		isBench := isTestFile && strings.HasPrefix(s.Name, "Benchmark")
+		if !isMain && !isTest && !isBench {
 			continue
 		}
 		name := s.Name
@@ -381,12 +403,20 @@ func (a *App) syncTestCodeLensBlocks(tab *editorTab, p theme.Palette) {
 						})
 						return btn.Clicked()
 					}
+					if isMain {
+						if chip("lens-run-main:"+pkgPattern, "▶ Run main", p.GitAdd) {
+							a.runMainInTerminal(pkgPattern)
+						}
+						if chip("lens-dbg-main:"+pkgPattern, "Debug main", p.Accent) {
+							a.launchDebugPackage("debug", pkgPattern)
+						}
+					}
 					if isTest {
 						if chip("lens-run:"+name, "▶ Run", p.GitAdd) {
 							a.runTestsFiltered(pkgPattern, "^"+name+"$")
 						}
 						if chip("lens-dbg:"+name, "Debug", p.Accent) {
-							a.launchDebugCurrentPkg("test")
+							a.debugSingleTest(pkgPattern, name)
 						}
 					}
 					if isBench {
