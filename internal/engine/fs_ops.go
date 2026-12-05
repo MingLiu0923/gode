@@ -283,8 +283,9 @@ func (e *Engine) RevertAllAgentEdits() (int, error) {
 	return reverted, lastErr
 }
 
-// AgentEditedLineRanges computes contiguous 0-based line spans in doc.Buffer that
-// differ from doc.Original, enabling lavender AI-edit line highlights in the editor.
+// AgentEditedLineRanges computes exact contiguous 0-based line spans in doc.Buffer
+// that were inserted or modified relative to doc.Original (using prefix/suffix trim
+// + LCS line diff so shifted unchanged lines below an insertion are NOT highlighted).
 func (e *Engine) AgentEditedLineRanges(absPath string) [][2]int {
 	clean := filepath.Clean(absPath)
 	e.mu.RLock()
@@ -297,23 +298,83 @@ func (e *Engine) AgentEditedLineRanges(absPath string) [][2]int {
 	if !ok || doc == nil || doc.Original == nil {
 		return nil
 	}
-	oldLines := strings.Split(doc.Original.String(), "\n")
-	newLines := strings.Split(doc.Buffer.String(), "\n")
+	return diffChangedNewLineSpans(
+		strings.Split(doc.Original.String(), "\n"),
+		strings.Split(doc.Buffer.String(), "\n"),
+	)
+}
+
+func diffChangedNewLineSpans(oldLines, newLines []string) [][2]int {
+	if len(newLines) == 0 {
+		return nil
+	}
+	// 1. Trim identical prefix & suffix in O(N).
+	pre := 0
+	for pre < len(oldLines) && pre < len(newLines) && oldLines[pre] == newLines[pre] {
+		pre++
+	}
+	suf := 0
+	for suf < len(oldLines)-pre && suf < len(newLines)-pre &&
+		oldLines[len(oldLines)-1-suf] == newLines[len(newLines)-1-suf] {
+		suf++
+	}
+	oldMid := oldLines[pre : len(oldLines)-suf]
+	newMid := newLines[pre : len(newLines)-suf]
+	if len(newMid) == 0 {
+		return nil
+	}
+	if len(oldMid) == 0 {
+		return [][2]int{{pre, pre + len(newMid) - 1}}
+	}
+
+	// 2. For moderate middle windows, run exact LCS to separate multiple scattered hunks.
+	m, n := len(oldMid), len(newMid)
+	if m*n > 250_000 {
+		return [][2]int{{pre, pre + n - 1}}
+	}
+	dp := make([]int, (m+1)*(n+1))
+	stride := n + 1
+	for i := m - 1; i >= 0; i-- {
+		for j := n - 1; j >= 0; j-- {
+			if oldMid[i] == newMid[j] {
+				dp[i*stride+j] = dp[(i+1)*stride+(j+1)] + 1
+			} else {
+				a, b := dp[(i+1)*stride+j], dp[i*stride+(j+1)]
+				if a >= b {
+					dp[i*stride+j] = a
+				} else {
+					dp[i*stride+j] = b
+				}
+			}
+		}
+	}
+	matched := make([]bool, n)
+	i, j := 0, 0
+	for i < m && j < n {
+		if oldMid[i] == newMid[j] {
+			matched[j] = true
+			i++
+			j++
+		} else if dp[(i+1)*stride+j] >= dp[i*stride+(j+1)] {
+			i++
+		} else {
+			j++
+		}
+	}
 	var spans [][2]int
 	inSpan := false
 	start := 0
-	for i, nl := range newLines {
-		changed := i >= len(oldLines) || oldLines[i] != nl
-		if changed && !inSpan {
+	for idx, ok := range matched {
+		if !ok && !inSpan {
 			inSpan = true
-			start = i
-		} else if !changed && inSpan {
-			spans = append(spans, [2]int{start, i - 1})
+			start = pre + idx
+		} else if ok && inSpan {
+			spans = append(spans, [2]int{start, pre + idx - 1})
 			inSpan = false
 		}
 	}
 	if inSpan {
-		spans = append(spans, [2]int{start, len(newLines) - 1})
+		spans = append(spans, [2]int{start, pre + n - 1})
 	}
 	return spans
 }

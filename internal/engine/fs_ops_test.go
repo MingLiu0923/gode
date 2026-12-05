@@ -85,3 +85,13 @@ func TestEngineFSOpsAndAgentEditTracking(t *testing.T) {
 		t.Fatalf("expected file deleted")
 	}
 }
+
+func TestDiffChangedNewLineSpansExactInsertion(t *testing.T) {
+	oldLines := []string{"line0", "line1", "line2", "line3", "line4", "line5"}
+	// Insert 2 new lines at index 1 and modify line4 -> shifted lines line1..line3 & line5 must NOT be marked!
+	newLines := []string{"line0", "ai_added_1", "ai_added_2", "line1", "line2", "line3", "line4_mod", "line5"}
+	spans := diffChangedNewLineSpans(oldLines, newLines)
+	if len(spans) != 2 || spans[0] != [2]int{1, 2} || spans[1] != [2]int{6, 6} {
+		t.Fatalf("expected exact spans [[1 2] [6 6]], got %v", spans)
+	}
+}
