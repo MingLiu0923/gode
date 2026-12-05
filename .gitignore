@@ -1,0 +1,8 @@
+bin/
+dist/
+*.prof
+*.out
+*.test
+.DS_Store
+.idea/
+.vscode/

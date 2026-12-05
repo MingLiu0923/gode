@@ -1,0 +1,391 @@
+package lsp
+
+import (
+	"encoding/json"
+	"net/url"
+	"path/filepath"
+	"runtime"
+	"strings"
+)
+
+// ServerConfig describes how to launch a language server.
+// GoplsConfig returns the default Go configuration; additional languages
+// (Rust, Python, TypeScript, etc.) can plug in by supplying their own config.
+type ServerConfig struct {
+	Name                   string
+	Command                string
+	Args                   []string
+	LanguageID             string
+	Extensions             []string
+	DisableAutoModReadonly bool
+}
+
+// GoplsConfig returns the default ServerConfig for Go via gopls.
+func GoplsConfig() ServerConfig {
+	return ServerConfig{
+		Name:       "gopls",
+		Command:    "gopls",
+		Args:       []string{"serve"},
+		LanguageID: "go",
+		Extensions: []string{".go", ".mod", ".work"},
+	}
+}
+
+// PathToURI converts an absolute file path into an LSP file:// URI.
+func PathToURI(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		abs = path
+	}
+	slashed := filepath.ToSlash(abs)
+	if !strings.HasPrefix(slashed, "/") {
+		slashed = "/" + slashed
+	}
+	u := url.URL{Scheme: "file", Path: slashed}
+	return u.String()
+}
+
+// URIToPath converts an LSP file:// URI back into a local file path.
+func URIToPath(uri string) string {
+	u, err := url.Parse(uri)
+	if err != nil || u.Scheme != "file" {
+		return uri
+	}
+	p := u.Path
+	if runtime.GOOS == "windows" && strings.HasPrefix(p, "/") && len(p) >= 3 && p[2] == ':' {
+		p = p[1:]
+	}
+	return filepath.FromSlash(p)
+}
+
+// Position is a 0-based line and UTF-16 character offset as defined by LSP.
+type Position struct {
+	Line      int `json:"line"`
+	Character int `json:"character"`
+}
+
+// Range is a half-open range [Start, End) in a document.
+type Range struct {
+	Start Position `json:"start"`
+	End   Position `json:"end"`
+}
+
+// Location is a range inside a specific document URI.
+type Location struct {
+	URI   string `json:"uri"`
+	Range Range  `json:"range"`
+}
+
+// LocationLink is returned by some servers for definition/implementation requests.
+type LocationLink struct {
+	TargetURI            string `json:"targetUri"`
+	TargetRange          Range  `json:"targetRange"`
+	TargetSelectionRange Range  `json:"targetSelectionRange"`
+}
+
+// TextDocumentIdentifier identifies a text document by URI.
+type TextDocumentIdentifier struct {
+	URI string `json:"uri"`
+}
+
+// VersionedTextDocumentIdentifier identifies a specific version of a document.
+type VersionedTextDocumentIdentifier struct {
+	URI     string `json:"uri"`
+	Version int    `json:"version"`
+}
+
+// TextDocumentItem is sent in textDocument/didOpen.
+type TextDocumentItem struct {
+	URI        string `json:"uri"`
+	LanguageID string `json:"languageId"`
+	Version    int    `json:"version"`
+	Text       string `json:"text"`
+}
+
+// TextDocumentPositionParams identifies a position inside a text document.
+type TextDocumentPositionParams struct {
+	TextDocument TextDocumentIdentifier `json:"textDocument"`
+	Position     Position               `json:"position"`
+}
+
+// DiagnosticSeverity mirrors LSP DiagnosticSeverity (1=Error .. 4=Hint).
+type DiagnosticSeverity int
+
+const (
+	SeverityError       DiagnosticSeverity = 1
+	SeverityWarning     DiagnosticSeverity = 2
+	SeverityInformation DiagnosticSeverity = 3
+	SeverityHint        DiagnosticSeverity = 4
+)
+
+// Diagnostic is a compiler/analyzer issue published by a language server.
+type Diagnostic struct {
+	Range    Range              `json:"range"`
+	Severity DiagnosticSeverity `json:"severity,omitempty"`
+	Code     any                `json:"code,omitempty"`
+	Source   string             `json:"source,omitempty"`
+	Message  string             `json:"message"`
+}
+
+// PublishDiagnosticsParams is the payload of textDocument/publishDiagnostics.
+type PublishDiagnosticsParams struct {
+	URI         string       `json:"uri"`
+	Version     *int         `json:"version,omitempty"`
+	Diagnostics []Diagnostic `json:"diagnostics"`
+}
+
+// MarkupContent holds plaintext or markdown documentation.
+type MarkupContent struct {
+	Kind  string `json:"kind"`
+	Value string `json:"value"`
+}
+
+// Hover is the result of textDocument/hover.
+type Hover struct {
+	Contents json.RawMessage `json:"contents"`
+	Range    *Range          `json:"range,omitempty"`
+}
+
+// PlainText extracts human-readable hover text from any LSP Hover contents variant.
+func (h *Hover) PlainText() string {
+	if h == nil || len(h.Contents) == 0 {
+		return ""
+	}
+	var mc MarkupContent
+	if err := json.Unmarshal(h.Contents, &mc); err == nil && mc.Value != "" {
+		return strings.TrimSpace(mc.Value)
+	}
+	var s string
+	if err := json.Unmarshal(h.Contents, &s); err == nil {
+		return strings.TrimSpace(s)
+	}
+	var arr []json.RawMessage
+	if err := json.Unmarshal(h.Contents, &arr); err == nil {
+		parts := make([]string, 0, len(arr))
+		for _, item := range arr {
+			var str string
+			if json.Unmarshal(item, &str) == nil && str != "" {
+				parts = append(parts, str)
+				continue
+			}
+			var obj struct {
+				Value string `json:"value"`
+			}
+			if json.Unmarshal(item, &obj) == nil && obj.Value != "" {
+				parts = append(parts, obj.Value)
+			}
+		}
+		return strings.TrimSpace(strings.Join(parts, "\n\n"))
+	}
+	return strings.TrimSpace(string(h.Contents))
+}
+
+// TextEdit replaces Range with NewText.
+type TextEdit struct {
+	Range   Range  `json:"range"`
+	NewText string `json:"newText"`
+}
+
+// TextDocumentEdit groups text edits for a single versioned document URI.
+type TextDocumentEdit struct {
+	TextDocument VersionedTextDocumentIdentifier `json:"textDocument"`
+	Edits        []TextEdit                      `json:"edits"`
+}
+
+// WorkspaceEdit represents edits across one or more workspace files (returned by
+// textDocument/rename and textDocument/codeAction).
+type WorkspaceEdit struct {
+	Changes         map[string][]TextEdit `json:"changes,omitempty"`
+	DocumentChanges []json.RawMessage     `json:"documentChanges,omitempty"`
+}
+
+// FileEdits normalizes both Changes and DocumentChanges into a map of URI -> []TextEdit.
+func (w *WorkspaceEdit) FileEdits() map[string][]TextEdit {
+	if w == nil {
+		return nil
+	}
+	out := make(map[string][]TextEdit)
+	for uri, edits := range w.Changes {
+		if len(edits) > 0 {
+			out[uri] = append(out[uri], edits...)
+		}
+	}
+	for _, raw := range w.DocumentChanges {
+		var tde TextDocumentEdit
+		if err := json.Unmarshal(raw, &tde); err == nil && tde.TextDocument.URI != "" && len(tde.Edits) > 0 {
+			out[tde.TextDocument.URI] = append(out[tde.TextDocument.URI], tde.Edits...)
+		}
+	}
+	return out
+}
+
+// PrepareRenameResult describes the symbol range and placeholder returned by prepareRename.
+type PrepareRenameResult struct {
+	Range       Range  `json:"range"`
+	Placeholder string `json:"placeholder,omitempty"`
+}
+
+// Command represents an LSP server command attached to a CodeAction.
+type Command struct {
+	Title     string `json:"title"`
+	Command   string `json:"command"`
+	Arguments []any  `json:"arguments,omitempty"`
+}
+
+// CodeAction represents a quick fix, refactoring, or source action (e.g. organize imports).
+type CodeAction struct {
+	Title       string         `json:"title"`
+	Kind        string         `json:"kind,omitempty"`
+	IsPreferred bool           `json:"isPreferred,omitempty"`
+	Edit        *WorkspaceEdit `json:"edit,omitempty"`
+	Command     *Command       `json:"command,omitempty"`
+}
+
+// FileChangeType mirrors LSP FileChangeType (1=Created, 2=Changed, 3=Deleted).
+type FileChangeType int
+
+const (
+	FileCreated FileChangeType = 1
+	FileChanged FileChangeType = 2
+	FileDeleted FileChangeType = 3
+)
+
+// FileEvent notifies gopls of external disk file changes.
+type FileEvent struct {
+	URI  string         `json:"uri"`
+	Type FileChangeType `json:"type"`
+}
+
+// CompletionItem is a single candidate returned by textDocument/completion.
+type CompletionItem struct {
+	Label               string          `json:"label"`
+	Kind                int             `json:"kind,omitempty"`
+	Detail              string          `json:"detail,omitempty"`
+	Documentation       json.RawMessage `json:"documentation,omitempty"`
+	FilterText          string          `json:"filterText,omitempty"`
+	InsertText          string          `json:"insertText,omitempty"`
+	InsertTextFormat    int             `json:"insertTextFormat,omitempty"`
+	TextEdit            *TextEdit       `json:"textEdit,omitempty"`
+	AdditionalTextEdits []TextEdit      `json:"additionalTextEdits,omitempty"`
+	Data                json.RawMessage `json:"data,omitempty"`
+}
+
+// ApplyWorkspaceEditParams is sent by the server in workspace/applyEdit.
+type ApplyWorkspaceEditParams struct {
+	Label string        `json:"label,omitempty"`
+	Edit  WorkspaceEdit `json:"edit"`
+}
+
+// ApplyWorkspaceEditResult is returned to the server for workspace/applyEdit.
+type ApplyWorkspaceEditResult struct {
+	Applied       bool   `json:"applied"`
+	FailureReason string `json:"failureReason,omitempty"`
+}
+
+// ParameterInformation describes one parameter in SignatureInformation.
+type ParameterInformation struct {
+	Label         json.RawMessage `json:"label"`
+	Documentation json.RawMessage `json:"documentation,omitempty"`
+}
+
+// SignatureInformation describes one callable signature in SignatureHelp.
+type SignatureInformation struct {
+	Label           string                 `json:"label"`
+	Documentation   json.RawMessage        `json:"documentation,omitempty"`
+	Parameters      []ParameterInformation `json:"parameters,omitempty"`
+	ActiveParameter *int                   `json:"activeParameter,omitempty"`
+}
+
+// SignatureHelp is returned by textDocument/signatureHelp.
+type SignatureHelp struct {
+	Signatures      []SignatureInformation `json:"signatures"`
+	ActiveSignature int                    `json:"activeSignature"`
+	ActiveParameter int                    `json:"activeParameter"`
+}
+
+// InlayHint is returned by textDocument/inlayHint (LSP 3.17).
+type InlayHint struct {
+	Position     Position        `json:"position"`
+	Label        json.RawMessage `json:"label"`
+	Kind         int             `json:"kind,omitempty"` // 1=Type, 2=Parameter
+	PaddingLeft  bool            `json:"paddingLeft,omitempty"`
+	PaddingRight bool            `json:"paddingRight,omitempty"`
+}
+
+// LabelText extracts the rendered text from an InlayHint label (string or []InlayHintLabelPart).
+func (h InlayHint) LabelText() string {
+	if len(h.Label) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(h.Label, &s) == nil {
+		return s
+	}
+	var parts []struct {
+		Value string `json:"value"`
+	}
+	if json.Unmarshal(h.Label, &parts) == nil {
+		var sb strings.Builder
+		for _, p := range parts {
+			sb.WriteString(p.Value)
+		}
+		return sb.String()
+	}
+	return ""
+}
+
+// DocumentationText extracts plain/markdown text from CompletionItem.Documentation.
+func (c CompletionItem) DocumentationText() string {
+	if len(c.Documentation) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(c.Documentation, &s) == nil {
+		return s
+	}
+	var mc MarkupContent
+	if json.Unmarshal(c.Documentation, &mc) == nil {
+		return mc.Value
+	}
+	return ""
+}
+
+// CompletionList is returned by textDocument/completion when paginated/wrapped.
+type CompletionList struct {
+	IsIncomplete bool             `json:"isIncomplete"`
+	Items        []CompletionItem `json:"items"`
+}
+
+// DocumentSymbol represents a hierarchical symbol inside a file.
+type DocumentSymbol struct {
+	Name           string           `json:"name"`
+	Detail         string           `json:"detail,omitempty"`
+	Kind           int              `json:"kind"`
+	Range          Range            `json:"range"`
+	SelectionRange Range            `json:"selectionRange"`
+	Children       []DocumentSymbol `json:"children,omitempty"`
+}
+
+// SymbolInformation represents a flat symbol entry (returned by older/flat servers).
+type SymbolInformation struct {
+	Name          string   `json:"name"`
+	Kind          int      `json:"kind"`
+	Location      Location `json:"location"`
+	ContainerName string   `json:"containerName,omitempty"`
+}
+
+// SymbolKindName converts an LSP SymbolKind integer into a readable label.
+func SymbolKindName(kind int) string {
+	names := map[int]string{
+		1: "File", 2: "Module", 3: "Namespace", 4: "Package", 5: "Class",
+		6: "Method", 7: "Property", 8: "Field", 9: "Constructor", 10: "Enum",
+		11: "Interface", 12: "Function", 13: "Variable", 14: "Constant",
+		15: "String", 16: "Number", 17: "Boolean", 18: "Array", 19: "Object",
+		20: "Key", 21: "Null", 22: "EnumMember", 23: "Struct", 24: "Event",
+		25: "Operator", 26: "TypeParameter",
+	}
+	if n, ok := names[kind]; ok {
+		return n
+	}
+	return "Symbol"
+}

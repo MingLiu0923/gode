@@ -1,0 +1,7 @@
+{
+  "name": "Gode",
+  "id": "dev.gode.ide",
+  "version": "0.3.0",
+  "main": "./cmd/gode",
+  "description": "AI-Native Go IDE built in pure Go on MyGo, uniting Winc craft, GoLand ergonomics, and Passenger MCP"
+}

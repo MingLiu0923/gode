@@ -1,0 +1,375 @@
+package ui
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+
+	"gode/internal/engine"
+	"gode/internal/theme"
+)
+
+// findUsages queries gopls textDocument/references off the UI thread and opens
+// Winc's lightweight floating Places/Usages peek card (view/editor/places.rs).
+func (a *App) findUsages(doc *engine.Document, offset int) {
+	if doc == nil {
+		return
+	}
+	a.usagesOpen = true
+	a.usagesLoading = true
+	a.usagesErr = ""
+	a.usagesSelIdx = 0
+	a.usagesFilter = "all"
+	a.statusMsg = "正在通过 gopls 查找用法..."
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		res, err := a.eng.ReferencesAtOffset(ctx, doc, offset, true)
+		if a.win == nil {
+			return
+		}
+		a.win.Update(func() {
+			a.usagesLoading = false
+			if err != nil {
+				a.usagesErr = err.Error()
+				a.usagesItems = nil
+				a.statusMsg = "Find Usages 失败: " + err.Error()
+				return
+			}
+			a.usagesSymbol = res.Symbol
+			a.usagesItems = res.Items
+			a.usagesSelIdx = 0
+			if len(res.Items) == 0 {
+				a.statusMsg = fmt.Sprintf("未找到 %s 的其他引用", res.Symbol)
+			} else {
+				a.statusMsg = fmt.Sprintf("找到 %s 的 %d 处用法", res.Symbol, len(res.Items))
+			}
+		})
+	}()
+}
+
+func (a *App) filteredUsages() []engine.UsageItem {
+	if a.usagesFilter == "" || a.usagesFilter == "all" {
+		return a.usagesItems
+	}
+	out := make([]engine.UsageItem, 0, len(a.usagesItems))
+	for _, it := range a.usagesItems {
+		if a.usagesFilter == "call" && it.Kind == "call" {
+			out = append(out, it)
+		} else if a.usagesFilter == "test" && it.Kind == "test" {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func usageCounts(items []engine.UsageItem) (calls, tests, decls int) {
+	for _, it := range items {
+		switch it.Kind {
+		case "call":
+			calls++
+		case "test":
+			tests++
+		case "decl":
+			decls++
+		}
+	}
+	return
+}
+
+func usageKindStyle(kind string, p theme.Palette) (label string, col ui.Color) {
+	switch kind {
+	case "call":
+		return "CALL", p.Accent
+	case "test":
+		return "TEST", p.Warning
+	default:
+		return "DECL", p.TextDim
+	}
+}
+
+// usagesModal renders Winc's exact lightweight floating Places/Usages card (view/editor/places.rs):
+// - Zero heavy dark scrim, zero double border, auto-hugging height (no giant empty space!)
+// - Compact header (symbol name + count + subtle filter + Dock to Panel icon)
+// - Scannable 28px rows: file icon + filename:line + amber-highlighted symbol in code line
+// - Single click or Enter jumps straight to the target; clean 24px full-path footer.
+func (a *App) usagesModal(c *ui.Context, p theme.Palette) {
+	if !a.usagesOpen {
+		return
+	}
+	items := a.filteredUsages()
+	if a.usagesSelIdx >= len(items) {
+		a.usagesSelIdx = 0
+	}
+	calls, tests, _ := usageCounts(a.usagesItems)
+
+	wincFloatingCard(c, p, &a.usagesOpen, 600, func() {
+		// Compact 34px Winc header row
+		ui.Row(c).Height(34).Padding(0, 10, 0, 12).Gap(6).AlignItems(ui.Center).
+			BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+			sym := a.usagesSymbol
+			if sym == "" {
+				sym = "Usages"
+			}
+			ui.Text(c, sym).FontSize(12.5).Bold().TextColor(p.Text)
+			if a.usagesLoading {
+				ui.Text(c, "查询中...").FontSize(11).TextColor(p.TextDim)
+			} else {
+				ui.Textf(c, "%d 处用法", len(a.usagesItems)).FontSize(11).TextColor(p.TextMuted)
+			}
+			ui.Box(c).Grow(1)
+
+			// Subtle filter pills only when both production and test usages exist
+			if calls > 0 && tests > 0 {
+				if searchOptChip(c, p, "uf-all", "全部", a.usagesFilter == "all" || a.usagesFilter == "", "显示全部引用") {
+					a.usagesFilter = "all"
+					a.usagesSelIdx = 0
+				}
+				if searchOptChip(c, p, "uf-call", fmt.Sprintf("生产 %d", calls), a.usagesFilter == "call", "仅生产调用") {
+					a.usagesFilter = "call"
+					a.usagesSelIdx = 0
+				}
+				if searchOptChip(c, p, "uf-test", fmt.Sprintf("测试 %d", tests), a.usagesFilter == "test", "仅测试引用") {
+					a.usagesFilter = "test"
+					a.usagesSelIdx = 0
+				}
+			}
+
+			if wincIconBtn(c, p, "uf-dock", theme.IconPanel, 22, false, false, "在底部面板中固定并预览上下文") {
+				a.usagesOpen = false
+				a.showBottom = true
+				a.bottomTab = bottomUsages
+			}
+			if wincIconBtn(c, p, "uf-close", theme.IconClose, 20, false, false, "关闭 (Esc)") {
+				a.usagesOpen = false
+			}
+		})
+
+		// Keyboard navigation (↑/↓ select, Enter jump immediately)
+		if len(items) > 0 {
+			if c.Shortcut(0, ui.KeyDown) {
+				a.usagesSelIdx = (a.usagesSelIdx + 1) % len(items)
+			}
+			if c.Shortcut(0, ui.KeyUp) {
+				a.usagesSelIdx = (a.usagesSelIdx - 1 + len(items)) % len(items)
+			}
+			if c.Shortcut(0, ui.KeyEnter) {
+				loc := items[a.usagesSelIdx].Location
+				a.pushHistory()
+				a.navigateTo(loc.Path, loc.Line, loc.Col)
+				a.usagesOpen = false
+				return
+			}
+		}
+
+		// Auto-hugging list height (up to 9 rows max, zero wasted blank area!)
+		visibleRows := len(items)
+		if visibleRows < 1 {
+			visibleRows = 1
+		}
+		if visibleRows > 9 {
+			visibleRows = 9
+		}
+		listH := float32(visibleRows)*28 + 8
+
+		ui.Scroll(c).Height(listH).FillWidth().Children(func() {
+			ui.Column(c).Padding(4, 5).Gap(1).FillWidth().Children(func() {
+				if a.usagesLoading {
+					ui.Text(c, "正在通过 gopls 检索跨包引用...").FontSize(11.5).TextColor(p.TextDim).Padding(5, 8)
+					return
+				}
+				if a.usagesErr != "" {
+					ui.Text(c, "⚠ "+a.usagesErr).FontSize(11.5).TextColor(p.Error).Padding(5, 8)
+					return
+				}
+				if len(items) == 0 {
+					ui.Text(c, "未找到其他用法").FontSize(11.5).TextColor(p.TextDim).Padding(5, 8)
+					return
+				}
+				for i, it := range items {
+					sel := i == a.usagesSelIdx
+					loc := it.Location
+					row := ui.Row(c.Key(fmt.Sprintf("usg:%s:%d:%d", loc.RelPath, loc.Line, i))).
+						Height(27).Padding(0, 8).Gap(8).AlignItems(ui.Center).Radius(theme.RadiusRow)
+					if sel {
+						row.Background(p.Selected)
+					} else if row.Hovered() {
+						row.Background(p.Hover)
+						a.usagesSelIdx = i
+					}
+					row.Children(func() {
+						// Left ~38%: file icon + filename:line + subtle TEST/DECL badge
+						ui.Row(c).Width(215).Shrink(0).Gap(6).AlignItems(ui.Center).Clip().Children(func() {
+							theme.DrawFileIcon(c, filepath.Base(loc.RelPath), p)
+							ui.Text(c, filepath.Base(loc.RelPath)).FontSize(12).TextColor(p.Text)
+							ui.Textf(c, ":%d", loc.Line).FontSize(11).TextColor(p.TextDim)
+							if it.Kind == "test" || it.Kind == "decl" {
+								kLbl, kCol := usageKindStyle(it.Kind, p)
+								ui.Text(c, kLbl).FontSize(9.5).Bold().TextColor(kCol)
+							}
+						})
+						// Right ~62%: Winc places.rs amber-highlighted symbol inside dimmed code snippet!
+						renderAmberSymbolSnippet(c, p, loc.Preview, a.usagesSymbol, sel)
+					})
+					if row.Clicked() {
+						a.pushHistory()
+						a.navigateTo(loc.Path, loc.Line, loc.Col)
+						a.usagesOpen = false
+						return
+					}
+				}
+			})
+		})
+
+		// Compact 24px Winc footer showing selected item's full relative path & line
+		if len(items) > 0 && a.usagesSelIdx < len(items) {
+			cur := items[a.usagesSelIdx].Location
+			ui.Row(c).Height(25).Padding(0, 12).AlignItems(ui.Center).Background(p.GroupBg).
+				BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
+				ui.Textf(c, "%s:%d", cur.RelPath, cur.Line).FontSize(10.5).TextColor(p.TextMuted).Grow(1)
+				ui.Text(c, "点击或 Enter 跳转").FontSize(10).TextColor(p.TextDim)
+			})
+		}
+	})
+}
+
+// renderAmberSymbolSnippet renders a code line with Winc's signature warm amber
+// highlight behind the matched symbol name (view/editor/places.rs).
+func renderAmberSymbolSnippet(c *ui.Context, p theme.Palette, line, sym string, selected bool) {
+	codeCol := p.TextMuted
+	if selected {
+		codeCol = p.Text
+	}
+	amberBg := p.Warning.Alpha(0.24)
+	ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Clip().Children(func() {
+		if sym == "" {
+			ui.Text(c, line).FontSize(11.5).TextColor(codeCol)
+			return
+		}
+		idx := strings.Index(line, sym)
+		if idx < 0 {
+			ui.Text(c, line).FontSize(11.5).TextColor(codeCol)
+			return
+		}
+		if idx > 0 {
+			ui.Text(c, line[:idx]).FontSize(11.5).TextColor(codeCol)
+		}
+		ui.Text(c, line[idx:idx+len(sym)]).FontSize(11.5).Bold().TextColor(p.Text).Background(amberBg).Radius(2)
+		if idx+len(sym) < len(line) {
+			ui.Text(c, line[idx+len(sym):]).FontSize(11.5).TextColor(codeCol)
+		}
+	})
+}
+
+// usagesPanelView renders the docked Usages tab inside the Bottom/Right Panel Island
+// (with full side-by-side code context preview for deep multi-callsite auditing).
+func (a *App) usagesPanelView(c *ui.Context, p theme.Palette) {
+	items := a.filteredUsages()
+	if a.usagesSelIdx >= len(items) {
+		a.usagesSelIdx = 0
+	}
+	calls, tests, _ := usageCounts(a.usagesItems)
+
+	ui.Row(c).Grow(1).FillWidth().AlignItems(ui.Stretch).Children(func() {
+		ui.Column(c).Grow(1).MinWidth(0).BorderWidth(0, 1, 0, 0).BorderColor(p.Border).Children(func() {
+			ui.Row(c).Height(28).Padding(0, 10).Gap(6).AlignItems(ui.Center).Background(p.GroupBg).
+				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+				lbl := "Usages"
+				if a.usagesSymbol != "" {
+					lbl = fmt.Sprintf("Usages of %s (%d)", a.usagesSymbol, len(a.usagesItems))
+				}
+				ui.Text(c, lbl).FontSize(11).Bold().TextColor(p.TextMuted).Grow(1)
+				if searchOptChip(c, p, "up-all", "全部", a.usagesFilter == "all" || a.usagesFilter == "", "全部") {
+					a.usagesFilter = "all"
+					a.usagesSelIdx = 0
+				}
+				if searchOptChip(c, p, "up-call", fmt.Sprintf("生产 %d", calls), a.usagesFilter == "call", "生产调用") {
+					a.usagesFilter = "call"
+					a.usagesSelIdx = 0
+				}
+				if searchOptChip(c, p, "up-test", fmt.Sprintf("测试 %d", tests), a.usagesFilter == "test", "测试") {
+					a.usagesFilter = "test"
+					a.usagesSelIdx = 0
+				}
+			})
+			ui.Scroll(c).Grow(1).FillWidth().Children(func() {
+				ui.Column(c).Padding(4, 6).Gap(2).Children(func() {
+					for i, it := range items {
+						sel := i == a.usagesSelIdx
+						loc := it.Location
+						row := ui.Row(c.Key(fmt.Sprintf("up:%s:%d:%d", loc.RelPath, loc.Line, i))).
+							Height(25).Padding(0, 8).Gap(6).AlignItems(ui.Center).Radius(theme.RadiusRow)
+						if sel {
+							row.Background(p.Selected)
+						} else if row.Hovered() {
+							row.Background(p.Hover)
+						}
+						row.Children(func() {
+							kLbl, kCol := usageKindStyle(it.Kind, p)
+							ui.Text(c, kLbl).FontSize(9.5).Bold().TextColor(kCol)
+							theme.DrawFileIcon(c, filepath.Base(loc.RelPath), p)
+							ui.Textf(c, "%s:%d", loc.RelPath, loc.Line).FontSize(11).TextColor(p.TextMuted)
+							renderAmberSymbolSnippet(c, p, loc.Preview, a.usagesSymbol, sel)
+						})
+						if row.Clicked() {
+							a.usagesSelIdx = i
+							a.pushHistory()
+							a.navigateTo(loc.Path, loc.Line, loc.Col)
+						}
+					}
+				})
+			})
+		})
+
+		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
+			a.usagePreviewPane(c, p, items)
+		})
+	})
+}
+
+func (a *App) usagePreviewPane(c *ui.Context, p theme.Palette, items []engine.UsageItem) {
+	ui.Column(c).Grow(1).FillWidth().Background(p.CardBg).Children(func() {
+		if len(items) == 0 || a.usagesSelIdx >= len(items) {
+			ui.Column(c).Grow(1).Center().Children(func() {
+				ui.Text(c, "选中任意调用点预览上下文代码").FontSize(12).TextColor(p.TextDim)
+			})
+			return
+		}
+		cur := items[a.usagesSelIdx]
+		loc := cur.Location
+		ui.Row(c).Height(28).Padding(0, 12).AlignItems(ui.Center).Background(p.GroupBg).
+			BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+			ui.Textf(c, "%s · 第 %d 行", loc.RelPath, loc.Line).FontSize(11).TextColor(p.TextMuted).Grow(1)
+		})
+		ui.Scroll(c).Grow(1).FillWidth().Children(func() {
+			ui.Column(c).Padding(6, 0).FillWidth().Children(func() {
+				for _, pl := range cur.Preview {
+					lrow := ui.Row(c.Key(fmt.Sprintf("uprev:%d", pl.Line))).Height(22).Padding(0, 12, 0, 0).AlignItems(ui.Center)
+					if pl.IsHit {
+						lrow.Background(p.CurrentLine).BorderWidth(0, 0, 0, 2).BorderColor(p.Accent)
+					}
+					lrow.Children(func() {
+						numCol := p.Gutter
+						txtCol := p.SynText
+						if pl.IsHit {
+							numCol = p.Accent
+							txtCol = p.Text
+						}
+						ui.Row(c).Width(42).Padding(0, 8, 0, 0).Justify(ui.End).Children(func() {
+							ui.Textf(c, "%d", pl.Line).FontSize(11).TextColor(numCol)
+						})
+						txt := ui.Text(c, pl.Text).FontSize(a.cfg.FontSize - 0.5).TextColor(txtCol).Grow(1)
+						if pl.IsHit {
+							txt.Bold()
+						}
+					})
+				}
+			})
+		})
+	})
+}

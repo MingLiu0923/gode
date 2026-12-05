@@ -1,0 +1,915 @@
+package lsp
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+)
+
+type rpcMessage struct {
+	JSONRPC string           `json:"jsonrpc"`
+	ID      *json.RawMessage `json:"id,omitempty"`
+	Method  string           `json:"method,omitempty"`
+	Params  json.RawMessage  `json:"params,omitempty"`
+	Result  json.RawMessage  `json:"result,omitempty"`
+	Error   *rpcError        `json:"error,omitempty"`
+}
+
+type rpcError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func (e *rpcError) Error() string {
+	return fmt.Sprintf("lsp rpc error (%d): %s", e.Code, e.Message)
+}
+
+type pendingResponse struct {
+	result json.RawMessage
+	err    error
+}
+
+// Client manages a single LSP language server subprocess over JSON-RPC 2.0 stdio.
+type Client struct {
+	cfg     ServerConfig
+	rootDir string
+
+	cmd    *exec.Cmd
+	stdin  io.WriteCloser
+	stdout *bufio.Reader
+	stderr bytes.Buffer
+
+	writeMu sync.Mutex
+	nextID  atomic.Int64
+
+	pendingMu sync.Mutex
+	pending   map[int64]chan pendingResponse
+
+	onDiagnostics func(uri string, diags []Diagnostic)
+	onStatus      func(status string)
+	applyMu       sync.RWMutex
+	onApplyEdit   func(edit WorkspaceEdit) error
+
+	closed      atomic.Bool
+	done        chan struct{}
+	buildFlags  []string
+	readyStatus string
+}
+
+// Start spawns the configured LSP server and completes the initialize handshake.
+func Start(ctx context.Context, cfg ServerConfig, rootDir string, onDiag func(uri string, diags []Diagnostic), onStatus func(status string)) (*Client, error) {
+	absRoot, err := filepath.Abs(rootDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve root dir: %w", err)
+	}
+
+	binPath, err := exec.LookPath(cfg.Command)
+	if err != nil {
+		// Also check common GOPATH/bin locations when launched from GUI environments.
+		if fallback := findToolFallback(cfg.Command); fallback != "" {
+			binPath = fallback
+		} else {
+			return nil, fmt.Errorf("language server %q not found in PATH: %w", cfg.Command, err)
+		}
+	}
+
+	cmd := exec.Command(binPath, cfg.Args...)
+	cmd.Dir = absRoot
+	env := os.Environ()
+	var initBuildFlags []string
+	readyStatus := "ready"
+	if cfg.LanguageID == "go" && !cfg.DisableAutoModReadonly && hasInconsistentVendor(absRoot) {
+		initBuildFlags = []string{"-mod=readonly"}
+		env = appendOrReplaceEnv(env, "GOFLAGS", appendModReadonly(os.Getenv("GOFLAGS")))
+		readyStatus = "ready (-mod=readonly)"
+	}
+	cmd.Env = env
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, fmt.Errorf("stdin pipe: %w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, fmt.Errorf("stdout pipe: %w", err)
+	}
+
+	c := &Client{
+		cfg:           cfg,
+		rootDir:       absRoot,
+		cmd:           cmd,
+		stdin:         stdin,
+		stdout:        bufio.NewReaderSize(stdout, 64*1024),
+		pending:       make(map[int64]chan pendingResponse),
+		onDiagnostics: onDiag,
+		onStatus:      onStatus,
+		done:          make(chan struct{}),
+		buildFlags:    initBuildFlags,
+		readyStatus:   readyStatus,
+	}
+	cmd.Stderr = &c.stderr
+
+	if err := cmd.Start(); err != nil {
+		return nil, fmt.Errorf("start %s: %w", cfg.Command, err)
+	}
+
+	go c.readLoop()
+
+	if err := c.initialize(ctx); err != nil {
+		_ = c.Close()
+		return nil, fmt.Errorf("initialize %s: %w", cfg.Name, err)
+	}
+	if c.onStatus != nil {
+		c.onStatus(readyStatus)
+	}
+	return c, nil
+}
+
+// ReadyStatus returns the status string reported when this client became ready.
+func (c *Client) ReadyStatus() string {
+	if c.readyStatus == "" {
+		return "ready"
+	}
+	return c.readyStatus
+}
+
+// SetApplyEditHandler registers the callback invoked when the language server
+// sends a server-initiated workspace/applyEdit request (e.g. gopls extract/fillstruct/add-import).
+func (c *Client) SetApplyEditHandler(fn func(edit WorkspaceEdit) error) {
+	c.applyMu.Lock()
+	c.onApplyEdit = fn
+	c.applyMu.Unlock()
+}
+
+// hasInconsistentVendor checks whether a Go module contains a vendor directory
+// that causes `go list` to fail with inconsistent vendoring.
+func hasInconsistentVendor(rootDir string) bool {
+	if _, err := os.Stat(filepath.Join(rootDir, "vendor", "modules.txt")); err != nil {
+		return false
+	}
+	if strings.Contains(os.Getenv("GOFLAGS"), "-mod=") {
+		return false
+	}
+	cmd := exec.Command("go", "list", "-e", ".")
+	cmd.Dir = rootDir
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		return false
+	}
+	return strings.Contains(string(out), "inconsistent vendoring")
+}
+
+func appendModReadonly(existing string) string {
+	existing = strings.TrimSpace(existing)
+	if existing == "" {
+		return "-mod=readonly"
+	}
+	return existing + " -mod=readonly"
+}
+
+func appendOrReplaceEnv(env []string, key, val string) []string {
+	prefix := key + "="
+	for i, kv := range env {
+		if strings.HasPrefix(kv, prefix) {
+			env[i] = prefix + val
+			return env
+		}
+	}
+	return append(env, prefix+val)
+}
+
+func findToolFallback(name string) string {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	candidates := []string{
+		filepath.Join(home, "go", "bin", name),
+		filepath.Join(home, "go_path", "bin", name),
+		filepath.Join(home, "gopath", "bin", name),
+		"/usr/local/go/bin/" + name,
+		"/opt/homebrew/bin/" + name,
+	}
+	for _, p := range candidates {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+func (c *Client) initialize(ctx context.Context) error {
+	rootURI := PathToURI(c.rootDir)
+	params := map[string]any{
+		"processId": os.Getpid(),
+		"rootUri":   rootURI,
+		"rootPath":  c.rootDir,
+		"clientInfo": map[string]any{
+			"name":    "gode",
+			"version": "0.1.0",
+		},
+		"workspaceFolders": []map[string]any{
+			{
+				"uri":  rootURI,
+				"name": filepath.Base(c.rootDir),
+			},
+		},
+		"capabilities": map[string]any{
+			"textDocument": map[string]any{
+				"synchronization": map[string]any{
+					"dynamicRegistration": false,
+					"didSave":             true,
+				},
+				"completion": map[string]any{
+					"completionItem": map[string]any{
+						"snippetSupport":          true,
+						"documentationFormat":     []string{"markdown", "plaintext"},
+						"insertReplaceSupport":    false,
+						"deprecatedSupport": true,
+						"resolveSupport": map[string]any{
+							"properties": []string{"documentation", "detail", "additionalTextEdits"},
+						},
+					},
+				},
+				"signatureHelp": map[string]any{
+					"signatureInformation": map[string]any{
+						"documentationFormat":  []string{"markdown", "plaintext"},
+						"parameterInformation": map[string]any{"labelOffsetSupport": true},
+					},
+				},
+				"inlayHint": map[string]any{
+					"dynamicRegistration": false,
+				},
+				"typeDefinition": map[string]any{
+					"linkSupport": false,
+				},
+				"hover": map[string]any{
+					"contentFormat": []string{"markdown", "plaintext"},
+				},
+				"definition": map[string]any{
+					"linkSupport": false,
+				},
+				"implementation": map[string]any{
+					"linkSupport": false,
+				},
+				"references": map[string]any{},
+				"documentSymbol": map[string]any{
+					"hierarchicalDocumentSymbolSupport": true,
+				},
+				"publishDiagnostics": map[string]any{
+					"relatedInformation": true,
+				},
+				"rename": map[string]any{
+					"prepareSupport": true,
+				},
+				"codeAction": map[string]any{
+					"codeActionLiteralSupport": map[string]any{
+						"codeActionKind": map[string]any{
+							"valueSet": []string{
+								"quickfix",
+								"refactor",
+								"refactor.extract",
+								"refactor.inline",
+								"refactor.rewrite",
+								"source",
+								"source.organizeImports",
+							},
+						},
+					},
+				},
+			},
+			"workspace": map[string]any{
+				"applyEdit":        true,
+				"workspaceFolders": true,
+				"configuration":    true,
+				"symbol":           map[string]any{},
+				"workspaceEdit": map[string]any{
+					"documentChanges": true,
+				},
+			},
+		},
+	}
+
+	initOpts := map[string]any{
+		"hints": map[string]any{
+			"assignVariableTypes":    true,
+			"compositeLiteralFields": true,
+			"constantValues":         true,
+			"functionTypeParameters": true,
+			"parameterNames":         true,
+			"rangeVariableTypes":     true,
+		},
+	}
+	if len(c.buildFlags) > 0 {
+		initOpts["buildFlags"] = c.buildFlags
+	}
+	params["initializationOptions"] = initOpts
+
+	var initResult json.RawMessage
+	if err := c.Call(ctx, "initialize", params, &initResult); err != nil {
+		return err
+	}
+	return c.Notify("initialized", map[string]any{})
+}
+
+// Close shuts down the language server gracefully.
+func (c *Client) Close() error {
+	if !c.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+	_ = c.Notify("exit", nil)
+	_ = c.stdin.Close()
+	if c.cmd != nil && c.cmd.Process != nil {
+		_ = c.cmd.Process.Kill()
+		_ = c.cmd.Wait()
+	}
+	return nil
+}
+
+// Call sends a JSON-RPC request and waits for the server's response.
+func (c *Client) Call(ctx context.Context, method string, params any, out any) error {
+	if c.closed.Load() {
+		return errors.New("lsp client closed")
+	}
+
+	id := c.nextID.Add(1)
+	rawID := json.RawMessage(strconv.FormatInt(id, 10))
+	var rawParams json.RawMessage
+	if params != nil {
+		b, err := json.Marshal(params)
+		if err != nil {
+			return err
+		}
+		rawParams = b
+	}
+
+	ch := make(chan pendingResponse, 1)
+	c.pendingMu.Lock()
+	c.pending[id] = ch
+	c.pendingMu.Unlock()
+
+	msg := rpcMessage{
+		JSONRPC: "2.0",
+		ID:      &rawID,
+		Method:  method,
+		Params:  rawParams,
+	}
+	if err := c.writeMessage(msg); err != nil {
+		c.pendingMu.Lock()
+		delete(c.pending, id)
+		c.pendingMu.Unlock()
+		return err
+	}
+
+	select {
+	case resp := <-ch:
+		if resp.err != nil {
+			return resp.err
+		}
+		if out != nil && len(resp.result) > 0 && string(resp.result) != "null" {
+			if err := json.Unmarshal(resp.result, out); err != nil {
+				return fmt.Errorf("decode %s result: %w", method, err)
+			}
+		}
+		return nil
+	case <-ctx.Done():
+		c.pendingMu.Lock()
+		delete(c.pending, id)
+		c.pendingMu.Unlock()
+		return ctx.Err()
+	case <-c.done:
+		return errors.New("lsp server exited")
+	}
+}
+
+// Notify sends a JSON-RPC notification without expecting a reply.
+func (c *Client) Notify(method string, params any) error {
+	if c.closed.Load() {
+		return errors.New("lsp client closed")
+	}
+	var rawParams json.RawMessage
+	if params != nil {
+		b, err := json.Marshal(params)
+		if err != nil {
+			return err
+		}
+		rawParams = b
+	}
+	return c.writeMessage(rpcMessage{
+		JSONRPC: "2.0",
+		Method:  method,
+		Params:  rawParams,
+	})
+}
+
+func (c *Client) writeMessage(msg any) error {
+	body, err := json.Marshal(msg)
+	if err != nil {
+		return err
+	}
+	header := fmt.Sprintf("Content-Length: %d\r\n\r\n", len(body))
+
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if _, err := io.WriteString(c.stdin, header); err != nil {
+		return err
+	}
+	_, err = c.stdin.Write(body)
+	return err
+}
+
+func (c *Client) readLoop() {
+	defer func() {
+		close(c.done)
+		c.failAllPending(errors.New("lsp server closed"))
+		if c.onStatus != nil {
+			c.onStatus("disconnected")
+		}
+	}()
+
+	for {
+		contentLen := -1
+		for {
+			line, err := c.stdout.ReadString('\n')
+			if err != nil {
+				return
+			}
+			line = strings.TrimRight(line, "\r\n")
+			if line == "" {
+				break
+			}
+			if strings.HasPrefix(strings.ToLower(line), "content-length:") {
+				v := strings.TrimSpace(line[len("content-length:"):])
+				n, err := strconv.Atoi(v)
+				if err == nil {
+					contentLen = n
+				}
+			}
+		}
+		if contentLen <= 0 {
+			continue
+		}
+
+		body := make([]byte, contentLen)
+		if _, err := io.ReadFull(c.stdout, body); err != nil {
+			return
+		}
+
+		var msg rpcMessage
+		if err := json.Unmarshal(body, &msg); err != nil {
+			continue
+		}
+
+		// Server response to our request.
+		if msg.Method == "" && msg.ID != nil {
+			var id int64
+			if err := json.Unmarshal(*msg.ID, &id); err == nil {
+				c.pendingMu.Lock()
+				ch, ok := c.pending[id]
+				if ok {
+					delete(c.pending, id)
+				}
+				c.pendingMu.Unlock()
+				if ok {
+					var err error
+					if msg.Error != nil {
+						err = msg.Error
+					}
+					ch <- pendingResponse{result: msg.Result, err: err}
+				}
+			}
+			continue
+		}
+
+		// Server-initiated request (must reply so gopls doesn't block).
+		if msg.Method != "" && msg.ID != nil {
+			c.handleServerRequest(msg)
+			continue
+		}
+
+		// Server notification.
+		if msg.Method != "" {
+			c.handleNotification(msg)
+		}
+	}
+}
+
+func (c *Client) handleServerRequest(msg rpcMessage) {
+	var result any
+	switch msg.Method {
+	case "workspace/configuration":
+		var params struct {
+			Items []json.RawMessage `json:"items"`
+		}
+		_ = json.Unmarshal(msg.Params, &params)
+		res := make([]any, len(params.Items))
+		for i := range res {
+			cfgMap := map[string]any{
+				"hints": map[string]any{
+					"assignVariableTypes":    true,
+					"compositeLiteralFields": true,
+					"constantValues":         true,
+					"functionTypeParameters": true,
+					"parameterNames":         true,
+					"rangeVariableTypes":     true,
+				},
+			}
+			if len(c.buildFlags) > 0 {
+				cfgMap["buildFlags"] = c.buildFlags
+			}
+			res[i] = cfgMap
+		}
+		result = res
+	case "workspace/applyEdit":
+		var params ApplyWorkspaceEditParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil {
+			result = ApplyWorkspaceEditResult{Applied: false, FailureReason: err.Error()}
+		} else {
+			c.applyMu.RLock()
+			fn := c.onApplyEdit
+			c.applyMu.RUnlock()
+			if fn == nil {
+				result = ApplyWorkspaceEditResult{Applied: false, FailureReason: "no applyEdit handler registered"}
+			} else if err := fn(params.Edit); err != nil {
+				result = ApplyWorkspaceEditResult{Applied: false, FailureReason: err.Error()}
+			} else {
+				result = ApplyWorkspaceEditResult{Applied: true}
+			}
+		}
+	default:
+		result = nil
+	}
+	rawResult, _ := json.Marshal(result)
+	_ = c.writeMessage(rpcMessage{
+		JSONRPC: "2.0",
+		ID:      msg.ID,
+		Result:  rawResult,
+	})
+}
+
+func (c *Client) handleNotification(msg rpcMessage) {
+	switch msg.Method {
+	case "textDocument/publishDiagnostics":
+		var p PublishDiagnosticsParams
+		if err := json.Unmarshal(msg.Params, &p); err == nil && c.onDiagnostics != nil {
+			c.onDiagnostics(p.URI, p.Diagnostics)
+		}
+	}
+}
+
+func (c *Client) failAllPending(err error) {
+	c.pendingMu.Lock()
+	defer c.pendingMu.Unlock()
+	for id, ch := range c.pending {
+		ch <- pendingResponse{err: err}
+		delete(c.pending, id)
+	}
+}
+
+// --- High-level LSP document & query methods ---
+
+func (c *Client) DidOpen(uri, languageID string, version int, text string) error {
+	return c.Notify("textDocument/didOpen", map[string]any{
+		"textDocument": TextDocumentItem{
+			URI:        uri,
+			LanguageID: languageID,
+			Version:    version,
+			Text:       text,
+		},
+	})
+}
+
+func (c *Client) DidChange(uri string, version int, text string) error {
+	return c.Notify("textDocument/didChange", map[string]any{
+		"textDocument": VersionedTextDocumentIdentifier{
+			URI:     uri,
+			Version: version,
+		},
+		"contentChanges": []map[string]any{
+			{"text": text},
+		},
+	})
+}
+
+func (c *Client) DidSave(uri string, text string) error {
+	return c.Notify("textDocument/didSave", map[string]any{
+		"textDocument": TextDocumentIdentifier{URI: uri},
+		"text":         text,
+	})
+}
+
+func (c *Client) DidClose(uri string) error {
+	return c.Notify("textDocument/didClose", map[string]any{
+		"textDocument": TextDocumentIdentifier{URI: uri},
+	})
+}
+
+func (c *Client) Hover(ctx context.Context, uri string, pos Position) (*Hover, error) {
+	var raw json.RawMessage
+	err := c.Call(ctx, "textDocument/hover", TextDocumentPositionParams{
+		TextDocument: TextDocumentIdentifier{URI: uri},
+		Position:     pos,
+	}, &raw)
+	if err != nil || len(raw) == 0 || string(raw) == "null" {
+		return nil, err
+	}
+	var h Hover
+	if err := json.Unmarshal(raw, &h); err != nil {
+		return nil, err
+	}
+	return &h, nil
+}
+
+func (c *Client) Completion(ctx context.Context, uri string, pos Position) ([]CompletionItem, error) {
+	var raw json.RawMessage
+	err := c.Call(ctx, "textDocument/completion", TextDocumentPositionParams{
+		TextDocument: TextDocumentIdentifier{URI: uri},
+		Position:     pos,
+	}, &raw)
+	if err != nil || len(raw) == 0 || string(raw) == "null" {
+		return nil, err
+	}
+	var list CompletionList
+	if err := json.Unmarshal(raw, &list); err == nil && (list.Items != nil || bytes.Contains(raw, []byte(`"items"`))) {
+		return list.Items, nil
+	}
+	var items []CompletionItem
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func (c *Client) Definition(ctx context.Context, uri string, pos Position) ([]Location, error) {
+	return c.queryLocations(ctx, "textDocument/definition", TextDocumentPositionParams{
+		TextDocument: TextDocumentIdentifier{URI: uri},
+		Position:     pos,
+	})
+}
+
+func (c *Client) Implementation(ctx context.Context, uri string, pos Position) ([]Location, error) {
+	return c.queryLocations(ctx, "textDocument/implementation", TextDocumentPositionParams{
+		TextDocument: TextDocumentIdentifier{URI: uri},
+		Position:     pos,
+	})
+}
+
+func (c *Client) References(ctx context.Context, uri string, pos Position, includeDecl bool) ([]Location, error) {
+	return c.queryLocations(ctx, "textDocument/references", map[string]any{
+		"textDocument": TextDocumentIdentifier{URI: uri},
+		"position":     pos,
+		"context":      map[string]any{"includeDeclaration": includeDecl},
+	})
+}
+
+func (c *Client) queryLocations(ctx context.Context, method string, params any) ([]Location, error) {
+	var raw json.RawMessage
+	if err := c.Call(ctx, method, params, &raw); err != nil || len(raw) == 0 || string(raw) == "null" {
+		return nil, err
+	}
+	// Try []Location
+	var locs []Location
+	if err := json.Unmarshal(raw, &locs); err == nil && len(locs) > 0 && locs[0].URI != "" {
+		return locs, nil
+	}
+	// Try single Location
+	var single Location
+	if err := json.Unmarshal(raw, &single); err == nil && single.URI != "" {
+		return []Location{single}, nil
+	}
+	// Try []LocationLink
+	var links []LocationLink
+	if err := json.Unmarshal(raw, &links); err == nil && len(links) > 0 {
+		out := make([]Location, 0, len(links))
+		for _, l := range links {
+			r := l.TargetSelectionRange
+			if r.Start == r.End {
+				r = l.TargetRange
+			}
+			out = append(out, Location{URI: l.TargetURI, Range: r})
+		}
+		return out, nil
+	}
+	return nil, nil
+}
+
+func (c *Client) DocumentSymbols(ctx context.Context, uri string) ([]DocumentSymbol, error) {
+	var raw json.RawMessage
+	err := c.Call(ctx, "textDocument/documentSymbol", map[string]any{
+		"textDocument": TextDocumentIdentifier{URI: uri},
+	}, &raw)
+	if err != nil || len(raw) == 0 || string(raw) == "null" {
+		return nil, err
+	}
+	var syms []DocumentSymbol
+	if err := json.Unmarshal(raw, &syms); err == nil && (len(syms) == 0 || syms[0].SelectionRange.End.Line > 0 || syms[0].SelectionRange.End.Character > 0 || syms[0].Range.End.Line > 0 || syms[0].Range.End.Character > 0) {
+		return syms, nil
+	}
+	var flat []SymbolInformation
+	if err := json.Unmarshal(raw, &flat); err == nil {
+		out := make([]DocumentSymbol, 0, len(flat))
+		for _, s := range flat {
+			out = append(out, DocumentSymbol{
+				Name:           s.Name,
+				Kind:           s.Kind,
+				Range:          s.Location.Range,
+				SelectionRange: s.Location.Range,
+			})
+		}
+		return out, nil
+	}
+	return syms, nil
+}
+
+func (c *Client) Formatting(ctx context.Context, uri string, tabSize int, insertSpaces bool) ([]TextEdit, error) {
+	var edits []TextEdit
+	err := c.Call(ctx, "textDocument/formatting", map[string]any{
+		"textDocument": TextDocumentIdentifier{URI: uri},
+		"options": map[string]any{
+			"tabSize":      tabSize,
+			"insertSpaces": insertSpaces,
+		},
+	}, &edits)
+	return edits, err
+}
+
+// PrepareRename checks whether the symbol at pos can be renamed and returns its range/placeholder.
+func (c *Client) PrepareRename(ctx context.Context, uri string, pos Position) (*PrepareRenameResult, error) {
+	var raw json.RawMessage
+	err := c.Call(ctx, "textDocument/prepareRename", TextDocumentPositionParams{
+		TextDocument: TextDocumentIdentifier{URI: uri},
+		Position:     pos,
+	}, &raw)
+	if err != nil || len(raw) == 0 || string(raw) == "null" {
+		return nil, err
+	}
+	var res PrepareRenameResult
+	if err := json.Unmarshal(raw, &res); err == nil && (res.Placeholder != "" || res.Range.End != res.Range.Start) {
+		return &res, nil
+	}
+	var rng Range
+	if err := json.Unmarshal(raw, &rng); err == nil && rng.End != rng.Start {
+		return &PrepareRenameResult{Range: rng}, nil
+	}
+	return nil, nil
+}
+
+// Rename invokes textDocument/rename across the workspace and returns a WorkspaceEdit.
+func (c *Client) Rename(ctx context.Context, uri string, pos Position, newName string) (*WorkspaceEdit, error) {
+	var raw json.RawMessage
+	err := c.Call(ctx, "textDocument/rename", map[string]any{
+		"textDocument": TextDocumentIdentifier{URI: uri},
+		"position":     pos,
+		"newName":      newName,
+	}, &raw)
+	if err != nil || len(raw) == 0 || string(raw) == "null" {
+		return nil, err
+	}
+	var edit WorkspaceEdit
+	if err := json.Unmarshal(raw, &edit); err != nil {
+		return nil, err
+	}
+	return &edit, nil
+}
+
+// CodeActions queries textDocument/codeAction for quick fixes, refactors, and source.organizeImports.
+func (c *Client) CodeActions(ctx context.Context, uri string, rng Range, diags []Diagnostic, only []string) ([]CodeAction, error) {
+	if diags == nil {
+		diags = []Diagnostic{}
+	}
+	ctxObj := map[string]any{
+		"diagnostics": diags,
+	}
+	if len(only) > 0 {
+		ctxObj["only"] = only
+	}
+	var raw []json.RawMessage
+	err := c.Call(ctx, "textDocument/codeAction", map[string]any{
+		"textDocument": TextDocumentIdentifier{URI: uri},
+		"range":        rng,
+		"context":      ctxObj,
+	}, &raw)
+	if err != nil || len(raw) == 0 {
+		return nil, err
+	}
+	out := make([]CodeAction, 0, len(raw))
+	for _, item := range raw {
+		var ca CodeAction
+		if err := json.Unmarshal(item, &ca); err == nil && ca.Title != "" {
+			if ca.Edit != nil || ca.Command != nil {
+				out = append(out, ca)
+				continue
+			}
+			// Could be a bare LSP Command object (command field at top-level).
+			var bareCmd Command
+			if err := json.Unmarshal(item, &bareCmd); err == nil && bareCmd.Command != "" {
+				out = append(out, CodeAction{
+					Title:   bareCmd.Title,
+					Kind:    "quickfix",
+					Command: &bareCmd,
+				})
+			}
+		}
+	}
+	return out, nil
+}
+
+// ExecuteCommand invokes workspace/executeCommand on the language server.
+func (c *Client) ExecuteCommand(ctx context.Context, cmd Command) error {
+	return c.Call(ctx, "workspace/executeCommand", map[string]any{
+		"command":   cmd.Command,
+		"arguments": cmd.Arguments,
+	}, nil)
+}
+
+// DidChangeWatchedFiles notifies gopls that workspace files changed on disk.
+func (c *Client) DidChangeWatchedFiles(changes []FileEvent) error {
+	if len(changes) == 0 {
+		return nil
+	}
+	return c.Notify("workspace/didChangeWatchedFiles", map[string]any{
+		"changes": changes,
+	})
+}
+
+// ResolveCompletionItem calls completionItem/resolve to populate documentation
+// and additionalTextEdits (such as auto-imports for unimported Go packages).
+func (c *Client) ResolveCompletionItem(ctx context.Context, item CompletionItem) (*CompletionItem, error) {
+	var resolved CompletionItem
+	if err := c.Call(ctx, "completionItem/resolve", item, &resolved); err != nil {
+		return nil, err
+	}
+	if resolved.Label == "" {
+		return &item, nil
+	}
+	return &resolved, nil
+}
+
+// SignatureHelp queries textDocument/signatureHelp for active call parameter hints.
+func (c *Client) SignatureHelp(ctx context.Context, uri string, pos Position) (*SignatureHelp, error) {
+	var raw json.RawMessage
+	err := c.Call(ctx, "textDocument/signatureHelp", TextDocumentPositionParams{
+		TextDocument: TextDocumentIdentifier{URI: uri},
+		Position:     pos,
+	}, &raw)
+	if err != nil || len(raw) == 0 || string(raw) == "null" {
+		return nil, err
+	}
+	var sh SignatureHelp
+	if err := json.Unmarshal(raw, &sh); err != nil {
+		return nil, err
+	}
+	return &sh, nil
+}
+
+// InlayHints queries textDocument/inlayHint for parameter names and inferred types.
+func (c *Client) InlayHints(ctx context.Context, uri string, rng Range) ([]InlayHint, error) {
+	var raw json.RawMessage
+	err := c.Call(ctx, "textDocument/inlayHint", map[string]any{
+		"textDocument": TextDocumentIdentifier{URI: uri},
+		"range":        rng,
+	}, &raw)
+	if err != nil || len(raw) == 0 || string(raw) == "null" {
+		return nil, err
+	}
+	var hints []InlayHint
+	if err := json.Unmarshal(raw, &hints); err != nil {
+		return nil, err
+	}
+	return hints, nil
+}
+
+// TypeDefinition queries textDocument/typeDefinition for GoLand Cmd+Shift+B navigation.
+func (c *Client) TypeDefinition(ctx context.Context, uri string, pos Position) ([]Location, error) {
+	return c.queryLocations(ctx, "textDocument/typeDefinition", TextDocumentPositionParams{
+		TextDocument: TextDocumentIdentifier{URI: uri},
+		Position:     pos,
+	})
+}
+
+// WorkspaceSymbols queries workspace/symbol for project-wide symbol jump.
+func (c *Client) WorkspaceSymbols(ctx context.Context, query string) ([]SymbolInformation, error) {
+	var raw json.RawMessage
+	err := c.Call(ctx, "workspace/symbol", map[string]any{
+		"query": query,
+	}, &raw)
+	if err != nil || len(raw) == 0 || string(raw) == "null" {
+		return nil, err
+	}
+	var syms []SymbolInformation
+	if err := json.Unmarshal(raw, &syms); err != nil {
+		return nil, err
+	}
+	return syms, nil
+}

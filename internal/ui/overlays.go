@@ -1,0 +1,609 @@
+package ui
+
+import (
+	"fmt"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
+
+	"gode/internal/engine"
+	"gode/internal/keymap"
+	"gode/internal/theme"
+)
+
+// aiEditReviewBanner renders Passenger's calm violet review strip when an MCP
+// AI Agent has modified the active file, offering 1-click Diff, Accept, or Revert.
+func (a *App) aiEditReviewBanner(c *ui.Context, p theme.Palette, tab *editorTab) {
+	ui.Row(c.Key("ai-edit-banner")).Height(32).Padding(0, 12).Gap(8).AlignItems(ui.Center).
+		Background(p.AIViolet.Alpha(0.11)).
+		BorderWidth(0, 0, 1, 0).BorderColor(p.AIViolet.Alpha(0.28)).Children(func() {
+		theme.DrawIcon(c, theme.IconAI, 13, p.AIViolet)
+		ui.Text(c, "AI Agent 已修改此文件").FontSize(11.5).Bold().TextColor(p.AIViolet)
+		ui.Text(c, "可实时对比差异、保留或一键还原").FontSize(11).TextColor(p.TextMuted).Grow(1)
+
+		if wincPillBtn(c, p, "ai-rev-diff", "对比差异", false) {
+			a.page = 1
+			if a.gitStatus.IsRepo {
+				a.loadGitDiff(filepath.ToSlash(tab.doc.RelPath), false)
+			}
+		}
+		if wincPillBtn(c, p, "ai-rev-accept", "接受修改", true) {
+			a.eng.ClearAgentEdited(tab.doc.AbsPath)
+			a.statusMsg = "已接受 AI 对 " + tab.doc.RelPath + " 的修改"
+		}
+		if wincDangerBtn(c, p, "ai-rev-revert", "撤销还原") {
+			if err := a.eng.RevertAgentEdit(tab.doc.AbsPath); err != nil {
+				a.statusMsg = "撤销失败: " + err.Error()
+			} else {
+				a.statusMsg = "已还原 " + tab.doc.RelPath + " 至 AI 修改前"
+			}
+		}
+	})
+}
+
+type findMatchRange struct {
+	Start int
+	End   int
+}
+
+func computeFindMatches(text, query string, caseSens, useRegex bool) ([]findMatchRange, string) {
+	if query == "" {
+		return nil, ""
+	}
+	if useRegex {
+		pat := query
+		if !caseSens {
+			pat = "(?i)" + pat
+		}
+		re, err := regexp.Compile(pat)
+		if err != nil {
+			return nil, err.Error()
+		}
+		locs := re.FindAllStringIndex(text, 2000)
+		out := make([]findMatchRange, 0, len(locs))
+		for _, loc := range locs {
+			if loc[1] > loc[0] {
+				out = append(out, findMatchRange{Start: loc[0], End: loc[1]})
+			}
+		}
+		return out, ""
+	}
+
+	hay := text
+	needle := query
+	if !caseSens {
+		hay = strings.ToLower(text)
+		needle = strings.ToLower(query)
+	}
+	var out []findMatchRange
+	offset := 0
+	for len(out) < 2000 {
+		idx := strings.Index(hay[offset:], needle)
+		if idx < 0 {
+			break
+		}
+		s := offset + idx
+		e := s + len(needle)
+		out = append(out, findMatchRange{Start: s, End: e})
+		offset = e
+		if offset >= len(hay) {
+			break
+		}
+	}
+	return out, ""
+}
+
+func (a *App) openFindBar(withReplace bool) {
+	a.findBarOpen = true
+	a.findReplaceOpen = withReplace
+	a.findMatchIdx = 0
+}
+
+// editorFindBar renders a sleek Winc-style floating Find & Replace card docked
+// top-right inside the editor canvas.
+func (a *App) editorFindBar(c *ui.Context, p theme.Palette, tab *editorTab) {
+	if !a.findBarOpen || tab == nil {
+		return
+	}
+	if c.Shortcut(0, ui.KeyEscape) {
+		a.findBarOpen = false
+		return
+	}
+
+	text := tab.doc.Buffer.String()
+	matches, regexErr := computeFindMatches(text, a.findQuery, a.findCase, a.findRegex)
+	if len(matches) == 0 {
+		a.findMatchIdx = 0
+	} else if a.findMatchIdx >= len(matches) {
+		a.findMatchIdx = 0
+	} else if a.findMatchIdx < 0 {
+		a.findMatchIdx = len(matches) - 1
+	}
+
+	jumpToMatch := func(idx int) {
+		if len(matches) == 0 {
+			return
+		}
+		idx = (idx%len(matches) + len(matches)) % len(matches)
+		a.findMatchIdx = idx
+		m := matches[idx]
+		tab.editor.Select(m.Start, m.End)
+	}
+
+	if len(matches) > 0 {
+		if c.Shortcut(ui.Shift, ui.KeyEnter) {
+			jumpToMatch(a.findMatchIdx - 1)
+		} else if c.Shortcut(0, ui.KeyEnter) {
+			jumpToMatch(a.findMatchIdx + 1)
+		}
+	}
+
+	shadowAlpha := float32(0.36)
+	if !p.Dark {
+		shadowAlpha = 0.14
+	}
+
+	ui.Column(c.Key("ed-find-bar")).Absolute().Top(8).Right(14).Width(418).
+		Padding(8, 10).Gap(6).Background(p.PopupBg).Radius(theme.RadiusBar).
+		BorderWidth(1).BorderColor(p.PopupBorder).
+		Shadow(0, 8, 24, 0, ui.RGBA(0, 0, 0, shadowAlpha)).
+		Transition(theme.PopupTransition()).Children(func() {
+		// Find Row
+		ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
+			toggleIcon := theme.IconChevR
+			if a.findReplaceOpen {
+				toggleIcon = theme.IconChevD
+			}
+			if wincIconBtn(c, p, "find-rep-toggle", toggleIcon, 20, false, false, "展开/收起替换") {
+				a.findReplaceOpen = !a.findReplaceOpen
+			}
+			prevQ := a.findQuery
+			sf := ui.SearchField(c, &a.findQuery).Grow(1).AutoFocus().Placeholder("在当前文件查找...")
+			if sf.Submitted() && len(matches) > 0 {
+				jumpToMatch(a.findMatchIdx + 1)
+			}
+			if a.findQuery != prevQ && a.findQuery != "" {
+				nextMatches, _ := computeFindMatches(text, a.findQuery, a.findCase, a.findRegex)
+				if len(nextMatches) > 0 {
+					a.findMatchIdx = 0
+					tab.editor.Select(nextMatches[0].Start, nextMatches[0].End)
+				}
+			}
+
+			countText := "0/0"
+			countCol := p.TextDim
+			if regexErr != "" {
+				countText = "正则错误"
+				countCol = p.Error
+			} else if len(matches) > 0 {
+				countText = fmt.Sprintf("%d/%d", a.findMatchIdx+1, len(matches))
+				countCol = p.TextMuted
+			}
+			ui.Text(c, countText).FontSize(10.5).TextColor(countCol)
+
+			if searchOptChip(c, p, "find-case", "Aa", a.findCase, "区分大小写") {
+				a.findCase = !a.findCase
+			}
+			if searchOptChip(c, p, "find-regex", ".*", a.findRegex, "正则表达式") {
+				a.findRegex = !a.findRegex
+			}
+			if wincIconBtn(c, p, "find-prev", theme.IconBack, 20, false, len(matches) == 0, "上一个 (⇧Enter)") {
+				jumpToMatch(a.findMatchIdx - 1)
+			}
+			if wincIconBtn(c, p, "find-next", theme.IconForward, 20, false, len(matches) == 0, "下一个 (Enter)") {
+				jumpToMatch(a.findMatchIdx + 1)
+			}
+			if wincIconBtn(c, p, "find-close", theme.IconClose, 20, false, false, "关闭 (Esc)") {
+				a.findBarOpen = false
+			}
+		})
+
+		// Optional Replace Row
+		if a.findReplaceOpen {
+			ui.Row(c).Gap(5).Padding(0, 0, 0, 25).AlignItems(ui.Center).FillWidth().Children(func() {
+				ui.TextInput(c, &a.findReplaceText).Grow(1).Placeholder("替换为...")
+				if wincPillBtn(c, p, "find-rep-one", "替换", false) && len(matches) > 0 {
+					m := matches[a.findMatchIdx]
+					tab.doc.Buffer.EditRemote(editor.Edit{Start: m.Start, End: m.End, Text: a.findReplaceText})
+					a.scheduleLSPSync(tab.doc)
+				}
+				if wincPillBtn(c, p, "find-rep-all", "全部", true) && len(matches) > 0 {
+					// Apply from back to front so byte offsets stay exact.
+					for i := len(matches) - 1; i >= 0; i-- {
+						m := matches[i]
+						tab.doc.Buffer.EditRemote(editor.Edit{Start: m.Start, End: m.End, Text: a.findReplaceText})
+					}
+					a.scheduleLSPSync(tab.doc)
+					a.statusMsg = fmt.Sprintf("已替换 %d 处匹配", len(matches))
+				}
+			})
+		}
+	})
+}
+
+type paletteCommand struct {
+	ID       string
+	Category string
+	Title    string
+	Shortcut string
+	Run      func()
+}
+
+func (a *App) openCommandPalette() {
+	a.cmdPaletteOpen = true
+	a.cmdPaletteQuery = ""
+	a.cmdPaletteIdx = 0
+}
+
+func (a *App) buildPaletteCommands() []paletteCommand {
+	tab := a.currentTab()
+	return []paletteCommand{
+		{
+			ID: "quick-open", Category: "导航", Title: "快速打开文件 (Quick Open)",
+			Shortcut: a.shortcutHint(keymap.ActionSearchEverywhere),
+			Run:      func() { a.openQuickOpen() },
+		},
+		{
+			ID: "goto-symbol", Category: "导航", Title: "跳转到文件内符号 (File Structure)",
+			Shortcut: "⌘F12",
+			Run:      func() { a.openSymbolPicker() },
+		},
+		{
+			ID: "find-in-files", Category: "搜索", Title: "悬浮全局搜索 (Find in Files)",
+			Shortcut: a.shortcutHint(keymap.ActionFindInPath),
+			Run:      func() { a.openSearchDialog("") },
+		},
+		{
+			ID: "find-in-file", Category: "搜索", Title: "当前文件内查找与替换",
+			Shortcut: a.shortcutHint(keymap.ActionFind),
+			Run:      func() { a.openFindBar(true) },
+		},
+		{
+			ID: "find-usages", Category: "导航", Title: "查找当前符号所有用法 (Find Usages)",
+			Shortcut: a.shortcutHint(keymap.ActionFindUsages),
+			Run: func() {
+				if tab != nil {
+					a.findUsages(tab.doc, tab.editor.Cursor())
+				}
+			},
+		},
+		{
+			ID: "rename-symbol", Category: "重构", Title: "跨文件重命名当前符号 (Rename)",
+			Shortcut: a.shortcutHint(keymap.ActionRenameElement),
+			Run: func() {
+				if tab != nil {
+					a.openRenameSymbol(tab.doc, tab.editor.Cursor())
+				}
+			},
+		},
+		{
+			ID: "quick-fix", Category: "重构", Title: "快速修复 / 自动导包 (Quick Fix)",
+			Shortcut: a.shortcutHint(keymap.ActionShowIntentionActions),
+			Run: func() {
+				if tab != nil {
+					a.openQuickFix(tab.doc, tab.editor.Cursor())
+				}
+			},
+		},
+		{
+			ID: "switch-project", Category: "项目", Title: "切换工作区 / 最近项目 / 打开目录...",
+			Shortcut: "",
+			Run:      func() { a.openProjectPicker() },
+		},
+		{
+			ID: "locate-file", Category: "文件树", Title: "在文件树中定位当前打开的文件",
+			Shortcut: "",
+			Run: func() {
+				a.showSidebar = true
+				a.sidebarTab = 0
+				if rel := a.activeRelPath(); rel != "" {
+					a.revealFileInTree(rel)
+				}
+			},
+		},
+		{
+			ID: "collapse-all", Category: "文件树", Title: "折叠文件树中的全部目录",
+			Shortcut: "",
+			Run:      func() { a.collapseAllTreeDirs() },
+		},
+		{
+			ID: "new-file", Category: "文件树", Title: "在当前目录新建文件",
+			Shortcut: "",
+			Run:      func() { a.beginTreeCreate("new_file", a.treeTargetDir()) },
+		},
+		{
+			ID: "new-folder", Category: "文件树", Title: "在当前目录新建目录",
+			Shortcut: "",
+			Run:      func() { a.beginTreeCreate("new_folder", a.treeTargetDir()) },
+		},
+		{
+			ID: "toggle-diff", Category: "Git", Title: "切换代码 / 并排贝塞尔 Diff 视图",
+			Shortcut: a.shortcutHint(keymap.ActionToggleDiff),
+			Run: func() {
+				a.page = 1 - a.page
+				if a.page == 1 && tab != nil && a.gitStatus.IsRepo {
+					a.loadGitDiff(filepath.ToSlash(tab.doc.RelPath), false)
+				}
+			},
+		},
+		{
+			ID: "branch-picker", Category: "Git", Title: "切换分支 / Worktree / 新建分支",
+			Shortcut: "",
+			Run:      func() { a.openBranchPickerModal() },
+		},
+		{
+			ID: "git-log", Category: "Git", Title: "打开 Git Log 分支树与提交图",
+			Shortcut: a.shortcutHint(keymap.ActionGitLog),
+			Run: func() {
+				a.showBottom = true
+				a.bottomTab = bottomGitLog
+				a.refreshGit()
+			},
+		},
+		{
+			ID: "toggle-blame", Category: "Git", Title: "切换行内 Git Blame 提示",
+			Shortcut: "",
+			Run: func() {
+				a.cfg.InlineBlame = !a.cfg.InlineBlame
+				a.persistSettings()
+			},
+		},
+		{
+			ID: "run-tests-pkg", Category: "Go", Title: "运行当前包测试 (go test -json)",
+			Shortcut: "",
+			Run:      func() { a.runTestsFiltered(a.currentPkgPattern(), "") },
+		},
+		{
+			ID: "run-tests-all", Category: "Go", Title: "运行工作区全部测试 (go test ./...)",
+			Shortcut: "",
+			Run:      func() { a.runTestsFiltered("./...", "") },
+		},
+		{
+			ID: "run-pprof-cpu", Category: "Go", Title: "运行当前包 CPU pprof 性能采样",
+			Shortcut: "",
+			Run:      func() { a.runCurrentPkgProfile("cpu") },
+		},
+		{
+			ID: "open-mcp", Category: "AI / MCP", Title: "打开 Passenger MCP 网关与审计日志",
+			Shortcut: "",
+			Run: func() {
+				a.showBottom = true
+				a.bottomTab = bottomMCP
+			},
+		},
+		{
+			ID: "demo-mcp-perm", Category: "AI / MCP", Title: "测试 Passenger 120s MCP 权限审批弹窗",
+			Shortcut: "",
+			Run: func() {
+				a.eng.SetMCPPolicy("Ask", false)
+				a.eng.TriggerDemoPermission("editor_edit", "write",
+					fmt.Sprintf(`{"path":%q,"old_text":"// TODO","new_text":"// Fixed by AI"}`, a.demoFileRelPath()))
+			},
+		},
+		{
+			ID: "theme-dark", Category: "外观", Title: "切换主题：墨蓝 Dark (Winc 默认)",
+			Shortcut: "",
+			Run: func() {
+				a.cfg.Theme = theme.Dark
+				a.persistSettings()
+			},
+		},
+		{
+			ID: "theme-light", Category: "外观", Title: "切换主题：晴空 Light (Winc 浅色)",
+			Shortcut: "",
+			Run: func() {
+				a.cfg.Theme = theme.Light
+				a.persistSettings()
+			},
+		},
+		{
+			ID: "settings", Category: "窗口", Title: "打开设置与 IDEA 快捷键导入",
+			Shortcut: a.shortcutHint(keymap.ActionShowSettings),
+			Run:      func() { a.openSettings("general") },
+		},
+	}
+}
+
+// commandPaletteModal renders Winc/GoLand's unified Command Palette (`⇧⌘P`).
+func (a *App) commandPaletteModal(c *ui.Context, p theme.Palette) {
+	if !a.cmdPaletteOpen {
+		return
+	}
+	all := a.buildPaletteCommands()
+	q := strings.ToLower(strings.TrimSpace(a.cmdPaletteQuery))
+	var filtered []paletteCommand
+	for _, cmd := range all {
+		hay := strings.ToLower(cmd.Category + " " + cmd.Title + " " + cmd.ID)
+		if q == "" || fuzzyMatchSubseq(hay, q) {
+			filtered = append(filtered, cmd)
+		}
+	}
+	if len(filtered) == 0 {
+		a.cmdPaletteIdx = 0
+	} else if a.cmdPaletteIdx >= len(filtered) {
+		a.cmdPaletteIdx = 0
+	} else if a.cmdPaletteIdx < 0 {
+		a.cmdPaletteIdx = len(filtered) - 1
+	}
+
+	wincFloatingCard(c, p, &a.cmdPaletteOpen, 540, func() {
+		ui.Column(c).FillWidth().MaxHeight(420).Children(func() {
+			var submitted bool
+			ui.Row(c).Padding(10, 12).Gap(8).AlignItems(ui.Center).Background(p.GroupBg).
+				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+				theme.DrawIcon(c, theme.IconCommand, 13.5, p.Accent)
+				prev := a.cmdPaletteQuery
+				sf := ui.SearchField(c, &a.cmdPaletteQuery).Grow(1).AutoFocus().Placeholder("输入命令或动作名称...")
+				if sf.Submitted() {
+					submitted = true
+				}
+				if a.cmdPaletteQuery != prev {
+					a.cmdPaletteIdx = 0
+				}
+				ui.Text(c, "ESC").FontSize(10).TextColor(p.TextDim)
+			})
+
+			if len(filtered) > 0 {
+				if c.Shortcut(0, ui.KeyDown) {
+					a.cmdPaletteIdx = (a.cmdPaletteIdx + 1) % len(filtered)
+				}
+				if c.Shortcut(0, ui.KeyUp) {
+					a.cmdPaletteIdx = (a.cmdPaletteIdx - 1 + len(filtered)) % len(filtered)
+				}
+				if submitted || c.Shortcut(0, ui.KeyEnter) {
+					chosen := filtered[a.cmdPaletteIdx]
+					a.cmdPaletteOpen = false
+					chosen.Run()
+					return
+				}
+			}
+
+			ui.Scroll(c).Grow(1).FillWidth().MaxHeight(360).Children(func() {
+				ui.Column(c).Padding(6).Gap(2).Children(func() {
+					if len(filtered) == 0 {
+						ui.Text(c, "未找到匹配的命令").FontSize(12).TextColor(p.TextMuted).Padding(12, 10)
+						return
+					}
+					for i, cmd := range filtered {
+						idx := i
+						item := cmd
+						sel := idx == a.cmdPaletteIdx
+						row := ui.Row(c.Key("cmd:"+item.ID)).Height(30).Padding(0, 10).Gap(8).
+							AlignItems(ui.Center).Radius(theme.RadiusRow)
+						if sel {
+							row.Background(p.Selected)
+						} else if row.Hovered() {
+							row.Background(p.Hover)
+						}
+						row.Children(func() {
+							ui.Text(c, item.Category).FontSize(10.5).Bold().TextColor(p.TextDim).Width(56)
+							lbl := ui.Text(c, item.Title).FontSize(12).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+							if sel {
+								lbl.Bold().TextColor(p.Text)
+							} else {
+								lbl.TextColor(p.TextMuted)
+							}
+							if item.Shortcut != "" {
+								ui.Text(c, item.Shortcut).FontSize(10.5).TextColor(p.TextDim)
+							}
+						})
+						if row.Clicked() {
+							a.cmdPaletteOpen = false
+							item.Run()
+						}
+					}
+				})
+			})
+		})
+	})
+}
+
+func (a *App) openSymbolPicker() {
+	if a.currentTab() == nil {
+		return
+	}
+	a.symbolPickerOpen = true
+	a.symbolPickerQuery = ""
+	a.symbolPickerIdx = 0
+}
+
+// symbolPickerModal renders GoLand/Winc's instant File Structure / Go-to-Symbol card (`⌘F12`).
+func (a *App) symbolPickerModal(c *ui.Context, p theme.Palette) {
+	tab := a.currentTab()
+	if !a.symbolPickerOpen || tab == nil {
+		return
+	}
+	syms := a.ensureTabOutline(tab)
+	q := strings.ToLower(strings.TrimSpace(a.symbolPickerQuery))
+	var filtered []engine.SymbolEntry
+	for _, s := range syms {
+		if q == "" || fuzzyMatchSubseq(strings.ToLower(s.Name), q) {
+			filtered = append(filtered, s)
+		}
+	}
+	if len(filtered) == 0 {
+		a.symbolPickerIdx = 0
+	} else if a.symbolPickerIdx >= len(filtered) {
+		a.symbolPickerIdx = 0
+	} else if a.symbolPickerIdx < 0 {
+		a.symbolPickerIdx = len(filtered) - 1
+	}
+
+	wincFloatingCard(c, p, &a.symbolPickerOpen, 500, func() {
+		ui.Column(c).FillWidth().MaxHeight(400).Children(func() {
+			var submitted bool
+			ui.Row(c).Padding(10, 12).Gap(8).AlignItems(ui.Center).Background(p.GroupBg).
+				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+				theme.DrawIcon(c, theme.IconSymbol, 13.5, p.Accent)
+				prev := a.symbolPickerQuery
+				sf := ui.SearchField(c, &a.symbolPickerQuery).Grow(1).AutoFocus().
+					Placeholder("跳转到 " + filepath.Base(tab.doc.RelPath) + " 中的函数 / 类型...")
+				if sf.Submitted() {
+					submitted = true
+				}
+				if a.symbolPickerQuery != prev {
+					a.symbolPickerIdx = 0
+				}
+				ui.Textf(c, "%d", len(filtered)).FontSize(10.5).TextColor(p.TextDim)
+			})
+
+			if len(filtered) > 0 {
+				if c.Shortcut(0, ui.KeyDown) {
+					a.symbolPickerIdx = (a.symbolPickerIdx + 1) % len(filtered)
+				}
+				if c.Shortcut(0, ui.KeyUp) {
+					a.symbolPickerIdx = (a.symbolPickerIdx - 1 + len(filtered)) % len(filtered)
+				}
+				if submitted || c.Shortcut(0, ui.KeyEnter) {
+					s := filtered[a.symbolPickerIdx]
+					a.symbolPickerOpen = false
+					a.pushHistory()
+					a.navigateTo(tab.doc.AbsPath, s.StartLine, 1)
+					return
+				}
+			}
+
+			ui.Scroll(c).Grow(1).FillWidth().MaxHeight(340).Children(func() {
+				ui.Column(c).Padding(6).Gap(2).Children(func() {
+					if len(filtered) == 0 {
+						ui.Text(c, "未找到匹配符号").FontSize(12).TextColor(p.TextMuted).Padding(12, 10)
+						return
+					}
+					for i, s := range filtered {
+						idx := i
+						sym := s
+						sel := idx == a.symbolPickerIdx
+						row := ui.Row(c.Key(fmt.Sprintf("symp:%s:%d", sym.Name, sym.StartLine))).
+							Height(28).Padding(0, 10).Gap(8).AlignItems(ui.Center).Radius(theme.RadiusRow)
+						if sel {
+							row.Background(p.Selected)
+						} else if row.Hovered() {
+							row.Background(p.Hover)
+						}
+						row.Children(func() {
+							tc := symbolTagColor(sym.Kind, p)
+							ui.Row(c).Width(16).Height(16).Center().Radius(3).Background(tc.Alpha(0.16)).Children(func() {
+								ui.Text(c, sym.Tag).FontSize(9.5).Bold().TextColor(tc)
+							})
+							lbl := ui.Text(c, sym.Name).FontSize(12).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+							if sel {
+								lbl.Bold().TextColor(p.Text)
+							} else {
+								lbl.TextColor(p.TextMuted)
+							}
+							ui.Textf(c, ":%d", sym.StartLine).FontSize(10.5).TextColor(p.TextDim)
+						})
+						if row.Clicked() {
+							a.symbolPickerOpen = false
+							a.pushHistory()
+							a.navigateTo(tab.doc.AbsPath, sym.StartLine, 1)
+						}
+					}
+				})
+			})
+		})
+	})
+}

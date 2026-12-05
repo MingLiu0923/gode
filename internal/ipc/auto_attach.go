@@ -1,0 +1,355 @@
+package ipc
+
+import (
+	"context"
+	"sync"
+	"time"
+
+	"gode/internal/dap"
+	"gode/internal/engine"
+	"gode/internal/git"
+	"gode/internal/gotools"
+)
+
+// AutoAttachService implements engine.Service with Late-Attach support:
+// if `gode --mcp` starts before the GUI window is open, it runs seamlessly on the
+// fallback headless engine, while probing for a live GUI IPC socket every 1.5s and
+// transparently upgrading (and falling back cleanly if the GUI later closes).
+type AutoAttachService struct {
+	rootDir  string
+	fallback engine.Service
+
+	mu        sync.Mutex
+	gui       *Client
+	lastProbe time.Time
+}
+
+// NewAutoAttach creates a Late-Attach proxy around fallback for rootDir.
+func NewAutoAttach(rootDir string, fallback engine.Service) *AutoAttachService {
+	a := &AutoAttachService{rootDir: rootDir, fallback: fallback}
+	a.probe(true)
+	return a
+}
+
+// Close releases any attached GUI client.
+func (a *AutoAttachService) Close() error {
+	a.mu.Lock()
+	g := a.gui
+	a.gui = nil
+	a.mu.Unlock()
+	if g != nil {
+		return g.Close()
+	}
+	return nil
+}
+
+// Attached reports whether a live GUI IPC socket is currently attached.
+func (a *AutoAttachService) Attached() bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.gui != nil
+}
+
+func (a *AutoAttachService) probe(force bool) engine.Service {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.gui != nil {
+		return a.gui
+	}
+	if !force && time.Since(a.lastProbe) < 1500*time.Millisecond {
+		return a.fallback
+	}
+	a.lastProbe = time.Now()
+	if cli, err := Dial(a.rootDir); err == nil {
+		a.gui = cli
+		return cli
+	}
+	return a.fallback
+}
+
+func (a *AutoAttachService) detachOnConnErr(svc engine.Service, err error) {
+	if err == nil || svc == a.fallback {
+		return
+	}
+	a.mu.Lock()
+	if a.gui == svc {
+		_ = a.gui.Close()
+		a.gui = nil
+	}
+	a.mu.Unlock()
+}
+
+func (a *AutoAttachService) target() engine.Service { return a.probe(false) }
+
+func (a *AutoAttachService) ListFiles(ctx context.Context, pattern string) ([]engine.FileEntry, error) {
+	s := a.target()
+	v, err := s.ListFiles(ctx, pattern)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) ActiveContext(ctx context.Context) (*engine.ActiveContext, error) {
+	s := a.target()
+	v, err := s.ActiveContext(ctx)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) OpenFile(ctx context.Context, path string, line, col int) (*engine.ReadResult, error) {
+	s := a.target()
+	v, err := s.OpenFile(ctx, path, line, col)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) ReadFile(ctx context.Context, path string, startLine, endLine int) (*engine.ReadResult, error) {
+	s := a.target()
+	v, err := s.ReadFile(ctx, path, startLine, endLine)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) EditFile(ctx context.Context, req engine.EditRequest) (*engine.EditResult, error) {
+	s := a.target()
+	v, err := s.EditFile(ctx, req)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) SaveFile(ctx context.Context, path string) error {
+	s := a.target()
+	err := s.SaveFile(ctx, path)
+	a.detachOnConnErr(s, err)
+	return err
+}
+
+func (a *AutoAttachService) CreateWorkspaceFile(ctx context.Context, relPath, content string) (string, error) {
+	s := a.target()
+	v, err := s.CreateWorkspaceFile(ctx, relPath, content)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) RenameWorkspacePath(ctx context.Context, oldRel, newRel string) (string, error) {
+	s := a.target()
+	v, err := s.RenameWorkspacePath(ctx, oldRel, newRel)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) DeleteWorkspacePath(ctx context.Context, relPath string) error {
+	s := a.target()
+	err := s.DeleteWorkspacePath(ctx, relPath)
+	a.detachOnConnErr(s, err)
+	return err
+}
+
+func (a *AutoAttachService) Diagnostics(ctx context.Context, path string) ([]engine.DiagnosticInfo, error) {
+	s := a.target()
+	v, err := s.Diagnostics(ctx, path)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) Hover(ctx context.Context, path string, line, col int) (*engine.HoverInfo, error) {
+	s := a.target()
+	v, err := s.Hover(ctx, path, line, col)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) Definition(ctx context.Context, path string, line, col int) ([]engine.LocationInfo, error) {
+	s := a.target()
+	v, err := s.Definition(ctx, path, line, col)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) TypeDefinition(ctx context.Context, path string, line, col int) ([]engine.LocationInfo, error) {
+	s := a.target()
+	v, err := s.TypeDefinition(ctx, path, line, col)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) References(ctx context.Context, path string, line, col int, includeDecl bool) ([]engine.LocationInfo, error) {
+	s := a.target()
+	v, err := s.References(ctx, path, line, col, includeDecl)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) Implementations(ctx context.Context, path string, line, col int) ([]engine.LocationInfo, error) {
+	s := a.target()
+	v, err := s.Implementations(ctx, path, line, col)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) DocumentSymbols(ctx context.Context, path string) ([]engine.SymbolInfo, error) {
+	s := a.target()
+	v, err := s.DocumentSymbols(ctx, path)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) WorkspaceSymbols(ctx context.Context, query string) ([]engine.SymbolEntry, error) {
+	s := a.target()
+	v, err := s.WorkspaceSymbols(ctx, query)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) FormatFile(ctx context.Context, path string) (*engine.EditResult, error) {
+	s := a.target()
+	v, err := s.FormatFile(ctx, path)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) RenameSymbol(ctx context.Context, path string, line, col int, newName string) ([]string, error) {
+	s := a.target()
+	v, err := s.RenameSymbol(ctx, path, line, col, newName)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) CodeActions(ctx context.Context, path string, line, col, endLine, endCol int) ([]engine.CodeActionInfo, error) {
+	s := a.target()
+	v, err := s.CodeActions(ctx, path, line, col, endLine, endCol)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) ToggleBreakpoint(ctx context.Context, path string, line int, condition, source string) (bool, error) {
+	s := a.target()
+	v, err := s.ToggleBreakpoint(ctx, path, line, condition, source)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) ListBreakpoints(ctx context.Context) ([]engine.Breakpoint, error) {
+	s := a.target()
+	v, err := s.ListBreakpoints(ctx)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) DebugLaunch(ctx context.Context, cfg dap.LaunchConfig) (*dap.Snapshot, error) {
+	s := a.target()
+	v, err := s.DebugLaunch(ctx, cfg)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) DebugState(ctx context.Context) (*dap.Snapshot, error) {
+	s := a.target()
+	v, err := s.DebugState(ctx)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) DebugControl(ctx context.Context, action string) (*dap.Snapshot, error) {
+	s := a.target()
+	v, err := s.DebugControl(ctx, action)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) DebugEval(ctx context.Context, expr string, frameID int) (*engine.EvalResult, error) {
+	s := a.target()
+	v, err := s.DebugEval(ctx, expr, frameID)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) DebugSelectFrame(ctx context.Context, frameID int) (*dap.Snapshot, error) {
+	s := a.target()
+	v, err := s.DebugSelectFrame(ctx, frameID)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) RunTests(ctx context.Context, req gotools.TestRequest) (*gotools.TestReport, error) {
+	s := a.target()
+	v, err := s.RunTests(ctx, req)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) RunProfile(ctx context.Context, req gotools.ProfileRequest) (*gotools.ProfileReport, error) {
+	s := a.target()
+	v, err := s.RunProfile(ctx, req)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) RunGoCheck(ctx context.Context, kind, pkg string) (*engine.GoCheckResult, error) {
+	s := a.target()
+	v, err := s.RunGoCheck(ctx, kind, pkg)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) WorkspaceSearch(ctx context.Context, req engine.SearchRequest) ([]engine.SearchMatch, error) {
+	s := a.target()
+	v, err := s.WorkspaceSearch(ctx, req)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) GitStatus(ctx context.Context) (*git.StatusSnapshot, error) {
+	s := a.target()
+	v, err := s.GitStatus(ctx)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) GitDiff(ctx context.Context, relPath string, staged bool) (*git.FileDiffResult, error) {
+	s := a.target()
+	v, err := s.GitDiff(ctx, relPath, staged)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) GitLog(ctx context.Context, limit int, query string) ([]git.Commit, error) {
+	s := a.target()
+	v, err := s.GitLog(ctx, limit, query)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) GitBlame(ctx context.Context, relPath string) ([]git.BlameLine, error) {
+	s := a.target()
+	v, err := s.GitBlame(ctx, relPath)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) GitStage(ctx context.Context, paths []string) error {
+	s := a.target()
+	err := s.GitStage(ctx, paths)
+	a.detachOnConnErr(s, err)
+	return err
+}
+
+func (a *AutoAttachService) GitCommit(ctx context.Context, message string) error {
+	s := a.target()
+	err := s.GitCommit(ctx, message)
+	a.detachOnConnErr(s, err)
+	return err
+}
+
+func (a *AutoAttachService) RequestMCPPermission(ctx context.Context, tool, risk, argsJSON string) error {
+	s := a.target()
+	err := s.RequestMCPPermission(ctx, tool, risk, argsJSON)
+	a.detachOnConnErr(s, err)
+	return err
+}
+
+func (a *AutoAttachService) RecordMCPCall(ctx context.Context, rec engine.MCPCallRecord) error {
+	s := a.target()
+	err := s.RecordMCPCall(ctx, rec)
+	a.detachOnConnErr(s, err)
+	return err
+}
