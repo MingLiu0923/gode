@@ -388,39 +388,55 @@ func (a *App) syncTestCodeLensBlocks(tab *editorTab, p theme.Palette) {
 		blocks = append(blocks, editor.Block{
 			Line:        line0,
 			Above:       true,
-			Height:      20,
+			Height:      24,
 			Interactive: true,
 			Label:       "Run " + name,
 			Content: func(c *ui.Context, e ui.Element, _ editor.Block) {
-				e.Row().Height(20).Gap(10).AlignItems(ui.Center).Children(func() {
-					chip := func(key, text string, col ui.Color) bool {
-						btn := ui.Row(c.Key(key)).Height(17).Padding(0, 5).AlignItems(ui.Center).Radius(4).KeepFocus()
-						if btn.Hovered() {
-							btn.Background(p.Hover)
+				e.Row().Height(24).Padding(5, 0, 1, 0).Gap(2).AlignItems(ui.Center).Children(func() {
+					lensLink := func(key string, ic theme.IconSpec, text string, hoverIconCol ui.Color, first bool) bool {
+						leftPad := float32(5)
+						if first {
+							leftPad = 0
+						}
+						btn := ui.Row(c.Key(key)).Height(18).Padding(0, 4, 0, leftPad).Gap(4).
+							AlignItems(ui.Center).Cursor(ui.CursorPointer).KeepFocus()
+						hov := btn.Hovered()
+						icCol := p.TextDim
+						txtCol := p.TextDim
+						if hov {
+							icCol = hoverIconCol
+							txtCol = p.Text
 						}
 						btn.Children(func() {
-							ui.Text(c, text).FontSize(10.5).TextColor(col)
+							theme.DrawIcon(c, ic, 8.5, icCol)
+							ui.Text(c, text).FontSize(10.5).TextColor(txtCol)
 						})
 						return btn.Clicked()
 					}
+					lensSep := func() {
+						ui.Box(c).Width(1).Height(9).Margin(0, 3).Background(p.TabDivider)
+					}
+
 					if isMain {
-						if chip("lens-run-main:"+pkgPattern, "▶ Run main", p.GitAdd) {
+						if lensLink("lens-run-main:"+pkgPattern, theme.IconPlay, "Run", p.GitAdd, true) {
 							a.runMainInTerminal(pkgPattern)
 						}
-						if chip("lens-dbg-main:"+pkgPattern, "Debug main", p.Accent) {
+						lensSep()
+						if lensLink("lens-dbg-main:"+pkgPattern, theme.IconDebug, "Debug", p.Accent, false) {
 							a.launchDebugPackage("debug", pkgPattern)
 						}
 					}
 					if isTest {
-						if chip("lens-run:"+name, "▶ Run", p.GitAdd) {
+						if lensLink("lens-run:"+name, theme.IconPlay, "Run test", p.GitAdd, true) {
 							a.runTestsFiltered(pkgPattern, "^"+name+"$")
 						}
-						if chip("lens-dbg:"+name, "Debug", p.Accent) {
+						lensSep()
+						if lensLink("lens-dbg:"+name, theme.IconDebug, "Debug", p.Accent, false) {
 							a.debugSingleTest(pkgPattern, name)
 						}
 					}
 					if isBench {
-						if chip("lens-bench:"+name, "⚡ Profile Bench", p.Warning) {
+						if lensLink("lens-bench:"+name, theme.IconProfiler, "Profile bench", p.Warning, true) {
 							a.showBottom = true
 							a.bottomTab = bottomProfiler
 							a.runCurrentPkgProfile("cpu")

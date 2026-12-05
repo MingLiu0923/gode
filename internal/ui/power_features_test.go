@@ -146,7 +146,7 @@ func TestPowerFeaturesEndToEnd(t *testing.T) {
 	if tab := app.currentTab(); tab == nil || len(tab.editor.Blocks()) == 0 {
 		t.Fatalf("expected Run/Debug CodeLens block above func main()")
 	}
-	if !tt.HasText("▶ Run main") || !tt.HasText("Debug main") {
-		t.Fatalf("expected '▶ Run main' and 'Debug main' CodeLens chips above func main()")
+	if !tt.HasText("Run") || !tt.HasText("Debug") {
+		t.Fatalf("expected 'Run' and 'Debug' CodeLens chips above func main()")
 	}
 }
