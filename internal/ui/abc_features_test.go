@@ -64,9 +64,9 @@ func TestBatchABCFeaturesEndToEnd(t *testing.T) {
 	if app.provisionalAbs != testAbs || len(app.openOrder) != countBefore {
 		t.Fatalf("expected provisional tab to replace in-place (count %d -> %d, prov=%s)", countBefore, len(app.openOrder), app.provisionalAbs)
 	}
-	// Verify Test CodeLens block was attached on alpha_test.go!
-	if tab := app.currentTab(); tab == nil || len(tab.editor.Blocks()) == 0 {
-		t.Fatalf("expected MyGo SetBlocks Test CodeLens on alpha_test.go")
+	// Verify GoLand-style gutter runnable entry detected on alpha_test.go!
+	if tab := app.currentTab(); tab == nil || len(app.collectGutterRunnables(tab)) == 0 {
+		t.Fatalf("expected GoLand gutter runnable entry on alpha_test.go")
 	}
 
 	// 2. Split Editor toggle (⌘\) opens right pane cleanly!

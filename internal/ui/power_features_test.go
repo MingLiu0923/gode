@@ -139,14 +139,21 @@ func TestPowerFeaturesEndToEnd(t *testing.T) {
 		t.Fatalf("expected SVG media preview with source toggle")
 	}
 
-	// 6. package main func main() renders GoLand-style ▶ Run main & Debug main CodeLens blocks!
+	// 6. package main func main() renders GoLand-style emerald ▶ gutter button + anchored Run/Debug popup!
 	mainAbs := filepath.Clean(filepath.Join(ws, "cmd", "app", "main.go"))
 	app.openFileTab(mainAbs)
 	tt.Frame()
-	if tab := app.currentTab(); tab == nil || len(tab.editor.Blocks()) == 0 {
-		t.Fatalf("expected Run/Debug CodeLens block above func main()")
+	tt.Frame() // second frame uses laid-out TextX() and Rect()
+	tab := app.currentTab()
+	runnables := app.collectGutterRunnables(tab)
+	if len(runnables) != 1 || runnables[0].Kind != "main" {
+		t.Fatalf("expected 1 main gutter runnable, got %+v", runnables)
 	}
-	if !tt.HasText("Run") || !tt.HasText("Debug") {
-		t.Fatalf("expected 'Run' and 'Debug' CodeLens chips above func main()")
+	if err := tt.Click("Run / Debug 'main'"); err != nil {
+		t.Fatalf("Click GoLand gutter ▶ button: %v", err)
+	}
+	tt.Frame()
+	if !app.gutterRunMenuOpen || !tt.HasText("Run 'go run ./cmd/app'") || !tt.HasText("Debug './cmd/app'") {
+		t.Fatalf("expected GoLand gutter popup with Run and Debug actions")
 	}
 }

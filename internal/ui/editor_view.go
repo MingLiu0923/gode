@@ -244,8 +244,8 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 	}
 	a.stickyScrollView(c, p, tab, pos.Line+1)
 
-	// Interactive MyGo SetBlocks CodeLens for Go *_test.go functions (▶ Run · 🐞 Debug · ⚡ Bench)
-	a.syncTestCodeLensBlocks(tab, p)
+	// Keep code uninterrupted (GoLand renders green ▶ run buttons in the gutter, not above lines!)
+	tab.editor.SetBlocks(nil)
 
 	// Asynchronous LSP Inlay Hints (parameter names & inferred types) when enabled
 	a.refreshLSPInlayHints(tab)
@@ -290,6 +290,10 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 	tab.compSeenThisTick = false
 	ui.Box(c).Grow(1).FillWidth().Children(func() {
 		editor.View(c.Key(tab.doc.AbsPath), st).Fill().AutoFocus()
+		a.renderGoLandGutterRunners(c, p, tab)
+		if a.gutterRunMenuOpen && a.gutterRunTarget.AbsPath == tab.doc.AbsPath {
+			a.renderGutterRunPopup(c, p)
+		}
 		if a.findBarOpen {
 			a.editorFindBar(c, p, tab)
 		}
@@ -346,25 +350,27 @@ func isPackageMainFile(tab *editorTab) bool {
 	return false
 }
 
-func (a *App) syncTestCodeLensBlocks(tab *editorTab, p theme.Palette) {
-	if tab == nil || tab.doc == nil {
-		return
-	}
-	ver := tab.doc.Buffer.Version()
-	if tab.blocksVer == ver && tab.blocksDark == p.Dark && tab.blocksEnabled == a.cfg.TestCodeLens {
-		return
-	}
-	tab.blocksVer = ver
-	tab.blocksDark = p.Dark
-	tab.blocksEnabled = a.cfg.TestCodeLens
+type gutterRunnable struct {
+	Kind    string // "main", "test", "bench"
+	Name    string
+	Pkg     string
+	Line0   int
+	AbsPath string
+	MenuX   float32
+	MenuY   float32
+}
 
+// collectGutterRunnables extracts all GoLand-style runnable entry points
+// (func main, func Test*, func Benchmark*, func Fuzz*, func Example*) from tab.
+func (a *App) collectGutterRunnables(tab *editorTab) []gutterRunnable {
+	if tab == nil || tab.doc == nil || !a.cfg.TestCodeLens || tab.doc.LanguageID != "go" {
+		return nil
+	}
 	isTestFile := strings.HasSuffix(tab.doc.RelPath, "_test.go")
 	isMainFile := !isTestFile && isPackageMainFile(tab)
-	if !a.cfg.TestCodeLens || (!isTestFile && !isMainFile) {
-		tab.editor.SetBlocks(nil)
-		return
+	if !isTestFile && !isMainFile {
+		return nil
 	}
-
 	syms := a.ensureTabOutline(tab)
 	pkgDir := filepath.ToSlash(filepath.Dir(filepath.ToSlash(tab.doc.RelPath)))
 	pkgPattern := "."
@@ -372,81 +378,184 @@ func (a *App) syncTestCodeLensBlocks(tab *editorTab, p theme.Palette) {
 		pkgPattern = "./" + pkgDir
 	}
 
-	var blocks []editor.Block
+	var out []gutterRunnable
 	for _, s := range syms {
 		if s.Kind != "fn" {
 			continue
 		}
-		isMain := isMainFile && s.Name == "main"
-		isTest := isTestFile && (strings.HasPrefix(s.Name, "Test") || strings.HasPrefix(s.Name, "Example") || strings.HasPrefix(s.Name, "Fuzz"))
-		isBench := isTestFile && strings.HasPrefix(s.Name, "Benchmark")
-		if !isMain && !isTest && !isBench {
+		var kind string
+		switch {
+		case isMainFile && s.Name == "main":
+			kind = "main"
+		case isTestFile && (strings.HasPrefix(s.Name, "Test") || strings.HasPrefix(s.Name, "Example") || strings.HasPrefix(s.Name, "Fuzz")):
+			kind = "test"
+		case isTestFile && strings.HasPrefix(s.Name, "Benchmark"):
+			kind = "bench"
+		default:
 			continue
 		}
-		name := s.Name
-		line0 := max(0, s.StartLine-1)
-		blocks = append(blocks, editor.Block{
-			Line:        line0,
-			Above:       true,
-			Height:      24,
-			Interactive: true,
-			Label:       "Run " + name,
-			Content: func(c *ui.Context, e ui.Element, _ editor.Block) {
-				e.Row().Height(24).Padding(5, 0, 1, 0).Gap(2).AlignItems(ui.Center).Children(func() {
-					lensLink := func(key string, ic theme.IconSpec, text string, hoverIconCol ui.Color, first bool) bool {
-						leftPad := float32(5)
-						if first {
-							leftPad = 0
-						}
-						btn := ui.Row(c.Key(key)).Height(18).Padding(0, 4, 0, leftPad).Gap(4).
-							AlignItems(ui.Center).Cursor(ui.CursorPointer).KeepFocus()
-						hov := btn.Hovered()
-						icCol := p.TextDim
-						txtCol := p.TextDim
-						if hov {
-							icCol = hoverIconCol
-							txtCol = p.Text
-						}
-						btn.Children(func() {
-							theme.DrawIcon(c, ic, 8.5, icCol)
-							ui.Text(c, text).FontSize(10.5).TextColor(txtCol)
-						})
-						return btn.Clicked()
-					}
-					lensSep := func() {
-						ui.Box(c).Width(1).Height(9).Margin(0, 3).Background(p.TabDivider)
-					}
-
-					if isMain {
-						if lensLink("lens-run-main:"+pkgPattern, theme.IconPlay, "Run", p.GitAdd, true) {
-							a.runMainInTerminal(pkgPattern)
-						}
-						lensSep()
-						if lensLink("lens-dbg-main:"+pkgPattern, theme.IconDebug, "Debug", p.Accent, false) {
-							a.launchDebugPackage("debug", pkgPattern)
-						}
-					}
-					if isTest {
-						if lensLink("lens-run:"+name, theme.IconPlay, "Run test", p.GitAdd, true) {
-							a.runTestsFiltered(pkgPattern, "^"+name+"$")
-						}
-						lensSep()
-						if lensLink("lens-dbg:"+name, theme.IconDebug, "Debug", p.Accent, false) {
-							a.debugSingleTest(pkgPattern, name)
-						}
-					}
-					if isBench {
-						if lensLink("lens-bench:"+name, theme.IconProfiler, "Profile bench", p.Warning, true) {
-							a.showBottom = true
-							a.bottomTab = bottomProfiler
-							a.runCurrentPkgProfile("cpu")
-						}
-					}
-				})
-			},
+		out = append(out, gutterRunnable{
+			Kind:    kind,
+			Name:    s.Name,
+			Pkg:     pkgPattern,
+			Line0:   max(0, s.StartLine-1),
+			AbsPath: tab.doc.AbsPath,
 		})
 	}
-	tab.editor.SetBlocks(blocks)
+	return out
+}
+
+// renderGoLandGutterRunners draws GoLand's signature emerald-green ▶ play buttons
+// right inside the editor gutter beside `func main()` and every `func Test/Benchmark`,
+// using MyGo's native State.TextX() and State.Rect(offset) coordinates with zero extra lines.
+func (a *App) renderGoLandGutterRunners(c *ui.Context, p theme.Palette, tab *editorTab) {
+	items := a.collectGutterRunnables(tab)
+	if len(items) == 0 {
+		return
+	}
+	st := tab.editor
+	textX := st.TextX()
+	if textX <= 0 {
+		return
+	}
+	viewH := float32(st.ViewportHeight())
+
+	// Index last test run status so failed/passed tests tint their gutter ▶ icon like GoLand!
+	testStatus := map[string]string{}
+	if rep := a.eng.LastTestReport(); rep != nil {
+		for _, tc := range rep.Cases {
+			testStatus[tc.Name] = tc.Status
+		}
+	}
+
+	const btnSize float32 = 16
+	// Place cleanly in the right gutter slot between the line number/diff bar and `func`.
+	btnLeft := max(float32(2), textX-btnSize-5)
+
+	for _, item := range items {
+		r := item
+		off := tab.doc.Buffer.Offset(editor.Pos{Line: r.Line0, Col: 0})
+		rect, ok := st.Rect(off)
+		if !ok {
+			continue
+		}
+		if viewH > 0 && (rect.Y+rect.H < 0 || rect.Y > viewH) {
+			continue
+		}
+		btnTop := rect.Y + (rect.H-btnSize)/2
+
+		icCol := ui.Hex("#59A869") // GoLand emerald run green
+		if !p.Dark {
+			icCol = ui.Hex("#369650")
+		}
+		if r.Kind == "test" {
+			if testStatus[r.Name] == "fail" {
+				icCol = p.Error
+			}
+		} else if r.Kind == "bench" {
+			icCol = p.Warning
+		}
+
+		activeMenu := a.gutterRunMenuOpen && a.gutterRunTarget.AbsPath == r.AbsPath && a.gutterRunTarget.Line0 == r.Line0
+		tip := fmt.Sprintf("Run / Debug '%s'", r.Name)
+		btn := ui.Row(c.Key(fmt.Sprintf("gl-run:%s:%d", r.Name, r.Line0))).
+			Absolute().Left(btnLeft).Top(btnTop).Width(btnSize).Height(btnSize).
+			Center().Radius(4).Cursor(ui.CursorPointer).KeepFocus().Label(tip)
+		if activeMenu {
+			btn.Background(p.CurrentFile)
+		} else if btn.Hovered() {
+			btn.Background(p.Hover)
+		}
+		btn.Children(func() {
+			theme.DrawIcon(c, theme.IconPlay, 10, icCol)
+		})
+		if btn.Clicked() {
+			if activeMenu {
+				a.gutterRunMenuOpen = false
+			} else {
+				r.MenuX = textX - 2
+				r.MenuY = rect.Y + rect.H + 3
+				a.gutterRunTarget = r
+				a.gutterRunMenuOpen = true
+			}
+		}
+	}
+}
+
+// renderGutterRunPopup renders GoLand's sleek inline Run/Debug action popup right beside
+// the clicked gutter ▶ icon.
+func (a *App) renderGutterRunPopup(c *ui.Context, p theme.Palette) {
+	r := a.gutterRunTarget
+	// Click-outside transparent backdrop to dismiss popup smoothly.
+	dismiss := ui.Box(c.Key("gl-run-dismiss")).Absolute().Top(0).Left(0).Right(0).Bottom(0)
+	if dismiss.Clicked() {
+		a.gutterRunMenuOpen = false
+		return
+	}
+
+	shadowA := float32(0.42)
+	if !p.Dark {
+		shadowA = 0.15
+	}
+	menuItem := func(key string, ic theme.IconSpec, icCol ui.Color, label string) bool {
+		row := ui.Row(c.Key(key)).Height(28).Padding(0, 10).Gap(8).AlignItems(ui.Center).
+			Radius(theme.RadiusRow).Cursor(ui.CursorPointer)
+		if row.Hovered() {
+			row.Background(p.Hover)
+		}
+		row.Children(func() {
+			theme.DrawIcon(c, ic, 11.5, icCol)
+			ui.Text(c, label).FontSize(12).TextColor(p.Text)
+		})
+		return row.Clicked()
+	}
+
+	runGreen := ui.Hex("#59A869")
+	if !p.Dark {
+		runGreen = ui.Hex("#369650")
+	}
+
+	ui.Column(c.Key("gl-run-popup")).Absolute().Left(r.MenuX).Top(r.MenuY).MinWidth(232).
+		Padding(4).Gap(2).Radius(theme.RadiusBar).Background(p.PopupBg).
+		BorderWidth(1).BorderColor(p.PopupBorder).
+		Shadow(0, 8, 24, 0, ui.RGBA(0, 0, 0, shadowA)).Children(func() {
+		switch r.Kind {
+		case "main":
+			if menuItem("gl-act-run-main", theme.IconPlay, runGreen, fmt.Sprintf("Run 'go run %s'", r.Pkg)) {
+				a.gutterRunMenuOpen = false
+				a.runMainInTerminal(r.Pkg)
+			}
+			if menuItem("gl-act-dbg-main", theme.IconDebug, p.Accent, fmt.Sprintf("Debug '%s'", r.Pkg)) {
+				a.gutterRunMenuOpen = false
+				a.launchDebugPackage("debug", r.Pkg)
+			}
+		case "test":
+			if menuItem("gl-act-run-test", theme.IconPlay, runGreen, fmt.Sprintf("Run '%s'", r.Name)) {
+				a.gutterRunMenuOpen = false
+				a.runTestsFiltered(r.Pkg, "^"+r.Name+"$")
+			}
+			if menuItem("gl-act-dbg-test", theme.IconDebug, p.Accent, fmt.Sprintf("Debug '%s'", r.Name)) {
+				a.gutterRunMenuOpen = false
+				a.debugSingleTest(r.Pkg, r.Name)
+			}
+			if menuItem("gl-act-cov-test", theme.IconTest, p.GitAdd, fmt.Sprintf("Run '%s' with Coverage", r.Name)) {
+				a.gutterRunMenuOpen = false
+				a.testCoverage = true
+				a.runTestsFiltered(r.Pkg, "^"+r.Name+"$")
+			}
+		case "bench":
+			if menuItem("gl-act-prof-bench", theme.IconProfiler, p.Warning, fmt.Sprintf("Profile '%s' (CPU)", r.Name)) {
+				a.gutterRunMenuOpen = false
+				a.showBottom = true
+				a.bottomTab = bottomProfiler
+				a.runCurrentPkgProfile("cpu")
+			}
+			if menuItem("gl-act-run-bench", theme.IconPlay, runGreen, fmt.Sprintf("Run '%s'", r.Name)) {
+				a.gutterRunMenuOpen = false
+				a.runTestsFiltered(r.Pkg, "^"+r.Name+"$")
+			}
+		}
+	})
 }
 
 func (a *App) refreshLSPInlayHints(tab *editorTab) {

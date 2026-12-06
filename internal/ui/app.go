@@ -148,6 +148,8 @@ type App struct {
 	mediaCache        map[string]*mediaAsset
 	svgSourceMode     bool
 	mdPreviewMode     int // 0=Source, 1=Preview, 2=Split
+	gutterRunMenuOpen bool
+	gutterRunTarget   gutterRunnable
 	searchDialogOpen  bool
 	searchQuery       string
 	searchMask        string
@@ -1254,6 +1256,9 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	}
 	if triggered(keymap.ActionSmartStepInto) {
 		a.triggerSmartStepInto()
+	}
+	if a.gutterRunMenuOpen && c.Shortcut(0, ui.KeyEscape) {
+		a.gutterRunMenuOpen = false
 	}
 	if len(a.navChoices) > 0 && c.Shortcut(0, ui.KeyEscape) {
 		a.navChoices = nil
