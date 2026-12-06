@@ -23,6 +23,29 @@ func (a *App) openSearchDialog(prefill string) {
 	a.triggerWorkspaceSearch()
 }
 
+func (a *App) runGlobalReplace(onlyAbsPath string) {
+	req := engine.SearchRequest{
+		Query:         strings.TrimSpace(a.searchQuery),
+		CaseSensitive: a.searchCase,
+		Regex:         a.searchRegex,
+		FileMask:      a.searchMask,
+	}
+	if req.Query == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	files, count, err := a.eng.WorkspaceReplace(ctx, req, a.searchReplaceText, onlyAbsPath)
+	if err != nil {
+		a.searchErr = err.Error()
+		return
+	}
+	a.refreshFiles()
+	a.refreshGit()
+	a.triggerWorkspaceSearch()
+	a.statusMsg = fmt.Sprintf("全局替换完成：共替换 %d 处（%d 个文件）", count, files)
+}
+
 // triggerWorkspaceSearch runs WorkspaceSearch off the UI thread, cancelling any
 // prior in-flight search job and publishing results safely via Window.Update.
 func (a *App) triggerWorkspaceSearch() {
@@ -123,6 +146,9 @@ func (a *App) searchDialogModal(c *ui.Context, p theme.Palette) {
 
 					ui.TextInput(c, &a.searchMask).Width(105).Placeholder("如 *.go")
 
+					if searchOptChip(c, p, "sd-rep-tog", "替换", a.searchReplaceOpen, "展开/收起全局替换 (⇧⌘R)") {
+						a.searchReplaceOpen = !a.searchReplaceOpen
+					}
 					if wincPillBtn(c, p, "sd-dock", "固定到面板", false) {
 						a.searchDialogOpen = false
 						a.showSidebar = true
@@ -133,6 +159,22 @@ func (a *App) searchDialogModal(c *ui.Context, p theme.Palette) {
 						a.searchDialogOpen = false
 					}
 				})
+
+				if a.searchReplaceOpen {
+					ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
+						ui.Text(c, "替换为").FontSize(11).TextColor(p.TextMuted).Width(42)
+						ui.TextInput(c, &a.searchReplaceText).Grow(1).Placeholder("输入全局替换内容...")
+						if len(a.searchResults) > 0 {
+							selFile := a.searchResults[min(a.searchSelIdx, len(a.searchResults)-1)].AbsPath
+							if wincPillBtn(c, p, "sd-rep-file", "替换此文件", false) {
+								a.runGlobalReplace(selFile)
+							}
+							if wincPillBtn(c, p, "sd-rep-all", "全部替换", true) {
+								a.runGlobalReplace("")
+							}
+						}
+					})
+				}
 
 				ui.Row(c).AlignItems(ui.Center).FillWidth().Children(func() {
 					status := "输入关键词搜索全工程代码"

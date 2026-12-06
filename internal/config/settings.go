@@ -30,6 +30,7 @@ type Settings struct {
 	FmtOnSave       bool `json:"fmt_on_save"`
 	InlayHints      bool `json:"inlay_hints"`
 	TestCodeLens    bool `json:"test_code_lens"`
+	ErrorLens       bool `json:"error_lens"`
 
 	// Debug & Terminal
 	InlineDebugVars bool `json:"inline_debug_vars"`
@@ -70,6 +71,7 @@ func Default() Settings {
 		FmtOnSave:       true,
 		InlayHints:      true,
 		TestCodeLens:    true,
+		ErrorLens:       true,
 		InlineDebugVars: true,
 		PanelDockRight:  false,
 		DiffStyle:       "split",

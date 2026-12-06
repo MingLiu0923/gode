@@ -257,7 +257,34 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				}
 				wincSep(c, p)
 			} else if tab != nil && filepath.Ext(tab.doc.RelPath) == ".go" {
-				if isPackageMainFile(tab) {
+				rc := a.activeRunConfig()
+				cfgLabel := "运行配置"
+				if rc != nil && rc.Name != "" {
+					cfgLabel = rc.Name
+				}
+				cfgBtn := ui.Row(c.Key("top-run-cfg")).Height(24).Padding(0, 7).Gap(4).AlignItems(ui.Center).
+					Radius(theme.RadiusRow).Cursor(ui.CursorPointer)
+				if a.runConfigOpen {
+					cfgBtn.Background(p.CurrentFile)
+				} else if cfgBtn.Hovered() {
+					cfgBtn.Background(p.Hover)
+				}
+				cfgBtn.Children(func() {
+					ui.Text(c, cfgLabel).FontSize(11).TextColor(p.TextMuted).MaxWidth(116).SingleLine().Ellipsis("…")
+					theme.DrawIcon(c, theme.IconChevD, 8, p.TextDim)
+				})
+				if cfgBtn.Clicked() {
+					a.openRunConfigModal(nil)
+				}
+
+				if rc != nil {
+					if wincColoredIconBtn(c, p, "run-cfg-go", theme.IconPlay, 24, p.Success, "运行配置: "+rc.Name) {
+						a.runConfigInTerminal(*rc)
+					}
+					if wincColoredIconBtn(c, p, "dbg-cfg-go", theme.IconDebug, 24, p.Accent, "调试配置: "+rc.Name) {
+						a.debugRunConfig(*rc)
+					}
+				} else if isPackageMainFile(tab) {
 					if wincColoredIconBtn(c, p, "run-main", theme.IconPlay, 24, p.Success, "在终端运行当前 main 程序 (go run)") {
 						pkg := "."
 						if dir := filepath.ToSlash(filepath.Dir(filepath.ToSlash(tab.doc.RelPath))); dir != "." && dir != "" {
@@ -514,6 +541,15 @@ func (a *App) recordTabVisit(abs string) {
 		}
 	}
 	a.tabMRU = out
+
+	rec := make([]string, 0, len(a.recentFiles)+1)
+	rec = append(rec, abs)
+	for _, x := range a.recentFiles {
+		if x != abs && len(rec) < 30 {
+			rec = append(rec, x)
+		}
+	}
+	a.recentFiles = rec
 }
 
 func (a *App) recentTabOrder() []string {

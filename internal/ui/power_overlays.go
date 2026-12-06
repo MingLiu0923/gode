@@ -3,7 +3,9 @@ package ui
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -254,4 +256,237 @@ func (a *App) jumpWorkspaceSymbol(s engine.SymbolEntry) {
 	a.pushHistory()
 	a.navigateTo(abs, s.StartLine, 1)
 	a.statusMsg = fmt.Sprintf("跳转到符号 %s (%s:%d)", s.Name, s.Signature, s.StartLine)
+}
+
+// --- GoLand Recent Files (⌘E, includes closed files) ---
+
+func (a *App) recentFilesModal(c *ui.Context, p theme.Palette) {
+	if !a.recentFilesOpen {
+		return
+	}
+	q := strings.ToLower(strings.TrimSpace(a.recentFilesQuery))
+	var filtered []string
+	for _, abs := range a.recentFiles {
+		rel, err := filepath.Rel(a.eng.RootDir(), abs)
+		if err != nil {
+			rel = abs
+		}
+		rel = filepath.ToSlash(rel)
+		if q == "" || strings.Contains(strings.ToLower(rel), q) {
+			filtered = append(filtered, abs)
+		}
+	}
+	if a.recentFilesIdx >= len(filtered) {
+		a.recentFilesIdx = 0
+	} else if a.recentFilesIdx < 0 && len(filtered) > 0 {
+		a.recentFilesIdx = len(filtered) - 1
+	}
+
+	if c.Shortcut(0, ui.KeyDown) && len(filtered) > 0 {
+		a.recentFilesIdx = (a.recentFilesIdx + 1) % len(filtered)
+	}
+	if c.Shortcut(0, ui.KeyUp) && len(filtered) > 0 {
+		a.recentFilesIdx = (a.recentFilesIdx - 1 + len(filtered)) % len(filtered)
+	}
+
+	wincFloatingCard(c, p, &a.recentFilesOpen, 520, func() {
+		var submitted bool
+		ui.Column(c).FillWidth().Padding(10).Gap(6).Children(func() {
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+				theme.DrawIcon(c, theme.IconClock, 13, p.Accent)
+				inp := ui.SearchField(c, &a.recentFilesQuery).Grow(1).AutoFocus().Placeholder("最近访问的文件 (⌘E · 含已关闭文件)...")
+				if inp.Submitted() {
+					submitted = true
+				}
+				ui.Text(c, "ESC").FontSize(10).TextColor(p.TextDim).Padding(0, 4)
+			})
+
+			if len(filtered) == 0 {
+				ui.Text(c, "暂无匹配的最近文件记录").FontSize(11.5).TextColor(p.TextDim).Padding(8, 6)
+			} else {
+				ui.Scroll(c).MaxHeight(320).FillWidth().Children(func() {
+					ui.Column(c).Gap(2).Children(func() {
+						for i, abs := range filtered {
+							fAbs := abs
+							sel := i == a.recentFilesIdx
+							isOpen := slices.Contains(a.openOrder, fAbs)
+							rel, err := filepath.Rel(a.eng.RootDir(), fAbs)
+							if err != nil {
+								rel = fAbs
+							}
+							rel = filepath.ToSlash(rel)
+							base := filepath.Base(rel)
+							dir := filepath.ToSlash(filepath.Dir(rel))
+							if dir == "." {
+								dir = ""
+							}
+
+							row := ui.Row(c.Key(fmt.Sprintf("rf-%d-%s", i, rel))).Height(28).Padding(0, 8).Gap(7).
+								AlignItems(ui.Center).Radius(theme.RadiusRow)
+							if sel {
+								row.Background(p.Selected)
+							} else if row.Hovered() {
+								row.Background(p.Hover)
+							}
+							row.Children(func() {
+								theme.DrawFileIcon(c, base, p)
+								lbl := ui.Text(c, base).FontSize(12).TextColor(p.Text)
+								if sel {
+									lbl.Bold()
+								}
+								if dir != "" {
+									ui.Text(c, dir).FontSize(10.5).TextColor(p.TextDim).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+								} else {
+									ui.Box(c).Grow(1)
+								}
+								if isOpen {
+									ui.Text(c, "已打开").FontSize(10).TextColor(p.Accent)
+								} else {
+									ui.Text(c, "已关闭").FontSize(10).TextColor(p.TextDim)
+								}
+							})
+							if row.Clicked() {
+								a.recentFilesOpen = false
+								a.openFileTab(fAbs)
+							}
+						}
+					})
+				})
+			}
+		})
+		if submitted && len(filtered) > 0 {
+			a.recentFilesOpen = false
+			a.openFileTab(filtered[a.recentFilesIdx])
+		}
+	})
+}
+
+// --- GoLand Quick Definition Peek (⌘Y / ⌥Space) ---
+
+func (a *App) openQuickDefinitionPeek(doc *engine.Document, offset int) {
+	if doc == nil {
+		return
+	}
+	a.peekDefOpen = true
+	a.peekDefLoading = true
+	a.peekDefErr = ""
+	a.peekDefLines = nil
+	a.peekDefPath = ""
+	a.peekDefRelPath = ""
+	a.peekDefTitle = "快速定义预览 (Quick Definition)"
+
+	applyResult := func(res *engine.SmartNavResult, err error) {
+		a.peekDefLoading = false
+		if err != nil {
+			a.peekDefErr = err.Error()
+			return
+		}
+		var target *engine.LocationInfo
+		if res != nil && res.Direct != nil {
+			target = res.Direct
+		} else if res != nil && len(res.Choices) > 0 {
+			target = &res.Choices[0].Location
+		}
+		if target == nil {
+			a.peekDefErr = "未找到光标处符号的定义"
+			return
+		}
+		a.peekDefPath = target.Path
+		a.peekDefRelPath = target.RelPath
+		a.peekDefLine = target.Line
+		a.peekDefTitle = fmt.Sprintf("%s:%d", target.RelPath, target.Line)
+		a.peekDefLines = readPeekSnippet(target.Path, target.Line, 18)
+	}
+
+	if a.win == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		res, err := a.eng.SmartDefinitionAtOffset(ctx, doc, offset)
+		applyResult(res, err)
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		res, err := a.eng.SmartDefinitionAtOffset(ctx, doc, offset)
+		if a.win == nil {
+			return
+		}
+		a.win.Update(func() {
+			applyResult(res, err)
+		})
+	}()
+}
+
+func readPeekSnippet(absPath string, oneBasedLine, count int) []string {
+	data, err := os.ReadFile(absPath)
+	if err != nil {
+		return nil
+	}
+	all := strings.Split(string(data), "\n")
+	start := max(0, oneBasedLine-1)
+	if start >= len(all) {
+		return nil
+	}
+	end := min(len(all), start+count)
+	return all[start:end]
+}
+
+func (a *App) quickDefPeekModal(c *ui.Context, p theme.Palette) {
+	if !a.peekDefOpen {
+		return
+	}
+	wincFloatingCard(c, p, &a.peekDefOpen, 640, func() {
+		ui.Column(c).FillWidth().Children(func() {
+			ui.Row(c).Height(36).Padding(0, 12).Gap(8).AlignItems(ui.Center).
+				Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+				theme.DrawIcon(c, theme.IconCode, 12.5, p.Accent)
+				ui.Text(c, a.peekDefTitle).FontSize(12).Bold().TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				if a.peekDefPath != "" {
+					if wincPillBtn(c, p, "peek-split", "右屏打开", false) {
+						path := a.peekDefPath
+						a.peekDefOpen = false
+						a.openInSplit(path)
+					}
+					if wincPillBtn(c, p, "peek-jump", "打开并跳转", true) {
+						path, ln := a.peekDefPath, a.peekDefLine
+						a.peekDefOpen = false
+						a.pushHistory()
+						a.navigateTo(path, ln, 1)
+					}
+				}
+				if wincIconBtn(c, p, "peek-close", theme.IconClose, 20, false, false, "关闭 (Esc)") {
+					a.peekDefOpen = false
+				}
+			})
+
+			if a.peekDefLoading {
+				ui.Column(c).FillWidth().Padding(20).Center().Children(func() {
+					ui.Text(c, "正在向 gopls 查询定义源码...").FontSize(12).TextColor(p.TextMuted)
+				})
+				return
+			}
+			if a.peekDefErr != "" {
+				ui.Column(c).FillWidth().Padding(20).Center().Children(func() {
+					ui.Text(c, a.peekDefErr).FontSize(12).TextColor(p.Error)
+				})
+				return
+			}
+			ui.Scroll(c).MaxHeight(340).FillWidth().Background(p.CardBg).Children(func() {
+				ui.Column(c).FillWidth().Padding(8, 12).Gap(2).Children(func() {
+					for i, line := range a.peekDefLines {
+						ln := a.peekDefLine + i
+						row := ui.Row(c.Key(fmt.Sprintf("pk-%d", ln))).Gap(12).AlignItems(ui.Center)
+						if i == 0 {
+							row.Background(p.CurrentFile).Radius(3)
+						}
+						row.Children(func() {
+							ui.Textf(c, "%4d", ln).FontSize(11).TextColor(p.Gutter).Width(36)
+							ui.Text(c, strings.TrimRight(line, "\r")).FontSize(12).TextColor(p.SynText).Grow(1)
+						})
+					}
+				})
+			})
+		})
+	})
 }

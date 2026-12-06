@@ -20,12 +20,14 @@ import (
 
 // LaunchConfig configures a Delve DAP debug session (launch or attach).
 type LaunchConfig struct {
-	Mode        string   `json:"mode"`                   // "debug" (default), "test", or "attach"
-	Program     string   `json:"program"`                // package path or dir (default ".")
-	ProcessID   int      `json:"process_id,omitempty"`   // target PID when Mode == "attach"
-	Args        []string `json:"args,omitempty"`         // program args (e.g. ["-test.run", "^TestFoo$"])
-	BuildFlags  string   `json:"build_flags,omitempty"`  // extra go build flags (e.g. "-mod=readonly")
-	StopOnEntry bool     `json:"stop_on_entry,omitempty"`
+	Mode        string            `json:"mode"`                   // "debug" (default), "test", or "attach"
+	Program     string            `json:"program"`                // package path or dir (default ".")
+	ProcessID   int               `json:"process_id,omitempty"`   // target PID when Mode == "attach"
+	Args        []string          `json:"args,omitempty"`         // program args (e.g. ["-test.run", "^TestFoo$"])
+	Env         map[string]string `json:"env,omitempty"`          // optional environment variables
+	WorkDir     string            `json:"work_dir,omitempty"`     // optional working directory override
+	BuildFlags  string            `json:"build_flags,omitempty"`  // extra go build flags (e.g. "-mod=readonly")
+	StopOnEntry bool              `json:"stop_on_entry,omitempty"`
 }
 
 // BreakpointSpec is a source breakpoint sent to Delve.
@@ -229,11 +231,19 @@ func Start(ctx context.Context, rootDir string, cfg LaunchConfig, breakpoints ma
 
 	// 2. launch or attach (async: dlv emits `initialized` event before completing)
 	reqCmd := "launch"
+	cwd := absRoot
+	if strings.TrimSpace(cfg.WorkDir) != "" {
+		if filepath.IsAbs(cfg.WorkDir) {
+			cwd = cfg.WorkDir
+		} else {
+			cwd = filepath.Join(absRoot, cfg.WorkDir)
+		}
+	}
 	launchArgs := map[string]any{
 		"request":     "launch",
 		"mode":        cfg.Mode,
 		"program":     cfg.Program,
-		"cwd":         absRoot,
+		"cwd":         cwd,
 		"stopOnEntry": cfg.StopOnEntry,
 	}
 	if cfg.Mode == "attach" || cfg.ProcessID > 0 {
@@ -242,11 +252,14 @@ func Start(ctx context.Context, rootDir string, cfg LaunchConfig, breakpoints ma
 			"request":   "attach",
 			"mode":      "local",
 			"processId": cfg.ProcessID,
-			"cwd":       absRoot,
+			"cwd":       cwd,
 		}
 	} else {
 		if len(cfg.Args) > 0 {
 			launchArgs["args"] = cfg.Args
+		}
+		if len(cfg.Env) > 0 {
+			launchArgs["env"] = cfg.Env
 		}
 		if strings.TrimSpace(cfg.BuildFlags) != "" {
 			launchArgs["buildFlags"] = cfg.BuildFlags

@@ -18,6 +18,7 @@ type CursorPos struct {
 // per workspace root at ~/.config/gode/sessions/<hash>.json.
 type WorkspaceSession struct {
 	OpenFiles    []string             `json:"open_files,omitempty"`
+	RecentFiles  []string             `json:"recent_files,omitempty"`
 	ActiveFile   string               `json:"active_file,omitempty"`
 	Cursors      map[string]CursorPos `json:"cursors,omitempty"`
 	SidebarWidth float32              `json:"sidebar_width,omitempty"`

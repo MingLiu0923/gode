@@ -464,6 +464,11 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 			},
 		},
 		{
+			ID: "run-configs", Category: "Go", Title: "编辑运行与调试配置 (Run Configurations)",
+			Shortcut: "",
+			Run:      func() { a.openRunConfigModal(nil) },
+		},
+		{
 			ID: "run-tests-pkg", Category: "Go", Title: "运行当前包测试 (go test -json)",
 			Shortcut: "",
 			Run:      func() { a.runTestsFiltered(a.currentPkgPattern(), "") },
@@ -477,6 +482,41 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 			ID: "run-pprof-cpu", Category: "Go", Title: "运行当前包 CPU pprof 性能采样",
 			Shortcut: "",
 			Run:      func() { a.runCurrentPkgProfile("cpu") },
+		},
+		{
+			ID: "recent-files", Category: "导航", Title: "最近访问的文件 (Recent Files)",
+			Shortcut: "⌘E",
+			Run: func() {
+				a.recentFilesOpen = true
+				a.recentFilesQuery = ""
+				a.recentFilesIdx = 0
+			},
+		},
+		{
+			ID: "quick-def-peek", Category: "导航", Title: "快速定义浮窗预览 (Quick Definition Peek)",
+			Shortcut: "⌘Y",
+			Run: func() {
+				if tab != nil {
+					a.openQuickDefinitionPeek(tab.doc, tab.editor.Cursor())
+				}
+			},
+		},
+		{
+			ID: "replace-in-files", Category: "搜索", Title: "全局搜索与替换 (Replace in Files)",
+			Shortcut: "⇧⌘R",
+			Run: func() {
+				a.searchReplaceOpen = true
+				a.openSearchDialog("")
+			},
+		},
+		{
+			ID: "next-error", Category: "导航", Title: "跳转到下一处编译错误 / 警告",
+			Shortcut: "F2",
+			Run: func() {
+				if tab != nil {
+					a.jumpDiagnostic(tab, +1)
+				}
+			},
 		},
 		{
 			ID: "ws-symbols", Category: "导航", Title: "全工程符号搜索 (Workspace Symbols)",

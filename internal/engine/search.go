@@ -12,6 +12,8 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/egoist/mygo/ui/editor"
+
 	"gode/internal/lsp"
 )
 
@@ -128,6 +130,103 @@ func (e *Engine) WorkspaceSearch(ctx context.Context, req SearchRequest) ([]Sear
 		}
 	}
 	return results, nil
+}
+
+// WorkspaceReplace performs safe global search-and-replace across open editor buffers
+// (in-memory with undo) and closed workspace files (written to disk + synced to gopls).
+// When onlyAbsPath is non-empty, only that file is updated.
+func (e *Engine) WorkspaceReplace(ctx context.Context, req SearchRequest, replacement, onlyAbsPath string) (filesChanged, totalReplaced int, err error) {
+	q := strings.TrimSpace(req.Query)
+	if q == "" {
+		return 0, 0, nil
+	}
+	var re *regexp.Regexp
+	if req.Regex {
+		pat := q
+		if !req.CaseSensitive {
+			pat = "(?i)" + pat
+		}
+		re, err = regexp.Compile(pat)
+		if err != nil {
+			return 0, 0, fmt.Errorf("invalid regex: %w", err)
+		}
+	} else {
+		pat := regexp.QuoteMeta(q)
+		if !req.CaseSensitive {
+			pat = "(?i)" + pat
+		}
+		re = regexp.MustCompile(pat)
+	}
+
+	files, err := e.ListFiles(ctx, "")
+	if err != nil {
+		return 0, 0, err
+	}
+	mask := strings.TrimSpace(req.FileMask)
+	onlyClean := ""
+	if onlyAbsPath != "" {
+		onlyClean = filepath.Clean(onlyAbsPath)
+	}
+
+	for _, f := range files {
+		if ctx.Err() != nil {
+			return filesChanged, totalReplaced, ctx.Err()
+		}
+		abs := filepath.Clean(f.AbsPath)
+		if onlyClean != "" && abs != onlyClean {
+			continue
+		}
+		if mask != "" {
+			if ok, _ := filepath.Match(mask, filepath.Base(f.RelPath)); !ok {
+				continue
+			}
+		}
+		content := e.readFileTextForSearch(abs)
+		if content == "" {
+			continue
+		}
+		matches := re.FindAllStringIndex(content, -1)
+		if len(matches) == 0 {
+			continue
+		}
+		var updated string
+		if req.Regex {
+			updated = re.ReplaceAllString(content, replacement)
+		} else {
+			updated = re.ReplaceAllLiteralString(content, replacement)
+		}
+		if updated == content {
+			continue
+		}
+
+		e.mu.RLock()
+		doc, isOpen := e.docs[abs]
+		e.mu.RUnlock()
+		if isOpen && doc != nil {
+			wasDirty := doc.Buffer.Modified()
+			doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: updated})
+			if !wasDirty {
+				_ = e.saveDocument(doc)
+			}
+			e.syncDocToLSP(doc)
+		} else {
+			if wErr := os.WriteFile(abs, []byte(updated), 0o644); wErr != nil {
+				return filesChanged, totalReplaced, wErr
+			}
+			if client := e.getLSP(); client != nil {
+				_ = client.DidChangeWatchedFiles([]lsp.FileEvent{{
+					URI:  lsp.PathToURI(abs),
+					Type: lsp.FileChanged,
+				}})
+			}
+		}
+		filesChanged++
+		totalReplaced += len(matches)
+	}
+	if filesChanged > 0 {
+		e.notifyChange()
+	}
+	return filesChanged, totalReplaced, nil
 }
 
 func (e *Engine) readFileTextForSearch(absPath string) string {

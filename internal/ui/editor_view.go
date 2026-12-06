@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
+	"gode/internal/config"
 	"gode/internal/engine"
 	"gode/internal/theme"
 )
@@ -250,13 +251,53 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 	// Asynchronous LSP Inlay Hints (parameter names & inferred types) when enabled
 	a.refreshLSPInlayHints(tab)
 
-	// Inline Inlays: LSP parameter/type hints + paused Delve local values + current-line Git Blame
+	// Inline Inlays: LSP parameter/type hints + paused Delve local values + Error Lens + current-line Git Blame
 	var inlays []editor.Inlay
 	if a.cfg.InlayHints && len(tab.lspInlays) > 0 {
 		inlays = append(inlays, tab.lspInlays...)
 	}
+	occupiedEndOffsets := make(map[int]bool)
 	if dbgInlay != nil {
 		inlays = append(inlays, *dbgInlay)
+		occupiedEndOffsets[dbgInlay.Offset] = true
+	}
+	// Inline Error Lens: render highest-severity diagnostic message at the end of affected lines!
+	if a.cfg.ErrorLens {
+		edDiags := a.eng.EditorDiagnostics(tab.doc)
+		if len(edDiags) > 0 {
+			bestByLine := make(map[int]editor.Diagnostic)
+			for _, d := range edDiags {
+				if d.Severity != editor.SeverityError && d.Severity != editor.SeverityWarning {
+					continue
+				}
+				ln := tab.doc.Buffer.Pos(d.Start).Line
+				prev, exists := bestByLine[ln]
+				if !exists || d.Severity < prev.Severity {
+					bestByLine[ln] = d
+				}
+			}
+			for ln, d := range bestByLine {
+				bgCol := p.Warning.Alpha(0.06)
+				prefix := "   △ "
+				if d.Severity == editor.SeverityError {
+					bgCol = p.Error.Alpha(0.08)
+					prefix = "   ⊗ "
+				}
+				bgs = append(bgs, editor.LineBackground{First: ln, Last: ln, Color: bgCol})
+				lineEnd := tab.doc.Buffer.Offset(editor.Pos{Line: ln, Col: 1 << 20})
+				if !occupiedEndOffsets[lineEnd] {
+					msg := strings.TrimSpace(strings.SplitN(d.Message, "\n", 2)[0])
+					inlays = append(inlays, editor.Inlay{
+						Offset:   lineEnd,
+						Text:     prefix + msg,
+						Trailing: true,
+						Ellipsis: "…",
+					})
+					occupiedEndOffsets[lineEnd] = true
+				}
+			}
+			st.LineBackgrounds = bgs
+		}
 	}
 	if (a.cfg.InlineBlame || a.cfg.GutterBlame) && a.gitStatus.IsRepo {
 		rel := filepath.ToSlash(tab.doc.RelPath)
@@ -266,7 +307,7 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 			if blames[i].Line == curLn {
 				bl := blames[i]
 				lineEnd := tab.doc.Buffer.Offset(editor.Pos{Line: pos.Line, Col: 1 << 20})
-				if dbgInlay == nil || dbgInlay.Offset != lineEnd {
+				if !occupiedEndOffsets[lineEnd] {
 					txt := fmt.Sprintf("   %s, %s · %s", bl.Author, bl.TimeAgo, bl.Summary)
 					if a.cfg.GutterBlame && !a.cfg.InlineBlame {
 						txt = fmt.Sprintf("   %s · %s", bl.Author, bl.TimeAgo)
@@ -290,8 +331,8 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 	tab.compSeenThisTick = false
 	ui.Box(c).Grow(1).FillWidth().Children(func() {
 		editor.View(c.Key(tab.doc.AbsPath), st).Fill().AutoFocus()
-		a.renderGoLandGutterRunners(c, p, tab)
-		if a.gutterRunMenuOpen && a.gutterRunTarget.AbsPath == tab.doc.AbsPath {
+		a.renderGoLandGutterRunnersForState(c, p, tab, st, "main")
+		if a.gutterRunMenuOpen && a.gutterRunTarget.AbsPath == tab.doc.AbsPath && a.gutterRunTarget.PaneID == "main" {
 			a.renderGutterRunPopup(c, p)
 		}
 		if a.findBarOpen {
@@ -356,6 +397,7 @@ type gutterRunnable struct {
 	Pkg     string
 	Line0   int
 	AbsPath string
+	PaneID  string // "main" or "split"
 	MenuX   float32
 	MenuY   float32
 }
@@ -405,15 +447,14 @@ func (a *App) collectGutterRunnables(tab *editorTab) []gutterRunnable {
 	return out
 }
 
-// renderGoLandGutterRunners draws GoLand's signature emerald-green ▶ play buttons
-// right inside the editor gutter beside `func main()` and every `func Test/Benchmark`,
-// using MyGo's native State.TextX() and State.Rect(offset) coordinates with zero extra lines.
-func (a *App) renderGoLandGutterRunners(c *ui.Context, p theme.Palette, tab *editorTab) {
+// renderGoLandGutterRunnersForState draws GoLand's signature emerald-green ▶ play buttons
+// right inside any editor pane gutter (primary or right split pane) beside `func main()`
+// and every `func Test/Benchmark`, using MyGo's native State.TextX() and State.Rect(offset).
+func (a *App) renderGoLandGutterRunnersForState(c *ui.Context, p theme.Palette, tab *editorTab, st *editor.State, paneID string) {
 	items := a.collectGutterRunnables(tab)
-	if len(items) == 0 {
+	if len(items) == 0 || st == nil {
 		return
 	}
-	st := tab.editor
 	textX := st.TextX()
 	if textX <= 0 {
 		return
@@ -434,6 +475,7 @@ func (a *App) renderGoLandGutterRunners(c *ui.Context, p theme.Palette, tab *edi
 
 	for _, item := range items {
 		r := item
+		r.PaneID = paneID
 		off := tab.doc.Buffer.Offset(editor.Pos{Line: r.Line0, Col: 0})
 		rect, ok := st.Rect(off)
 		if !ok {
@@ -456,9 +498,10 @@ func (a *App) renderGoLandGutterRunners(c *ui.Context, p theme.Palette, tab *edi
 			icCol = p.Warning
 		}
 
-		activeMenu := a.gutterRunMenuOpen && a.gutterRunTarget.AbsPath == r.AbsPath && a.gutterRunTarget.Line0 == r.Line0
+		activeMenu := a.gutterRunMenuOpen && a.gutterRunTarget.AbsPath == r.AbsPath &&
+			a.gutterRunTarget.Line0 == r.Line0 && a.gutterRunTarget.PaneID == paneID
 		tip := fmt.Sprintf("Run / Debug '%s'", r.Name)
-		btn := ui.Row(c.Key(fmt.Sprintf("gl-run:%s:%d", r.Name, r.Line0))).
+		btn := ui.Row(c.Key(fmt.Sprintf("gl-run:%s:%s:%d", paneID, r.Name, r.Line0))).
 			Absolute().Left(btnLeft).Top(btnTop).Width(btnSize).Height(btnSize).
 			Center().Radius(4).Cursor(ui.CursorPointer).KeepFocus().Label(tip)
 		if activeMenu {
@@ -528,6 +571,15 @@ func (a *App) renderGutterRunPopup(c *ui.Context, p theme.Palette) {
 			if menuItem("gl-act-dbg-main", theme.IconDebug, p.Accent, fmt.Sprintf("Debug '%s'", r.Pkg)) {
 				a.gutterRunMenuOpen = false
 				a.launchDebugPackage("debug", r.Pkg)
+			}
+			ui.Box(c).FillWidth().Height(1).Margin(2, 4).Background(p.Border)
+			if menuItem("gl-act-cfg-main", theme.IconGear, p.TextMuted, "Modify Run Configuration…") {
+				a.gutterRunMenuOpen = false
+				a.openRunConfigModal(&config.RunConfig{
+					Name:    "go run " + r.Pkg,
+					Mode:    "debug",
+					Package: r.Pkg,
+				})
 			}
 		case "test":
 			if menuItem("gl-act-run-test", theme.IconPlay, runGreen, fmt.Sprintf("Run '%s'", r.Name)) {
@@ -658,7 +710,34 @@ func (a *App) splitEditorPane(c *ui.Context, p theme.Palette) {
 	st.SoftWrap = a.cfg.SoftWrap
 	st.Theme = p.BuildEditorTheme()
 	st.Font = ui.Font{Family: a.cfg.FontFamily, Size: a.cfg.FontSize}
+	st.DiffBase = splitTab.editor.DiffBase
 	st.SetDiagnostics(splitTab.doc.Buffer.Version(), a.eng.EditorDiagnostics(splitTab.doc))
+
+	// Full parity with primary editor: breakpoints, bookmarks, paused debug marker, AI line highlights & coverage
+	bps := a.eng.BreakpointsForFile(splitTab.doc.AbsPath)
+	marks := make([]editor.GutterMark, 0, len(bps)+2)
+	for _, bp := range bps {
+		col := p.Error
+		if bp.Source == "ai" {
+			col = p.AIViolet
+		}
+		marks = append(marks, editor.GutterMark{Line: bp.Line - 1, Color: col})
+	}
+	for _, bmLn := range a.bookmarksForFile(splitTab.doc.AbsPath) {
+		marks = append(marks, editor.GutterMark{Line: bmLn - 1, Color: p.Accent})
+	}
+	var bgs []editor.LineBackground
+	if dbg, _ := a.eng.DebugState(context.Background()); dbg != nil && dbg.State == "paused" &&
+		dbg.CurrentPath == splitTab.doc.AbsPath && dbg.CurrentLine > 0 {
+		line0 := dbg.CurrentLine - 1
+		marks = append(marks, editor.GutterMark{Line: line0, Color: p.Warning})
+		bgs = append(bgs, editor.LineBackground{First: line0, Last: line0, Color: p.Warning.Alpha(0.18)})
+	}
+	for _, span := range a.eng.AgentEditedLineRanges(splitTab.doc.AbsPath) {
+		bgs = append(bgs, editor.LineBackground{First: span[0], Last: span[1], Color: p.AIViolet.Alpha(0.11)})
+	}
+	st.GutterMarks = marks
+	st.LineBackgrounds = bgs
 
 	ui.Column(c).Fill().BorderWidth(0, 0, 0, 1).BorderColor(p.Border).Children(func() {
 		ui.Row(c).Height(28).Padding(0, 8, 0, 10).Gap(6).AlignItems(ui.Center).
@@ -666,6 +745,9 @@ func (a *App) splitEditorPane(c *ui.Context, p theme.Palette) {
 			base := filepath.Base(splitTab.doc.RelPath)
 			theme.DrawFileIcon(c, base, p)
 			ui.Text(c, base).FontSize(11.5).Bold().TextColor(p.Text)
+			if splitTab.doc.Buffer.Modified() {
+				ui.Box(c).Width(6).Height(6).Radius(3).Background(p.Accent)
+			}
 			dir := filepath.ToSlash(filepath.Dir(filepath.ToSlash(splitTab.doc.RelPath)))
 			if dir != "." && dir != "" {
 				ui.Text(c, dir).FontSize(10.5).TextColor(p.TextDim).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
@@ -681,8 +763,17 @@ func (a *App) splitEditorPane(c *ui.Context, p theme.Palette) {
 		})
 		ui.Box(c).Grow(1).FillWidth().Children(func() {
 			editor.View(c.Key("split:"+splitTab.doc.AbsPath), st).Fill()
+			a.renderGoLandGutterRunnersForState(c, p, splitTab, st, "split")
+			if a.gutterRunMenuOpen && a.gutterRunTarget.AbsPath == splitTab.doc.AbsPath && a.gutterRunTarget.PaneID == "split" {
+				a.renderGutterRunPopup(c, p)
+			}
 		})
 	})
+
+	if ver := splitTab.doc.Buffer.Version(); ver != splitTab.lastVersion {
+		splitTab.lastVersion = ver
+		a.scheduleLSPSync(splitTab.doc)
+	}
 }
 
 func (a *App) diffPane(c *ui.Context, p theme.Palette, tab *editorTab) {

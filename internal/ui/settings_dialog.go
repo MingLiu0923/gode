@@ -279,6 +279,7 @@ func (a *App) settingsGoLSPPage(c *ui.Context, p theme.Palette) {
 		a.settingsSwitchRow(c, p, "go-mod", "vendor 不一致时自动降级 -mod=readonly", "无缝打开带过期 vendor/ 的企业仓库（如 harbor）", &a.cfg.AutoModReadonly, false)
 		a.settingsSwitchRow(c, p, "go-impl", "接口智能直达具体实现", "⌘B / ⌘Click 命中的是 Go interface 时自动跳过接口层直达唯一生产实现", &a.cfg.SmartJumpImpl, false)
 		a.settingsSwitchRow(c, p, "go-inlay", "行内参数名与类型提示 (gopls Inlay Hints)", "在函数实参和短变量声明处显示编译器推断的参数名与类型", &a.cfg.InlayHints, false)
+		a.settingsSwitchRow(c, p, "go-errlens", "行尾内联编译报错提示 (Error Lens)", "直接在报错行尾渲染错误摘要，配合 F2 / ⇧F2 快速跳转", &a.cfg.ErrorLens, false)
 		a.settingsSwitchRow(c, p, "go-fmt", "保存时自动格式化与整理 imports", "等价于 GoLand Save Actions", &a.cfg.FmtOnSave, true)
 	})
 	settingsCard(c, p, "当前语言服务器状态", func() {

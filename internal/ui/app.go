@@ -70,6 +70,7 @@ type App struct {
 	workspaceDirs []string
 	openOrder      []string // ordered clean absPaths shown in the top tab strip
 	tabMRU         []string // MRU order for ⌃Tab switcher
+	recentFiles    []string // GoLand ⌘E persistent recent files (includes closed files, max 30)
 	activeAbs      string   // active tab's clean absPath
 	provisionalAbs string   // Winc-style preview tab slot (italic; replaced on next single-click)
 	splitOpen      bool     // Winc side-by-side Split Editor open
@@ -150,8 +151,24 @@ type App struct {
 	mdPreviewMode     int // 0=Source, 1=Preview, 2=Split
 	gutterRunMenuOpen bool
 	gutterRunTarget   gutterRunnable
+	runConfigs        config.RunConfigStore
+	runConfigOpen     bool
+	runConfigSelIdx   int
+	recentFilesOpen   bool
+	recentFilesQuery  string
+	recentFilesIdx    int
+	peekDefOpen       bool
+	peekDefLoading    bool
+	peekDefTitle      string
+	peekDefPath       string
+	peekDefRelPath    string
+	peekDefLine       int
+	peekDefLines      []string
+	peekDefErr        string
 	searchDialogOpen  bool
+	searchReplaceOpen bool
 	searchQuery       string
+	searchReplaceText string
 	searchMask        string
 	searchCase        bool
 	searchRegex       bool
@@ -302,6 +319,9 @@ func NewApp(eng *engine.Engine, mcpLabel, cfgPath string) *App {
 	_ = config.Save(cfgPath, a.cfg)
 	a.refreshFiles()
 	a.refreshGit()
+	if cfgPath == config.DefaultPath() {
+		a.runConfigs = config.LoadRunConfigs(eng.RootDir())
+	}
 	if !a.restoreSession() {
 		if initial := pickInitialFile(a.files); initial != "" {
 			a.openFileTab(initial)
@@ -355,6 +375,12 @@ func (a *App) restoreSession() bool {
 			a.activeAbs = abs
 		}
 	}
+	for _, rel := range sess.RecentFiles {
+		abs := filepath.Clean(filepath.Join(a.eng.RootDir(), filepath.FromSlash(rel)))
+		if _, err := os.Stat(abs); err == nil && !slices.Contains(a.recentFiles, abs) {
+			a.recentFiles = append(a.recentFiles, abs)
+		}
+	}
 	if a.activeAbs == "" && len(a.openOrder) > 0 {
 		a.activeAbs = a.openOrder[0]
 	}
@@ -383,6 +409,11 @@ func (a *App) saveSession() {
 			if abs == a.activeAbs {
 				sess.ActiveFile = rel
 			}
+		}
+	}
+	for _, abs := range a.recentFiles {
+		if rel, err := filepath.Rel(a.eng.RootDir(), abs); err == nil && !strings.HasPrefix(rel, "..") {
+			sess.RecentFiles = append(sess.RecentFiles, filepath.ToSlash(rel))
 		}
 	}
 	_ = config.SaveSession(a.eng.RootDir(), sess)
@@ -583,6 +614,7 @@ func (a *App) openInSplit(path string) {
 			DiffBase:   tab.editor.DiffBase,
 			WrapGuides: []int{100},
 		}
+		a.bindEditorCallbacksForState(tab, st)
 		a.splitEditor = st
 		a.splitAbs = tab.doc.AbsPath
 	}
@@ -707,7 +739,10 @@ func (a *App) loadHeadDiffBase(tab *editorTab) {
 }
 
 func (a *App) bindEditorCallbacks(tab *editorTab) {
-	st := tab.editor
+	a.bindEditorCallbacksForState(tab, tab.editor)
+}
+
+func (a *App) bindEditorCallbacksForState(tab *editorTab, st *editor.State) {
 	doc := tab.doc
 
 	st.OnCompletion = func(r editor.CompletionRequest) {
@@ -774,6 +809,9 @@ func (a *App) bindEditorCallbacks(tab *editorTab) {
 		m.Separator()
 		if m.Item("智能跳转到实现 / 定义").Trailing(a.shortcutHint(keymap.ActionGotoDeclaration)).Chosen() {
 			a.smartJump(doc, st.Cursor())
+		}
+		if m.Item("快速定义预览 (Quick Definition)").Trailing("⌘Y").Chosen() {
+			a.openQuickDefinitionPeek(doc, st.Cursor())
 		}
 		if m.Item("跳转到类型定义").Trailing("⇧⌘B").Chosen() {
 			a.jumpTypeDefinition(doc, st.Cursor())
@@ -1097,7 +1135,25 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 			a.openSymbolPicker()
 		}
 	}
-	// Go-to-Workspace-Symbol: ⌘⌥O (GoLand)
+	// GoLand Recent Files (⌘E, includes closed files)
+	if c.Shortcut(ui.Cmd, ui.KeyE) {
+		if a.recentFilesOpen {
+			a.recentFilesOpen = false
+		} else {
+			a.recentFilesOpen = true
+			a.recentFilesQuery = ""
+			a.recentFilesIdx = 0
+		}
+	}
+	// GoLand Quick Definition Peek (⌘Y or ⌥Space)
+	if (c.Shortcut(ui.Cmd, ui.KeyY) || c.Shortcut(ui.Alt, ui.KeySpace)) && tab != nil {
+		if a.peekDefOpen {
+			a.peekDefOpen = false
+		} else {
+			a.openQuickDefinitionPeek(tab.doc, tab.editor.Cursor())
+		}
+	}
+	// GoLand Workspace Symbols: ⌘⌥O
 	if c.Shortcut(ui.Cmd|ui.Alt, ui.KeyO) {
 		if a.wsSymbolsOpen {
 			a.wsSymbolsOpen = false
@@ -1139,6 +1195,11 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	if triggered(keymap.ActionFindInPath) {
 		a.openSearchDialog("")
 	}
+	// Replace in Files (⇧⌘R)
+	if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyR) {
+		a.searchReplaceOpen = true
+		a.openSearchDialog("")
+	}
 	if triggered(keymap.ActionGitLog) {
 		a.showBottom = true
 		a.bottomTab = bottomGitLog
@@ -1171,13 +1232,19 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	}
 	if tab != nil {
 		if c.Shortcut(ui.Cmd, ui.KeyS) {
-			if a.cfg.FmtOnSave && tab.doc.LanguageID == "go" && a.win != nil {
-				go a.formatAndSaveTab(tab)
+			saveTab := tab
+			if a.splitOpen && a.splitEditor != nil && a.splitEditor.Focused() {
+				if stTab, ok := a.tabs[a.splitAbs]; ok && stTab != nil {
+					saveTab = stTab
+				}
+			}
+			if a.cfg.FmtOnSave && saveTab.doc.LanguageID == "go" && a.win != nil {
+				go a.formatAndSaveTab(saveTab)
 			} else {
-				if err := a.eng.SaveFile(context.Background(), tab.doc.AbsPath); err != nil {
+				if err := a.eng.SaveFile(context.Background(), saveTab.doc.AbsPath); err != nil {
 					a.statusMsg = "保存失败: " + err.Error()
 				} else {
-					a.statusMsg = "已保存 " + tab.doc.RelPath
+					a.statusMsg = "已保存 " + saveTab.doc.RelPath
 					a.refreshFiles()
 				}
 			}
@@ -1244,6 +1311,13 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 			pos := tab.editor.CursorPos()
 			_, _ = a.eng.ToggleBreakpoint(context.Background(), tab.doc.AbsPath, pos.Line+1, "", "user")
 		}
+		// GoLand Next / Previous Error (F2 / ⇧F2; skips F2 if VSCode preset bound F2 to Rename)
+		if !a.renameOpen && c.Shortcut(0, ui.KeyF2) {
+			a.jumpDiagnostic(tab, +1)
+		}
+		if c.Shortcut(ui.Shift, ui.KeyF2) {
+			a.jumpDiagnostic(tab, -1)
+		}
 	}
 	if triggered(keymap.ActionResume) {
 		a.controlDebug("continue")
@@ -1264,6 +1338,45 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 		a.navChoices = nil
 	}
 	return tab
+}
+
+func (a *App) jumpDiagnostic(tab *editorTab, dir int) {
+	if tab == nil || tab.doc == nil {
+		return
+	}
+	diags := a.eng.EditorDiagnostics(tab.doc)
+	if len(diags) == 0 {
+		a.statusMsg = "当前文件无编译错误或警告"
+		return
+	}
+	curOff := tab.editor.Cursor()
+	targetIdx := -1
+	if dir >= 0 {
+		for i, d := range diags {
+			if d.Start > curOff {
+				targetIdx = i
+				break
+			}
+		}
+		if targetIdx < 0 {
+			targetIdx = 0
+		}
+	} else {
+		for i := len(diags) - 1; i >= 0; i-- {
+			if diags[i].Start < curOff {
+				targetIdx = i
+				break
+			}
+		}
+		if targetIdx < 0 {
+			targetIdx = len(diags) - 1
+		}
+	}
+	d := diags[targetIdx]
+	pos := tab.doc.Buffer.Pos(d.Start)
+	tab.editor.GoTo(pos)
+	msg := strings.TrimSpace(strings.SplitN(d.Message, "\n", 2)[0])
+	a.statusMsg = fmt.Sprintf("[%d/%d] L%d: %s", targetIdx+1, len(diags), pos.Line+1, msg)
 }
 
 func (a *App) jumpTypeDefinition(doc *engine.Document, offset int) {
@@ -1402,6 +1515,15 @@ func (a *App) view(c *ui.Context) {
 	}
 	if a.bookmarksOpen {
 		a.bookmarksModal(c, p)
+	}
+	if a.runConfigOpen {
+		a.runConfigModal(c, p)
+	}
+	if a.recentFilesOpen {
+		a.recentFilesModal(c, p)
+	}
+	if a.peekDefOpen {
+		a.quickDefPeekModal(c, p)
 	}
 	if a.eng.PendingPermission() != nil {
 		a.mcpPermissionModal(c, p)
