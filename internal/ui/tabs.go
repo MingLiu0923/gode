@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"slices"
 
+	"github.com/egoist/mygo/plugins/loading"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
@@ -21,7 +22,7 @@ type tabDragPayload struct {
 // - Contextual-only Debug controls & AI Edit Review pills (zero clutter at rest).
 func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 	dbg, _ := a.eng.DebugState(context.Background())
-	isDebugging := dbg != nil && (dbg.State == "running" || dbg.State == "paused")
+	isDebugging := dbg != nil && (dbg.State == "starting" || dbg.State == "running" || dbg.State == "paused")
 
 	// When the sidebar is collapsed, leave room on the left for macOS traffic lights + sidebar toggle.
 	leftPad := float32(8)
@@ -58,6 +59,8 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 	}
 
 	var reorderSrc, reorderDst string
+	var pendingCloseAbs string
+	var pendingCloseDiffKey string
 	var listBtn ui.Element
 	activeTabKey := ""
 	if diffActive {
@@ -66,11 +69,20 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 		activeTabKey = "tab:" + a.activeAbs
 	}
 	shouldRevealActive := activeTabKey != "" && activeTabKey != a.lastScrolledTabKey
+	hasOverflow := a.tabBarScroll.MaxX > 2 || a.tabBarScroll.X > 2
+	if hasOverflow != a.lastTabBarOverflow {
+		a.lastTabBarOverflow = hasOverflow
+		if activeTabKey != "" {
+			shouldRevealActive = true
+		}
+	}
 
 	bar.Children(func() {
-		// Subtle left overflow button (appears only when tab strip is scrolled right)
-		if a.tabBarScroll.X > 2 {
-			if wincIconBtn(c, p, "tab-scroll-left", theme.IconBack, 20, false, false, a.tr("向左滚动标签", "Scroll tabs left")) {
+		// Stable left overflow button whenever tabs overflow (avoids ±24px layout jitter
+		// when X crosses 0 or MaxX during tab close / reveal).
+		if hasOverflow {
+			canLeft := a.tabBarScroll.X > 2
+			if wincIconBtn(c, p, "tab-scroll-left", theme.IconBack, 20, false, !canLeft, a.tr("向左滚动标签", "Scroll tabs left")) && canLeft {
 				target := a.tabBarScroll.X - 220
 				if target < 0 {
 					target = 0
@@ -111,12 +123,13 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				pill := ui.Row(c.Key("tab:"+abs)).Height(theme.TabHeight).Shrink(0).Padding(0, 6, 0, 9).Gap(5).
 					AlignItems(ui.Center).Radius(theme.RadiusTab).Cursor(ui.CursorPointer).
 					Tooltip(relSlash).
-					Transition(theme.SlideTransition()).
+					Transition(theme.HoverTransition()).
 					Drag(tabDragPayload{Abs: abs})
 				if active && shouldRevealActive {
+					// Use instant absolute ScrollIntoView (not Smooth wheelGlide) so closing a
+					// tab while scrolled right never double-subtracts the closed tab's width.
 					pill.ScrollIntoView(ui.ScrollIntoViewOptions{
-						Inline:    ui.ScrollNearest,
-						Animation: &ui.Smooth,
+						Inline: ui.ScrollNearest,
 					})
 					a.lastScrolledTabKey = activeTabKey
 				}
@@ -249,10 +262,8 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				})
 
 				if closed {
-					a.requestCloseTab(abs)
-					return
-				}
-				if pill.Clicked() {
+					pendingCloseAbs = abs
+				} else if pill.Clicked() {
 					prevAbs := a.activeAbs
 					if prevAbs != "" && prevAbs != abs {
 						a.pushHistory()
@@ -266,8 +277,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					a.activeAbs = abs
 					a.lastScrolledTabKey = ""
 					pill.ScrollIntoView(ui.ScrollIntoViewOptions{
-						Inline:    ui.ScrollNearest,
-						Animation: &ui.Smooth,
+						Inline: ui.ScrollNearest,
 					})
 					a.recordTabVisit(abs)
 					if a.cfg.AutoFollowTree {
@@ -288,11 +298,12 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 
 				pill := ui.Row(c.Key("dtab:"+dtCur.Key)).Height(theme.TabHeight).Shrink(0).Padding(0, 6, 0, 9).Gap(5).
 					AlignItems(ui.Center).Radius(theme.RadiusTab).Cursor(ui.CursorPointer).
-					Transition(theme.SlideTransition())
+					Transition(theme.HoverTransition())
 				if active && shouldRevealActive {
+					// Use instant absolute ScrollIntoView (not Smooth wheelGlide) so closing a
+					// tab while scrolled right never double-subtracts the closed tab's width.
 					pill.ScrollIntoView(ui.ScrollIntoViewOptions{
-						Inline:    ui.ScrollNearest,
-						Animation: &ui.Smooth,
+						Inline: ui.ScrollNearest,
 					})
 					a.lastScrolledTabKey = activeTabKey
 				}
@@ -358,16 +369,13 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				})
 
 				if closed {
-					a.closeDiffTab(dtCur.Key)
-					return
-				}
-				if pill.Clicked() {
+					pendingCloseDiffKey = dtCur.Key
+				} else if pill.Clicked() {
 					a.activeDiffKey = dtCur.Key
 					a.page = 1
 					a.lastScrolledTabKey = ""
 					pill.ScrollIntoView(ui.ScrollIntoViewOptions{
-						Inline:    ui.ScrollNearest,
-						Animation: &ui.Smooth,
+						Inline: ui.ScrollNearest,
 					})
 					if dtCur.Kind == diffTabFile && dtCur.RelPath != "" {
 						a.gitDiffRelPath = dtCur.RelPath
@@ -380,9 +388,10 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 			}
 		})
 
-		// Subtle right overflow button (appears only when more tabs extend past right edge)
-		if a.tabBarScroll.MaxX > 2 && a.tabBarScroll.X < a.tabBarScroll.MaxX-2 {
-			if wincIconBtn(c, p, "tab-scroll-right", theme.IconForward, 20, false, false, a.tr("向右滚动标签", "Scroll tabs right")) {
+		// Stable right overflow button whenever tabs overflow
+		if hasOverflow {
+			canRight := a.tabBarScroll.MaxX > 2 && a.tabBarScroll.X < a.tabBarScroll.MaxX-2
+			if wincIconBtn(c, p, "tab-scroll-right", theme.IconForward, 20, false, !canRight, a.tr("向右滚动标签", "Scroll tabs right")) && canRight {
 				target := a.tabBarScroll.X + 220
 				if target > a.tabBarScroll.MaxX {
 					target = a.tabBarScroll.MaxX
@@ -416,6 +425,13 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 
 			// Contextual Delve Debug controls appear ONLY while debugging!
 			if isDebugging {
+				if dbg.State == "starting" {
+					ui.Row(c.Key("dbg-top-starting")).Height(22).Padding(0, 6).Gap(5).AlignItems(ui.Center).
+						Radius(theme.RadiusRow).Background(p.Accent.Alpha(0.12)).Children(func() {
+						loading.Arc(c, loading.Options{Size: 11, Color: p.Accent})
+						ui.Text(c, a.tr("启动调试中", "Starting dlv")).FontSize(10.5).Bold().TextColor(p.Accent).SingleLine()
+					})
+				}
 				if dbg.State == "paused" {
 					if wincColoredIconBtn(c, p, "dbg-cont", theme.IconPlay, 24, p.Success, a.tr("继续运行", "Continue")) {
 						a.controlDebug("continue")
@@ -434,6 +450,14 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					a.controlDebug("stop")
 				}
 				wincSep(c, p)
+			}
+
+			// Minimalist Code Navigation Map toggle (when viewing a code/text file)
+			if !diffActive && tab != nil && tab.doc != nil && !tab.doc.BinaryFile {
+				if wincIconBtn(c, p, "tab-codemap", theme.IconMap, 24, a.cfg.Minimap, false, a.tr("切换代码导航地图 (Code Navigation Map)", "Toggle Code Navigation Map")) {
+					a.cfg.Minimap = !a.cfg.Minimap
+					a.persistSettings()
+				}
 			}
 
 			// Minimalist Winc + (Quick Open) & ⌄ (Tab List Popover Menu)
@@ -461,6 +485,12 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 		})
 	})
 
+	if pendingCloseAbs != "" {
+		a.requestCloseTab(pendingCloseAbs)
+	}
+	if pendingCloseDiffKey != "" {
+		a.closeDiffTab(pendingCloseDiffKey)
+	}
 	if reorderSrc != "" && reorderDst != "" {
 		a.reorderTab(reorderSrc, reorderDst)
 		a.lastScrolledTabKey = ""

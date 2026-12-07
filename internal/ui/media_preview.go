@@ -14,8 +14,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
 	"github.com/egoist/mygo/ui/markdown"
 
+	"gode/internal/docfmt"
 	"gode/internal/theme"
 )
 
@@ -43,8 +45,12 @@ type mediaPreviewState struct {
 	mdPaletteID theme.ID
 	mdDark      bool
 	mdFontSize  float32
+	mdTOCOpen   bool
 
 	csvTables map[string]*csvTableState
+	xlsxDocs  map[string]*xlsxViewerState
+	docxDocs  map[string]*docxViewerState
+	pdfDocs   map[string]*pdfViewerState
 }
 
 type csvRow struct {
@@ -53,14 +59,18 @@ type csvRow struct {
 }
 
 type csvTableState struct {
-	listState   ui.ListState
-	sort        ui.SortOrder
-	selectedRow int
-	rawSource   bool
+	listState    ui.ListState
+	sort         ui.SortOrder
+	selectedRow  int
+	rawSource    bool
+	filter       string
+	cachedFilter string
+	filteredRows []csvRow
 
 	cachedHash uint64
 	cachedLen  int
 	delim      rune
+	isJSONL    bool
 	headers    []string
 	colWidths  []float32
 	colNumeric []bool
@@ -93,11 +103,11 @@ func isCSVFile(path string) bool {
 }
 
 func isPreviewableTable(path string) bool {
-	return isCSVFile(path)
+	return isCSVFile(path) || isJSONLFile(path) || isXLSXFile(path)
 }
 
 func isMediaPreviewFile(path string) bool {
-	return isImageFile(path) || isCSVFile(path)
+	return isImageFile(path) || isCSVFile(path) || isJSONLFile(path) || isXLSXFile(path) || isDOCXFile(path) || isPDFFile(path)
 }
 
 func isMarkdownFile(path string) bool {
@@ -290,7 +300,19 @@ func mediaToolbarBtn(c *ui.Context, p theme.Palette, key, label string, active b
 // mediaPreviewPane renders GPU-accelerated image/SVG previews (with zoom &
 // checkerboard backdrop) and delegates CSV/TSV files to the native ui.Table viewer.
 func (a *App) mediaPreviewPane(c *ui.Context, p theme.Palette, tab *editorTab) {
-	if isCSVFile(tab.doc.AbsPath) {
+	if isXLSXFile(tab.doc.AbsPath) {
+		a.xlsxPreviewPane(c, p, tab)
+		return
+	}
+	if isDOCXFile(tab.doc.AbsPath) {
+		a.docxPreviewPane(c, p, tab)
+		return
+	}
+	if isPDFFile(tab.doc.AbsPath) {
+		a.pdfPreviewPane(c, p, tab)
+		return
+	}
+	if isCSVFile(tab.doc.AbsPath) || isJSONLFile(tab.doc.AbsPath) {
 		a.csvPreviewPane(c, p, tab)
 		return
 	}
@@ -360,8 +382,8 @@ func (a *App) mediaPreviewPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 		dispW, dispH := natW*effScale, natH*effScale
 
 		// Viewport container with scrollable checkerboard image canvas + floating zoom toolbar
-		ui.Column(c.Key("media-viewport:"+tab.doc.AbsPath)).Grow(1).FillWidth().Clip().Children(func() {
-			ui.Scroll(c.Key("media-scroll:"+tab.doc.AbsPath)).Grow(1).FillWidth().Children(func() {
+		ui.Column(c.Key("media-viewport:"+tab.doc.AbsPath)).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() {
+			ui.Scroll(c.Key("media-scroll:"+tab.doc.AbsPath)).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() {
 				ui.Column(c).FillWidth().Padding(28, 28, 72, 28).Center().Children(func() {
 					frame := ui.Box(c.Key("media-frame:"+tab.doc.AbsPath)).Padding(12).Radius(theme.RadiusIsland).
 						BorderWidth(1).BorderColor(p.Border).Clip()
@@ -432,26 +454,32 @@ func (a *App) csvPreviewPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 	st.ensureParsed(absPath, rawText)
 
 	formatTag := "CSV"
-	if st.delim == '\t' {
+	if st.isJSONL {
+		formatTag = "JSONL"
+	} else if st.delim == '\t' {
 		formatTag = "TSV"
 	}
 
 	ui.Column(c.Key("csv-root:"+absPath)).Grow(1).FillWidth().Children(func() {
 		// Header bar
-		ui.Row(c).Height(32).Padding(0, 12).Gap(8).AlignItems(ui.Center).
+		ui.Row(c).Height(34).Padding(0, 12).Gap(8).AlignItems(ui.Center).
 			Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-			ui.Text(c, filepath.Base(tab.doc.RelPath)).FontSize(12).Bold().TextColor(p.Text)
-			ui.Row(c).Height(18).Padding(0, 6).Center().Radius(4).Background(p.Hover).Children(func() {
-				ui.Text(c, formatTag).FontSize(10).Bold().TextColor(p.Accent)
+			ui.Text(c, filepath.Base(tab.doc.RelPath)).FontSize(12.5).Bold().TextColor(p.Text).SingleLine().Ellipsis("…")
+			ui.Row(c).Height(19).Padding(0, 6).Shrink(0).Center().Radius(4).Background(p.Hover).Children(func() {
+				ui.Text(c, formatTag).FontSize(10).Bold().TextColor(p.Accent).SingleLine()
 			})
 			badge := fmt.Sprintf(a.tr("%d 行 · %d 列", "%d rows · %d cols"), len(st.rawRows), len(st.headers))
-			ui.Row(c).Height(20).Padding(0, 8).Center().Radius(4).Background(p.Hover).Children(func() {
-				ui.Text(c, badge).FontSize(10.5).TextColor(p.TextMuted)
+			ui.Row(c).Height(20).Padding(0, 8).Shrink(0).Center().Radius(4).Background(p.Hover).Children(func() {
+				ui.Text(c, badge).FontSize(10.5).TextColor(p.TextMuted).FontFeatures("tnum").SingleLine()
 			})
 			if st.parseWarn != "" {
-				ui.Text(c, a.tr("部分行已容错解析", "Parsed with recovery")).FontSize(10.5).TextColor(p.Warning).Tooltip(st.parseWarn)
+				ui.Text(c, a.tr("部分行已容错解析", "Parsed with recovery")).FontSize(10.5).TextColor(p.Warning).Tooltip(st.parseWarn).SingleLine()
 			}
 			ui.Box(c).Grow(1)
+			if !st.rawSource {
+				ui.SearchField(c.Key("csv-search:"+absPath), &st.filter).Width(170).
+					Placeholder(a.tr("筛选单元格...", "Filter cells..."))
+			}
 			if wincPillBtn(c, p, "csv-mode-table", a.tr("表格", "Table"), !st.rawSource) {
 				st.rawSource = false
 			}
@@ -476,6 +504,14 @@ func (a *App) csvPreviewPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 
 		st.ensureSorted()
 		rows := st.sortedRows
+
+		if st.selectedRow >= 0 && st.selectedRow < len(rows) {
+			sep := ","
+			if st.delim == '\t' || st.isJSONL {
+				sep = "\t"
+			}
+			a.renderSelectedRowInspector(c, p, "csv-insp:"+absPath, st.headers, rows[st.selectedRow], sep)
+		}
 
 		cols := make([]ui.TableColumn, 0, len(st.headers)+1)
 		cols = append(cols, ui.TableColumn{
@@ -724,17 +760,36 @@ func (st *csvTableState) ensureParsed(path, text string) {
 	if st.cachedLen == len(text) && st.cachedHash == h && (len(st.headers) > 0 || len(text) == 0) {
 		return
 	}
-	st.delim, st.headers, st.rawRows, st.colWidths, st.colNumeric, st.parseWarn = parseCSVRecords(path, text)
+	if isJSONLFile(path) {
+		st.isJSONL = true
+		st.delim = ','
+		sh, warn := docfmt.ParseJSONL(text)
+		st.headers = sh.Headers
+		st.parseWarn = warn
+		su := buildSheetUI(sh)
+		st.rawRows = su.rawRows
+		st.colWidths = su.colWidths
+		st.colNumeric = su.colNumeric
+	} else {
+		st.isJSONL = false
+		st.delim, st.headers, st.rawRows, st.colWidths, st.colNumeric, st.parseWarn = parseCSVRecords(path, text)
+	}
 	st.cachedHash = h
 	st.cachedLen = len(text)
+	st.filteredRows = nil
 	st.sortedDirty = true
 }
 
 func (st *csvTableState) ensureSorted() {
-	if !st.sortedDirty && st.sortedOrder == st.sort && len(st.sortedRows) == len(st.rawRows) {
+	if st.cachedFilter != st.filter || st.filteredRows == nil {
+		st.filteredRows = filterCSVRows(st.rawRows, st.filter)
+		st.cachedFilter = st.filter
+		st.sortedDirty = true
+	}
+	if !st.sortedDirty && st.sortedOrder == st.sort && len(st.sortedRows) == len(st.filteredRows) {
 		return
 	}
-	st.sortedRows = sortCSVRows(st.rawRows, st.sort)
+	st.sortedRows = sortCSVRows(st.filteredRows, st.sort)
 	st.sortedOrder = st.sort
 	st.sortedDirty = false
 }
@@ -791,8 +846,64 @@ func compareCSVCell(a, b string) int {
 	return strings.Compare(a, b)
 }
 
+type mdHeading struct {
+	Level int
+	Title string
+	Slug  string
+	Line  int // 1-based
+}
+
+func extractMarkdownHeadings(src string) []mdHeading {
+	var out []mdHeading
+	slugCount := map[string]int{}
+	inFence := false
+	lines := strings.Split(src, "\n")
+	for i, raw := range lines {
+		trim := strings.TrimSpace(raw)
+		if strings.HasPrefix(trim, "```") || strings.HasPrefix(trim, "~~~") {
+			inFence = !inFence
+			continue
+		}
+		if inFence || !strings.HasPrefix(trim, "#") {
+			continue
+		}
+		lvl := 0
+		for lvl < len(trim) && trim[lvl] == '#' {
+			lvl++
+		}
+		if lvl < 1 || lvl > 4 || lvl >= len(trim) || trim[lvl] != ' ' {
+			continue
+		}
+		title := strings.TrimSpace(strings.TrimRight(trim[lvl+1:], "# "))
+		if title == "" {
+			continue
+		}
+		slug := markdownHeadingSlug(title)
+		if c := slugCount[slug]; c > 0 {
+			slug = fmt.Sprintf("%s-%d", slug, c)
+		}
+		slugCount[markdownHeadingSlug(title)]++
+		out = append(out, mdHeading{Level: lvl, Title: title, Slug: slug, Line: i + 1})
+	}
+	return out
+}
+
+func markdownHeadingSlug(s string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(s)) {
+		switch {
+		case r == ' ' || r == '-':
+			b.WriteByte('-')
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' || r >= 0x80:
+			b.WriteRune(r)
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
 // markdownPreviewScroll renders GFM Markdown using MyGo's native ui/markdown
-// widget with Winc theme integration, relative local images, and smart links.
+// widget with Winc theme integration, TOC outline sidebar, interactive task
+// checkboxes, clickable inline code links, relative images, and smart links.
 func (a *App) markdownPreviewScroll(c *ui.Context, p theme.Palette, text string) {
 	absPath := ""
 	if tab := a.currentTab(); tab != nil && tab.doc != nil {
@@ -809,7 +920,8 @@ func (a *App) markdownPreviewView(c *ui.Context, p theme.Palette, text, absPath 
 		baseDir = a.eng.RootDir()
 	}
 
-	opts := a.ensureMarkdownOptions(c.Services(), p, baseDir)
+	ms := a.mediaState()
+	opts := a.ensureMarkdownOptions(c.Services(), p, baseDir, absPath)
 	scrollKey := "md-preview-scroll"
 	viewKey := "md-view"
 	if absPath != "" {
@@ -817,14 +929,81 @@ func (a *App) markdownPreviewView(c *ui.Context, p theme.Palette, text, absPath 
 		viewKey += ":" + absPath
 	}
 
-	ui.Scroll(c.Key(scrollKey)).Grow(1).FillWidth().Children(func() {
-		ui.Column(c).FillWidth().Padding(20, 28).Children(func() {
-			markdown.View(c.Key(viewKey), text, opts).FillWidth()
+	renderDoc := func(inRow bool) {
+		sc := ui.Scroll(c.Key(scrollKey)).Grow(1).MinWidth(0).MinHeight(0).Clip()
+		if inRow {
+			sc.FillHeight()
+		} else {
+			sc.FillWidth()
+		}
+		sc.Children(func() {
+			if a.cfg.MarkdownMaxWidth {
+				ui.Row(c).FillWidth().Justify(ui.Center).Padding(22, 28).Children(func() {
+					ui.Column(c).Grow(1).MaxWidth(780).MinWidth(0).Children(func() {
+						markdown.View(c.Key(viewKey), text, opts).FillWidth()
+					})
+				})
+			} else {
+				ui.Column(c).FillWidth().Padding(20, 28).Children(func() {
+					markdown.View(c.Key(viewKey), text, opts).FillWidth()
+				})
+			}
 		})
-	})
+	}
+
+	if ms.mdTOCOpen && isMarkdownFile(absPath) {
+		headings := extractMarkdownHeadings(text)
+		ui.Row(c).Grow(1).MinHeight(0).FillWidth().AlignItems(ui.Stretch).Clip().Children(func() {
+			renderDoc(true)
+			if len(headings) > 0 {
+				ui.Column(c.Key("md-toc:"+absPath)).Width(216).Shrink(0).FillHeight().MinHeight(0).Clip().
+					Background(p.GroupBg).BorderWidth(0, 0, 0, 1).BorderColor(p.Border).Children(func() {
+					ui.Row(c).Height(30).Shrink(0).Padding(0, 12).AlignItems(ui.Center).
+						BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+						ui.Text(c, a.tr("目录大纲", "Outline")).FontSize(11).Bold().TextColor(p.TextMuted)
+					})
+					ui.Scroll(c.Key("md-toc-scroll:"+absPath)).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() {
+						ui.Column(c).Padding(6, 6).Gap(2).FillWidth().Children(func() {
+							for hi, hd := range headings {
+								hItem := hd
+								padL := float32(8 + (hItem.Level-1)*10)
+								row := ui.Row(c.Key(fmt.Sprintf("md-toc-item:%d:%s", hi, hItem.Slug))).
+									Height(24).Padding(0, 8, 0, padL).AlignItems(ui.Center).Radius(theme.RadiusRow).
+									Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+								if row.Hovered() {
+									row.Background(p.Hover)
+								}
+								row.Children(func() {
+									col := p.TextMuted
+									fs := float32(11.5)
+									if hItem.Level == 1 {
+										col = p.Text
+										fs = 12
+									}
+									txt := ui.Text(c, hItem.Title).FontSize(fs).TextColor(col).SingleLine().Ellipsis("…")
+									if hItem.Level == 1 {
+										txt.Bold()
+									}
+								})
+								if row.Clicked() {
+									opts.Anchor = "#" + hItem.Slug
+									opts.AnchorVersion++
+									if tab, ok := a.tabs[absPath]; ok && tab != nil && tab.editor != nil {
+										tab.editor.GoTo(editor.Pos{Line: max(0, hItem.Line-1), Col: 0})
+									}
+								}
+							}
+						})
+					})
+				})
+			}
+		})
+		return
+	}
+	renderDoc(false)
 }
 
-func (a *App) ensureMarkdownOptions(services ui.Services, p theme.Palette, baseDir string) *markdown.Options {
+func (a *App) ensureMarkdownOptions(services ui.Services, p theme.Palette, baseDir, absPath string) *markdown.Options {
 	ms := a.mediaState()
 	bodySize := float32(a.cfg.FontSize)
 	if bodySize <= 0 {
@@ -855,7 +1034,56 @@ func (a *App) ensureMarkdownOptions(services ui.Services, p theme.Palette, baseD
 	opts.OnLink = func(rawURL string) {
 		a.handleMarkdownLink(services, baseDir, opts, rawURL)
 	}
+	opts.CodeLink = func(code string) (string, bool) {
+		cand := strings.TrimSpace(code)
+		if cand == "" || strings.ContainsAny(cand, " \t\n") || !strings.ContainsAny(cand, "./:") {
+			return "", false
+		}
+		targetPath, _, _ := parseLocalFileLink(cand)
+		if targetPath == "" {
+			return "", false
+		}
+		if resolved := a.resolveMarkdownTarget(baseDir, targetPath); resolved != "" {
+			return cand, true
+		}
+		return "", false
+	}
+	if isMarkdownFile(absPath) {
+		opts.OnTask = func(line int, checked bool) {
+			a.toggleMarkdownTaskLine(absPath, line, checked)
+		}
+	} else {
+		opts.OnTask = nil
+	}
 	return opts
+}
+
+func (a *App) toggleMarkdownTaskLine(absPath string, line1Based int, checked bool) {
+	tab, ok := a.tabs[absPath]
+	if !ok || tab == nil || tab.doc == nil || line1Based < 1 {
+		return
+	}
+	lineIdx := line1Based - 1
+	if lineIdx >= tab.doc.Buffer.LineCount() {
+		return
+	}
+	lineText := tab.doc.Buffer.Line(lineIdx)
+	var oldMark, newMark string
+	if checked {
+		oldMark, newMark = "[ ]", "[x]"
+	} else {
+		oldMark, newMark = "[x]", "[ ]"
+		if !strings.Contains(lineText, oldMark) {
+			oldMark = "[X]"
+		}
+	}
+	idx := strings.Index(lineText, oldMark)
+	if idx < 0 {
+		return
+	}
+	start := tab.doc.Buffer.Offset(editor.Pos{Line: lineIdx, Col: idx})
+	tab.doc.Buffer.EditRemote(editor.Edit{Start: start, End: start + len(oldMark), Text: newMark})
+	a.scheduleLSPSync(tab.doc)
 }
 
 func buildMarkdownTheme(p theme.Palette, fontSize float32) *markdown.Theme {

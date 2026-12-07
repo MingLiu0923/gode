@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,6 +50,18 @@ func (e *Engine) RenameWorkspacePath(_ context.Context, oldRel, newRel string) (
 
 // DeleteWorkspacePath deletes a file or directory inside the workspace safely.
 func (e *Engine) DeleteWorkspacePath(_ context.Context, relPath string) error {
+	abs, rel, err := e.ensureWithinRoot(relPath)
+	if err != nil {
+		return err
+	}
+	// os.RemoveAll succeeds on missing paths; never tell an MCP agent something was
+	// deleted when nothing was there.
+	if _, err := os.Lstat(abs); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("路径不存在: %s", rel)
+		}
+		return err
+	}
 	if err := e.DeletePath(relPath); err != nil {
 		return err
 	}

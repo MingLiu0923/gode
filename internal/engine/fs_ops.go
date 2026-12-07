@@ -49,12 +49,20 @@ func (e *Engine) ensureWithinRoot(relPath string) (string, string, error) {
 	if relPath == "" {
 		return "", "", errors.New("名称不能为空")
 	}
-	abs := filepath.Clean(filepath.Join(e.rootDir, filepath.FromSlash(relPath)))
+	var abs string
+	if filepath.IsAbs(relPath) {
+		// Absolute paths are honored as-is (MCP agents often pass them) and must still
+		// land inside the workspace; never re-root them under e.rootDir.
+		abs = filepath.Clean(relPath)
+	} else {
+		abs = filepath.Clean(filepath.Join(e.rootDir, filepath.FromSlash(relPath)))
+	}
 	rel, err := filepath.Rel(e.rootDir, abs)
 	if err != nil || strings.HasPrefix(rel, "..") || rel == "." {
 		return "", "", errors.New("路径超出当前工作区范围")
 	}
-	return abs, filepath.ToSlash(rel), nil
+	// Rebuild from the root so case-insensitive matches (Windows) keep canonical casing.
+	return filepath.Join(e.rootDir, rel), filepath.ToSlash(rel), nil
 }
 
 // CreateFile creates a new empty file (and any missing parent dirs) in the workspace.
@@ -249,6 +257,8 @@ func (e *Engine) DeletePath(relPath string) error {
 	if err != nil {
 		return err
 	}
+	// Missing paths are fine here: the GUI still needs to close stale tabs and refresh
+	// the tree when a file was removed outside Gode.
 	if err := os.RemoveAll(abs); err != nil {
 		return err
 	}

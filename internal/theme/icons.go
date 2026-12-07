@@ -318,6 +318,11 @@ var (
 		Weight:   sfsymbols.Regular,
 		Fallback: svg24(`<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>`),
 	}
+	IconMap = IconSpec{
+		SFName:   "map",
+		Weight:   sfsymbols.Regular,
+		Fallback: svg24(`<rect width="18" height="18" x="3" y="3" rx="2.5"/><path d="M15 3v18"/><path d="M6.5 8h5.5"/><path d="M6.5 12h4"/><path d="M6.5 16h5.5"/><path d="M17.5 8h1"/><path d="M17.5 11.5h1"/><path d="M17.5 15h1"/>`),
+	}
 )
 
 // DrawIcon draws ic via MyGo's pixel-snapped vector SVG glyph renderer (`ui.Icon`),
@@ -444,6 +449,16 @@ func DrawFileIcon(c *ui.Context, name string, p Palette) {
 		drawLangBadge(c, "XM", ui.Hex("#E7A860"), ui.Hex("#A25F13"), p)
 	case strings.HasSuffix(lower, ".json") || strings.HasSuffix(lower, ".jsonc"):
 		DrawIcon(c, IconBraces, 14, p.Warning)
+	case strings.HasSuffix(lower, ".jsonl") || strings.HasSuffix(lower, ".ndjson"):
+		drawLangBadge(c, "JL", ui.Hex("#F0BE52"), ui.Hex("#A56700"), p)
+	case strings.HasSuffix(lower, ".xlsx") || strings.HasSuffix(lower, ".xlsm") || strings.HasSuffix(lower, ".xls"):
+		drawLangBadge(c, "XL", ui.Hex("#4ADE80"), ui.Hex("#15803D"), p)
+	case strings.HasSuffix(lower, ".csv") || strings.HasSuffix(lower, ".tsv"):
+		drawLangBadge(c, "TB", ui.Hex("#2DD4BF"), ui.Hex("#0F766E"), p)
+	case strings.HasSuffix(lower, ".docx") || strings.HasSuffix(lower, ".doc"):
+		drawLangBadge(c, "WD", ui.Hex("#60A5FA"), ui.Hex("#1D4ED8"), p)
+	case strings.HasSuffix(lower, ".pdf"):
+		drawLangBadge(c, "PD", ui.Hex("#F87171"), ui.Hex("#B91C1C"), p)
 	case strings.HasSuffix(lower, ".yaml") || strings.HasSuffix(lower, ".yml") || strings.HasSuffix(lower, ".toml") || strings.HasSuffix(lower, ".env") || strings.HasSuffix(lower, ".properties") || strings.HasSuffix(lower, ".ini") || lower == ".gitignore" || lower == ".gitattributes":
 		DrawIcon(c, IconSliders, 14, p.Error.Alpha(0.85))
 	case strings.HasSuffix(lower, ".sh") || strings.HasSuffix(lower, ".zsh") || strings.HasSuffix(lower, ".bash") || lower == "makefile" || lower == "gnumakefile":

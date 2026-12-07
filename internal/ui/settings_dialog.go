@@ -732,8 +732,8 @@ func (a *App) settingsEditorPage(c *ui.Context, p theme.Palette) {
 
 	settingsCard(c, p, a.tr("显示、光标与缩进", "Display, Cursor & Indentation"), func() {
 		a.settingsSwitchRow(c, p, "ed-minimap",
-			a.tr("代码缩略图 (Minimap)", "Minimap"),
-			a.tr("在编辑器右侧展示代码全景缩略图并支持拖拽定位", "Show draggable code minimap on the right edge"),
+			a.tr("代码导航地图 (Code Map)", "Code Navigation Map"),
+			a.tr("在编辑器右侧展示带函数地标、断点、Git 与诊断标记的可交互代码全景地图", "Show interactive code map with symbol landmarks, breakpoints, Git & diagnostic markers"),
 			&a.cfg.Minimap, false)
 		a.settingsSwitchRow(c, p, "ed-sticky",
 			a.tr("粘性滚动 (Sticky Scroll)", "Sticky Scroll"),
@@ -861,6 +861,33 @@ func (a *App) settingsEditorPage(c *ui.Context, p theme.Palette) {
 			a.tr("Test CodeLens", "Test CodeLens"),
 			a.tr("在 Go 测试与 Benchmark 函数上方展示 ▶ Run / Debug 快捷按钮", "Show interactive Run / Debug controls above test functions"),
 			&a.cfg.TestCodeLens, true)
+	})
+
+	settingsCard(c, p, a.tr("Markdown 与文档预览", "Markdown & Document Preview"), func() {
+		mdMode := a.cfg.MarkdownDefaultMode
+		if mdMode == "" {
+			mdMode = "preview"
+		}
+		a.settingsSegRow(c, p, "ed-md-mode",
+			a.tr("Markdown 默认打开模式", "Markdown Default View"),
+			a.tr("打开 .md / .mdx 文件时默认进入渲染预览、左右分栏或源码编辑", "Choose default mode when opening Markdown documents"),
+			mdMode,
+			[]wincSegOption{
+				{Value: "preview", Label: a.tr("预览", "Preview")},
+				{Value: "split", Label: a.tr("分栏", "Split")},
+				{Value: "source", Label: a.tr("源码", "Source")},
+			},
+			false,
+			func(v string) {
+				a.cfg.MarkdownDefaultMode = v
+				a.mdPreviewMode = a.cfg.EffectiveMarkdownMode()
+				a.persistSettings()
+			},
+		)
+		a.settingsSwitchRow(c, p, "ed-md-width",
+			a.tr("居中阅读宽度 (780px)", "Centered Reading Width (780px)"),
+			a.tr("在宽屏预览 Markdown / Word 文档时自动居中排版，关闭则铺满整宽", "Constrain document preview to a comfortable centered reading column"),
+			&a.cfg.MarkdownMaxWidth, true)
 	})
 }
 

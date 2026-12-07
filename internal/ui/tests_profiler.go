@@ -763,28 +763,11 @@ func (a *App) debugSingleTest(pkg, testName string) {
 	if pkg == "" {
 		pkg = "."
 	}
-	a.showBottom = true
-	a.bottomTab = bottomDebug
-	a.statusMsg = fmt.Sprintf(a.tr("正在启动 Delve 调试 %s...", "Launching Delve debug for %s..."), testName)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		defer cancel()
-		_, err := a.eng.DebugLaunch(ctx, dap.LaunchConfig{
-			Mode:    "test",
-			Program: pkg,
-			Args:    []string{"-test.run", "^" + regexp.QuoteMeta(testName) + "$"},
-		})
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
-			if err != nil {
-				a.statusMsg = a.tr("启动测试调试失败: ", "Failed to debug test: ") + err.Error()
-			} else {
-				a.statusMsg = a.tr("正在调试测试: ", "Debugging test: ") + testName
-			}
-		})
-	}()
+	a.launchDebugConfig(testName, dap.LaunchConfig{
+		Mode:    "test",
+		Program: pkg,
+		Args:    []string{"-test.run", "^" + regexp.QuoteMeta(testName) + "$"},
+	})
 }
 
 func parsePct(s string) float64 {

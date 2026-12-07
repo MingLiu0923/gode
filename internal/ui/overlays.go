@@ -577,11 +577,18 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 			},
 		},
 		{
-			ID: "toggle-minimap", Category: "视图", Title: "切换代码缩略图 (Toggle Minimap)",
+			ID: "toggle-minimap", Category: "视图", Title: "切换代码导航地图 (Toggle Code Navigation Map / Minimap)",
 			Shortcut: "",
 			Run: func() {
 				a.cfg.Minimap = !a.cfg.Minimap
 				a.persistSettings()
+			},
+		},
+		{
+			ID: "view-breakpoints", Category: "调试", Title: "查看全部断点 (View All Breakpoints)",
+			Shortcut: a.shortcutHint(keymap.ActionViewBreakpoints),
+			Run: func() {
+				a.openBreakpointsModal()
 			},
 		},
 		{

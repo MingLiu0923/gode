@@ -192,9 +192,17 @@ type Engine struct {
 	lspAutoStart   bool
 	lspIdleTimeout time.Duration
 
-	dapMu     sync.RWMutex
-	dapClient *dap.Client
-	lastDebug dap.Snapshot
+	dapMu           sync.RWMutex
+	dapClient       *dap.Client
+	dapLaunchSeq    uint64
+	dapLaunchCancel context.CancelFunc
+	lastDebug       dap.Snapshot
+
+	vendorMu            sync.Mutex
+	vendorChecked       bool
+	vendorGoModMtime    int64
+	vendorModTxtMtime   int64
+	vendorNeedsReadonly bool
 
 	toolsMu      sync.RWMutex
 	lastTests    *gotools.TestReport
@@ -639,8 +647,14 @@ func (e *Engine) Close() error {
 	e.StopWatcher()
 	e.dapMu.Lock()
 	dc := e.dapClient
+	cancelLaunch := e.dapLaunchCancel
 	e.dapClient = nil
+	e.dapLaunchCancel = nil
+	e.dapLaunchSeq++
 	e.dapMu.Unlock()
+	if cancelLaunch != nil {
+		cancelLaunch()
+	}
 	if dc != nil {
 		_ = dc.Close()
 	}
@@ -2162,10 +2176,226 @@ func (e *Engine) ListBreakpoints(_ context.Context) ([]Breakpoint, error) {
 	return out, nil
 }
 
+// SetBreakpointCondition updates the condition expression on an existing breakpoint
+// and syncs it immediately to any active Delve DAP debug session.
+func (e *Engine) SetBreakpointCondition(path string, line int, condition string) error {
+	abs, _, err := e.ResolvePath(path)
+	if err != nil {
+		return err
+	}
+	e.mu.Lock()
+	m, ok := e.breakpoints[abs]
+	if !ok {
+		e.mu.Unlock()
+		return errors.New("breakpoint not found")
+	}
+	bp, exists := m[line]
+	if !exists {
+		e.mu.Unlock()
+		return errors.New("breakpoint not found")
+	}
+	bp.Condition = strings.TrimSpace(condition)
+	m[line] = bp
+	e.mu.Unlock()
+
+	e.syncFileBreakpointsToDAP(abs)
+	e.notifyChange()
+	return nil
+}
+
+// ClearBreakpoints removes all breakpoints across all files and syncs the cleared
+// state to any active Delve DAP session.
+func (e *Engine) ClearBreakpoints() {
+	e.mu.Lock()
+	affected := make([]string, 0, len(e.breakpoints))
+	for abs := range e.breakpoints {
+		affected = append(affected, abs)
+	}
+	e.breakpoints = make(map[string]map[int]Breakpoint)
+	e.mu.Unlock()
+
+	for _, abs := range affected {
+		e.syncFileBreakpointsToDAP(abs)
+	}
+	e.notifyChange()
+}
+
 // --- Shared Delve DAP Debugging, Test Runner & Profiler ---
 
+// UsesModReadonly reports whether Go build/test/debug commands in this workspace
+// should pass `-mod=readonly` due to an inconsistent vendor/ directory. Unlike
+// checking LSPStatus alone, this works reliably even when gopls is lazy/idle or
+// another language server is primary.
+func (e *Engine) UsesModReadonly() bool {
+	return e.usesModReadonly()
+}
+
 func (e *Engine) usesModReadonly() bool {
-	return strings.Contains(e.LSPStatus(), "-mod=readonly")
+	if _, status := e.LSPStatusForLanguage("go"); strings.Contains(status, "-mod=readonly") {
+		return true
+	}
+	if strings.Contains(e.LSPStatus(), "-mod=readonly") {
+		return true
+	}
+	// Respect user setting DisableAutoModReadonly on the Go LSP config if explicitly disabled.
+	e.lspMu.RLock()
+	goCfg, hasGoCfg := e.lspConfigs["go"]
+	e.lspMu.RUnlock()
+	if hasGoCfg && goCfg.DisableAutoModReadonly {
+		return false
+	}
+
+	vendorTxt := filepath.Join(e.rootDir, "vendor", "modules.txt")
+	vInfo, err := os.Stat(vendorTxt)
+	if err != nil {
+		return false
+	}
+	var gmMtime int64
+	if gmInfo, err := os.Stat(filepath.Join(e.rootDir, "go.mod")); err == nil {
+		gmMtime = gmInfo.ModTime().UnixNano()
+	}
+	vmMtime := vInfo.ModTime().UnixNano()
+
+	e.vendorMu.Lock()
+	if e.vendorChecked && e.vendorGoModMtime == gmMtime && e.vendorModTxtMtime == vmMtime {
+		res := e.vendorNeedsReadonly
+		e.vendorMu.Unlock()
+		return res
+	}
+	e.vendorMu.Unlock()
+
+	needed := lsp.HasInconsistentVendor(e.rootDir)
+	e.vendorMu.Lock()
+	e.vendorChecked = true
+	e.vendorGoModMtime = gmMtime
+	e.vendorModTxtMtime = vmMtime
+	e.vendorNeedsReadonly = needed
+	e.vendorMu.Unlock()
+	return needed
+}
+
+// DiscoverMainPackages scans the workspace for runnable Go `package main` packages
+// (checking root `.` and `cmd/*` first, plus any shallow `package main` directories),
+// returning clean relative package patterns like `"."` or `"./cmd/web"`.
+func (e *Engine) DiscoverMainPackages() []string {
+	var found []string
+	seen := make(map[string]bool)
+	addPkg := func(dirAbs string) {
+		rel, err := filepath.Rel(e.rootDir, dirAbs)
+		if err != nil || strings.HasPrefix(rel, "..") {
+			return
+		}
+		slash := filepath.ToSlash(rel)
+		pkg := "."
+		if slash != "." && slash != "" {
+			pkg = "./" + slash
+		}
+		if !seen[pkg] {
+			seen[pkg] = true
+			found = append(found, pkg)
+		}
+	}
+
+	dirHasPackageMain := func(dirAbs string) bool {
+		entries, err := os.ReadDir(dirAbs)
+		if err != nil {
+			return false
+		}
+		for _, ent := range entries {
+			if ent.IsDir() {
+				continue
+			}
+			name := ent.Name()
+			if !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+				continue
+			}
+			raw, err := os.ReadFile(filepath.Join(dirAbs, name))
+			if err != nil {
+				continue
+			}
+			if len(raw) > 2048 {
+				raw = raw[:2048]
+			}
+			hasMainPkg := false
+			hasBuildIgnore := false
+			for _, line := range strings.Split(string(raw), "\n") {
+				t := strings.TrimSpace(line)
+				if strings.HasPrefix(t, "//go:build ignore") || strings.HasPrefix(t, "// +build ignore") {
+					hasBuildIgnore = true
+					break
+				}
+				if t == "" || strings.HasPrefix(t, "//") || strings.HasPrefix(t, "/*") || strings.HasPrefix(t, "*") {
+					continue
+				}
+				if strings.HasPrefix(t, "package ") {
+					fields := strings.Fields(t)
+					if len(fields) >= 2 && fields[1] == "main" {
+						hasMainPkg = true
+					}
+					break
+				}
+				break
+			}
+			if hasMainPkg && !hasBuildIgnore {
+				return true
+			}
+		}
+		return false
+	}
+
+	if dirHasPackageMain(e.rootDir) {
+		addPkg(e.rootDir)
+	}
+	cmdDir := filepath.Join(e.rootDir, "cmd")
+	if entries, err := os.ReadDir(cmdDir); err == nil {
+		for _, ent := range entries {
+			if !ent.IsDir() || strings.HasPrefix(ent.Name(), ".") {
+				continue
+			}
+			sub := filepath.Join(cmdDir, ent.Name())
+			if dirHasPackageMain(sub) {
+				addPkg(sub)
+			}
+		}
+	}
+	// If still empty, check one more level of non-ignored top-level dirs.
+	if len(found) == 0 {
+		if entries, err := os.ReadDir(e.rootDir); err == nil {
+			for _, ent := range entries {
+				name := ent.Name()
+				if !ent.IsDir() || strings.HasPrefix(name, ".") || name == "vendor" || name == "node_modules" || name == "build" || name == "dist" || name == "bin" {
+					continue
+				}
+				sub := filepath.Join(e.rootDir, name)
+				if dirHasPackageMain(sub) {
+					addPkg(sub)
+				}
+			}
+		}
+	}
+	return found
+}
+
+// PackageHasTests reports whether pkg (e.g. "." or "./app/service") contains at least one `*_test.go` file.
+func (e *Engine) PackageHasTests(pkg string) bool {
+	p := strings.TrimSpace(pkg)
+	if p == "" || p == "." {
+		p = "."
+	}
+	dir := p
+	if !filepath.IsAbs(dir) {
+		dir = filepath.Join(e.rootDir, p)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, ent := range entries {
+		if !ent.IsDir() && strings.HasSuffix(ent.Name(), "_test.go") {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Engine) snapshotBreakpointsByFile() map[string][]dap.BreakpointSpec {
@@ -2202,22 +2432,66 @@ func (e *Engine) syncFileBreakpointsToDAP(absPath string) {
 
 // DebugLaunch starts a new Delve DAP session with all shared user + AI breakpoints.
 func (e *Engine) DebugLaunch(ctx context.Context, cfg dap.LaunchConfig) (*dap.Snapshot, error) {
-	// Close any previous session first.
+	if cfg.Mode == "" {
+		cfg.Mode = "debug"
+	}
+	if cfg.Mode != "attach" && cfg.ProcessID <= 0 && strings.TrimSpace(cfg.Program) == "" {
+		cfg.Program = "."
+	}
+
+	launchCtx, launchCancel := context.WithCancel(ctx)
+
+	// Cancel any in-flight launch & close any previous session first.
 	e.dapMu.Lock()
 	prev := e.dapClient
+	prevCancel := e.dapLaunchCancel
 	e.dapClient = nil
+	e.dapLaunchSeq++
+	mySeq := e.dapLaunchSeq
+	e.dapLaunchCancel = launchCancel
+	startLine := fmt.Sprintf("正在编译并启动 Delve (%s · %s)...", cfg.Mode, cfg.Program)
+	if cfg.Mode == "attach" || cfg.ProcessID > 0 {
+		startLine = fmt.Sprintf("正在 Attach Delve 到进程 PID %d...", cfg.ProcessID)
+	}
+	e.lastDebug = dap.Snapshot{
+		State:   "starting",
+		Mode:    cfg.Mode,
+		Program: cfg.Program,
+		Output:  []string{startLine},
+	}
 	e.dapMu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
 	if prev != nil {
 		_ = prev.Close()
 	}
+	e.notifyChange()
 
-	if cfg.BuildFlags == "" && e.usesModReadonly() {
-		cfg.BuildFlags = "-mod=readonly"
+	if cfg.Mode != "attach" && cfg.ProcessID <= 0 && e.usesModReadonly() && !strings.Contains(cfg.BuildFlags, "-mod=") {
+		if strings.TrimSpace(cfg.BuildFlags) == "" {
+			cfg.BuildFlags = "-mod=readonly"
+		} else {
+			cfg.BuildFlags = strings.TrimSpace(cfg.BuildFlags) + " -mod=readonly"
+		}
 	}
 
+	var collectedOutput []string
+	var collectedMu sync.Mutex
+
 	bps := e.snapshotBreakpointsByFile()
-	dc, err := dap.Start(ctx, e.rootDir, cfg, bps, func(snap dap.Snapshot) {
+	dc, err := dap.Start(launchCtx, e.rootDir, cfg, bps, func(snap dap.Snapshot) {
+		collectedMu.Lock()
+		if len(snap.Output) > 0 {
+			collectedOutput = append([]string(nil), snap.Output...)
+		}
+		collectedMu.Unlock()
+
 		e.dapMu.Lock()
+		if e.dapLaunchSeq != mySeq {
+			e.dapMu.Unlock()
+			return
+		}
 		prevLine := e.lastDebug.CurrentLine
 		prevPath := e.lastDebug.CurrentPath
 		e.lastDebug = snap
@@ -2229,16 +2503,80 @@ func (e *Engine) DebugLaunch(ctx context.Context, cfg dap.LaunchConfig) (*dap.Sn
 		e.notifyChange()
 	})
 	if err != nil {
+		launchCancel()
+		collectedMu.Lock()
+		outLines := append([]string(nil), collectedOutput...)
+		collectedMu.Unlock()
+
+		e.dapMu.Lock()
+		if e.dapLaunchSeq == mySeq {
+			e.dapLaunchCancel = nil
+			// Bump sequence so any late readLoop defer callbacks from the closed
+			// failed client cannot overwrite this error/cancelled snapshot.
+			e.dapLaunchSeq++
+			// If user explicitly cancelled the launch via Stop, leave it idle cleanly.
+			if errors.Is(err, context.Canceled) && ctx.Err() == nil {
+				e.lastDebug = dap.Snapshot{
+					State:   "idle",
+					Mode:    cfg.Mode,
+					Program: cfg.Program,
+					Output:  append(outLines, "已取消调试启动。"),
+				}
+			} else {
+				if len(outLines) == 0 {
+					outLines = []string{startLine}
+				}
+				outLines = append(outLines, "错误: "+err.Error())
+				e.lastDebug = dap.Snapshot{
+					State:   "error",
+					Mode:    cfg.Mode,
+					Program: cfg.Program,
+					Error:   err.Error(),
+					Output:  outLines,
+				}
+			}
+		}
+		e.dapMu.Unlock()
+		e.notifyChange()
 		return nil, err
 	}
 
 	snap := dc.Snapshot()
 	e.dapMu.Lock()
+	if e.dapLaunchSeq != mySeq {
+		// Superseded by a newer launch or Stop while we were starting.
+		e.dapMu.Unlock()
+		launchCancel()
+		_ = dc.Close()
+		return nil, context.Canceled
+	}
 	e.dapClient = dc
+	e.dapLaunchCancel = nil
 	e.lastDebug = snap
 	e.dapMu.Unlock()
 	e.notifyChange()
 	return &snap, nil
+}
+
+// DebugClear resets an idle/exited/errored debug snapshot back to the clean idle state.
+func (e *Engine) DebugClear() {
+	var stale *dap.Client
+	e.dapMu.Lock()
+	if e.dapLaunchCancel == nil {
+		if e.dapClient == nil {
+			e.lastDebug = dap.Snapshot{State: "idle"}
+		} else if st := e.dapClient.Snapshot().State; st == "exited" || st == "error" || st == "idle" {
+			stale = e.dapClient
+			e.dapClient = nil
+			e.dapLaunchSeq++
+			e.lastDebug = dap.Snapshot{State: "idle"}
+		}
+	}
+	e.dapMu.Unlock()
+	if stale != nil {
+		_ = stale.Close()
+	}
+	e.notifyChange()
 }
 
 // DebugState returns the latest snapshot of the shared debug session.
@@ -2260,6 +2598,36 @@ func (e *Engine) DebugState(_ context.Context) (*dap.Snapshot, error) {
 
 // DebugControl executes continue / step_over / step_in / step_out / pause / stop.
 func (e *Engine) DebugControl(ctx context.Context, action string) (*dap.Snapshot, error) {
+	act := strings.ToLower(strings.TrimSpace(action))
+	if act == "stop" || act == "terminate" || act == "disconnect" {
+		e.dapMu.Lock()
+		dc := e.dapClient
+		cancelLaunch := e.dapLaunchCancel
+		e.dapClient = nil
+		e.dapLaunchCancel = nil
+		if cancelLaunch != nil {
+			e.dapLaunchSeq++
+			e.lastDebug = dap.Snapshot{State: "idle"}
+		}
+		e.dapMu.Unlock()
+		if cancelLaunch != nil {
+			cancelLaunch()
+			e.notifyChange()
+		}
+		if dc != nil {
+			if err := dc.Close(); err != nil {
+				return nil, err
+			}
+			snap := dc.Snapshot()
+			return &snap, nil
+		}
+		if cancelLaunch != nil {
+			snap := dap.Snapshot{State: "idle"}
+			return &snap, nil
+		}
+		return nil, errors.New("no active debug session")
+	}
+
 	e.dapMu.RLock()
 	dc := e.dapClient
 	e.dapMu.RUnlock()
@@ -2268,31 +2636,38 @@ func (e *Engine) DebugControl(ctx context.Context, action string) (*dap.Snapshot
 	}
 
 	var err error
-	switch strings.ToLower(strings.TrimSpace(action)) {
+	settle := false
+	switch act {
 	case "continue", "c":
 		err = dc.Continue(ctx)
 	case "step_over", "next", "n":
-		err = dc.StepOver(ctx)
+		err, settle = dc.StepOver(ctx), true
 	case "step_in", "step", "s":
-		err = dc.StepIn(ctx)
+		err, settle = dc.StepIn(ctx), true
 	case "step_out", "out":
-		err = dc.StepOut(ctx)
+		err, settle = dc.StepOut(ctx), true
 	case "pause":
-		err = dc.Pause(ctx)
-	case "stop", "terminate", "disconnect":
-		e.dapMu.Lock()
-		e.dapClient = nil
-		e.dapMu.Unlock()
-		err = dc.Close()
+		err, settle = dc.Pause(ctx), true
 	default:
 		return nil, fmt.Errorf("unknown debug action %q (use continue, step_over, step_in, step_out, pause, stop)", action)
 	}
 	if err != nil {
 		return nil, err
 	}
+	if settle {
+		// Steps and pause complete asynchronously in Delve; wait briefly for the stop so
+		// callers get the new paused location and can issue the next command right away.
+		waitCtx, cancel := context.WithTimeout(ctx, debugStepSettleTimeout)
+		snap := dc.WaitUntilStopped(waitCtx)
+		cancel()
+		return &snap, nil
+	}
 	snap := dc.Snapshot()
 	return &snap, nil
 }
+
+// debugStepSettleTimeout bounds how long DebugControl waits for a step/pause to stop.
+const debugStepSettleTimeout = 5 * time.Second
 
 // DebugEval evaluates an expression in the paused stack frame.
 func (e *Engine) DebugEval(ctx context.Context, expr string, frameID int) (*EvalResult, error) {

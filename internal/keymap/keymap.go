@@ -74,6 +74,7 @@ const (
 	ActionRunProject       ActionID = "Run"
 	ActionDebugProject     ActionID = "Debug"
 	ActionToggleBreakpoint ActionID = "ToggleLineBreakpoint"
+	ActionViewBreakpoints  ActionID = "ViewBreakpoints"
 	ActionResume           ActionID = "Resume"
 	ActionStepOver         ActionID = "StepOver"
 	ActionStepInto         ActionID = "StepInto"
@@ -200,6 +201,7 @@ func BaseBindings(preset string) []Binding {
 			{ID: ActionRunProject, Label: "运行当前配置", Category: "调试", Stroke: "⌃R"},
 			{ID: ActionDebugProject, Label: "调试当前配置", Category: "调试", Stroke: "⌃D"},
 			{ID: ActionToggleBreakpoint, Label: "打/消断点", Category: "调试", Stroke: "⌘F8"},
+			{ID: ActionViewBreakpoints, Label: "查看全部断点 (View Breakpoints)", Category: "调试", Stroke: "⇧⌘F8"},
 			{ID: ActionResume, Label: "继续运行 (Continue)", Category: "调试", Stroke: "⌘R"},
 			{ID: ActionStepOver, Label: "单步跳过 (Step Over)", Category: "调试", Stroke: "F6"},
 			{ID: ActionStepInto, Label: "步入函数 (Step Into)", Category: "调试", Stroke: "F7"},
@@ -289,6 +291,7 @@ func BaseBindings(preset string) []Binding {
 			{ID: ActionRunProject, Label: "运行当前配置", Category: "调试", Stroke: "⌃F5"},
 			{ID: ActionDebugProject, Label: "调试当前配置", Category: "调试", Stroke: "⌥F5"},
 			{ID: ActionToggleBreakpoint, Label: "打/消断点", Category: "调试", Stroke: "F9"},
+			{ID: ActionViewBreakpoints, Label: "查看全部断点 (View Breakpoints)", Category: "调试", Stroke: "⇧⌘F9"},
 			{ID: ActionResume, Label: "继续运行 (Continue)", Category: "调试", Stroke: "F5"},
 			{ID: ActionStepOver, Label: "单步跳过 (Step Over)", Category: "调试", Stroke: "F10"},
 			{ID: ActionStepInto, Label: "步入函数 (Step Into)", Category: "调试", Stroke: "F11"},
@@ -378,6 +381,7 @@ func BaseBindings(preset string) []Binding {
 			{ID: ActionRunProject, Label: "运行当前配置 (Run)", Category: "调试", Stroke: "⌃R"},
 			{ID: ActionDebugProject, Label: "调试当前配置 (Debug)", Category: "调试", Stroke: "⌃D"},
 			{ID: ActionToggleBreakpoint, Label: "打/消断点 (Toggle Breakpoint)", Category: "调试", Stroke: "⌘F8"},
+			{ID: ActionViewBreakpoints, Label: "查看全部断点 (View Breakpoints)", Category: "调试", Stroke: "⇧⌘F8"},
 			{ID: ActionResume, Label: "继续运行 (Resume)", Category: "调试", Stroke: "⌥⌘R"},
 			{ID: ActionStepOver, Label: "单步跳过 (Step Over)", Category: "调试", Stroke: "F8"},
 			{ID: ActionStepInto, Label: "步入函数 (Step Into)", Category: "调试", Stroke: "F7"},

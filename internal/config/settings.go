@@ -49,16 +49,18 @@ type Settings struct {
 	RememberWindowBounds bool   `json:"remember_window_bounds"`
 
 	// Editor
-	StickyScroll   bool   `json:"sticky_scroll"`
-	SoftWrap       bool   `json:"soft_wrap"`
-	Ligatures      bool   `json:"ligatures"`
-	SmoothCaret    bool   `json:"smooth_caret"`
-	AutoFollowTree bool   `json:"auto_follow_tree"`
-	LineNumbers    string `json:"line_numbers,omitempty"` // "on", "relative", "off"
-	CursorShape    string `json:"cursor_shape,omitempty"` // "bar", "block", "underline"
-	Whitespace     string `json:"whitespace,omitempty"`   // "none", "selection", "all"
-	TabSize        int    `json:"tab_size,omitempty"`     // default 4
-	InsertSpaces   bool   `json:"insert_spaces,omitempty"`
+	StickyScroll        bool   `json:"sticky_scroll"`
+	SoftWrap            bool   `json:"soft_wrap"`
+	Ligatures           bool   `json:"ligatures"`
+	SmoothCaret         bool   `json:"smooth_caret"`
+	AutoFollowTree      bool   `json:"auto_follow_tree"`
+	LineNumbers         string `json:"line_numbers,omitempty"`          // "on", "relative", "off"
+	CursorShape         string `json:"cursor_shape,omitempty"`          // "bar", "block", "underline"
+	Whitespace          string `json:"whitespace,omitempty"`            // "none", "selection", "all"
+	TabSize             int    `json:"tab_size,omitempty"`              // default 4
+	InsertSpaces        bool   `json:"insert_spaces,omitempty"`
+	MarkdownDefaultMode string `json:"markdown_default_mode,omitempty"` // "preview", "split", "source"
+	MarkdownMaxWidth    bool   `json:"markdown_max_width"`              // centered 780px reading column in preview
 
 	// Go, LSP & Formatting
 	AutoModReadonly       bool                        `json:"auto_mod_readonly"`
@@ -115,7 +117,7 @@ func Default() Settings {
 		FontFamily:               "JetBrains Mono",
 		FontSize:                 13,
 		FontThicken:              true,
-		Minimap:                  false,
+		Minimap:                  true,
 		AutoSave:                 false,
 		AutoSaveMode:             "",
 		AutoSaveDelayMs:          1000,
@@ -133,6 +135,8 @@ func Default() Settings {
 		Whitespace:               "none",
 		TabSize:                  4,
 		InsertSpaces:             false,
+		MarkdownDefaultMode:      "preview",
+		MarkdownMaxWidth:         true,
 		AutoModReadonly:          true,
 		SmartJumpImpl:            true,
 		FmtOnSave:                true,
@@ -333,6 +337,11 @@ func Load(path string) Settings {
 	if cfg.TabSize < 1 || cfg.TabSize > 16 {
 		cfg.TabSize = 4
 	}
+	switch cfg.MarkdownDefaultMode {
+	case "preview", "split", "source":
+	default:
+		cfg.MarkdownDefaultMode = "preview"
+	}
 	switch cfg.TerminalFontWeight {
 	case "normal", "medium", "semibold":
 	default:
@@ -376,6 +385,19 @@ func Load(path string) Settings {
 		cfg.RecentWorkspaces = filtered
 	}
 	return cfg
+}
+
+// EffectiveMarkdownMode maps MarkdownDefaultMode to UI mode index:
+// 0 = Source, 1 = Preview, 2 = Split.
+func (s Settings) EffectiveMarkdownMode() int {
+	switch strings.ToLower(strings.TrimSpace(s.MarkdownDefaultMode)) {
+	case "source":
+		return 0
+	case "split":
+		return 2
+	default:
+		return 1
+	}
 }
 
 // EffectiveAutoSaveMode returns the normalized auto-save strategy:

@@ -163,3 +163,96 @@ func TestTabBarAutoScrollsActiveTabIntoView(t *testing.T) {
 		t.Fatalf("expected formatting settings page to open")
 	}
 }
+
+func TestTabBarCloseOverflowingTabsNeverBouncesBack(t *testing.T) {
+	ws := t.TempDir()
+	paths := make([]string, 0, 12)
+	for i := 0; i < 12; i++ {
+		p := filepath.Join(ws, fmt.Sprintf("long_service_handler_module_%02d.go", i))
+		_ = os.WriteFile(p, []byte("package demo\n"), 0o644)
+		paths = append(paths, p)
+	}
+	eng, err := engine.New(ws, "gui")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	app := NewApp(eng, "MCP", filepath.Join(t.TempDir(), "settings.json"))
+	app.showSidebar = false
+	for _, p := range paths {
+		app.openFileTab(p)
+	}
+	tt := ui.NewTester(app.view, 960, 720)
+	stepFrames := func() {
+		for i := 0; i < 4; i++ {
+			tt.Frame()
+			tt.Advance(100 * time.Millisecond)
+		}
+	}
+	stepFrames()
+
+	// 1. Opening 12 overflowing tabs must reveal the entire rightmost active tab (X == MaxX, not clipped by 48px!).
+	if app.tabBarScroll.MaxX <= 50 {
+		t.Fatalf("expected overflowing tab strip, got MaxX=%.1f", app.tabBarScroll.MaxX)
+	}
+	if app.tabBarScroll.X < app.tabBarScroll.MaxX-2 {
+		t.Fatalf("expected rightmost active tab fully visible (X≈MaxX), got X=%.1f MaxX=%.1f", app.tabBarScroll.X, app.tabBarScroll.MaxX)
+	}
+
+	// 2. Active is #10 (main.go); click × on rightmost #11 (panic.go) -> must stay at right edge with zero bounce.
+	app.openFileTab(paths[10])
+	stepFrames()
+	if r, ok := tt.Find(filepath.Base(paths[11])); !ok {
+		t.Fatalf("expected rightmost tab #11 visible before closing")
+	} else {
+		cx, cy := r.X+r.W+12, r.Y+r.H/2
+		tt.Move(cx, cy)
+		tt.Frame()
+		tt.ClickAt(cx, cy)
+		stepFrames()
+	}
+	if len(app.openOrder) != 11 {
+		t.Fatalf("expected 11 tabs after closing #11, got %d", len(app.openOrder))
+	}
+	if app.activeAbs != paths[10] {
+		t.Fatalf("expected active tab to stay #10, got %s", filepath.Base(app.activeAbs))
+	}
+	if app.tabBarScroll.X < app.tabBarScroll.MaxX-2 {
+		t.Fatalf("closing rightmost non-active tab bounced left: X=%.1f MaxX=%.1f", app.tabBarScroll.X, app.tabBarScroll.MaxX)
+	}
+
+	// 3. Click × on active rightmost #10 -> switches to adjacent #9 and stays at right edge (zero bounce!).
+	if r, ok := tt.Find(filepath.Base(paths[10])); !ok {
+		t.Fatalf("expected active tab #10 visible before closing")
+	} else {
+		cx, cy := r.X+r.W+12, r.Y+r.H/2
+		tt.Move(cx, cy)
+		tt.Frame()
+		tt.ClickAt(cx, cy)
+		stepFrames()
+	}
+	if len(app.openOrder) != 10 || app.activeAbs != paths[9] {
+		t.Fatalf("expected 10 tabs and active #9, got len=%d active=%s", len(app.openOrder), filepath.Base(app.activeAbs))
+	}
+	if app.tabBarScroll.X < app.tabBarScroll.MaxX-2 {
+		t.Fatalf("closing active rightmost tab bounced left: X=%.1f MaxX=%.1f", app.tabBarScroll.X, app.tabBarScroll.MaxX)
+	}
+
+	// 4. Close non-active #8 while #9 is active -> stays at right edge with zero bounce!
+	if r, ok := tt.Find(filepath.Base(paths[8])); !ok {
+		t.Fatalf("expected tab #8 visible before closing")
+	} else {
+		cx, cy := r.X+r.W+12, r.Y+r.H/2
+		tt.Move(cx, cy)
+		tt.Frame()
+		tt.ClickAt(cx, cy)
+		stepFrames()
+	}
+	if len(app.openOrder) != 9 || app.activeAbs != paths[9] {
+		t.Fatalf("expected 9 tabs and active #9, got len=%d active=%s", len(app.openOrder), filepath.Base(app.activeAbs))
+	}
+	if app.tabBarScroll.X < app.tabBarScroll.MaxX-2 {
+		t.Fatalf("closing middle tab bounced left: X=%.1f MaxX=%.1f", app.tabBarScroll.X, app.tabBarScroll.MaxX)
+	}
+}

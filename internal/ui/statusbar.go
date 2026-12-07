@@ -267,8 +267,8 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				}
 			}
 
-			// Compact Delve Debug chip (only when debugging or breakpoints exist)
-			if a.cfg.ModuleEnabled("debug") && (len(bps) > 0 || (dbg != nil && (dbg.State == "paused" || dbg.State == "running"))) {
+			// Compact Delve Debug chip (only when debugging, errored, or breakpoints exist)
+			if a.cfg.ModuleEnabled("debug") && (len(bps) > 0 || (dbg != nil && (dbg.State == "starting" || dbg.State == "paused" || dbg.State == "running" || dbg.State == "error"))) {
 				bpBtn := ui.Row(c.Key("sb-dbg")).Height(26).Padding(0, 7).Gap(5).AlignItems(ui.Center).
 					Shrink(0).Radius(5).Cursor(ui.CursorPointer).Transition(theme.HoverTransition()).
 					Tooltip(a.tr("打开 Delve 调试器面板 (⌘5)", "Open Delve Debugger Panel (⌘5)"))
@@ -279,15 +279,24 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					dotCol := p.TextDim
 					txtCol := p.TextMuted
 					label := fmt.Sprintf("dlv · %d", len(bps))
-					if dbg != nil && (dbg.State == "paused" || dbg.State == "running") {
-						if dbg.State == "paused" {
+					if dbg != nil {
+						switch dbg.State {
+						case "starting":
+							dotCol = p.Accent
+							txtCol = p.Accent
+							label = "dlv: starting..."
+						case "paused":
 							dotCol = p.Warning
 							txtCol = p.Text
 							label = "dlv: paused"
-						} else {
+						case "running":
 							dotCol = p.Success
 							txtCol = p.Text
 							label = "dlv: running"
+						case "error":
+							dotCol = p.Error
+							txtCol = p.Error
+							label = "dlv: error"
 						}
 					}
 					ui.Box(c).Width(7).Height(7).Radius(3.5).Shrink(0).Background(dotCol)
@@ -297,6 +306,22 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					a.showBottom = true
 					a.bottomTab = bottomDebug
 				}
+				bpBtn.ContextMenu(func(m *ui.Menu) {
+					if m.Item(a.tr("查看全部断点", "View All Breakpoints")).Trailing("⇧⌘F8").Chosen() {
+						a.openBreakpointsModal()
+					}
+					if m.Item(a.tr("打开调试面板", "Open Debug Panel")).Trailing("⌘5").Chosen() {
+						a.showBottom = true
+						a.bottomTab = bottomDebug
+					}
+					if len(bps) > 0 {
+						m.Separator()
+						if m.Item(a.tr("清空全部断点", "Remove All Breakpoints")).Danger().Chosen() {
+							a.eng.ClearBreakpoints()
+							a.notifyToast(a.tr("已清空全部断点", "Cleared All Breakpoints"), "", "info")
+						}
+					}
+				})
 			}
 
 			// Compact Cursor `Ln:Col` chip (click -> Go to Line ⌘L; right-click -> EOL / Tab Size / Language)

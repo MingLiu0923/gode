@@ -131,31 +131,51 @@ func (a *App) editorIslandCard(c *ui.Context, p theme.Palette, tab *editorTab) {
 			if isMediaPreviewFile(tab.doc.AbsPath) {
 				a.mediaPreviewPane(c, p, tab)
 			} else if isMarkdownFile(tab.doc.AbsPath) {
-				ui.Row(c).Height(28).Padding(0, 12).Gap(6).AlignItems(ui.Center).
+				ms := a.mediaState()
+				mdText := tab.doc.Buffer.String()
+				ui.Row(c).Height(34).Shrink(0).Padding(0, 12).Gap(8).AlignItems(ui.Center).
 					Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-					ui.Text(c, "Markdown").FontSize(11).Bold().TextColor(p.TextDim)
+					ui.Text(c, filepath.Base(tab.doc.RelPath)).FontSize(12.5).Bold().TextColor(p.Text).SingleLine().Ellipsis("…")
+					ui.Row(c).Height(19).Padding(0, 6).Shrink(0).Center().Radius(4).Background(p.Accent.Alpha(0.14)).Children(func() {
+						ui.Text(c, "Markdown").FontSize(10).Bold().TextColor(p.Accent).SingleLine()
+					})
+					ui.Textf(c, a.tr("%d 行", "%d lines"), tab.doc.Buffer.LineCount()).
+						FontSize(11).TextColor(p.TextDim).FontFeatures("tnum").SingleLine()
 					ui.Box(c).Grow(1)
-					if wincPillBtn(c, p, "md-src", "源码", a.mdPreviewMode == 0) {
-						a.mdPreviewMode = 0
+					if a.mdPreviewMode != 0 {
+						if wincPillBtn(c, p, "md-toc-toggle", a.tr("目录", "Outline"), ms.mdTOCOpen) {
+							ms.mdTOCOpen = !ms.mdTOCOpen
+						}
+						widthLbl := a.tr("居中", "Centered")
+						if !a.cfg.MarkdownMaxWidth {
+							widthLbl = a.tr("全宽", "Full Width")
+						}
+						if wincPillBtn(c, p, "md-width-toggle", widthLbl, false) {
+							a.cfg.MarkdownMaxWidth = !a.cfg.MarkdownMaxWidth
+							a.persistSettings()
+						}
 					}
-					if wincPillBtn(c, p, "md-prev", "预览", a.mdPreviewMode == 1) {
+					if wincPillBtn(c, p, "md-prev", a.tr("预览", "Preview"), a.mdPreviewMode == 1) {
 						a.mdPreviewMode = 1
 					}
-					if wincPillBtn(c, p, "md-split", "分栏", a.mdPreviewMode == 2) {
+					if wincPillBtn(c, p, "md-split", a.tr("分栏", "Split"), a.mdPreviewMode == 2) {
 						a.mdPreviewMode = 2
+					}
+					if wincPillBtn(c, p, "md-src", a.tr("源码", "Source"), a.mdPreviewMode == 0) {
+						a.mdPreviewMode = 0
 					}
 				})
 				switch a.mdPreviewMode {
 				case 1:
-					a.markdownPreviewScroll(c, p, tab.doc.Buffer.String())
+					a.markdownPreviewScroll(c, p, mdText)
 				case 2:
 					ui.Split(c, &a.splitWidth, func() {
-						ui.Column(c).Fill().Children(func() { a.editorPane(c, p, tab) })
+						ui.Column(c).Fill().MinHeight(0).Clip().Children(func() { a.editorPane(c, p, tab) })
 					}, func() {
-						ui.Column(c).Fill().BorderWidth(0, 0, 0, 1).BorderColor(p.Border).Children(func() {
-							a.markdownPreviewScroll(c, p, tab.doc.Buffer.String())
+						ui.Column(c).Fill().MinHeight(0).Clip().BorderWidth(0, 0, 0, 1).BorderColor(p.Border).Children(func() {
+							a.markdownPreviewScroll(c, p, mdText)
 						})
-					}).Grow(1).FillWidth()
+					}).Grow(1).MinHeight(0).FillWidth()
 				default:
 					a.editorPane(c, p, tab)
 				}
@@ -944,7 +964,7 @@ func (a *App) editorMinimapView(c *ui.Context, p theme.Palette, tab *editorTab, 
 		return
 	}
 
-	const mmWidth float32 = 72
+	const mmWidth float32 = 96
 	const pitch float32 = 3.0
 	const barH float32 = 2.0
 
@@ -968,32 +988,54 @@ func (a *App) editorMinimapView(c *ui.Context, p theme.Palette, tab *editorTab, 
 	contentFullH := float32(totalLines) * pitch
 	proportional := contentFullH > availH
 
-	// Interactive click & drag-to-scrub inside minimap!
+	lineToY := func(ln int) float32 {
+		if proportional {
+			return (float32(ln) / float32(totalLines)) * availH
+		}
+		return float32(ln) * pitch
+	}
+	yToLine := func(py float32) int {
+		if py < 0 {
+			py = 0
+		}
+		if bounds.H > 0 && py > bounds.H {
+			py = bounds.H
+		}
+		var ln int
+		if proportional && bounds.H > 0 {
+			ln = int((py / bounds.H) * float32(totalLines))
+		} else {
+			ln = int(py / pitch)
+		}
+		if ln < 0 {
+			ln = 0
+		}
+		if ln >= totalLines {
+			ln = totalLines - 1
+		}
+		return ln
+	}
+
+	// Interactive click & drag-to-scrub inside Code Navigation Map!
 	pressed := mm.Pressed()
 	dragging := mm.Dragging()
 	_, _, dragged := mm.Dragged()
 	clicked := mm.Clicked()
+	hovered := mm.Hovered()
 	a.minimapDragging = pressed || dragging || dragged
+
+	var hoverLine = -1
+	var hoverY float32
+	if (hovered || a.minimapDragging) && bounds.H > 0 {
+		if _, py, ok := mm.PointerPosition(); ok {
+			hoverLine = yToLine(py)
+			hoverY = py
+		}
+	}
+
 	if (clicked || pressed || dragging || dragged) && bounds.H > 0 {
 		_, py, _ := mm.PointerPosition()
-		if py < 0 {
-			py = 0
-		}
-		if py > bounds.H {
-			py = bounds.H
-		}
-		var targetLine int
-		if proportional {
-			targetLine = int((py / bounds.H) * float32(totalLines))
-		} else {
-			targetLine = int(py / pitch)
-		}
-		if targetLine < 0 {
-			targetLine = 0
-		}
-		if targetLine >= totalLines {
-			targetLine = totalLines - 1
-		}
+		targetLine := yToLine(py)
 		scrollTarget := targetLine - visSpan/2
 		if scrollTarget < 0 {
 			scrollTarget = 0
@@ -1004,12 +1046,24 @@ func (a *App) editorMinimapView(c *ui.Context, p theme.Palette, tab *editorTab, 
 		st.ScrollTo(scrollTarget)
 	}
 
-	lineToY := func(ln int) float32 {
-		if proportional {
-			return (float32(ln) / float32(totalLines)) * availH
+	// Context menu for quick actions on the Code Navigation Map
+	mm.ContextMenu(func(m *ui.Menu) {
+		if m.Item(a.tr("跳转到符号大纲", "Go to Symbol")).Trailing("⌘F12").Chosen() {
+			a.symbolPickerOpen = true
+			a.symbolPickerQuery = ""
+			a.symbolPickerIdx = 0
 		}
-		return float32(ln) * pitch
-	}
+		if m.Item(a.tr("在侧边栏展开大纲", "Show Outline in Sidebar")).Chosen() {
+			a.showSidebar = true
+			a.sidebarTab = 0
+			a.outlineOpen = true
+		}
+		m.Separator()
+		if m.Item(a.tr("隐藏代码导航地图", "Hide Code Navigation Map")).Chosen() {
+			a.cfg.Minimap = false
+			a.persistSettings()
+		}
+	})
 
 	// Build pure value draw lists (zero Element/Context capture inside Draw!).
 	type drawSeg struct {
@@ -1024,6 +1078,12 @@ func (a *App) editorMinimapView(c *ui.Context, p theme.Palette, tab *editorTab, 
 	type drawTick struct {
 		y   float32
 		col ui.Color
+	}
+	type symbolLandmark struct {
+		name  string
+		line0 int
+		y     float32
+		col   ui.Color
 	}
 
 	langName, tok := tokenizerForPath(tab.doc.RelPath)
@@ -1043,16 +1103,16 @@ func (a *App) editorMinimapView(c *ui.Context, p theme.Palette, tab *editorTab, 
 			}
 			ds := make([]drawSeg, 0, len(segs))
 			for _, s := range segs {
-				x := 6 + float32(s.startCol)*0.62
-				if x >= mmWidth-6 {
+				x := 7 + float32(s.startCol)*0.76
+				if x >= mmWidth-8 {
 					break
 				}
-				w := max(float32(1.5), float32(s.endCol-s.startCol)*0.62)
-				if x+w > mmWidth-6 {
-					w = mmWidth - 6 - x
+				w := max(float32(1.5), float32(s.endCol-s.startCol)*0.76)
+				if x+w > mmWidth-8 {
+					w = mmWidth - 8 - x
 				}
 				col, _, _ := tokenColorForKind(s.kind, p)
-				ds = append(ds, drawSeg{x: x, w: w, col: col.Alpha(0.56)})
+				ds = append(ds, drawSeg{x: x, w: w, col: col.Alpha(0.50)})
 			}
 			if len(ds) > 0 {
 				rows = append(rows, drawRow{y: float32(ln) * pitch, segs: ds})
@@ -1071,16 +1131,16 @@ func (a *App) editorMinimapView(c *ui.Context, p theme.Palette, tab *editorTab, 
 			}
 			ds := make([]drawSeg, 0, len(segs))
 			for _, s := range segs {
-				x := 6 + float32(s.startCol)*0.62
-				if x >= mmWidth-6 {
+				x := 7 + float32(s.startCol)*0.76
+				if x >= mmWidth-8 {
 					break
 				}
-				w := max(float32(1.5), float32(s.endCol-s.startCol)*0.62)
-				if x+w > mmWidth-6 {
-					w = mmWidth - 6 - x
+				w := max(float32(1.5), float32(s.endCol-s.startCol)*0.76)
+				if x+w > mmWidth-8 {
+					w = mmWidth - 8 - x
 				}
 				col, _, _ := tokenColorForKind(s.kind, p)
-				ds = append(ds, drawSeg{x: x, w: w, col: col.Alpha(0.56)})
+				ds = append(ds, drawSeg{x: x, w: w, col: col.Alpha(0.50)})
 			}
 			if len(ds) > 0 {
 				rows = append(rows, drawRow{y: float32(rIdx) * pitch, segs: ds})
@@ -1088,7 +1148,73 @@ func (a *App) editorMinimapView(c *ui.Context, p theme.Palette, tab *editorTab, 
 		}
 	}
 
-	// Git-changed line ticks along left edge of minimap
+	// Symbol landmarks (func, method, struct, interface, type, class, Markdown headings)
+	syms := a.ensureTabOutline(tab)
+	var landmarks []symbolLandmark
+	var lastLandmarkY float32 = -100
+	for _, s := range syms {
+		if s.StartLine <= 0 || s.StartLine > totalLines {
+			continue
+		}
+		switch s.Kind {
+		case "fn", "mt", "st", "if", "ty", "type", "iface", "struct", "method", "class", "heading":
+		default:
+			continue
+		}
+		y := lineToY(s.StartLine - 1)
+		if y < lastLandmarkY+14 {
+			if len(syms) <= 12 && lastLandmarkY+14 <= availH-14 {
+				y = lastLandmarkY + 14
+			} else {
+				continue
+			}
+		}
+		if y > availH-14 {
+			continue
+		}
+		lbl := strings.TrimSpace(s.Name)
+		if dot := strings.LastIndex(lbl, "."); dot >= 0 && dot+1 < len(lbl) {
+			lbl = lbl[dot+1:]
+		}
+		if len(lbl) > 13 {
+			lbl = lbl[:12] + "…"
+		}
+		landmarks = append(landmarks, symbolLandmark{
+			name:  lbl,
+			line0: s.StartLine - 1,
+			y:     y,
+			col:   symbolTagColor(s.Kind, p),
+		})
+		lastLandmarkY = y
+		if len(landmarks) >= 28 {
+			break
+		}
+	}
+
+	// Find enclosing symbol for the hovered line HUD pill (e.g. "L73 · Draft")
+	hoverLabel := ""
+	if hoverLine >= 0 {
+		hoverLine1 := hoverLine + 1
+		hoverSym := ""
+		for _, s := range syms {
+			if s.StartLine <= hoverLine1 && (s.EndLine >= hoverLine1 || s.EndLine == 0) {
+				hoverSym = s.Name
+			}
+		}
+		if hoverSym != "" {
+			if dot := strings.LastIndex(hoverSym, "."); dot >= 0 && dot+1 < len(hoverSym) {
+				hoverSym = hoverSym[dot+1:]
+			}
+			if len(hoverSym) > 14 {
+				hoverSym = hoverSym[:13] + "…"
+			}
+			hoverLabel = fmt.Sprintf("L%d · %s", hoverLine1, hoverSym)
+		} else {
+			hoverLabel = fmt.Sprintf("L%d", hoverLine1)
+		}
+	}
+
+	// Git-changed line ticks along left edge of map
 	var gitTicks []drawTick
 	if chMap := minimapChangedLines(tab.doc.AbsPath, buf, st.DiffBase); len(chMap) > 0 {
 		seenBucket := make(map[int]bool, min(len(chMap), 200))
@@ -1107,7 +1233,34 @@ func (a *App) editorMinimapView(c *ui.Context, p theme.Palette, tab *editorTab, 
 		}
 	}
 
-	// Diagnostic error/warning ticks along right edge of minimap
+	// Breakpoint & Bookmark ticks along left/inner edge
+	var bpTicks []drawTick
+	for _, bp := range a.eng.BreakpointsForFile(tab.doc.AbsPath) {
+		if bp.Line <= 0 || bp.Line > totalLines {
+			continue
+		}
+		col := p.Error
+		if bp.Source == "ai" {
+			col = p.AIViolet
+		}
+		bpTicks = append(bpTicks, drawTick{y: lineToY(bp.Line - 1), col: col})
+	}
+	var bmTicks []drawTick
+	for _, bmLn := range a.bookmarksForFile(tab.doc.AbsPath) {
+		if bmLn <= 0 || bmLn > totalLines {
+			continue
+		}
+		bmTicks = append(bmTicks, drawTick{y: lineToY(bmLn - 1), col: p.Accent})
+	}
+
+	// Active debug paused line marker
+	var pausedY float32 = -1
+	if dbg, _ := a.eng.DebugState(context.Background()); dbg != nil && dbg.State == "paused" &&
+		dbg.CurrentPath == tab.doc.AbsPath && dbg.CurrentLine > 0 && dbg.CurrentLine <= totalLines {
+		pausedY = lineToY(dbg.CurrentLine - 1)
+	}
+
+	// Diagnostic error/warning ticks along right edge of map
 	var diagTicks []drawTick
 	for _, d := range diags {
 		if d.Severity != editor.SeverityError && d.Severity != editor.SeverityWarning {
@@ -1126,58 +1279,132 @@ func (a *App) editorMinimapView(c *ui.Context, p theme.Palette, tab *editorTab, 
 	sliderH := max(float32(18), sliderY1-sliderY0)
 	cursorY := lineToY(st.CursorPos().Line)
 	sliderAlpha := float32(0.14)
-	if mm.Hovered() || a.minimapDragging {
+	if hovered || a.minimapDragging {
 		sliderAlpha = 0.22
 	}
 	sliderFill := p.Accent.Alpha(sliderAlpha)
 	sliderBorder := p.Accent.Alpha(0.32)
-	cursorCol := p.Accent.Alpha(0.60)
+	cursorCol := p.Accent.Alpha(0.65)
+	hoverBarCol := p.Text.Alpha(0.28)
+	pausedCol := p.Warning.Alpha(0.75)
 
-	mm.Draw(func(pt *ui.Painter, r ui.Rect) {
-		if r.H <= 0 || r.W <= 0 {
-			return
-		}
-		// 1. Translucent viewport slider box
-		sy := r.Y + sliderY0
-		sh := sliderH
-		if sy+sh > r.Y+r.H {
-			sy = max(r.Y, r.Y+r.H-sh)
-		}
-		sliderRect := ui.Rect{X: r.X + 1, Y: sy, W: r.W - 2, H: sh}
-		pt.Fill(sliderRect, sliderFill, 3)
-		pt.Stroke(sliderRect, sliderBorder, 3, 1)
-
-		// 2. Syntax-colored micro-bars
-		for _, row := range rows {
-			ry := r.Y + row.y
-			if ry+barH > r.Y+r.H {
-				break
+	mm.Children(func() {
+		canvas := ui.Box(c.Key("mm-canvas")).Fill()
+		canvas.Draw(func(pt *ui.Painter, r ui.Rect) {
+			if r.H <= 0 || r.W <= 0 {
+				return
 			}
-			for _, s := range row.segs {
-				pt.Fill(ui.Rect{X: r.X + s.x, Y: ry, W: s.w, H: barH}, s.col, 0.5)
+			// 1. Translucent viewport slider box
+			sy := r.Y + sliderY0
+			sh := sliderH
+			if sy+sh > r.Y+r.H {
+				sy = max(r.Y, r.Y+r.H-sh)
+			}
+			sliderRect := ui.Rect{X: r.X + 1, Y: sy, W: r.W - 2, H: sh}
+			pt.Fill(sliderRect, sliderFill, 3)
+			pt.Stroke(sliderRect, sliderBorder, 3, 1)
+
+			// 2. Syntax-colored micro-bars
+			for _, row := range rows {
+				ry := r.Y + row.y
+				if ry+barH > r.Y+r.H {
+					break
+				}
+				for _, s := range row.segs {
+					pt.Fill(ui.Rect{X: r.X + s.x, Y: ry, W: s.w, H: barH}, s.col, 0.5)
+				}
+			}
+
+			// 3. Subtle landmark divider tick for top-level symbols
+			for _, lm := range landmarks {
+				ly := r.Y + lm.y
+				if ly >= r.Y && ly <= r.Y+r.H-2 {
+					pt.Fill(ui.Rect{X: r.X + 5, Y: ly, W: 2, H: 8}, lm.col.Alpha(0.75), 1)
+				}
+			}
+
+			// 4. Paused debug execution bar
+			if pausedY >= 0 {
+				py := r.Y + pausedY
+				if py >= r.Y && py <= r.Y+r.H-2 {
+					pt.Fill(ui.Rect{X: r.X + 2, Y: py, W: r.W - 4, H: 2.5}, pausedCol, 1)
+				}
+			}
+
+			// 5. Active cursor line indicator
+			cy := r.Y + cursorY
+			if cy >= r.Y && cy <= r.Y+r.H-2 {
+				pt.Fill(ui.Rect{X: r.X + 3, Y: cy, W: r.W - 6, H: 1.5}, cursorCol, 0.5)
+			}
+
+			// 6. Hover guide line
+			if hoverLine >= 0 && hoverY >= 0 && hoverY <= r.H {
+				pt.Fill(ui.Rect{X: r.X + 2, Y: r.Y + hoverY, W: r.W - 4, H: 1}, hoverBarCol, 0)
+			}
+
+			// 7. Git-changed line ticks (left edge)
+			for _, gt := range gitTicks {
+				gy := r.Y + gt.y
+				if gy >= r.Y && gy <= r.Y+r.H-2 {
+					pt.Fill(ui.Rect{X: r.X + 1, Y: gy, W: 2, H: 3}, gt.col, 0.5)
+				}
+			}
+
+			// 8. Breakpoint dots & Bookmark ticks
+			for _, bp := range bpTicks {
+				by := r.Y + bp.y
+				if by >= r.Y && by <= r.Y+r.H-4 {
+					pt.Fill(ui.Rect{X: r.X + 3, Y: by - 1, W: 4, H: 4}, bp.col, 2)
+				}
+			}
+			for _, bm := range bmTicks {
+				by := r.Y + bm.y
+				if by >= r.Y && by <= r.Y+r.H-3 {
+					pt.Fill(ui.Rect{X: r.X + 3, Y: by, W: 3, H: 3}, bm.col, 1)
+				}
+			}
+
+			// 9. Diagnostic ticks (right edge)
+			for _, dt := range diagTicks {
+				dy := r.Y + dt.y
+				if dy >= r.Y && dy <= r.Y+r.H-2 {
+					pt.Fill(ui.Rect{X: r.X + r.W - 5, Y: dy, W: 4, H: 3}, dt.col, 1)
+				}
+			}
+		})
+
+		// Overlay crisp clickable symbol landmark micro-tags + hover line/symbol HUD pill!
+		for _, lm := range landmarks {
+			item := lm
+			tag := ui.Row(c.Key(fmt.Sprintf("mm-sym:%d", item.line0))).
+				Absolute().Left(8).Top(max(float32(1), item.y-1)).MaxWidth(mmWidth - 14).Height(13).
+				Padding(0, 3).AlignItems(ui.Center).Radius(2.5).
+				Background(p.CardBg.Alpha(0.84)).Cursor(ui.CursorPointer)
+			if tag.Hovered() {
+				tag.Background(p.Selected)
+			}
+			tag.Children(func() {
+				ui.Text(c, item.name).FontSize(8.5).Bold().TextColor(item.col.Alpha(0.92)).SingleLine().Ellipsis("…")
+			})
+			if tag.Clicked() {
+				a.pushHistory()
+				st.GoTo(editor.Pos{Line: item.line0, Col: 0})
 			}
 		}
 
-		// 3. Active cursor line indicator
-		cy := r.Y + cursorY
-		if cy >= r.Y && cy <= r.Y+r.H-2 {
-			pt.Fill(ui.Rect{X: r.X + 3, Y: cy, W: r.W - 6, H: 1.5}, cursorCol, 0.5)
-		}
-
-		// 4. Git-changed line ticks (left edge)
-		for _, gt := range gitTicks {
-			gy := r.Y + gt.y
-			if gy >= r.Y && gy <= r.Y+r.H-2 {
-				pt.Fill(ui.Rect{X: r.X + 1, Y: gy, W: 2, H: 3}, gt.col, 0.5)
+		if hoverLabel != "" {
+			pillTop := hoverY - 11
+			if pillTop < 4 {
+				pillTop = 4
 			}
-		}
-
-		// 5. Diagnostic ticks (right edge)
-		for _, dt := range diagTicks {
-			dy := r.Y + dt.y
-			if dy >= r.Y && dy <= r.Y+r.H-2 {
-				pt.Fill(ui.Rect{X: r.X + r.W - 5, Y: dy, W: 4, H: 3}, dt.col, 1)
+			if availH > 26 && pillTop > availH-24 {
+				pillTop = availH - 24
 			}
+			ui.Row(c.Key("mm-hover-hud")).Absolute().Left(4).Right(4).Top(pillTop).Height(18).
+				Padding(0, 5).Center().Radius(4).Background(p.PopupBg.Alpha(0.96)).
+				BorderWidth(1).BorderColor(p.PopupBorder).Children(func() {
+				ui.Text(c, hoverLabel).FontSize(9).Bold().TextColor(p.Text).SingleLine().Ellipsis("…")
+			})
 		}
 	})
 }
@@ -1402,7 +1629,11 @@ func (a *App) renderGutterRunPopup(c *ui.Context, p theme.Palette) {
 			}
 			if menuItem("gl-act-dbg-main", theme.IconDebug, p.Accent, fmt.Sprintf("Debug '%s'", r.Pkg)) {
 				a.gutterRunMenuOpen = false
-				a.launchDebugPackage("debug", r.Pkg)
+				if rc := a.findMatchingRunConfig(r.Pkg, "debug"); rc != nil {
+					a.debugRunConfig(*rc)
+				} else {
+					a.launchDebugPackage("debug", r.Pkg)
+				}
 			}
 			ui.Box(c).FillWidth().Height(1).Margin(2, 4).Background(p.Border)
 			if menuItem("gl-act-cfg-main", theme.IconGear, p.TextMuted, "Modify Run Configuration…") {

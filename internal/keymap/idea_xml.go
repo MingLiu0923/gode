@@ -56,6 +56,7 @@ func ParseIdeaXML(data []byte, sourcePath string) (*ImportResult, error) {
 		"QuickTypeDefinition":        ActionQuickDefinition,
 		"SelectIn":                   ActionSelectInTree,
 		"ToggleLineBreakpoint":       ActionToggleBreakpoint,
+		"ViewBreakpoints":            ActionViewBreakpoints,
 		"Vcs.Show.Log":               ActionGitLog,
 		"Vcs.ShowTabbedFileHistory":  ActionGitLog,
 		"Vcs.Push":                   ActionVcsPush,

@@ -78,12 +78,17 @@
     {
       "ext": [
         "json",
+        "jsonl",
+        "ndjson",
         "yaml",
         "yml",
         "toml",
         "xml",
         "md",
+        "mdx",
         "markdown",
+        "csv",
+        "tsv",
         "sql",
         "proto",
         "sh",
@@ -97,6 +102,17 @@
       "name": "Source & Configuration File",
       "mimeType": "text/plain",
       "role": "Editor"
+    },
+    {
+      "ext": [
+        "xlsx",
+        "xlsm",
+        "docx",
+        "pdf"
+      ],
+      "name": "Document & Spreadsheet File",
+      "mimeType": "application/octet-stream",
+      "role": "Viewer"
     }
   ],
   "macos": {

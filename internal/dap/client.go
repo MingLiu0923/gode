@@ -62,9 +62,10 @@ type Variable struct {
 
 // Snapshot is an immutable view of the active debug session for GUI and MCP.
 type Snapshot struct {
-	State           string       `json:"state"` // "idle", "running", "paused", "exited"
+	State           string       `json:"state"` // "idle", "starting", "running", "paused", "exited", "error"
 	Mode            string       `json:"mode,omitempty"`
 	Program         string       `json:"program,omitempty"`
+	Error           string       `json:"error,omitempty"`
 	StopReason      string       `json:"stop_reason,omitempty"`
 	StoppedThreadID int          `json:"stopped_thread_id,omitempty"`
 	CurrentPath     string       `json:"current_path,omitempty"`
@@ -96,6 +97,7 @@ type pendingResp struct {
 // Client manages a single Delve DAP debug session over TCP.
 type Client struct {
 	rootDir string
+	tempBin string
 	cmd     *exec.Cmd
 	conn    net.Conn
 	reader  *bufio.Reader
@@ -111,6 +113,12 @@ type Client struct {
 
 	stateMu sync.RWMutex
 	snap    Snapshot
+	// stopSeq increments each time the debuggee pauses or exits (guarded by stateMu) so
+	// resume requests can tell whether a stop already landed while they were in flight.
+	stopSeq uint64
+	// resumeSeq increments before every execution request (guarded by stateMu) so a
+	// paused-state refresh that started before the resume is discarded as stale.
+	resumeSeq uint64
 
 	onChange func(Snapshot)
 	closing  atomic.Bool
@@ -136,13 +144,17 @@ func Start(ctx context.Context, rootDir string, cfg LaunchConfig, breakpoints ma
 	if cfg.Mode == "" {
 		cfg.Mode = "debug"
 	}
-	if cfg.Program == "" {
-		cfg.Program = "."
+	if cfg.Mode != "attach" && cfg.ProcessID <= 0 {
+		cfg.Program = normalizeProgram(absRoot, cfg.Program)
 	}
 
 	cmd := exec.Command(dlvPath, "dap", "--listen=127.0.0.1:0", "--check-go-version=false")
 	cmd.Dir = absRoot
-	cmd.Env = os.Environ()
+	extraPathDirs := []string{filepath.Dir(dlvPath)}
+	if goBin := findGoBinary(); goBin != "" {
+		extraPathDirs = append(extraPathDirs, filepath.Dir(goBin))
+	}
+	cmd.Env = ensurePathInEnv(os.Environ(), extraPathDirs...)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -157,25 +169,82 @@ func Start(ctx context.Context, rootDir string, cfg LaunchConfig, breakpoints ma
 		return nil, fmt.Errorf("start dlv dap: %w", err)
 	}
 
-	// Read the listening address printed by dlv dap.
+	// Capture dlv stderr from byte 0 so startup/build failures and target stderr
+	// are never lost. Once Client is constructed we also forward lines to its
+	// live Snapshot.Output.
+	var (
+		clientMu    sync.Mutex
+		liveClient  *Client
+		stderrMu    sync.Mutex
+		stderrLines []string
+	)
+	recordPipeLine := func(line string, isStderr bool) {
+		trimmed := strings.TrimRight(line, "\r\n")
+		if trimmed == "" {
+			return
+		}
+		if isStderr {
+			stderrMu.Lock()
+			stderrLines = append(stderrLines, trimmed)
+			if len(stderrLines) > 80 {
+				stderrLines = stderrLines[len(stderrLines)-80:]
+			}
+			stderrMu.Unlock()
+		}
+		clientMu.Lock()
+		lc := liveClient
+		clientMu.Unlock()
+		if lc != nil {
+			lc.appendOutput(trimmed)
+		}
+	}
+	getStderrTail := func() string {
+		stderrMu.Lock()
+		defer stderrMu.Unlock()
+		if len(stderrLines) == 0 {
+			return ""
+		}
+		start := 0
+		if len(stderrLines) > 12 {
+			start = len(stderrLines) - 12
+		}
+		return strings.Join(stderrLines[start:], "\n")
+	}
+
+	go drainPipeLines(stderr, func(line string) {
+		recordPipeLine(line, true)
+	})
+
+	// Read the listening address printed by dlv dap, then keep forwarding
+	// subsequent stdout lines (target program output) without line-size limits.
 	addrCh := make(chan string, 1)
 	errCh := make(chan error, 1)
 	go func() {
-		sc := bufio.NewScanner(stdout)
-		for sc.Scan() {
-			line := sc.Text()
-			if idx := strings.Index(line, "DAP server listening at:"); idx >= 0 {
-				addr := strings.TrimSpace(line[idx+len("DAP server listening at:"):])
-				addrCh <- addr
-				// Keep draining stdout so dlv never blocks.
-				for sc.Scan() {
+		br := bufio.NewReaderSize(stdout, 32*1024)
+		foundAddr := false
+		for {
+			line, readErr := br.ReadString('\n')
+			if line != "" {
+				if !foundAddr {
+					if idx := strings.Index(line, "DAP server listening at:"); idx >= 0 {
+						addr := strings.TrimSpace(line[idx+len("DAP server listening at:"):])
+						foundAddr = true
+						addrCh <- addr
+					} else {
+						recordPipeLine(line, false)
+					}
+				} else {
+					recordPipeLine(line, false)
+				}
+			}
+			if readErr != nil {
+				if !foundAddr {
+					errCh <- errors.New("dlv dap exited before printing listen address")
 				}
 				return
 			}
 		}
-		errCh <- errors.New("dlv dap exited before printing listen address")
 	}()
-	go io.Copy(io.Discard, stderr)
 
 	var addr string
 	select {
@@ -183,10 +252,16 @@ func Start(ctx context.Context, rootDir string, cfg LaunchConfig, breakpoints ma
 	case e := <-errCh:
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
+		if tail := getStderrTail(); tail != "" {
+			return nil, fmt.Errorf("%w: %s", e, tail)
+		}
 		return nil, e
 	case <-ctx.Done():
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
+		if tail := getStderrTail(); tail != "" {
+			return nil, fmt.Errorf("%w (%s)", ctx.Err(), tail)
+		}
 		return nil, ctx.Err()
 	}
 
@@ -197,8 +272,14 @@ func Start(ctx context.Context, rootDir string, cfg LaunchConfig, breakpoints ma
 		return nil, fmt.Errorf("dial dlv dap %s: %w", addr, err)
 	}
 
+	var tempBin string
+	if cfg.Mode != "attach" && cfg.ProcessID <= 0 {
+		tempBin = filepath.Join(os.TempDir(), fmt.Sprintf("gode-dlv-%d-%d", os.Getpid(), time.Now().UnixNano()))
+	}
+
 	c := &Client{
 		rootDir:       absRoot,
+		tempBin:       tempBin,
 		cmd:           cmd,
 		conn:          conn,
 		reader:        bufio.NewReaderSize(conn, 64*1024),
@@ -212,6 +293,16 @@ func Start(ctx context.Context, rootDir string, cfg LaunchConfig, breakpoints ma
 			Program: cfg.Program,
 		},
 	}
+
+	// Attach live client so subsequent dlv/target stdout & stderr stream into Snapshot.Output.
+	clientMu.Lock()
+	liveClient = c
+	clientMu.Unlock()
+	stderrMu.Lock()
+	for _, sl := range stderrLines {
+		c.appendOutput(sl)
+	}
+	stderrMu.Unlock()
 
 	go c.readLoop()
 
@@ -247,6 +338,9 @@ func Start(ctx context.Context, rootDir string, cfg LaunchConfig, breakpoints ma
 		"cwd":         cwd,
 		"stopOnEntry": cfg.StopOnEntry,
 	}
+	if tempBin != "" {
+		launchArgs["output"] = tempBin
+	}
 	if cfg.Mode == "attach" || cfg.ProcessID > 0 {
 		reqCmd = "attach"
 		launchArgs = map[string]any{
@@ -263,7 +357,7 @@ func Start(ctx context.Context, rootDir string, cfg LaunchConfig, breakpoints ma
 			launchArgs["env"] = cfg.Env
 		}
 		if strings.TrimSpace(cfg.BuildFlags) != "" {
-			launchArgs["buildFlags"] = cfg.BuildFlags
+			launchArgs["buildFlags"] = strings.TrimSpace(cfg.BuildFlags)
 		}
 	}
 
@@ -273,17 +367,34 @@ func Start(ctx context.Context, rootDir string, cfg LaunchConfig, breakpoints ma
 		launchDone <- lErr
 	}()
 
+	enrichLaunchErr := func(baseErr error) error {
+		detail := c.buildErrorSummary()
+		if detail == "" {
+			detail = getStderrTail()
+		}
+		if detail != "" && !strings.Contains(baseErr.Error(), detail) {
+			return fmt.Errorf("dap %s: %w\n%s", reqCmd, baseErr, detail)
+		}
+		return fmt.Errorf("dap %s: %w", reqCmd, baseErr)
+	}
+
 	// 3. wait for `initialized` event (or early launch failure, e.g. build error)
+	launchCompleted := false
 	select {
 	case <-c.initializedCh:
 	case lErr := <-launchDone:
+		launchCompleted = true
 		if lErr != nil {
+			// Give DAP output events a tiny moment to drain so build errors are captured.
+			time.Sleep(40 * time.Millisecond)
+			errOut := enrichLaunchErr(lErr)
 			_ = c.Close()
-			return nil, fmt.Errorf("dap launch: %w", lErr)
+			return nil, errOut
 		}
 	case <-ctx.Done():
+		errOut := enrichLaunchErr(ctx.Err())
 		_ = c.Close()
-		return nil, ctx.Err()
+		return nil, errOut
 	}
 
 	// 4. send initial breakpoints
@@ -296,44 +407,261 @@ func Start(ctx context.Context, rootDir string, cfg LaunchConfig, breakpoints ma
 
 	// 5. configurationDone
 	if _, err := c.request(ctx, "configurationDone", nil); err != nil {
+		errOut := enrichLaunchErr(err)
 		_ = c.Close()
-		return nil, fmt.Errorf("dap configurationDone: %w", err)
+		return nil, errOut
 	}
 
-	// 6. await launch confirmation
-	select {
-	case lErr := <-launchDone:
-		if lErr != nil {
+	// 6. await launch confirmation (only if it did not already finish in step 3)
+	if !launchCompleted {
+		select {
+		case lErr := <-launchDone:
+			if lErr != nil {
+				time.Sleep(40 * time.Millisecond)
+				errOut := enrichLaunchErr(lErr)
+				_ = c.Close()
+				return nil, errOut
+			}
+		case <-ctx.Done():
+			errOut := enrichLaunchErr(ctx.Err())
 			_ = c.Close()
-			return nil, fmt.Errorf("dap launch: %w", lErr)
+			return nil, errOut
 		}
-	case <-ctx.Done():
-		_ = c.Close()
-		return nil, ctx.Err()
 	}
 
 	c.emitChange()
 	return c, nil
 }
 
+func normalizeProgram(absRoot, program string) string {
+	p := strings.TrimSpace(program)
+	if p == "" {
+		return "."
+	}
+	if filepath.IsAbs(p) {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() && strings.HasSuffix(p, ".go") {
+			if dirHasSiblingGoFiles(filepath.Dir(p)) {
+				p = filepath.Dir(p)
+			}
+		}
+		return filepath.Clean(p)
+	}
+	// If user wrote "cmd/web" without "./", check whether it exists relative to absRoot.
+	cleanRel := filepath.Clean(p)
+	candidate := filepath.Join(absRoot, cleanRel)
+	if info, err := os.Stat(candidate); err == nil {
+		if !info.IsDir() && strings.HasSuffix(cleanRel, ".go") && dirHasSiblingGoFiles(filepath.Dir(candidate)) {
+			cleanRel = filepath.Dir(cleanRel)
+		}
+		slash := filepath.ToSlash(cleanRel)
+		if slash == "." || slash == "" {
+			return "."
+		}
+		if !strings.HasPrefix(slash, "./") && !strings.HasPrefix(slash, "../") {
+			return "./" + slash
+		}
+		return slash
+	}
+	return p
+}
+
+func dirHasSiblingGoFiles(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	count := 0
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") {
+			count++
+			if count > 1 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func drainPipeLines(r io.Reader, onLine func(string)) {
+	br := bufio.NewReaderSize(r, 32*1024)
+	for {
+		line, err := br.ReadString('\n')
+		if line != "" {
+			onLine(line)
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (c *Client) appendOutput(text string) {
+	text = strings.TrimRight(text, "\r\n")
+	if text == "" {
+		return
+	}
+	lines := strings.Split(text, "\n")
+	c.stateMu.Lock()
+	for _, ln := range lines {
+		ln = strings.TrimRight(ln, "\r")
+		if ln == "" {
+			continue
+		}
+		c.snap.Output = append(c.snap.Output, ln)
+	}
+	if len(c.snap.Output) > 600 {
+		c.snap.Output = c.snap.Output[len(c.snap.Output)-600:]
+	}
+	c.stateMu.Unlock()
+	c.emitChange()
+}
+
+func (c *Client) buildErrorSummary() string {
+	c.stateMu.RLock()
+	out := append([]string(nil), c.snap.Output...)
+	c.stateMu.RUnlock()
+	var lines []string
+	for _, ln := range out {
+		trimmed := strings.TrimSpace(ln)
+		if trimmed == "" ||
+			strings.HasPrefix(trimmed, "Type 'dlv help'") ||
+			strings.HasPrefix(trimmed, "Detaching") ||
+			strings.HasPrefix(trimmed, "WARNING: undefined behavior") {
+			continue
+		}
+		lines = append(lines, trimmed)
+		if len(lines) >= 8 {
+			break
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func findGoBinary() string {
+	if p, err := exec.LookPath("go"); err == nil {
+		return p
+	}
+	home, _ := os.UserHomeDir()
+	candidates := []string{
+		filepath.Join(home, ".g", "go", "bin", "go"),
+		"/usr/local/go/bin/go",
+		"/opt/homebrew/bin/go",
+		"/usr/local/bin/go",
+	}
+	for _, p := range candidates {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+func ensurePathInEnv(env []string, dirs ...string) []string {
+	out := append([]string(nil), env...)
+	cur := ""
+	idx := -1
+	for i, kv := range out {
+		if strings.HasPrefix(kv, "PATH=") {
+			cur = kv[len("PATH="):]
+			idx = i
+			break
+		}
+	}
+	existing := filepath.SplitList(cur)
+	var prepend []string
+	for _, d := range dirs {
+		d = strings.TrimSpace(d)
+		if d == "" || d == "." {
+			continue
+		}
+		clean := filepath.Clean(d)
+		found := false
+		for _, e := range existing {
+			if filepath.Clean(e) == clean {
+				found = true
+				break
+			}
+		}
+		for _, p := range prepend {
+			if p == clean {
+				found = true
+				break
+			}
+		}
+		if !found {
+			prepend = append(prepend, clean)
+		}
+	}
+	if len(prepend) == 0 {
+		return out
+	}
+	merged := strings.Join(prepend, string(filepath.ListSeparator))
+	if cur != "" {
+		merged += string(filepath.ListSeparator) + cur
+	}
+	if idx >= 0 {
+		out[idx] = "PATH=" + merged
+		return out
+	}
+	return append(out, "PATH="+merged)
+}
+
 func findDlv() (string, error) {
 	if p, err := exec.LookPath("dlv"); err == nil {
 		return p, nil
 	}
+	var candidates []string
+	if gobin := strings.TrimSpace(os.Getenv("GOBIN")); gobin != "" {
+		candidates = append(candidates, filepath.Join(gobin, "dlv"))
+	}
+	if gopath := strings.TrimSpace(os.Getenv("GOPATH")); gopath != "" {
+		for _, gp := range filepath.SplitList(gopath) {
+			if gp != "" {
+				candidates = append(candidates, filepath.Join(gp, "bin", "dlv"))
+			}
+		}
+	}
 	home, _ := os.UserHomeDir()
-	candidates := []string{
-		filepath.Join(home, "go", "bin", "dlv"),
-		filepath.Join(home, "go_path", "bin", "dlv"),
-		filepath.Join(home, "gopath", "bin", "dlv"),
+	if home != "" {
+		candidates = append(candidates,
+			filepath.Join(home, "go", "bin", "dlv"),
+			filepath.Join(home, "go_path", "bin", "dlv"),
+			filepath.Join(home, "gopath", "bin", "dlv"),
+			filepath.Join(home, ".g", "go", "bin", "dlv"),
+			filepath.Join(home, ".g", "bin", "dlv"),
+		)
+	}
+	candidates = append(candidates,
 		"/opt/homebrew/bin/dlv",
 		"/usr/local/bin/dlv",
-	}
+	)
 	for _, p := range candidates {
 		if info, err := os.Stat(p); err == nil && !info.IsDir() {
 			return p, nil
 		}
 	}
-	return "", errors.New("dlv (Delve) not found in PATH or GOPATH/bin")
+	// Last resort: ask `go env GOPATH` in case GOPATH is customized in go/env.
+	if goBin := findGoBinary(); goBin != "" {
+		if out, err := exec.Command(goBin, "env", "GOBIN", "GOPATH").Output(); err == nil {
+			for _, line := range strings.Split(string(out), "\n") {
+				for _, dir := range filepath.SplitList(strings.TrimSpace(line)) {
+					if dir == "" {
+						continue
+					}
+					for _, cand := range []string{filepath.Join(dir, "dlv"), filepath.Join(dir, "bin", "dlv")} {
+						if info, err := os.Stat(cand); err == nil && !info.IsDir() {
+							return cand, nil
+						}
+					}
+				}
+			}
+		}
+	}
+	return "", errors.New("未找到 dlv (Delve) 调试器，请运行 `go install github.com/go-delve/delve/cmd/dlv@latest`")
 }
 
 // Snapshot returns a copy of the current debug state.
@@ -369,21 +697,11 @@ func (c *Client) SetBreakpoints(ctx context.Context, absPath string, specs []Bre
 }
 
 func (c *Client) Continue(ctx context.Context) error {
-	tid := c.activeThreadID()
-	_, err := c.request(ctx, "continue", map[string]any{"threadId": tid})
-	if err == nil {
-		c.markRunning()
-	}
-	return err
+	return c.resume(ctx, "continue", map[string]any{"threadId": c.activeThreadID()})
 }
 
 func (c *Client) StepOver(ctx context.Context) error {
-	tid := c.activeThreadID()
-	_, err := c.request(ctx, "next", map[string]any{"threadId": tid})
-	if err == nil {
-		c.markRunning()
-	}
-	return err
+	return c.resume(ctx, "next", map[string]any{"threadId": c.activeThreadID()})
 }
 
 // StepInTarget represents one callable target on the paused line (DAP stepInTargets).
@@ -393,12 +711,7 @@ type StepInTarget struct {
 }
 
 func (c *Client) StepIn(ctx context.Context) error {
-	tid := c.activeThreadID()
-	_, err := c.request(ctx, "stepIn", map[string]any{"threadId": tid})
-	if err == nil {
-		c.markRunning()
-	}
-	return err
+	return c.resume(ctx, "stepIn", map[string]any{"threadId": c.activeThreadID()})
 }
 
 // StepInTargets queries DAP stepInTargets for the given stack frame (GoLand ⇧F7 Smart Step Into).
@@ -433,20 +746,11 @@ func (c *Client) StepInTarget(ctx context.Context, targetID int) error {
 	if targetID > 0 {
 		args["targetId"] = targetID
 	}
-	_, err := c.request(ctx, "stepIn", args)
-	if err == nil {
-		c.markRunning()
-	}
-	return err
+	return c.resume(ctx, "stepIn", args)
 }
 
 func (c *Client) StepOut(ctx context.Context) error {
-	tid := c.activeThreadID()
-	_, err := c.request(ctx, "stepOut", map[string]any{"threadId": tid})
-	if err == nil {
-		c.markRunning()
-	}
-	return err
+	return c.resume(ctx, "stepOut", map[string]any{"threadId": c.activeThreadID()})
 }
 
 func (c *Client) Pause(ctx context.Context) error {
@@ -595,6 +899,9 @@ func (c *Client) Close() error {
 			<-waitCh
 		}
 	}
+	if c.tempBin != "" {
+		_ = os.Remove(c.tempBin)
+	}
 	c.stateMu.Lock()
 	c.snap.State = "exited"
 	c.snap.CurrentPath = ""
@@ -614,14 +921,60 @@ func (c *Client) activeThreadID() int {
 	return 1
 }
 
+// resume sends an execution request (continue/next/stepIn/stepOut) and marks the session
+// running, unless the debuggee already stopped again while the request was in flight —
+// otherwise a fast step's fresh paused state would be clobbered back to "running".
+func (c *Client) resume(ctx context.Context, command string, args map[string]any) error {
+	c.stateMu.Lock()
+	seq := c.stopSeq
+	c.resumeSeq++
+	c.stateMu.Unlock()
+	if _, err := c.request(ctx, command, args); err != nil {
+		return err
+	}
+	c.stateMu.Lock()
+	if c.stopSeq != seq {
+		c.stateMu.Unlock()
+		return nil
+	}
+	c.setRunningLocked()
+	c.stateMu.Unlock()
+	c.emitChange()
+	return nil
+}
+
+// WaitUntilStopped blocks until the debuggee is no longer running (paused at a new
+// location or exited), the session closes, or ctx is done, and returns the latest snapshot.
+func (c *Client) WaitUntilStopped(ctx context.Context) Snapshot {
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		snap := c.Snapshot()
+		if snap.State != "running" && snap.State != "" {
+			return snap
+		}
+		select {
+		case <-ctx.Done():
+			return c.Snapshot()
+		case <-c.done:
+			return c.Snapshot()
+		case <-ticker.C:
+		}
+	}
+}
+
 func (c *Client) markRunning() {
 	c.stateMu.Lock()
+	c.setRunningLocked()
+	c.stateMu.Unlock()
+	c.emitChange()
+}
+
+func (c *Client) setRunningLocked() {
 	c.snap.State = "running"
 	c.snap.CurrentPath = ""
 	c.snap.CurrentRelPath = ""
 	c.snap.CurrentLine = 0
-	c.stateMu.Unlock()
-	c.emitChange()
 }
 
 func (c *Client) emitChange() {
@@ -691,7 +1044,6 @@ func (c *Client) writeMessage(msg dapMessage) error {
 
 func (c *Client) readLoop() {
 	defer func() {
-		close(c.done)
 		c.pendingMu.Lock()
 		for seq, ch := range c.pending {
 			ch <- pendingResp{err: errors.New("dlv dap closed")}
@@ -700,12 +1052,16 @@ func (c *Client) readLoop() {
 		c.pendingMu.Unlock()
 		c.stateMu.Lock()
 		if c.snap.State != "exited" {
+			c.stopSeq++
 			c.snap.State = "exited"
 			c.snap.CurrentPath = ""
 			c.snap.CurrentRelPath = ""
 			c.snap.CurrentLine = 0
 		}
 		c.stateMu.Unlock()
+		// Close done only after "exited" is recorded so WaitUntilStopped never sees a
+		// finished session as still running.
+		close(c.done)
 		c.emitChange()
 	}()
 
@@ -782,8 +1138,8 @@ func (c *Client) handleEvent(msg dapMessage) {
 			c.stateMu.Lock()
 			lines := strings.Split(strings.TrimRight(body.Output, "\n"), "\n")
 			c.snap.Output = append(c.snap.Output, lines...)
-			if len(c.snap.Output) > 300 {
-				c.snap.Output = c.snap.Output[len(c.snap.Output)-300:]
+			if len(c.snap.Output) > 600 {
+				c.snap.Output = c.snap.Output[len(c.snap.Output)-600:]
 			}
 			c.stateMu.Unlock()
 			c.emitChange()
@@ -800,6 +1156,7 @@ func (c *Client) handleEvent(msg dapMessage) {
 		c.markRunning()
 	case "terminated", "exited":
 		c.stateMu.Lock()
+		c.stopSeq++
 		c.snap.State = "exited"
 		c.snap.CurrentPath = ""
 		c.snap.CurrentRelPath = ""
@@ -812,6 +1169,9 @@ func (c *Client) handleEvent(msg dapMessage) {
 func (c *Client) refreshPausedState(threadID int, reason string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	c.stateMu.RLock()
+	gen := c.resumeSeq
+	c.stateMu.RUnlock()
 
 	goroutines := c.fetchThreads(ctx)
 	if threadID <= 0 && len(goroutines) > 0 {
@@ -829,6 +1189,12 @@ func (c *Client) refreshPausedState(threadID int, reason string) {
 	}
 
 	c.stateMu.Lock()
+	if c.resumeSeq != gen {
+		// Execution resumed while this refresh was in flight; its data is stale.
+		c.stateMu.Unlock()
+		return
+	}
+	c.stopSeq++
 	c.snap.State = "paused"
 	c.snap.StopReason = reason
 	c.snap.StoppedThreadID = threadID

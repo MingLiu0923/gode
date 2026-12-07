@@ -782,7 +782,7 @@ func (a *App) gitFileRow(c *ui.Context, p theme.Palette, f git.FileStatus, stage
 					if wincIconBtn(c, p, "disc:"+f.RelPath, theme.IconUndo, 18, false, false, a.tr("放弃更改 (Discard)", "Discard Changes")) {
 						acted = true
 						rel := f.RelPath
-						a.runGitOp(a.tr("放弃更改 ", "Discard ")+base, func(ctx context.Context) error {
+						a.runDiffGitOp(nil, rel, a.tr("放弃更改 ", "Discard ")+base, func(ctx context.Context) error {
 							return a.gitRepo.DiscardFile(ctx, rel)
 						})
 					}
@@ -844,7 +844,7 @@ func (a *App) gitFileRow(c *ui.Context, p theme.Palette, f git.FileStatus, stage
 				})
 			}
 			if m.Item(a.tr("放弃更改 (Discard)", "Discard Changes")).Danger().Chosen() {
-				a.runGitOp(a.tr("放弃更改 ", "Discard ")+filepath.Base(rel), func(ctx context.Context) error {
+				a.runDiffGitOp(nil, rel, a.tr("放弃更改 ", "Discard ")+filepath.Base(rel), func(ctx context.Context) error {
 					return a.gitRepo.DiscardFile(ctx, rel)
 				})
 			}

@@ -298,6 +298,21 @@ type App struct {
 	varChildren         map[int][]dap.Variable
 	smartStepOpen       bool
 	smartStepTargets    []dap.StepInTarget
+	breakpointsOpen     bool
+	bpSelIdx            int
+	bpCondInput         string
+	bpCondKey           string
+	lastDebugCfg        *dap.LaunchConfig
+	lastDebugLabel      string
+	lastDebugPausedPath string
+	lastDebugPausedLine int
+	discoveredMains     []string
+	discoveredMainsRoot string
+
+	// Background explorer refresh (single-flight + coalescing), see requestFilesRefresh.
+	filesRefreshMu      sync.Mutex
+	filesRefreshRunning bool
+	filesRefreshPending bool
 
 	// Phase 4: Dedicated Tests tree, Profiler (pprof), and Passenger MCP Guard state
 	testFilter         string
@@ -348,6 +363,8 @@ type App struct {
 	gitDiffStaged     bool
 	gitDiffResult     *git.FileDiffResult
 	gitDiffFocusHunk  int
+	diffUndoStack     []diffUndoEntry
+	diffRedoStack     []diffUndoEntry
 	gitBlameByFile    map[string][]git.BlameLine
 	gitBlameLoading   map[string]bool
 	conflictsModalOpen bool
@@ -365,6 +382,7 @@ type App struct {
 	autoSaveTimers        map[string]*time.Timer
 	tabBarScroll          ui.ScrollState
 	lastScrolledTabKey    string
+	lastTabBarOverflow    bool
 	formatterCustomInputs map[string]string
 }
 
@@ -400,8 +418,9 @@ func newApp(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit bool) *App {
 		bottomTab:            bottomTerminal,
 		gitLogHeight:         330,
 		gitLogDetailW:        320,
-		diffLayout:           diffLayout,
-		settingsPage:         "general",
+		diffLayout:            diffLayout,
+		mdPreviewMode:         cfg.EffectiveMarkdownMode(),
+		settingsPage:          "general",
 		searchMask:           "",
 		gitRepo:              git.NewRepo(eng.RootDir()),
 		gitBranchFilter:      "ALL",
@@ -592,17 +611,33 @@ func (a *App) saveSession() {
 	_ = config.SaveSession(a.eng.RootDir(), sess)
 }
 
+// onEngineChanged runs on the UI thread after any engine state change (edits,
+// diagnostics, breakpoints, debugger events, MCP activity).
+func (a *App) onEngineChanged() {
+	a.requestFilesRefresh()
+	if dbg, _ := a.eng.DebugState(context.Background()); dbg != nil && dbg.State == "paused" {
+		// Reveal the Debug panel only when execution stops at a new location; while it stays
+		// paused, other changes (diagnostics, debuggee output, breakpoint toggles) must not
+		// pull the user away from the Terminal or any other tab they switched to.
+		if dbg.CurrentPath != "" && dbg.CurrentLine > 0 &&
+			(dbg.CurrentPath != a.lastDebugPausedPath || dbg.CurrentLine != a.lastDebugPausedLine) {
+			a.lastDebugPausedPath = dbg.CurrentPath
+			a.lastDebugPausedLine = dbg.CurrentLine
+			a.showBottom = true
+			a.bottomTab = bottomDebug
+			a.navigateTo(dbg.CurrentPath, dbg.CurrentLine, 1)
+		}
+	} else if dbg == nil || dbg.State != "paused" {
+		a.lastDebugPausedPath = ""
+		a.lastDebugPausedLine = 0
+	}
+}
+
 func (a *App) bindEngineHooks(eng *engine.Engine) {
 	eng.SetHooks(
 		func() {
 			if a.win != nil {
-				a.win.Update(func() {
-					a.refreshFiles()
-					if dbg, _ := a.eng.DebugState(context.Background()); dbg != nil && dbg.State == "paused" {
-						a.showBottom = true
-						a.bottomTab = bottomDebug
-					}
-				})
+				a.win.Update(a.onEngineChanged)
 			}
 		},
 		func(absPath string, line, col int) {
@@ -622,7 +657,7 @@ func (a *App) bindEngineHooks(eng *engine.Engine) {
 		}
 		a.win.Update(func() {
 			if ch.TreeChanged {
-				a.refreshFiles()
+				a.requestFilesRefresh()
 			}
 			if ch.GitChanged {
 				a.refreshGit()
@@ -691,6 +726,55 @@ func (a *App) refreshFiles() {
 	}
 	a.workspaceDirs = a.eng.ListWorkspaceDirs()
 	invalidateTreeModTimeCache()
+}
+
+// filesRefreshDebounce coalesces bursts of engine changes (debuggee output, diagnostics)
+// into one background workspace walk.
+const filesRefreshDebounce = 120 * time.Millisecond
+
+// requestFilesRefresh re-walks the workspace for the explorer off the UI thread. A walk of
+// a large repo takes 100ms+, so running it synchronously on every engine change froze the
+// UI on each breakpoint toggle or debugger event. Without a window (tests) it is synchronous.
+func (a *App) requestFilesRefresh() {
+	if a.win == nil || a.eng == nil {
+		a.refreshFiles()
+		return
+	}
+	a.filesRefreshMu.Lock()
+	if a.filesRefreshRunning {
+		a.filesRefreshPending = true
+		a.filesRefreshMu.Unlock()
+		return
+	}
+	a.filesRefreshRunning = true
+	a.filesRefreshMu.Unlock()
+	go a.runFilesRefresh(a.eng, a.win)
+}
+
+func (a *App) runFilesRefresh(eng *engine.Engine, win *mygo.Window) {
+	for {
+		time.Sleep(filesRefreshDebounce)
+		files, err := eng.ListFiles(context.Background(), "")
+		dirs := eng.ListWorkspaceDirs()
+		win.Update(func() {
+			if a.eng != eng {
+				return // workspace switched while walking
+			}
+			if err == nil {
+				a.files = files
+			}
+			a.workspaceDirs = dirs
+			invalidateTreeModTimeCache()
+		})
+		a.filesRefreshMu.Lock()
+		if !a.filesRefreshPending {
+			a.filesRefreshRunning = false
+			a.filesRefreshMu.Unlock()
+			return
+		}
+		a.filesRefreshPending = false
+		a.filesRefreshMu.Unlock()
+	}
 }
 
 func (a *App) activeRelPath() string {
@@ -850,6 +934,9 @@ func (a *App) closeTab(absPath string) {
 		return
 	}
 	a.openOrder = slices.Delete(a.openOrder, idx, idx+1)
+	if mIdx := slices.Index(a.tabMRU, absPath); mIdx >= 0 {
+		a.tabMRU = slices.Delete(a.tabMRU, mIdx, mIdx+1)
+	}
 	delete(a.tabs, absPath)
 	if a.eng != nil {
 		a.eng.CloseDocument(absPath)
@@ -1694,7 +1781,7 @@ func (a *App) hasBlockingModal() bool {
 		a.quickFixOpen || a.projectPickerOpen || a.searchDialogOpen || a.usagesOpen ||
 		a.branchPickerOpen || a.newBranchOpen || a.conflictsModalOpen || a.ideaMergeOpen ||
 		a.tabSwitcherOpen || a.settingsOpen || a.dirtyCloseOpen || a.gotoLineOpen ||
-		a.smartStepOpen || a.aiReviewOpen || a.wsSymbolsOpen || a.bookmarksOpen ||
+		a.smartStepOpen || a.breakpointsOpen || a.aiReviewOpen || a.wsSymbolsOpen || a.bookmarksOpen ||
 		a.runConfigOpen || a.recentFilesOpen || a.peekDefOpen
 }
 
@@ -1869,12 +1956,10 @@ func (a *App) toggleHideAllToolWindows() {
 }
 
 func (a *App) runDefaultProjectAction(tab *editorTab) {
-	if len(a.runConfigs.Configs) > 0 {
-		idx := a.runConfigSelIdx
-		if idx < 0 || idx >= len(a.runConfigs.Configs) {
-			idx = 0
-		}
-		a.runTaskInTerminal(a.runConfigs.Configs[idx])
+	// Run exactly what the terminal header run picker (and its green ▶) shows as active,
+	// including auto-detected project tasks — not the Run/Debug dialog's last highlight.
+	if rc, ok := a.pickedRunConfig(); ok {
+		a.runTaskInTerminal(rc)
 		return
 	}
 	if tab != nil && tab.doc != nil && tab.doc.LanguageID == "go" {
@@ -1896,20 +1981,87 @@ func (a *App) runDefaultProjectAction(tab *editorTab) {
 	a.runMainInTerminal(".")
 }
 
+func (a *App) workspaceMainPackages() []string {
+	if a.eng == nil {
+		return nil
+	}
+	root := a.eng.RootDir()
+	if a.discoveredMainsRoot != root {
+		a.discoveredMains = a.eng.DiscoverMainPackages()
+		a.discoveredMainsRoot = root
+	}
+	return a.discoveredMains
+}
+
+func (a *App) findMatchingRunConfig(pkg, mode string) *config.RunConfig {
+	wantPkg := strings.TrimSpace(pkg)
+	if wantPkg == "" {
+		wantPkg = "."
+	}
+	for i := range a.runConfigs.Configs {
+		rc := &a.runConfigs.Configs[i]
+		rcPkg := strings.TrimSpace(rc.Package)
+		if rcPkg == "" {
+			rcPkg = "."
+		}
+		rcMode := rc.Mode
+		if rcMode != "test" {
+			rcMode = "debug"
+		}
+		if rcPkg == wantPkg && rcMode == mode {
+			return rc
+		}
+	}
+	return nil
+}
+
 func (a *App) debugDefaultProjectAction(tab *editorTab) {
+	// Prefer the run picker's configuration (same as ⌃R / ▶) whenever Delve can debug it;
+	// otherwise fall back to debugging the target implied by the open file.
+	if rc, ok := a.pickedRunConfig(); ok && isDelveDebuggable(rc) {
+		a.debugRunConfig(rc)
+		return
+	}
 	if tab != nil && tab.doc != nil && tab.doc.LanguageID == "go" {
+		if strings.HasSuffix(tab.doc.RelPath, "_test.go") {
+			a.launchDebugCurrentPkg("test")
+			return
+		}
 		if isPackageMainFile(tab) {
 			pkg := "."
 			if dir := filepath.ToSlash(filepath.Dir(filepath.ToSlash(tab.doc.RelPath))); dir != "." && dir != "" {
 				pkg = "./" + dir
 			}
+			if rc := a.findMatchingRunConfig(pkg, "debug"); rc != nil {
+				a.debugRunConfig(*rc)
+				return
+			}
 			a.launchDebugPackage("debug", pkg)
 			return
 		}
-		a.launchDebugCurrentPkg("test")
+	}
+	if mains := a.workspaceMainPackages(); len(mains) > 0 {
+		if rc := a.findMatchingRunConfig(mains[0], "debug"); rc != nil {
+			a.debugRunConfig(*rc)
+			return
+		}
+		a.launchDebugPackage("debug", mains[0])
 		return
 	}
-	a.launchDebugPackage("debug", ".")
+	if tab != nil && tab.doc != nil && tab.doc.LanguageID == "go" {
+		pkg := a.currentPkgPattern()
+		if a.eng != nil && a.eng.PackageHasTests(pkg) {
+			a.launchDebugPackage("test", pkg)
+			return
+		}
+	}
+	a.showBottom = true
+	a.bottomTab = bottomDebug
+	a.notifyToast(
+		a.tr("请选择调试目标", "Select Debug Target"),
+		a.tr("未检测到工作区主程序或当前包测试，请在调试面板选择目标或创建运行配置。", "No main package or test file found; pick a target or create a Run Configuration."),
+		"warning",
+	)
 }
 
 // handleShortcuts dynamically dispatches active user/IDEA/Winc/VSCode shortcuts.
@@ -2089,6 +2241,14 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	if triggered(keymap.ActionVcsPush) && a.gitStatus.IsRepo {
 		a.runGitOp("Git Push", func(ctx context.Context) error { return a.gitRepo.Push(ctx) })
 	}
+	// Diff View Undo / Redo (⌘Z / ⇧⌘Z when a Diff tab or Diff page is active)
+	if (a.activeDiffKey != "" || a.page == 1) && !a.hasBlockingModal() {
+		if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyZ) {
+			a.redoDiffOp(a.activeDiffTab())
+		} else if c.Shortcut(ui.Cmd, ui.KeyZ) {
+			a.undoDiffOp(a.activeDiffTab())
+		}
+	}
 	// Move active tab left / right (⇧⌘[ / ⇧⌘])
 	if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyBracketLeft) && tab != nil {
 		a.moveTab(tab.doc.AbsPath, -1)
@@ -2128,7 +2288,7 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 					a.statusMsg = "保存失败: " + err.Error()
 				} else {
 					a.statusMsg = "已保存 " + saveTab.doc.RelPath
-					a.refreshFiles()
+					a.requestFilesRefresh()
 				}
 			}
 		}
@@ -2235,6 +2395,9 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 		if triggered(keymap.ActionPrevError) {
 			a.jumpDiagnostic(tab, -1)
 		}
+	}
+	if triggered(keymap.ActionViewBreakpoints) {
+		a.openBreakpointsModal()
 	}
 	if triggered(keymap.ActionRunProject) {
 		a.runDefaultProjectAction(tab)
@@ -2649,6 +2812,9 @@ func (a *App) view(c *ui.Context) {
 	if a.smartStepOpen {
 		a.smartStepModal(c, p)
 	}
+	if a.breakpointsOpen {
+		a.breakpointsModal(c, p)
+	}
 	if a.aiReviewOpen {
 		a.aiReviewModal(c, p)
 	}
@@ -2774,7 +2940,7 @@ func (a *App) formatAndSaveTab(tab *editorTab) {
 			a.notifyToast(a.tr("保存失败", "Save Failed"), saveErr.Error(), "error")
 			return
 		}
-		a.refreshFiles()
+		a.requestFilesRefresh()
 		a.refreshGit()
 		if fmtErr == nil {
 			if res != nil && res.Formatter != "" && res.Formatter != "none" {

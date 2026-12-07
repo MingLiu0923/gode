@@ -3,6 +3,7 @@ package git
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -367,7 +368,105 @@ func (r *Repo) synthesizeUntrackedDiff(rel string) (FileDiffResult, bool) {
 }
 
 // ShowHEADFile returns the raw content of relPath at Git HEAD (used as persistent
-// editor gutter diff baseline even after saving to disk).
+// FileStateSnapshot captures the exact working-tree bytes and Git index blob
+// entry for a single repository-relative file so any Diff hunk/line/file action
+// (revert, stage, unstage) can be undone and redone losslessly.
+type FileStateSnapshot struct {
+	RelPath    string
+	WorkExists bool
+	WorkBytes  []byte
+	WorkMode   os.FileMode
+	InIndex    bool
+	IndexMode  string
+	IndexHash  string
+}
+
+// CaptureFileState snapshots both the working-tree content and the Git index
+// entry for relPath without modifying repository state.
+func (r *Repo) CaptureFileState(ctx context.Context, relPath string) (FileStateSnapshot, error) {
+	rel := filepath.ToSlash(strings.TrimPrefix(filepath.Clean(relPath), "./"))
+	snap := FileStateSnapshot{
+		RelPath:  rel,
+		WorkMode: 0o644,
+	}
+	abs := filepath.Join(r.root, filepath.FromSlash(rel))
+	if info, err := os.Stat(abs); err == nil && !info.IsDir() {
+		data, rErr := os.ReadFile(abs)
+		if rErr != nil {
+			return snap, rErr
+		}
+		snap.WorkExists = true
+		snap.WorkBytes = data
+		snap.WorkMode = info.Mode().Perm()
+		if snap.WorkMode == 0 {
+			snap.WorkMode = 0o644
+		}
+	}
+
+	// Capture stage-0 index entry: "<mode> <hash> <stage>\t<path>"
+	if out, err := r.run(ctx, "ls-files", "--stage", "--", rel); err == nil {
+		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+			if line == "" {
+				continue
+			}
+			meta, _, ok := strings.Cut(line, "\t")
+			if !ok {
+				continue
+			}
+			fields := strings.Fields(meta)
+			if len(fields) >= 3 && fields[2] == "0" {
+				snap.InIndex = true
+				snap.IndexMode = fields[0]
+				snap.IndexHash = fields[1]
+				break
+			}
+		}
+	}
+	return snap, nil
+}
+
+// RestoreFileState restores both the Git index blob and working-tree bytes from
+// a snapshot captured by CaptureFileState.
+func (r *Repo) RestoreFileState(ctx context.Context, snap FileStateSnapshot) error {
+	rel := filepath.ToSlash(strings.TrimPrefix(filepath.Clean(snap.RelPath), "./"))
+	if rel == "" || rel == "." {
+		return errors.New("empty relPath in file state snapshot")
+	}
+
+	// 1. Restore Git index entry first.
+	if snap.InIndex && snap.IndexMode != "" && snap.IndexHash != "" {
+		cacheInfo := fmt.Sprintf("%s,%s,%s", snap.IndexMode, snap.IndexHash, rel)
+		if _, err := r.run(ctx, "update-index", "--add", "--cacheinfo", cacheInfo); err != nil {
+			return fmt.Errorf("restore index for %s: %w", rel, err)
+		}
+	} else {
+		if _, err := r.run(ctx, "rm", "--cached", "--force", "--ignore-unmatch", "--", rel); err != nil {
+			return fmt.Errorf("remove index entry for %s: %w", rel, err)
+		}
+	}
+
+	// 2. Restore working-tree bytes.
+	abs := filepath.Join(r.root, filepath.FromSlash(rel))
+	if snap.WorkExists {
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			return err
+		}
+		mode := snap.WorkMode
+		if mode == 0 {
+			mode = 0o644
+		}
+		if err := os.WriteFile(abs, snap.WorkBytes, mode); err != nil {
+			return err
+		}
+	} else {
+		if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+// ShowHEADFile reads the file content from HEAD.
 func (r *Repo) ShowHEADFile(ctx context.Context, relPath string) (string, error) {
 	rel := filepath.ToSlash(strings.TrimPrefix(filepath.Clean(relPath), "./"))
 	return r.run(ctx, "show", "HEAD:"+rel)

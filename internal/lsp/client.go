@@ -243,6 +243,13 @@ func (c *Client) SetApplyEditHandler(fn func(edit WorkspaceEdit) error) {
 	c.applyMu.Unlock()
 }
 
+// HasInconsistentVendor reports whether rootDir has a stale vendor/ directory
+// that causes `go` commands to fail with "inconsistent vendoring" unless
+// `-mod=readonly` is passed.
+func HasInconsistentVendor(rootDir string) bool {
+	return hasInconsistentVendor(rootDir)
+}
+
 // hasInconsistentVendor checks whether a Go module contains a vendor directory
 // that causes `go list` to fail with inconsistent vendoring.
 func hasInconsistentVendor(rootDir string) bool {

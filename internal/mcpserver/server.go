@@ -9,6 +9,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"gode/internal/buildinfo"
 	"gode/internal/dap"
 	"gode/internal/engine"
 	"gode/internal/gotools"
@@ -19,7 +20,7 @@ import (
 func New(svc engine.Service) *mcp.Server {
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:    "gode",
-		Version: "0.2.0",
+		Version: buildinfo.Current().Version,
 	}, nil)
 
 	registerWorkspaceTools(srv, svc)
