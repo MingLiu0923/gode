@@ -20,6 +20,7 @@ import (
 	"gode/internal/config"
 	"gode/internal/dap"
 	"gode/internal/gotools"
+	"gode/internal/keymap"
 	"gode/internal/theme"
 )
 
@@ -1155,7 +1156,8 @@ func (a *App) terminalHeaderView(c *ui.Context, p theme.Palette, diags []engineD
 			}
 			// Crisp Debug button right beside ▶ Run for one-click Delve debugging of active config
 			if !hasRC || isDelveDebuggable(activeRC) {
-				dbgTip := a.tr("调试项目 (⌃D)", "Debug Project (⌃D)")
+				dbgHint := a.shortcutHint(keymap.ActionDebugProject)
+				dbgTip := fmt.Sprintf(a.tr("调试项目 (%s)", "Debug Project (%s)"), dbgHint)
 				if hasRC {
 					dbgTip = a.tr("调试: ", "Debug: ") + activeRC.Name
 				}

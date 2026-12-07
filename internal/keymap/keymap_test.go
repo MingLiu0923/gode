@@ -136,6 +136,44 @@ func TestPresetsDifferentiatedAndConflictFree(t *testing.T) {
 	if idea[ActionGotoDeclaration] != "⌘B" || idea[ActionToggleSidebar] != "⌘1" || idea[ActionRenameElement] != "⇧F6" {
 		t.Fatalf("idea preset lost GoLand defaults: %+v", idea)
 	}
+
+	// Verify parsed (Modifiers, Key) tuples are 100% collision-free on BOTH
+	// macOS (ui.Cmd == ui.Super) and Linux/Windows (ui.Cmd == ui.Ctrl).
+	type parsedKey struct {
+		mods ui.Modifiers
+		key  ui.Key
+	}
+	parseWithCmd := func(stroke string, cmdMod ui.Modifiers) (parsedKey, bool) {
+		origCmd := ui.Cmd
+		ui.Cmd = cmdMod
+		defer func() { ui.Cmd = origCmd }()
+		m, k, ok := ParseStroke(stroke)
+		return parsedKey{mods: m, key: k}, ok
+	}
+	for _, tc := range []struct {
+		name      string
+		ctrlIsCmd bool
+		cmdMod    ui.Modifiers
+	}{
+		{"macOS", false, ui.Super},
+		{"Linux/Windows", true, ui.Ctrl},
+	} {
+		for _, p := range Presets() {
+			bindings := baseBindingsForPlatform(p.ID, tc.ctrlIsCmd)
+			seen := map[parsedKey]ActionID{}
+			for _, b := range bindings {
+				pk, ok := parseWithCmd(b.Stroke, tc.cmdMod)
+				if !ok {
+					t.Errorf("[%s] preset %q action %q has unparseable stroke %q", tc.name, p.ID, b.ID, b.Stroke)
+					continue
+				}
+				if prev, dup := seen[pk]; dup {
+					t.Errorf("[%s] preset %q collision on %+v (%q): %s vs %s", tc.name, p.ID, pk, b.Stroke, prev, b.ID)
+				}
+				seen[pk] = b.ID
+			}
+		}
+	}
 }
 
 func TestDiscoverJetBrainsKeymapsCrossPlatform(t *testing.T) {

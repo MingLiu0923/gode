@@ -136,9 +136,18 @@ func PresetName(id string) string {
 
 // BaseBindings returns a fresh copy of the bindings for preset ("idea", "winc", "vscode").
 func BaseBindings(preset string) []Binding {
+	return baseBindingsForPlatform(preset, ui.Cmd == ui.Ctrl)
+}
+
+// baseBindingsForPlatform resolves preset defaults while avoiding ⌘/⌃ modifier
+// collisions on Linux/Windows where ui.Cmd == ui.Ctrl (e.g. IDEA's macOS ⌃R/⌃D
+// would otherwise collide with ⌘R Replace / ⌘D Duplicate Line, so Linux/Windows
+// use standard JetBrains ⇧F10 / ⇧F9).
+func baseBindingsForPlatform(preset string, ctrlIsCmd bool) []Binding {
+	var list []Binding
 	switch preset {
 	case "winc":
-		return []Binding{
+		list = []Binding{
 			// 导航
 			{ID: ActionGotoDeclaration, Label: "智能跳转到实现 / 定义", Category: "导航", Stroke: "⌘B"},
 			{ID: ActionGotoImplementation, Label: "列出全部接口实现", Category: "导航", Stroke: "⇧⌘B"},
@@ -228,7 +237,7 @@ func BaseBindings(preset string) []Binding {
 			{ID: ActionTabSwitcher, Label: "切换最近标签页", Category: "窗口", Stroke: "⌃Tab"},
 		}
 	case "vscode":
-		return []Binding{
+		list = []Binding{
 			// 导航
 			{ID: ActionGotoDeclaration, Label: "跳转到定义 (Go to Definition)", Category: "导航", Stroke: "F12"},
 			{ID: ActionGotoImplementation, Label: "列出全部接口实现", Category: "导航", Stroke: "⌘F12"},
@@ -318,7 +327,7 @@ func BaseBindings(preset string) []Binding {
 			{ID: ActionTabSwitcher, Label: "切换最近标签页", Category: "窗口", Stroke: "⌃Tab"},
 		}
 	default: // "idea" (GoLand / IntelliJ IDEA macOS)
-		return []Binding{
+		list = []Binding{
 			// 导航
 			{ID: ActionGotoDeclaration, Label: "智能跳转到实现 / 定义", Category: "导航", Stroke: "⌘B"},
 			{ID: ActionGotoImplementation, Label: "列出全部接口实现", Category: "导航", Stroke: "⌥⌘B"},
@@ -408,6 +417,38 @@ func BaseBindings(preset string) []Binding {
 			{ID: ActionTabSwitcher, Label: "切换最近标签页 (Switcher)", Category: "窗口", Stroke: "⌃Tab"},
 		}
 	}
+	if ctrlIsCmd {
+		overrides := map[ActionID]string{}
+		switch preset {
+		case "winc":
+			overrides = map[ActionID]string{
+				ActionRenameElement:   "⌥⌘R",
+				ActionRunProject:      "⇧F10",
+				ActionDebugProject:    "⇧F9",
+				ActionDeleteLine:      "⌥⇧K",
+				ActionJoinLines:       "⌥⇧J",
+				ActionOptimizeImports: "⌃⌥⇧O",
+			}
+		case "vscode":
+			overrides = map[ActionID]string{
+				ActionFindNext:  "F3",
+				ActionJoinLines: "⌥⇧J",
+				ActionGitLog:    "⌥⇧G",
+			}
+		default: // "idea"
+			overrides = map[ActionID]string{
+				ActionRunProject:      "⇧F10",
+				ActionDebugProject:    "⇧F9",
+				ActionOptimizeImports: "⌃⌥⇧O",
+			}
+		}
+		for i := range list {
+			if st, ok := overrides[list[i].ID]; ok {
+				list[i].Stroke = st
+			}
+		}
+	}
+	return list
 }
 
 // Resolve merges preset defaults with user/imported overrides.

@@ -10,7 +10,23 @@ import (
 
 	"gode/internal/config"
 	"gode/internal/engine"
+	"gode/internal/keymap"
 )
+
+func testActionStroke(t *testing.T, app *App, id keymap.ActionID) (ui.Modifiers, ui.Key) {
+	t.Helper()
+	for _, b := range app.bindings {
+		if b.ID == id {
+			mods, key, ok := keymap.ParseStroke(b.Stroke)
+			if !ok {
+				t.Fatalf("unparseable stroke %q for action %s", b.Stroke, id)
+			}
+			return mods, key
+		}
+	}
+	t.Fatalf("missing keymap binding for action %s", id)
+	return 0, ui.KeyUnknown
+}
 
 // TestCtrlRRunsConfigChosenInRunPicker ensures ⌃R ("Run current configuration") runs the
 // configuration selected in the terminal header run picker — the same one the green ▶
@@ -38,12 +54,13 @@ func TestCtrlRRunsConfigChosenInRunPicker(t *testing.T) {
 	// ...then the user switched to "beta" in the run picker, which only sets Active.
 	app.runConfigs.Active = "beta"
 
+	runMods, runKey := testActionStroke(t, app, keymap.ActionRunProject)
 	tt := ui.NewTester(app.view, 1280, 820)
 	tt.Frame()
-	tt.Key(ui.Ctrl, ui.KeyR)
+	tt.Key(runMods, runKey)
 	tt.Frame()
 	if !strings.Contains(app.statusMsg, "gode-rc-beta") {
-		t.Fatalf("⌃R should run the picker's active config \"beta\", status=%q", app.statusMsg)
+		t.Fatalf("Run shortcut should run the picker's active config \"beta\", status=%q", app.statusMsg)
 	}
 
 	var detected *config.RunConfig
@@ -58,10 +75,10 @@ func TestCtrlRRunsConfigChosenInRunPicker(t *testing.T) {
 		t.Fatalf("expected the Makefile target to be auto-detected, got %+v", app.mergedRunConfigs())
 	}
 	app.runConfigs.Active = detected.Name
-	tt.Key(ui.Ctrl, ui.KeyR)
+	tt.Key(runMods, runKey)
 	tt.Frame()
 	if !strings.Contains(app.statusMsg, "gode-hello") {
-		t.Fatalf("⌃R should run the auto-detected task chosen in the picker (%q), status=%q", detected.Name, app.statusMsg)
+		t.Fatalf("Run shortcut should run the auto-detected task chosen in the picker (%q), status=%q", detected.Name, app.statusMsg)
 	}
 }
 
@@ -101,24 +118,25 @@ func TestCtrlDDebugsConfigChosenInRunPicker(t *testing.T) {
 	app.runConfigs.Active = "worker"
 	app.openFileTab(filepath.Join(ws, "cmd/web/main.go"))
 
+	dbgMods, dbgKey := testActionStroke(t, app, keymap.ActionDebugProject)
 	tt := ui.NewTester(app.view, 1280, 820)
 	tt.Frame()
-	tt.Key(ui.Ctrl, ui.KeyD)
+	tt.Key(dbgMods, dbgKey)
 	tt.Frame()
 	if app.lastDebugCfg == nil || app.lastDebugLabel != "worker" || app.lastDebugCfg.Program != "./cmd/worker" {
-		t.Fatalf("⌃D should debug the picker's active config \"worker\", got label=%q cfg=%+v", app.lastDebugLabel, app.lastDebugCfg)
+		t.Fatalf("Debug shortcut should debug the picker's active config \"worker\", got label=%q cfg=%+v", app.lastDebugLabel, app.lastDebugCfg)
 	}
 	stopDebug()
 
 	const multiPkgTests = "Go Test (./...)"
 	app.runConfigs.Active = multiPkgTests
 	app.lastDebugCfg, app.lastDebugLabel = nil, ""
-	tt.Key(ui.Ctrl, ui.KeyD)
+	tt.Key(dbgMods, dbgKey)
 	tt.Frame()
 	if app.lastDebugCfg == nil || app.lastDebugCfg.Program != "./cmd/web" {
 		t.Fatalf("non-debuggable pick should fall back to the open main package ./cmd/web, got label=%q cfg=%+v", app.lastDebugLabel, app.lastDebugCfg)
 	}
 	if app.runConfigs.Active != multiPkgTests {
-		t.Fatalf("⌃D fallback must not change the picker selection, Active=%q", app.runConfigs.Active)
+		t.Fatalf("Debug shortcut fallback must not change the picker selection, Active=%q", app.runConfigs.Active)
 	}
 }
