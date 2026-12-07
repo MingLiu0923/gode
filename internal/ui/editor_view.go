@@ -639,7 +639,14 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 			a.editorGutterBlameView(c, p, tab, st, blames)
 		}
 		ui.Box(c).Grow(1).MinWidth(0).FillHeight().Children(func() {
-			editor.View(c.Key(tab.doc.AbsPath), st).Fill().AutoFocus()
+			edEl := editor.View(c.Key(tab.doc.AbsPath), st).Fill()
+			if a.pendingFocusEditorAbs == tab.doc.AbsPath {
+				edEl.Focus(ui.FocusOptions{PreventScroll: true})
+				a.pendingFocusEditorAbs = ""
+				a.suppressAutoFocusAbs = ""
+			} else if a.suppressAutoFocusAbs != tab.doc.AbsPath {
+				edEl.AutoFocus()
+			}
 			a.renderGoLandGutterRunnersForState(c, p, tab, st, "main")
 			if a.gutterRunMenuOpen && a.gutterRunTarget.AbsPath == tab.doc.AbsPath && a.gutterRunTarget.PaneID == "main" {
 				a.renderGutterRunPopup(c, p)

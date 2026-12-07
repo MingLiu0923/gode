@@ -275,6 +275,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					a.activeDiffKey = ""
 					a.page = 0
 					a.activeAbs = abs
+					a.suppressAutoFocusAbs = ""
 					a.lastScrolledTabKey = ""
 					pill.ScrollIntoView(ui.ScrollIntoViewOptions{
 						Inline: ui.ScrollNearest,
@@ -891,6 +892,7 @@ func (a *App) tabSwitcherModal(c *ui.Context, p theme.Palette) {
 					a.activeDiffKey = ""
 					a.page = 0
 					a.activeAbs = abs
+					a.suppressAutoFocusAbs = ""
 					a.recordTabVisit(abs)
 					if a.cfg.AutoFollowTree {
 						a.revealFileInTree(t.doc.RelPath)

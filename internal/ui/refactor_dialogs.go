@@ -450,6 +450,13 @@ func (a *App) switchWorkspace(dir string) {
 	a.activeAbs = ""
 	a.expandedDirs = make(map[string]bool)
 	a.treeSelectedDir = ""
+	a.treeSelected = make(map[string]bool)
+	a.treeAnchorRel = ""
+	a.treeFocusedRel = ""
+	a.pendingTreeReveal = ""
+	a.pendingTreeFocusScroll = ""
+	a.treeDeleteConfirm = false
+	a.treeDeleteTargets = nil
 	a.treeFilter = ""
 	a.treeEditMode = ""
 	a.navBack = nil

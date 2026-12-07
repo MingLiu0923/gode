@@ -117,10 +117,18 @@ type App struct {
 	expandedDirs   map[string]bool
 	treeFilter     string
 	treeFilterOpen bool
-	treeScroll     ui.ScrollState
-	treeSelectedDir string
-	pendingTreeReveal string
-	treeEditMode   string // "", "new_file", "new_folder", "rename"
+	treeScroll              ui.ScrollState
+	treeSelectedDir         string
+	treeSelected            map[string]bool // multi-selected slash-normalized relative paths (files & folders)
+	treeAnchorRel           string          // anchor row relPath for Shift range selection
+	treeFocusedRel          string          // focused cursor row relPath for keyboard tree navigation
+	pendingTreeReveal      string
+	pendingTreeFocusScroll string
+	suppressAutoFocusAbs   string
+	pendingFocusEditorAbs  string
+	treeDeleteConfirm      bool
+	treeDeleteTargets       []string
+	treeEditMode            string // "", "new_file", "new_folder", "rename"
 	treeEditTarget string
 	treeEditValue  string
 	treeEditErr            string
@@ -408,6 +416,7 @@ func newApp(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit bool) *App {
 		bindings:             keymap.Resolve(cfg.KeymapPreset, cfg.KeymapOverrides),
 		tabs:                 make(map[string]*editorTab),
 		expandedDirs:         make(map[string]bool),
+		treeSelected:         make(map[string]bool),
 		showSidebar:          true,
 		sidebarWidth:         theme.SidebarDefaultW,
 		splitWidth:           540,
@@ -800,6 +809,7 @@ func (a *App) openFileTab(path string) {
 	a.activeDiffKey = ""
 	a.page = 0
 	a.activeAbs = tab.doc.AbsPath
+	a.suppressAutoFocusAbs = ""
 	if a.provisionalAbs == tab.doc.AbsPath {
 		a.provisionalAbs = ""
 	}
@@ -1782,7 +1792,7 @@ func (a *App) hasBlockingModal() bool {
 		a.branchPickerOpen || a.newBranchOpen || a.conflictsModalOpen || a.ideaMergeOpen ||
 		a.tabSwitcherOpen || a.settingsOpen || a.dirtyCloseOpen || a.gotoLineOpen ||
 		a.smartStepOpen || a.breakpointsOpen || a.aiReviewOpen || a.wsSymbolsOpen || a.bookmarksOpen ||
-		a.runConfigOpen || a.recentFilesOpen || a.peekDefOpen
+		a.runConfigOpen || a.recentFilesOpen || a.peekDefOpen || a.treeDeleteConfirm
 }
 
 func (a *App) jumpLastEditLocation() {
@@ -2649,6 +2659,7 @@ func (a *App) view(c *ui.Context) {
 					}
 					ui.Box(c.Key("workspace-col")).Grow(1).MinWidth(0).FillHeight().
 						Transition(sbTrans).Children(func() {
+						tab = a.currentTab()
 						a.workspaceColumn(c, p, tab)
 					})
 				})
@@ -2806,6 +2817,9 @@ func (a *App) view(c *ui.Context) {
 	if a.dirtyCloseOpen {
 		a.dirtyCloseModal(c, p)
 	}
+	if a.treeDeleteConfirm {
+		a.treeDeleteConfirmModal(c, p)
+	}
 	if a.gotoLineOpen {
 		a.gotoLineModal(c, p)
 	}
@@ -2835,6 +2849,12 @@ func (a *App) view(c *ui.Context) {
 	}
 	if a.eng.PendingPermission() != nil {
 		a.mcpPermissionModal(c, p)
+	}
+	if a.suppressAutoFocusAbs != "" && a.activeAbs != a.suppressAutoFocusAbs {
+		a.suppressAutoFocusAbs = ""
+	}
+	if a.pendingFocusEditorAbs != "" && a.activeAbs != a.pendingFocusEditorAbs {
+		a.pendingFocusEditorAbs = ""
 	}
 }
 
