@@ -576,6 +576,19 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 			Shortcut: a.shortcutHint(keymap.ActionShowSettings),
 			Run:      func() { a.openSettings("general") },
 		},
+		{
+			ID: "check-updates", Category: "关于", Title: "检查 Gode 更新 (Check for Updates)",
+			Shortcut: "",
+			Run: func() {
+				a.openSettings("about")
+				a.checkForUpdatesAsync(true)
+			},
+		},
+		{
+			ID: "about-gode", Category: "关于", Title: "关于 Gode 与版本信息 (About & Updates)",
+			Shortcut: "",
+			Run:      func() { a.openSettings("about") },
+		},
 	}
 }
 

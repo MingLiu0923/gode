@@ -1,7 +1,13 @@
 {
-  "name": "Gode",
-  "id": "dev.gode.ide",
+  "name": "gode",
+  "identifier": "dev.gode.ide",
   "version": "0.3.0",
-  "main": "./cmd/gode",
-  "description": "AI-Native Go IDE built in pure Go on MyGo, uniting Winc craft, GoLand ergonomics, and Passenger MCP"
+  "out": "build",
+  "copyright": "Copyright (c) 2026 banmashushu (MIT License)",
+  "macos": {
+    "minimumSystemVersion": "13.0",
+    "infoPlist": {
+      "LSApplicationCategoryType": "public.app-category.developer-tools"
+    }
+  }
 }

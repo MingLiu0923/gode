@@ -6,7 +6,7 @@ APP_DIR="$ROOT_DIR/dist/Gode.app"
 BIN_DIR="$APP_DIR/Contents/MacOS"
 RES_DIR="$APP_DIR/Contents/Resources"
 ASSETS_DIR="$ROOT_DIR/assets"
-VERSION="${VERSION:-0.3.0}"
+VERSION="${VERSION:-$(python3 -c 'import json; print(json.load(open("'"$ROOT_DIR"'/mygo.json"))["version"])')}"
 
 echo "Building Gode v$VERSION for macOS..."
 mkdir -p "$BIN_DIR" "$RES_DIR" "$ASSETS_DIR"
@@ -16,7 +16,7 @@ if [ ! -f "$ASSETS_DIR/Gode.icns" ]; then
   (cd "$ROOT_DIR" && go run ./scripts/gen_icon.go "$ASSETS_DIR/icon_1024.png" "$ASSETS_DIR/Gode.icns")
 fi
 
-(cd "$ROOT_DIR" && go build -ldflags="-s -w" -o "$BIN_DIR/Gode" ./cmd/gode)
+(cd "$ROOT_DIR" && go build -ldflags="-s -w" -o "$BIN_DIR/Gode" .)
 cp "$ASSETS_DIR/Gode.icns" "$RES_DIR/Gode.icns"
 
 cat > "$APP_DIR/Contents/Info.plist" <<EOF

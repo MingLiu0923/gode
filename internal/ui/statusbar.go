@@ -173,6 +173,29 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 
 		ui.Box(c).Grow(1)
 
+		// Available Update Pill (visible when a newer GitHub Release is detected or ready to relaunch)
+		if a.updateNeedsRelaunch || a.updateResult.HasUpdate {
+			updBtn := ui.Row(c.Key("sb-update")).Height(20).Padding(0, 7).Gap(4).AlignItems(ui.Center).Radius(4).
+				Background(p.AccentFill.Alpha(0.18))
+			if updBtn.Hovered() {
+				updBtn.Background(p.AccentFill.Alpha(0.28))
+			}
+			updBtn.Children(func() {
+				lbl := "↑ " + a.updateResult.Latest
+				if a.updateNeedsRelaunch {
+					lbl = "↻ 重启更新"
+				}
+				ui.Text(c, lbl).FontSize(11).Bold().TextColor(p.Accent)
+			})
+			if updBtn.Clicked() {
+				if a.updateNeedsRelaunch {
+					a.relaunchAfterUpdate()
+				} else {
+					a.openSettings("about")
+				}
+			}
+		}
+
 		// Quick Blame Toggle
 		if a.gitStatus.IsRepo {
 			blBtn := ui.Row(c.Key("sb-blame")).Height(20).Padding(0, 6).AlignItems(ui.Center).Radius(4)

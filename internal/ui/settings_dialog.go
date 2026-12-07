@@ -26,6 +26,7 @@ var settingsNavItems = []settingsNavItem{
 	{id: "git", label: "Git 版本控制"},
 	{id: "mcp", label: "MCP 与安全"},
 	{id: "keymap", label: "快捷键 (IDEA 导入)"},
+	{id: "about", label: "关于 Gode 与更新"},
 }
 
 func (a *App) openSettings(page string) {
@@ -66,11 +67,14 @@ func (a *App) settingsModal(c *ui.Context, p theme.Palette) {
 						row.Background(p.Hover)
 					}
 					row.Children(func() {
-						txt := ui.Text(c, item.label).FontSize(12)
+						txt := ui.Text(c, item.label).FontSize(12).Grow(1)
 						if active {
 							txt.Bold().TextColor(p.Text)
 						} else {
 							txt.TextColor(p.TextMuted)
+						}
+						if item.id == "about" && (a.updateResult.HasUpdate || a.updateNeedsRelaunch) {
+							ui.Box(c).Width(7).Height(7).Radius(3.5).Background(p.Accent)
 						}
 					})
 					if row.Clicked() {
@@ -124,6 +128,8 @@ func (a *App) settingsModal(c *ui.Context, p theme.Palette) {
 							a.settingsMCPPage(c, p)
 						case "keymap":
 							a.settingsKeymapPage(c, p)
+						case "about":
+							a.settingsAboutPage(c, p)
 						}
 					})
 				})

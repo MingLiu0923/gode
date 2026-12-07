@@ -1,0 +1,413 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build & publish (e.g. v0.3.0; defaults to the latest stable version tag)"
+        required: false
+        type: string
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag to build & publish (e.g. v0.3.1)"
+        required: true
+        type: string
+      caller:
+        description: "Who calls this workflow (auto-release)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  resolve:
+    name: Resolve Release Tag
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      commit: ${{ steps.meta.outputs.commit }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          CALLER: ${{ inputs.caller }}
+        run: |
+          set -euo pipefail
+          TAG_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+          STABLE_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          die() { echo "::error::release: $*" >&2; exit 1; }
+          CALLED=""
+          if [[ -n "${CALLER:-}" ]]; then
+            [[ "$CALLER" == "auto-release" ]] || die "unknown caller $(printf '%q' "$CALLER")"
+            [[ -n "${INPUT_TAG:-}" ]] || die "a called release requires inputs.tag"
+            TAG="$INPUT_TAG"; SOURCE="auto-release (${EVENT_NAME:-?})"; CALLED=1
+          else
+          case "${EVENT_NAME:-}" in
+            push)
+              [[ "${REF_TYPE:-}" == "tag" ]] || die "a push release runs for tags only, not ${REF_TYPE:-?} ${REF_NAME:-?}"
+              TAG="${REF_NAME:-}"; SOURCE="pushed tag" ;;
+            workflow_dispatch)
+              if [[ -n "${INPUT_TAG:-}" ]]; then
+                TAG="$INPUT_TAG"; SOURCE="manual input"
+              else
+                TAG=""
+                while IFS= read -r t; do
+                  if [[ "$t" =~ $STABLE_RE ]]; then TAG="$t"; break; fi
+                done < <(git tag --list 'v*' --sort=-v:refname)
+                [[ -n "$TAG" ]] || die "no stable version tag to release"
+                SOURCE="latest stable tag"
+              fi ;;
+            workflow_call)
+              die "a called release requires inputs.caller" ;;
+            *) die "unexpected event ${EVENT_NAME:-<none>}" ;;
+          esac
+          fi
+          [[ ${#TAG} -le 64 && "$TAG" =~ $TAG_RE ]] || die "not a release tag (want vMAJOR.MINOR.PATCH[-PRERELEASE]): $(printf '%q' "$TAG")"
+          if [[ -n "$CALLED" ]]; then
+            git fetch --no-tags origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          fi
+          COMMIT="$(git rev-parse --verify --quiet "refs/tags/$TAG^{commit}" || true)"
+          [[ -n "$COMMIT" ]] || die "refs/tags/$TAG does not exist (a branch named $TAG is not a release)"
+          REFS="$(git ls-remote --tags origin "refs/tags/$TAG" "refs/tags/$TAG^{}")" || die "cannot list tags of origin"
+          REMOTE="$(awk -v r="refs/tags/$TAG^{}" '$2 == r { print $1 }' <<<"$REFS")"
+          [[ -n "$REMOTE" ]] || REMOTE="$(awk -v r="refs/tags/$TAG" '$2 == r { print $1 }' <<<"$REFS")"
+          [[ -n "$REMOTE" ]] || die "$TAG is not on origin"
+          [[ "$REMOTE" == "$COMMIT" ]] || die "$TAG names $COMMIT locally but $REMOTE on origin"
+          VERSION="${TAG#v}"
+          MANIFEST="$(git show "$COMMIT:mygo.json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')"
+          DEFAULT="$(git show "$COMMIT:internal/buildinfo/buildinfo.go" | sed -n 's/^const DefaultVersion = "\([^"]*\)"$/\1/p')"
+          [[ "$MANIFEST" == "$VERSION" ]] || die "$TAG builds app version $MANIFEST (mygo.json), not $VERSION"
+          [[ "$DEFAULT" == "$VERSION" ]] || die "$TAG builds DefaultVersion $DEFAULT (internal/buildinfo), not $VERSION"
+          echo "release: $SOURCE $TAG -> $COMMIT, app version $VERSION"
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "commit=$COMMIT"
+          } >> "$GITHUB_OUTPUT"
+
+  build-macos:
+    name: Build macOS (arm64)
+    needs: resolve
+    runs-on: macos-15
+    concurrency:
+      group: release-${{ needs.resolve.outputs.tag }}-macos
+      cancel-in-progress: false
+    env:
+      GOTOOLCHAIN: auto
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+      RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+      RELEASE_COMMIT: ${{ needs.resolve.outputs.commit }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Check release tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          die() { echo "::error::release: $*" >&2; exit 1; }
+          [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || die "not a commit: $(printf '%q' "$RELEASE_COMMIT")"
+          [[ "$(git rev-parse HEAD)" == "$RELEASE_COMMIT" ]] || die "checked out $(git rev-parse HEAD), not $RELEASE_COMMIT"
+          [[ -z "$(git status --porcelain)" ]] || die "the checkout of $RELEASE_TAG is not clean"
+          TAGGED="$(git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG^{commit}" || true)"
+          [[ "$TAGGED" == "$RELEASE_COMMIT" ]] || die "$RELEASE_TAG now names ${TAGGED:-nothing}, not $RELEASE_COMMIT resolved earlier"
+          echo "release: building $RELEASE_TAG at $RELEASE_COMMIT, app version $RELEASE_VERSION"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet & pre-release tests
+        run: |
+          set -euo pipefail
+          go tool mygo vet .
+          CGO_ENABLED=0 go test -count=1 ./internal/ui/...
+          go test -race -count=1 ./internal/buildinfo/... ./internal/config/... ./internal/engine/... ./internal/git/... ./internal/ipc/... ./internal/keymap/... ./internal/mcpserver/... .
+
+      - name: Build macOS app & DMG
+        run: go tool mygo build -platform darwin/arm64
+
+      - name: Package macOS artifacts
+        run: |
+          mkdir -p dist
+          VERSION="$RELEASE_VERSION"
+          shopt -s nullglob
+          for dmg in build/darwin-arm64/*.dmg; do
+            cp "$dmg" "dist/gode-${VERSION}-darwin-arm64.dmg"
+            break
+          done
+          ditto -c -k --sequesterRsrc --keepParent \
+            build/darwin-arm64/gode.app \
+            "dist/gode-${VERSION}-darwin-arm64.zip"
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: dist/*
+
+  build-linux:
+    name: Build Linux (amd64)
+    needs: resolve
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-${{ needs.resolve.outputs.tag }}-linux
+      cancel-in-progress: false
+    env:
+      GOTOOLCHAIN: auto
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+      RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+      RELEASE_COMMIT: ${{ needs.resolve.outputs.commit }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Check release tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          die() { echo "::error::release: $*" >&2; exit 1; }
+          [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || die "not a commit: $(printf '%q' "$RELEASE_COMMIT")"
+          [[ "$(git rev-parse HEAD)" == "$RELEASE_COMMIT" ]] || die "checked out $(git rev-parse HEAD), not $RELEASE_COMMIT"
+          [[ -z "$(git status --porcelain)" ]] || die "the checkout of $RELEASE_TAG is not clean"
+          TAGGED="$(git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG^{commit}" || true)"
+          [[ "$TAGGED" == "$RELEASE_COMMIT" ]] || die "$RELEASE_TAG now names ${TAGGED:-nothing}, not $RELEASE_COMMIT resolved earlier"
+          echo "release: building $RELEASE_TAG at $RELEASE_COMMIT, app version $RELEASE_VERSION"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build Linux packages
+        run: go tool mygo build -platform linux/amd64
+
+      - name: Package Linux artifacts
+        run: |
+          mkdir -p dist
+          shopt -s nullglob
+          for f in build/linux-amd64/*.tar.gz build/linux-amd64/*.deb build/linux-amd64/*.rpm; do
+            cp "$f" dist/
+          done
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist/*
+
+  build-windows:
+    name: Build Windows (amd64)
+    needs: resolve
+    runs-on: windows-latest
+    concurrency:
+      group: release-${{ needs.resolve.outputs.tag }}-windows
+      cancel-in-progress: false
+    env:
+      GOTOOLCHAIN: auto
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+      RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+      RELEASE_COMMIT: ${{ needs.resolve.outputs.commit }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Check release tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          die() { echo "::error::release: $*" >&2; exit 1; }
+          [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || die "not a commit: $(printf '%q' "$RELEASE_COMMIT")"
+          [[ "$(git rev-parse HEAD)" == "$RELEASE_COMMIT" ]] || die "checked out $(git rev-parse HEAD), not $RELEASE_COMMIT"
+          [[ -z "$(git status --porcelain)" ]] || die "the checkout of $RELEASE_TAG is not clean"
+          TAGGED="$(git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG^{commit}" || true)"
+          [[ "$TAGGED" == "$RELEASE_COMMIT" ]] || die "$RELEASE_TAG now names ${TAGGED:-nothing}, not $RELEASE_COMMIT resolved earlier"
+          echo "release: building $RELEASE_TAG at $RELEASE_COMMIT, app version $RELEASE_VERSION"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build Windows binary & installer
+        shell: pwsh
+        run: go tool mygo build -platform windows/amd64
+
+      - name: Package Windows artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $ver = $env:RELEASE_VERSION
+          Get-ChildItem -Path build/windows-amd64 -Filter "*setup*.exe" | ForEach-Object {
+            Copy-Item $_.FullName -Destination "dist/gode-setup-$ver-windows-amd64.exe"
+          }
+          $portable = New-Item -ItemType Directory -Force -Path "dist/portable/gode"
+          Copy-Item "build/windows-amd64/gode.exe" -Destination $portable
+          if (Test-Path "build/windows-amd64/ghostty-vt.dll") {
+            Copy-Item "build/windows-amd64/ghostty-vt.dll" -Destination $portable
+          }
+          if (Test-Path "build/windows-amd64/icon.png") {
+            Copy-Item "build/windows-amd64/icon.png" -Destination $portable
+          }
+          Compress-Archive -Path "dist/portable/gode" -DestinationPath "dist/gode-$ver-windows-amd64.zip" -Force
+          Remove-Item -Recurse -Force "dist/portable"
+          Get-ChildItem dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: [resolve, build-macos, build-linux, build-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ needs.resolve.outputs.tag }}-publish
+      cancel-in-progress: false
+    env:
+      RELEASE_TAG: ${{ needs.resolve.outputs.tag }}
+      RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+      RELEASE_COMMIT: ${{ needs.resolve.outputs.commit }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.commit }}
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Check release tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          die() { echo "::error::release: $*" >&2; exit 1; }
+          [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || die "not a commit: $(printf '%q' "$RELEASE_COMMIT")"
+          [[ "$(git rev-parse HEAD)" == "$RELEASE_COMMIT" ]] || die "checked out $(git rev-parse HEAD), not $RELEASE_COMMIT"
+          [[ -z "$(git status --porcelain)" ]] || die "the checkout of $RELEASE_TAG is not clean"
+          TAGGED="$(git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG^{commit}" || true)"
+          [[ "$TAGGED" == "$RELEASE_COMMIT" ]] || die "$RELEASE_TAG now names ${TAGGED:-nothing}, not $RELEASE_COMMIT resolved earlier"
+          echo "release: building $RELEASE_TAG at $RELEASE_COMMIT, app version $RELEASE_VERSION"
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          (cd artifacts && sha256sum * > SHA256SUMS.txt)
+          ls -lh artifacts/
+
+      - name: Extract release notes from CHANGELOG.md
+        run: |
+          python3 - "$RELEASE_TAG" <<'PY' > release-notes.md
+          import pathlib, re, sys
+          tag = sys.argv[1]
+          ver = tag.lstrip("v")
+          cl = pathlib.Path("CHANGELOG.md")
+          notes = ""
+          if cl.exists():
+              txt = cl.read_text()
+              m = re.search(rf"^##\s+{re.escape(tag)}\b.*?\n(.*?)(?=^##\s+v|\Z)", txt, re.M | re.S)
+              if m:
+                  notes = m.group(1).strip()
+          if notes:
+              print(notes)
+              print()
+          print("### Downloads & Installation")
+          print(f"- **macOS (Apple Silicon)**: Download `gode-{ver}-darwin-arm64.dmg` (or `.zip`) and drag `gode.app` to `/Applications`.")
+          print("  - If macOS Gatekeeper blocks first launch on this ad-hoc signed build, run:")
+          print("    ```bash")
+          print("    xattr -cr /Applications/gode.app")
+          print("    ```")
+          print(f"- **Windows (x64)**: Run `gode-setup-{ver}-windows-amd64.exe` installer, or unzip `gode-{ver}-windows-amd64.zip`.")
+          print(f"- **Linux (x64)**: Install `gode_{ver}_amd64.deb` / `gode-{ver}-1.x86_64.rpm`, or unpack `gode-{ver}-linux-amd64.tar.gz`.")
+          PY
+          cat release-notes.md
+
+      - name: Check tag on GitHub
+        run: |
+          set -euo pipefail
+          die() { echo "::error::release: $*" >&2; exit 1; }
+          [[ "$(git rev-parse HEAD)" == "$RELEASE_COMMIT" ]] || die "the build is of $(git rev-parse HEAD), not $RELEASE_COMMIT"
+          REFS="$(git ls-remote --tags origin "refs/tags/$RELEASE_TAG" "refs/tags/$RELEASE_TAG^{}")" || die "cannot list tags of origin"
+          REMOTE="$(awk -v r="refs/tags/$RELEASE_TAG^{}" '$2 == r { print $1 }' <<<"$REFS")"
+          [[ -n "$REMOTE" ]] || REMOTE="$(awk -v r="refs/tags/$RELEASE_TAG" '$2 == r { print $1 }' <<<"$REFS")"
+          [[ -n "$REMOTE" ]] || die "$RELEASE_TAG is not on origin; refusing to let the release create it"
+          [[ "$REMOTE" == "$RELEASE_COMMIT" ]] || die "$RELEASE_TAG on origin names $REMOTE, not the built $RELEASE_COMMIT"
+          echo "release: origin has $RELEASE_TAG at the built commit $RELEASE_COMMIT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          STABLE_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [[ ! "$RELEASE_TAG" =~ $STABLE_RE ]]; then
+            MARKS=(--prerelease=true --latest=false)
+          else
+            MARKS=(--prerelease=false)
+          fi
+          die() { echo "::error::release: $*" >&2; exit 1; }
+          VIEW_ERR="$(mktemp)"
+          if VIEW="$(gh release view "$RELEASE_TAG" --json isDraft,assets 2>"$VIEW_ERR")"; then
+            WAS_DRAFT="$(VIEW="$VIEW" python3 -c 'import json,os; print("true" if json.loads(os.environ["VIEW"])["isDraft"] else "false")')" \
+              || die "cannot parse the existing release of $RELEASE_TAG"
+            gh release upload "$RELEASE_TAG" artifacts/* --clobber
+            NAMES="$(gh release view "$RELEASE_TAG" --json isDraft,assets 2>"$VIEW_ERR")" \
+              || die "cannot read $RELEASE_TAG back after uploading: $(cat "$VIEW_ERR")"
+            NAMES="$NAMES" python3 - artifacts/* <<'PY' || die "$RELEASE_TAG is missing uploaded artifacts; left as it was"
+          import json, os, sys
+          from pathlib import Path
+          have = {a["name"] for a in json.loads(os.environ["NAMES"])["assets"]}
+          missing = [Path(f).name for f in sys.argv[1:] if Path(f).name not in have]
+          if missing:
+              print("missing: " + ", ".join(missing), file=sys.stderr)
+          sys.exit(1 if missing else 0)
+          PY
+            EDIT=(--verify-tag "${MARKS[@]}" --notes-file release-notes.md)
+            if [[ "$WAS_DRAFT" == "true" ]]; then
+              EDIT+=(--draft=false)
+            fi
+            gh release edit "$RELEASE_TAG" "${EDIT[@]}"
+          elif grep -qi 'release not found' "$VIEW_ERR"; then
+            gh release create "$RELEASE_TAG" artifacts/* \
+              --verify-tag \
+              "${MARKS[@]}" \
+              --title "Gode ${RELEASE_TAG}" \
+              --notes-file release-notes.md
+          else
+            die "cannot read the GitHub Release of $RELEASE_TAG: $(cat "$VIEW_ERR")"
+          fi

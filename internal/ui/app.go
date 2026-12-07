@@ -14,6 +14,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
+	"gode/internal/buildinfo"
 	"gode/internal/config"
 	"gode/internal/dap"
 	"gode/internal/engine"
@@ -196,6 +197,17 @@ type App struct {
 	ideaImportErr     string
 	editingActionID   string
 	editingStrokeText string
+
+	// In-app update check & SHA256-verified self-updater state
+	updateChecking      bool
+	updateChecked       bool
+	updateResult        buildinfo.UpdateResult
+	updateErr           string
+	updateDownloading   bool
+	updateDLProgress    float32
+	updateDLText        string
+	updateNeedsRelaunch bool
+	updateActionErr     string
 
 	navChoices []engine.NavChoice
 	navBack           []navEntry
@@ -510,6 +522,13 @@ func RunWithOptions(eng *engine.Engine, mcpLabel string, opts RunOptions) error 
 		a.win.OnClosed(func() {
 			a.saveSession()
 			a.closeAllTerminals()
+		})
+		time.AfterFunc(2500*time.Millisecond, func() {
+			if a.win != nil {
+				a.win.Update(func() {
+					a.checkForUpdatesAsync(false)
+				})
+			}
 		})
 	})
 

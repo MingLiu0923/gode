@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: macOS (arm64) Vet & Race Tests
+    runs-on: macos-15
+    env:
+      GOTOOLCHAIN: auto
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: MyGo vet
+        run: go tool mygo vet .
+
+      - name: Run UI tests
+        run: CGO_ENABLED=0 go test -count=1 ./internal/ui/...
+
+      - name: Run core tests with race detector
+        run: |
+          go test -race -count=1 \
+            ./internal/buildinfo/... \
+            ./internal/cli/... \
+            ./internal/config/... \
+            ./internal/dap/... \
+            ./internal/engine/... \
+            ./internal/git/... \
+            ./internal/gotools/... \
+            ./internal/ipc/... \
+            ./internal/keymap/... \
+            ./internal/lsp/... \
+            ./internal/mcpserver/... \
+            ./internal/theme/... \
+            .
+
+  linux:
+    name: Linux (amd64) Build & Tests
+    runs-on: ubuntu-latest
+    env:
+      GOTOOLCHAIN: auto
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build all packages
+        run: CGO_ENABLED=0 go build ./...
+
+      - name: Run UI & core tests
+        run: |
+          CGO_ENABLED=0 go test -count=1 ./internal/ui/...
+          go test -race -count=1 ./internal/buildinfo/... ./internal/config/... ./internal/engine/... ./internal/git/... ./internal/ipc/... ./internal/keymap/... ./internal/mcpserver/...
+
+      - name: Verify MyGo Linux build
+        run: go tool mygo build -platform linux/amd64
+
+  windows:
+    name: Windows (amd64) Build & Tests
+    runs-on: windows-latest
+    env:
+      GOTOOLCHAIN: auto
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build all packages
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED = "0"
+          go build ./...
+
+      - name: Run portable unit tests
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED = "0"
+          go test -count=1 ./internal/buildinfo/... ./internal/config/... ./internal/keymap/... ./internal/theme/... ./internal/ui/...
+
+      - name: Verify MyGo Windows build
+        shell: pwsh
+        run: go tool mygo build -platform windows/amd64 -skip-installer
