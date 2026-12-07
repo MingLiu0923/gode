@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -483,18 +484,21 @@ func (a *App) switchWorkspace(dir string) {
 		a.onWorkspaceSwitch(newEng)
 	}
 
-	// Configure multi-language LSPs & FS watcher for the new workspace asynchronously; close old engine cleanly.
+	// Configure multi-language LSPs (lazy on-demand start!) & FS watcher for the new
+	// workspace asynchronously; close old engine cleanly and release unused OS pages.
 	lspConfigs := a.cfg.BuildLSPConfigs()
 	newEng.ConfigureLSPs(lspConfigs)
+	a.applyFormatterConfig(newEng)
 	newEng.SetAutoStartLSP(true)
+	if activeTab := a.currentTab(); activeTab != nil && activeTab.doc != nil && !activeTab.doc.LargeFile && !activeTab.doc.BinaryFile {
+		newEng.EnsureLSPForDoc(activeTab.doc)
+	}
 	go func() {
 		if oldEng != nil {
 			_ = oldEng.Close()
+			debug.FreeOSMemory()
 		}
 		newEng.StartWatcher(1200 * time.Millisecond)
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-		defer cancel()
-		newEng.StartWorkspaceLSPs(ctx)
 	}()
 
 	a.statusMsg = "已切换项目: " + filepath.Base(dir)

@@ -1,14 +1,16 @@
 package theme
 
 import (
+	"math"
 	"strings"
 
 	"github.com/egoist/mygo/plugins/sfsymbols"
 	"github.com/egoist/mygo/ui"
 )
 
-// IconSpec pairs a native macOS SF Symbol name with a crisp 16x16 Winc-weight
-// (1.35px stroke) SVG fallback for Linux/Windows or older macOS.
+// IconSpec holds a crisp 24x24 vector SVG rendered through MyGo's pixel-snapped
+// glyph-atlas icon pipeline (`ui.Icon`), guaranteeing 1:1 physical Retina sharpness
+// across macOS, Linux, and Windows without CoreGraphics bitmap downscale blur.
 type IconSpec struct {
 	SFName   string
 	Weight   sfsymbols.Weight
@@ -19,323 +21,332 @@ var (
 	IconSidebar = IconSpec{
 		SFName:   "sidebar.left",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<rect x="2" y="2.5" width="12" height="11" rx="2"/><line x1="6" y1="2.5" x2="6" y2="13.5"/>`),
+		Fallback: svg24(`<rect width="18" height="18" x="3" y="3" rx="2.5"/><path d="M9 3v18"/>`),
 	}
 	IconFolder = IconSpec{
 		SFName:   "folder",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5v-7Z"/>`),
+		Fallback: svg24(`<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>`),
 	}
 	IconFolderFill = IconSpec{
 		SFName:   "folder.fill",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16Fill(`<path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5v-7Z"/>`),
+		Fallback: svg24Fill(`<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>`),
 	}
 	IconSearch = IconSpec{
 		SFName:   "magnifyingglass",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<circle cx="7.2" cy="7.2" r="4.5"/><line x1="10.6" y1="10.6" x2="13.8" y2="13.8"/>`),
+		Fallback: svg24(`<circle cx="11" cy="11" r="7.5"/><path d="m20.5 20.5-4.3-4.3"/>`),
 	}
 	IconGit = IconSpec{
 		SFName:   "arrow.triangle.branch",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<circle cx="4.5" cy="4" r="1.6"/><circle cx="11.5" cy="4" r="1.6"/><circle cx="4.5" cy="12" r="1.6"/><path d="M4.5 5.6v4.8M11.5 5.6c0 2.6-7 1.8-7 4.8"/>`),
+		Fallback: svg24(`<line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>`),
 	}
 	IconClock = IconSpec{
 		SFName:   "arrow.clockwise",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<path d="M13 8a5 5 0 1 1-1.4-3.5L13 6"/><polyline points="13 2.8 13 6 9.8 6"/>`),
+		Fallback: svg24(`<path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/>`),
 	}
 	IconBack = IconSpec{
 		SFName:   "chevron.left",
 		Weight:   sfsymbols.Medium,
-		Fallback: svg16(`<polyline points="10 3.5 5.5 8 10 12.5"/>`),
+		Fallback: svg24(`<path d="m15 18-6-6 6-6"/>`),
 	}
 	IconForward = IconSpec{
 		SFName:   "chevron.right",
 		Weight:   sfsymbols.Medium,
-		Fallback: svg16(`<polyline points="6 3.5 10.5 8 6 12.5"/>`),
+		Fallback: svg24(`<path d="m9 18 6-6-6-6"/>`),
 	}
 	IconPlay = IconSpec{
 		SFName:   "play.fill",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16Fill(`<polygon points="4.5 3 13 8 4.5 13 4.5 3"/>`),
+		Fallback: svg24Fill(`<polygon points="6 4 20 12 6 20 6 4"/>`),
 	}
 	IconStop = IconSpec{
 		SFName:   "stop.fill",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16Fill(`<rect x="4" y="4" width="8" height="8" rx="1.5"/>`),
+		Fallback: svg24Fill(`<rect x="5" y="5" width="14" height="14" rx="2.5"/>`),
 	}
 	IconStepOvr = IconSpec{
 		SFName:   "arrow.uturn.right",
 		Weight:   sfsymbols.Medium,
-		Fallback: svg16(`<path d="M3 8a5 5 0 0 1 9-3l1.5 1.5"/><polyline points="13.5 3.5 13.5 6.5 10.5 6.5"/><circle cx="8" cy="11.5" r="1.4"/>`),
+		Fallback: svg24(`<path d="M4 12a8 8 0 0 1 13.7-5.6L20 9"/><path d="M20 4v5h-5"/><circle cx="12" cy="18" r="2"/>`),
 	}
 	IconStepIn = IconSpec{
 		SFName:   "arrow.down.to.line",
 		Weight:   sfsymbols.Medium,
-		Fallback: svg16(`<line x1="8" y1="2.5" x2="8" y2="10"/><polyline points="5.2 7.4 8 10.2 10.8 7.4"/><circle cx="8" cy="12.8" r="1.2"/>`),
+		Fallback: svg24(`<path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><circle cx="12" cy="20" r="1.8"/>`),
 	}
 	IconPanel = IconSpec{
 		SFName:   "rectangle.bottomthird.inset.filled",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<rect x="2" y="2.5" width="12" height="11" rx="2"/><line x1="2" y1="10" x2="14" y2="10"/>`),
+		Fallback: svg24(`<rect width="18" height="18" x="3" y="3" rx="2.5"/><path d="M3 15h18"/>`),
 	}
 	IconDockR = IconSpec{
 		SFName:   "rectangle.rightthird.inset.filled",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<rect x="2" y="2.5" width="12" height="11" rx="2"/><line x1="10" y1="2.5" x2="10" y2="13.5"/>`),
+		Fallback: svg24(`<rect width="18" height="18" x="3" y="3" rx="2.5"/><path d="M15 3v18"/>`),
 	}
 	IconMax = IconSpec{
 		SFName:   "arrow.up.left.and.arrow.down.right",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<polyline points="9.5 2.5 13.5 2.5 13.5 6.5"/><polyline points="6.5 13.5 2.5 13.5 2.5 9.5"/><line x1="13.5" y1="2.5" x2="9" y2="7"/><line x1="2.5" y1="13.5" x2="7" y2="9"/>`),
+		Fallback: svg24(`<path d="M15 3h6v6"/><path d="M9 21H3v-6"/><path d="m21 3-7 7"/><path d="m3 21 7-7"/>`),
 	}
 	IconGear = IconSpec{
 		SFName:   "gearshape",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<circle cx="8" cy="8" r="2.2"/><circle cx="8" cy="8" r="5.5" stroke-dasharray="2.4 2.1"/>`),
+		Fallback: svg24(`<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>`),
 	}
 	IconClose = IconSpec{
 		SFName:   "xmark",
 		Weight:   sfsymbols.Medium,
-		Fallback: svg16(`<line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/>`),
+		Fallback: svg24(`<path d="M18 6 6 18"/><path d="m6 6 12 12"/>`),
 	}
 	IconPlus = IconSpec{
 		SFName:   "plus",
 		Weight:   sfsymbols.Medium,
-		Fallback: svg16(`<line x1="8" y1="3.5" x2="8" y2="12.5"/><line x1="3.5" y1="8" x2="12.5" y2="8"/>`),
+		Fallback: svg24(`<path d="M12 5v14"/><path d="M5 12h14"/>`),
 	}
 	IconFile = IconSpec{
 		SFName:   "doc.text",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<path d="M9.5 2H4.2A1.2 1.2 0 0 0 3 3.2v9.6A1.2 1.2 0 0 0 4.2 14h7.6a1.2 1.2 0 0 0 1.2-1.2V5.5L9.5 2Z"/><polyline points="9.5 2 9.5 5.5 13 5.5"/>`),
+		Fallback: svg24(`<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/>`),
 	}
 	IconChevR = IconSpec{
 		SFName:   "chevron.right",
 		Weight:   sfsymbols.Light,
-		Fallback: svg16(`<polyline points="6.2 4 10.2 8 6.2 12"/>`),
+		Fallback: svg24(`<path d="m9 18 6-6-6-6"/>`),
 	}
 	IconChevD = IconSpec{
 		SFName:   "chevron.down",
 		Weight:   sfsymbols.Light,
-		Fallback: svg16(`<polyline points="4 6.2 8 10.2 12 6.2"/>`),
+		Fallback: svg24(`<path d="m6 9 6 6 6-6"/>`),
 	}
 	IconStash = IconSpec{
 		SFName:   "archivebox",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<rect x="2" y="3" width="12" height="3" rx="1"/><path d="M3 6v6.5A1.5 1.5 0 0 0 4.5 14h7a1.5 1.5 0 0 0 1.5-1.5V6"/><line x1="6.5" y1="9" x2="9.5" y2="9"/>`),
+		Fallback: svg24(`<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/>`),
 	}
 	IconCode = IconSpec{
 		SFName:   "chevron.left.forwardslash.chevron.right",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<polyline points="5.5 4.5 2.5 8 5.5 11.5"/><polyline points="10.5 4.5 13.5 8 10.5 11.5"/><line x1="9" y1="3.5" x2="7" y2="12.5"/>`),
+		Fallback: svg24(`<path d="m18 16 4-4-4-4"/><path d="m6 8-4 4 4 4"/><path d="m14.5 4-5 16"/>`),
 	}
 	IconTest = IconSpec{
 		SFName:   "checkmark.seal",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<circle cx="8" cy="8" r="5.5"/><polyline points="5.5 8 7.2 9.8 10.8 6.2"/>`),
+		Fallback: svg24(`<circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/>`),
 	}
 	IconCube = IconSpec{
 		SFName:   "shippingbox",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<polygon points="8 2 13.5 5 13.5 11 8 14 2.5 11 2.5 5 8 2"/><line x1="8" y1="8" x2="8" y2="14"/><line x1="8" y1="8" x2="13.5" y2="5"/><line x1="8" y1="8" x2="2.5" y2="5"/>`),
+		Fallback: svg24(`<path d="M11 21.73a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73z"/><path d="M12 22V12"/><path d="m3.3 7 8.7 5 8.7-5"/>`),
 	}
 	IconBraces = IconSpec{
 		SFName:   "curlybraces",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<path d="M5.5 3C4.2 3 4 3.8 4 5v1.6c0 .8-.5 1.4-1.3 1.4.8 0 1.3.6 1.3 1.4V11c0 1.2.2 2 1.5 2M10.5 3c1.3 0 1.5.8 1.5 2v1.6c0 .8.5 1.4 1.3 1.4-.8 0-1.3.6-1.3 1.4V11c0 1.2-.2 2-1.5 2"/>`),
+		Fallback: svg24(`<path d="M8 3H7a2 2 0 0 0-2 2v5a2 2 0 0 1-2 2 2 2 0 0 1 2 2v5c0 1.1.9 2 2 2h1"/><path d="M16 21h1a2 2 0 0 0 2-2v-5c0-1.1.9-2 2-2a2 2 0 0 1-2-2V5a2 2 0 0 0-2-2h-1"/>`),
 	}
 	IconSliders = IconSpec{
 		SFName:   "slider.horizontal.3",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<line x1="2.5" y1="4.5" x2="13.5" y2="4.5"/><line x1="2.5" y1="8" x2="13.5" y2="8"/><line x1="2.5" y1="11.5" x2="13.5" y2="11.5"/>`),
+		Fallback: svg24(`<line x1="4" x2="20" y1="6" y2="6"/><line x1="4" x2="20" y1="12" y2="12"/><line x1="4" x2="20" y1="18" y2="18"/><circle cx="9" cy="6" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="10" cy="18" r="2"/>`),
 	}
 	IconTerm = IconSpec{
 		SFName:   "terminal",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<rect x="2" y="3" width="12" height="10" rx="2"/><polyline points="4.8 6.5 7 8.5 4.8 10.5"/><line x1="8.2" y1="10.5" x2="11.2" y2="10.5"/>`),
+		Fallback: svg24(`<rect width="18" height="18" x="3" y="3" rx="2.5"/><path d="m7 15 3-3-3-3"/><path d="M13 15h4"/>`),
 	}
 	IconAI = IconSpec{
 		SFName:   "sparkles",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<path d="M8 2.2l1.2 3.8L13 7.2 9.2 8.4 8 12.2 6.8 8.4 3 7.2l3.8-1.2L8 2.2Z"/>`),
+		Fallback: svg24(`<path d="M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3Z"/>`),
 	}
 	IconDebug = IconSpec{
 		SFName:   "ladybug",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<ellipse cx="8" cy="8.5" rx="3.5" ry="4.2"/><line x1="8" y1="4.3" x2="8" y2="12.7"/><line x1="3" y1="7" x2="4.6" y2="7.5"/><line x1="11.4" y1="7.5" x2="13" y2="7"/><line x1="3" y1="10.2" x2="4.6" y2="9.7"/><line x1="11.4" y1="9.7" x2="13" y2="10.2"/>`),
+		Fallback: svg24(`<path d="m8 2 1.88 1.88"/><path d="M14.12 3.88 16 2"/><path d="M9 7.13v-1a3 3 0 1 1 6 0v1"/><path d="M12 20c-3.3 0-6-2.7-6-6v-3a4 4 0 0 1 4-4h4a4 4 0 0 1 4 4v3c0 3.3-2.7 6-6 6"/><path d="M12 20v-9"/><path d="M6.53 9C4.6 8.8 3 7.1 3 5"/><path d="M6 13H2"/><path d="M3 21c0-2.1 1.7-3.9 3.8-4"/><path d="M20.97 5c0 2.1-1.6 3.8-3.5 4"/><path d="M22 13h-4"/><path d="M17.2 17c2.1.1 3.8 1.9 3.8 4"/>`),
 	}
 	IconProfiler = IconSpec{
 		SFName:   "flame",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<path d="M8.4 2.2C9.8 4.4 12 5.8 12 9a4 4 0 1 1-8 0c0-1.6.7-3 1.7-4.1.2 1.1.8 1.8 1.5 2-.1-1.8.4-3.3 1.2-4.7Z"/>`),
+		Fallback: svg24(`<path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/>`),
 	}
 	IconSmartStep = IconSpec{
 		SFName:   "arrow.turn.down.right",
 		Weight:   sfsymbols.Medium,
-		Fallback: svg16(`<path d="M3.5 3.5v5h8.5"/><polyline points="9.2 5.8 12 8.5 9.2 11.2"/>`),
+		Fallback: svg24(`<polyline points="15 10 20 15 15 20"/><path d="M4 4v7a4 4 0 0 0 4 4h12"/>`),
 	}
 	IconFolderOpen = IconSpec{
 		SFName:   "folder.fill",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16Fill(`<path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5v-7Z"/>`),
+		Fallback: svg24(`<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>`),
 	}
 	IconNewFile = IconSpec{
 		SFName:   "doc.badge.plus",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<path d="M9 2H4.2A1.2 1.2 0 0 0 3 3.2v9.6A1.2 1.2 0 0 0 4.2 14h7.6a1.2 1.2 0 0 0 1.2-1.2V6L9 2Z"/><line x1="8" y1="7" x2="8" y2="11.4"/><line x1="5.8" y1="9.2" x2="10.2" y2="9.2"/>`),
+		Fallback: svg24(`<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M9 15h6"/><path d="M12 18v-6"/>`),
 	}
 	IconNewFolder = IconSpec{
 		SFName:   "folder.badge.plus",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5A1.5 1.5 0 0 1 12.5 13h-9A1.5 1.5 0 0 1 2 11.5v-7Z"/><line x1="8" y1="6.8" x2="8" y2="10.8"/><line x1="6" y1="8.8" x2="10" y2="8.8"/>`),
+		Fallback: svg24(`<path d="M12 10v6"/><path d="M9 13h6"/><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>`),
 	}
 	IconCollapseAll = IconSpec{
 		SFName:   "rectangle.compress.vertical",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<rect x="2.5" y="6.2" width="11" height="3.6" rx="1"/><polyline points="6 3 8 4.8 10 3"/><polyline points="6 13 8 11.2 10 13"/>`),
+		Fallback: svg24(`<path d="m7 20 5-5 5 5"/><path d="m7 4 5 5 5-5"/>`),
 	}
 	IconLocate = IconSpec{
 		SFName:   "scope",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<circle cx="8" cy="8" r="4.5"/><line x1="8" y1="1.8" x2="8" y2="4.2"/><line x1="8" y1="11.8" x2="8" y2="14.2"/><line x1="1.8" y1="8" x2="4.2" y2="8"/><line x1="11.8" y1="8" x2="14.2" y2="8"/>`),
+		Fallback: svg24(`<circle cx="12" cy="12" r="8"/><line x1="22" x2="18" y1="12" y2="12"/><line x1="6" x2="2" y1="12" y2="12"/><line x1="12" x2="12" y1="6" y2="2"/><line x1="12" x2="12" y1="22" y2="18"/>`),
 	}
 	IconCommand = IconSpec{
 		SFName:   "command",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<rect x="5.5" y="5.5" width="5" height="5"/><circle cx="4.2" cy="4.2" r="1.4"/><circle cx="11.8" cy="4.2" r="1.4"/><circle cx="4.2" cy="11.8" r="1.4"/><circle cx="11.8" cy="11.8" r="1.4"/>`),
+		Fallback: svg24(`<path d="M15 6v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3V6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3"/>`),
 	}
 	IconSymbol = IconSpec{
 		SFName:   "list.bullet.indent",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<line x1="3" y1="4.5" x2="13" y2="4.5"/><line x1="5.5" y1="8" x2="13" y2="8"/><line x1="5.5" y1="11.5" x2="13" y2="11.5"/>`),
+		Fallback: svg24(`<line x1="4" x2="20" y1="6" y2="6"/><line x1="8" x2="20" y1="12" y2="12"/><line x1="8" x2="20" y1="18" y2="18"/>`),
 	}
 	IconPull = IconSpec{
 		SFName:   "arrow.down",
 		Weight:   sfsymbols.Medium,
-		Fallback: svg16(`<line x1="8" y1="3" x2="8" y2="12.5"/><polyline points="4.5 9 8 12.5 11.5 9"/>`),
+		Fallback: svg24(`<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>`),
 	}
 	IconPush = IconSpec{
 		SFName:   "arrow.up",
 		Weight:   sfsymbols.Medium,
-		Fallback: svg16(`<line x1="8" y1="13" x2="8" y2="3.5"/><polyline points="4.5 7 8 3.5 11.5 7"/>`),
+		Fallback: svg24(`<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>`),
 	}
 	IconUndo = IconSpec{
 		SFName:   "arrow.uturn.backward",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<polyline points="5.5 4 2.5 7 5.5 10"/><path d="M3 7h6.5a3.5 3.5 0 0 1 0 7H7"/>`),
+		Fallback: svg24(`<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"/>`),
 	}
 	IconMinus = IconSpec{
 		SFName:   "minus",
 		Weight:   sfsymbols.Medium,
-		Fallback: svg16(`<line x1="3.5" y1="8" x2="12.5" y2="8"/>`),
+		Fallback: svg24(`<path d="M5 12h14"/>`),
 	}
 	IconClear = IconSpec{
 		SFName:   "trash",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<polyline points="3 4.5 13 4.5"/><path d="M5 4.5V3.2A1 1 0 0 1 6 2.2h4a1 1 0 0 1 1 1v1.3"/><path d="M4.2 4.5l.7 8.5a1.2 1.2 0 0 0 1.2 1h3.8a1.2 1.2 0 0 0 1.2-1l.7-8.5"/>`),
+		Fallback: svg24(`<path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/>`),
 	}
 	IconAlert = IconSpec{
 		SFName:   "exclamationmark.triangle",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<path d="M8 2.6L13.8 13H2.2L8 2.6Z"/><line x1="8" y1="6.4" x2="8" y2="9.4"/><circle cx="8" cy="11.2" r="0.6"/>`),
+		Fallback: svg24(`<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/>`),
+	}
+	IconErrorCircle = IconSpec{
+		SFName:   "xmark.circle",
+		Weight:   sfsymbols.Regular,
+		Fallback: svg24(`<circle cx="12" cy="12" r="9.5"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/>`),
 	}
 	IconImage = IconSpec{
 		SFName:   "photo",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<rect x="2" y="3" width="12" height="10" rx="1.8"/><circle cx="5.6" cy="6.4" r="1.1"/><path d="M2.6 11.4l3-3 2.4 2.2 1.8-1.8 3.6 2.6"/>`),
+		Fallback: svg24(`<rect width="18" height="18" x="3" y="3" rx="2.5"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>`),
 	}
 	IconNewWindow = IconSpec{
 		SFName:   "macwindow.badge.plus",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<rect x="2" y="3" width="12" height="10" rx="1.8"/><line x1="2" y1="6" x2="14" y2="6"/><line x1="10.5" y1="8.2" x2="10.5" y2="11.6"/><line x1="8.8" y1="9.9" x2="12.2" y2="9.9"/>`),
+		Fallback: svg24(`<rect width="18" height="16" x="3" y="4" rx="2.5"/><path d="M3 9h18"/><path d="M15 12.5v5"/><path d="M12.5 15h5"/>`),
 	}
 	IconOpenExternal = IconSpec{
 		SFName:   "arrow.up.right.square",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<rect x="2.5" y="3.5" width="10" height="10" rx="1.8"/><polyline points="8.5 3.5 13 3.5 13 8"/><line x1="7.5" y1="9" x2="13" y2="3.5"/>`),
+		Fallback: svg24(`<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>`),
 	}
 	IconPalette = IconSpec{
 		SFName:   "paintpalette",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<path d="M8 2.2a5.8 5.8 0 1 0 0 11.6c1 0 1.6-.6 1.6-1.4 0-.5-.2-.9-.4-1.2-.2-.3-.1-.8.4-.8h1.5a2.7 2.7 0 0 0 2.7-2.7A5.6 5.6 0 0 0 8 2.2Z"/><circle cx="5.4" cy="6.6" r="0.8"/><circle cx="7.8" cy="5" r="0.8"/><circle cx="10.4" cy="6.2" r="0.8"/>`),
+		Fallback: svg24(`<circle cx="13.5" cy="6.5" r=".75"/><circle cx="17.5" cy="10.5" r=".75"/><circle cx="8.5" cy="7.5" r=".75"/><circle cx="6.5" cy="12.5" r=".75"/><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"/>`),
 	}
 	IconKeyboard = IconSpec{
 		SFName:   "keyboard",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<rect x="1.8" y="4" width="12.4" height="8" rx="1.6"/><line x1="4.2" y1="6.8" x2="5.6" y2="6.8"/><line x1="7.3" y1="6.8" x2="8.7" y2="6.8"/><line x1="10.4" y1="6.8" x2="11.8" y2="6.8"/><line x1="5" y1="9.6" x2="11" y2="9.6"/>`),
+		Fallback: svg24(`<rect width="20" height="14" x="2" y="5" rx="2.5"/><path d="M6 9h.01"/><path d="M10 9h.01"/><path d="M14 9h.01"/><path d="M18 9h.01"/><path d="M7 15h10"/>`),
 	}
 	IconGlobe = IconSpec{
 		SFName:   "globe",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<circle cx="8" cy="8" r="5.6"/><ellipse cx="8" cy="8" rx="2.6" ry="5.6"/><line x1="2.4" y1="8" x2="13.6" y2="8"/>`),
+		Fallback: svg24(`<circle cx="12" cy="12" r="9.5"/><path d="M12 2.5a14.5 14.5 0 0 0 0 19 14.5 14.5 0 0 0 0-19"/><path d="M2.5 12h19"/>`),
 	}
 	IconInfo = IconSpec{
 		SFName:   "info.circle",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<circle cx="8" cy="8" r="5.6"/><line x1="8" y1="7.2" x2="8" y2="11"/><circle cx="8" cy="5.2" r="0.5"/>`),
+		Fallback: svg24(`<circle cx="12" cy="12" r="9.5"/><path d="M12 16v-4"/><path d="M12 8h.01"/>`),
 	}
 	IconDownload = IconSpec{
 		SFName:   "arrow.down.circle",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<circle cx="8" cy="8" r="5.6"/><line x1="8" y1="5" x2="8" y2="10.5"/><polyline points="5.6 8.2 8 10.6 10.4 8.2"/>`),
+		Fallback: svg24(`<circle cx="12" cy="12" r="9.5"/><path d="M12 8v8"/><path d="m8 12 4 4 4-4"/>`),
 	}
 	IconCopy = IconSpec{
 		SFName:   "doc.on.doc",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<rect x="5.5" y="5" width="7.5" height="8.5" rx="1.3"/><path d="M10.5 5V3.6A1.3 1.3 0 0 0 9.2 2.3H4.3A1.3 1.3 0 0 0 3 3.6v6.2A1.3 1.3 0 0 0 4.3 11H5.5"/>`),
+		Fallback: svg24(`<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>`),
 	}
 	IconCheck = IconSpec{
 		SFName:   "checkmark",
 		Weight:   sfsymbols.Medium,
-		Fallback: svg16(`<polyline points="3.5 8.5 6.6 11.5 12.6 4.8"/>`),
+		Fallback: svg24(`<path d="M20 6 9 17l-5-5"/>`),
 	}
 	IconSplit = IconSpec{
 		SFName:   "rectangle.split.2x1",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<rect x="2" y="2.8" width="12" height="10.4" rx="1.8"/><line x1="8" y1="2.8" x2="8" y2="13.2"/>`),
+		Fallback: svg24(`<rect width="18" height="18" x="3" y="3" rx="2.5"/><path d="M12 3v18"/>`),
 	}
 	IconDiff = IconSpec{
 		SFName:   "plus.forwardslash.minus",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<line x1="3" y1="5.2" x2="7.2" y2="5.2"/><line x1="5.1" y1="3.1" x2="5.1" y2="7.3"/><line x1="8.8" y1="10.8" x2="13" y2="10.8"/><line x1="11.8" y1="3.4" x2="4.2" y2="12.6"/>`),
+		Fallback: svg24(`<path d="M12 3v14"/><path d="M5 10h14"/><path d="M5 21h14"/>`),
 	}
 	IconRefresh = IconSpec{
 		SFName:   "arrow.triangle.2.circlepath",
 		Weight:   sfsymbols.Regular,
-		Fallback: svg16(`<path d="M12.8 6.4A5 5 0 0 0 4 4.8"/><polyline points="13 3.4 13 6.5 9.9 6.5"/><path d="M3.2 9.6A5 5 0 0 0 12 11.2"/><polyline points="3 12.6 3 9.5 6.1 9.5"/>`),
+		Fallback: svg24(`<path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/>`),
+	}
+	IconHistory = IconSpec{
+		SFName:   "clock.arrow.circlepath",
+		Weight:   sfsymbols.Regular,
+		Fallback: svg24(`<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>`),
 	}
 )
 
-// DrawIcon draws a native macOS SF Symbol (HiDPI, optically balanced via Natural)
-// with an automatic crisp 16x16 SVG fallback on Linux/Windows.
+// DrawIcon draws ic via MyGo's pixel-snapped vector SVG glyph renderer (`ui.Icon`),
+// rasterizing directly at 1:1 physical Retina pixels with zero bilinear upscaling blur.
 func DrawIcon(c *ui.Context, ic IconSpec, size float32, color ui.Color) {
-	sfsymbols.Symbol(c, ic.SFName).
-		Size(size).
-		Weight(ic.Weight).
-		Color(color).
-		Natural().
-		Fallback(ic.Fallback)
+	if ic.Fallback == nil {
+		return
+	}
+	px := float32(math.Round(float64(size)))
+	if px < 9 {
+		px = 9
+	}
+	ui.Icon(c, ic.Fallback).FontSize(px).TextColor(color).Shrink(0)
 }
 
-// drawLangBadge renders a Winc-style borderless micro-monogram language icon
-// (e.g. GO in cyan, JA in Java orange-red, TS in cobalt, PY in blue, RS in rust)
-// with whisper-light translucent tint and zero heavy box borders so file trees
-// and tabs stay airy, crisp, and immediately scannable on both Light and Dark themes.
+// drawLangBadge renders a Winc-style crisp borderless colored monogram icon
+// (e.g. GO in cyan, JA in coral-orange, TS in cobalt, PY in blue, RS in rust)
+// directly on the row surface with zero boxy background tile so file trees and
+// tabs stay airy, calm, and immediately scannable on both Light and Dark themes.
 func drawLangBadge(c *ui.Context, label string, darkCol, lightCol ui.Color, p Palette) {
 	col := darkCol
-	bgA := float32(0.105)
 	if !p.Dark {
 		col = lightCol
-		bgA = 0.08
 	}
-	fontSize := float32(7.9)
+	fontSize := float32(8.6)
 	if len(label) == 1 {
-		fontSize = 8.6
+		fontSize = 10.5
 	}
-	ui.Row(c).Width(17).Height(14).Shrink(0).Center().Radius(3).
-		Background(col.Alpha(bgA)).Children(func() {
+	ui.Row(c).Width(17).Height(15).Shrink(0).Center().Children(func() {
 		ui.Text(c, label).FontSize(fontSize).Bold().TextColor(col).SingleLine()
 	})
 }
@@ -352,7 +363,7 @@ func DrawFileIcon(c *ui.Context, name string, p Palette) {
 	case strings.HasSuffix(lower, ".go"):
 		drawLangBadge(c, "GO", ui.Hex("#4AD4F2"), ui.Hex("#00799A"), p)
 	case lower == "go.mod" || lower == "go.sum" || lower == "go.work":
-		DrawIcon(c, IconCube, 13.5, pickThemeColor(p, "#4AD4F2", "#00799A"))
+		DrawIcon(c, IconCube, 14, pickThemeColor(p, "#4AD4F2", "#00799A"))
 
 	// Java & JVM (Maven / Gradle / Kotlin / Scala)
 	case strings.HasSuffix(lower, "test.java") || strings.HasSuffix(lower, "tests.java"):
@@ -382,19 +393,19 @@ func DrawFileIcon(c *ui.Context, name string, p Palette) {
 	case strings.HasSuffix(lower, ".svelte"):
 		drawLangBadge(c, "SV", ui.Hex("#F77E54"), ui.Hex("#C93E14"), p)
 	case lower == "package.json" || lower == "tsconfig.json" || lower == "jsconfig.json":
-		DrawIcon(c, IconCube, 13.5, pickThemeColor(p, "#5FBFA0", "#147D5B"))
+		DrawIcon(c, IconCube, 14, pickThemeColor(p, "#5FBFA0", "#147D5B"))
 
 	// Python
 	case strings.HasSuffix(lower, ".py") || strings.HasSuffix(lower, ".pyi"):
 		drawLangBadge(c, "PY", ui.Hex("#73ADFF"), ui.Hex("#265EA6"), p)
 	case lower == "pyproject.toml" || lower == "requirements.txt" || lower == "setup.py":
-		DrawIcon(c, IconCube, 13.5, pickThemeColor(p, "#73ADFF", "#265EA6"))
+		DrawIcon(c, IconCube, 14, pickThemeColor(p, "#73ADFF", "#265EA6"))
 
 	// Rust
 	case strings.HasSuffix(lower, ".rs"):
 		drawLangBadge(c, "RS", ui.Hex("#EC8A62"), ui.Hex("#B53E0B"), p)
 	case lower == "cargo.toml" || lower == "cargo.lock":
-		DrawIcon(c, IconCube, 13.5, pickThemeColor(p, "#EC8A62", "#B53E0B"))
+		DrawIcon(c, IconCube, 14, pickThemeColor(p, "#EC8A62", "#B53E0B"))
 
 	// C / C++ / Swift / Zig / Lua / Ruby / PHP / Dart
 	case strings.HasSuffix(lower, ".cpp") || strings.HasSuffix(lower, ".cc") || strings.HasSuffix(lower, ".cxx") || strings.HasSuffix(lower, ".hpp"):
@@ -432,17 +443,20 @@ func DrawFileIcon(c *ui.Context, name string, p Palette) {
 	case strings.HasSuffix(lower, ".xml"):
 		drawLangBadge(c, "XM", ui.Hex("#E7A860"), ui.Hex("#A25F13"), p)
 	case strings.HasSuffix(lower, ".json") || strings.HasSuffix(lower, ".jsonc"):
-		DrawIcon(c, IconBraces, 13.5, p.Warning)
+		DrawIcon(c, IconBraces, 14, p.Warning)
 	case strings.HasSuffix(lower, ".yaml") || strings.HasSuffix(lower, ".yml") || strings.HasSuffix(lower, ".toml") || strings.HasSuffix(lower, ".env") || strings.HasSuffix(lower, ".properties") || strings.HasSuffix(lower, ".ini") || lower == ".gitignore" || lower == ".gitattributes":
-		DrawIcon(c, IconSliders, 13.5, p.Error.Alpha(0.85))
+		DrawIcon(c, IconSliders, 14, p.Error.Alpha(0.85))
 	case strings.HasSuffix(lower, ".sh") || strings.HasSuffix(lower, ".zsh") || strings.HasSuffix(lower, ".bash") || lower == "makefile" || lower == "gnumakefile":
-		DrawIcon(c, IconTerm, 13.5, p.GitAdd)
+		DrawIcon(c, IconTerm, 14, p.GitAdd)
 	case strings.HasSuffix(lower, ".md") || strings.HasSuffix(lower, ".mdx") || strings.HasSuffix(lower, ".markdown"):
-		drawLangBadge(c, "MD", p.Accent, p.Accent, p)
+		col := pickThemeColor(p, "#63A4F5", "#2B6CB0")
+		ui.Row(c).Width(17).Height(15).Shrink(0).Center().Children(func() {
+			ui.Text(c, "#").FontSize(12.5).Bold().TextColor(col).SingleLine()
+		})
 	case strings.HasSuffix(lower, ".png") || strings.HasSuffix(lower, ".jpg") || strings.HasSuffix(lower, ".jpeg") || strings.HasSuffix(lower, ".gif") || strings.HasSuffix(lower, ".webp") || strings.HasSuffix(lower, ".svg") || strings.HasSuffix(lower, ".ico"):
-		DrawIcon(c, IconImage, 13.5, p.AIViolet)
+		DrawIcon(c, IconImage, 14, p.AIViolet)
 	default:
-		DrawIcon(c, IconFile, 13.5, p.TextMuted)
+		DrawIcon(c, IconFile, 14, p.TextMuted)
 	}
 }
 
@@ -453,10 +467,10 @@ func pickThemeColor(p Palette, darkHex, lightHex string) ui.Color {
 	return ui.Hex(lightHex)
 }
 
-func svg16(body string) *ui.SVG {
-	return ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">` + body + `</svg>`))
+func svg24(body string) *ui.SVG {
+	return ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round">` + body + `</svg>`))
 }
 
-func svg16Fill(body string) *ui.SVG {
-	return ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="currentColor" stroke="none">` + body + `</svg>`))
+func svg24Fill(body string) *ui.SVG {
+	return ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor" stroke="none">` + body + `</svg>`))
 }

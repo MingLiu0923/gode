@@ -185,7 +185,12 @@ func OpenWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) {
 	a.win = win
 	registerWindowApp(win, a)
 
+	win.OnBlur(func() {
+		a.maybeAutoSaveOnFocusLeave("")
+	})
+
 	win.OnClosed(func() {
+		a.stopAllTimers()
 		a.saveSession()
 		a.closeAllTerminals()
 		unregisterWindowApp(win)

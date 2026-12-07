@@ -18,6 +18,7 @@ import (
 	"gode/internal/config"
 	"gode/internal/engine"
 	"gode/internal/git"
+	"gode/internal/keymap"
 	"gode/internal/theme"
 )
 
@@ -300,6 +301,93 @@ func (a *App) applyEditorSettings(st *editor.State, p theme.Palette, absPath str
 	} else {
 		st.Indent = editor.IndentTabs
 	}
+	st.Bindings = a.editorBindings()
+}
+
+var editorDirectCommands = map[keymap.ActionID]editor.Command{
+	keymap.ActionDeleteLine:         editor.DeleteLine,
+	keymap.ActionToggleLineComment:  editor.ToggleComment,
+	keymap.ActionToggleBlockComment: editor.ToggleBlockComment,
+	keymap.ActionExtendSelection:    editor.SelectLarger,
+	keymap.ActionShrinkSelection:    editor.SelectSmaller,
+	keymap.ActionMoveLineUp:         editor.MoveLinesUp,
+	keymap.ActionMoveLineDown:       editor.MoveLinesDown,
+	keymap.ActionMoveStatementUp:    editor.MoveLinesUp,
+	keymap.ActionMoveStatementDown:  editor.MoveLinesDown,
+	keymap.ActionStartNewLine:       editor.NewlineBelow,
+	keymap.ActionStartNewLineBefore: editor.NewlineAbove,
+	keymap.ActionJoinLines:          editor.JoinLines,
+	keymap.ActionMoveToBracket:      editor.MoveToBracket,
+	keymap.ActionCodeCompletion:     editor.ShowCompletions,
+	keymap.ActionQuickDoc:           editor.ShowHover,
+	keymap.ActionCollapseAll:        editor.FoldAll,
+	keymap.ActionExpandAll:          editor.UnfoldAll,
+}
+
+func (a *App) editorBindings() []editor.Binding {
+	sig := a.cfg.KeymapPreset
+	for _, b := range a.bindings {
+		sig += "|" + string(b.ID) + ":" + b.Stroke
+	}
+	if a.editorBindingsSig == sig && len(a.cachedEditorBindings) > 0 {
+		return a.cachedEditorBindings
+	}
+
+	out := make([]editor.Binding, 0, len(a.bindings)+20)
+	seen := make(map[struct {
+		m ui.Modifiers
+		k ui.Key
+	}]bool, len(a.bindings)+20)
+	add := func(mods ui.Modifiers, key ui.Key, cmd editor.Command) {
+		sk := struct {
+			m ui.Modifiers
+			k ui.Key
+		}{mods, key}
+		if seen[sk] {
+			return
+		}
+		seen[sk] = true
+		out = append(out, editor.Binding{Mods: mods, Key: key, Command: cmd})
+	}
+
+	// 1. Bind every configured keymap action: direct editor.Command for pure editing actions,
+	// or editor.NoCommand for app-level actions so MyGo's default Zed editor bindings never
+	// intercept IDEA / Winc / VS Code shortcuts (e.g. ⌘K, ⌘L, ⌘E, ⌥⌘L, ⌘F8, ⌘D, ⌘⌫, ⌥↑/↓).
+	for _, b := range a.bindings {
+		mods, key, ok := keymap.ParseStroke(b.Stroke)
+		if !ok {
+			continue
+		}
+		if cmd, isDirect := editorDirectCommands[b.ID]; isDirect {
+			add(mods, key, cmd)
+		} else {
+			add(mods, key, editor.NoCommand)
+		}
+	}
+
+	// 2. Preserve global IDE shortcuts & secondary IDEA aliases from Zed default hijacking.
+	isIdea := a.cfg.KeymapPreset == "" || a.cfg.KeymapPreset == "idea"
+	if isIdea {
+		add(ui.Cmd, ui.KeyBracketLeft, editor.NoCommand)  // Back alias (⌘[)
+		add(ui.Cmd, ui.KeyBracketRight, editor.NoCommand) // Forward alias (⌘])
+		add(ui.Cmd, ui.Key2, editor.NoCommand)            // Bookmarks (⌘2)
+	}
+	add(ui.Cmd, ui.KeyP, editor.NoCommand)            // Quick Open
+	add(ui.Cmd, ui.KeyO, editor.NoCommand)            // Open Folder
+	add(ui.Cmd, ui.KeyE, editor.NoCommand)            // Recent Files
+	add(ui.Cmd|ui.Shift, ui.KeyE, editor.NoCommand)   // Recent Locations
+	add(ui.Cmd|ui.Alt, ui.KeyF, editor.NoCommand)     // Replace Bar fallback
+	add(ui.Cmd|ui.Shift, ui.KeyP, editor.NoCommand)   // Command Palette
+	add(ui.Cmd|ui.Shift, ui.KeyA, editor.NoCommand)   // Find Action
+	add(ui.Cmd|ui.Shift, ui.KeyR, editor.NoCommand)   // Replace in Files
+	add(ui.Cmd, ui.KeyMinus, editor.NoCommand)        // Fold current block
+	add(ui.Cmd, ui.KeyEqual, editor.NoCommand)        // Unfold current block
+	add(ui.Ctrl, ui.KeyG, editor.SelectNext)          // Multi-cursor SelectNext (when not VS Code GoToLine)
+	add(ui.Ctrl|ui.Cmd, ui.KeyG, editor.SelectAllMatches)
+
+	a.editorBindingsSig = sig
+	a.cachedEditorBindings = out
+	return out
 }
 
 func (a *App) binaryFilePlaceholder(c *ui.Context, p theme.Palette, tab *editorTab) {

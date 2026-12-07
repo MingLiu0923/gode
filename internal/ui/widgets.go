@@ -95,7 +95,7 @@ func wincHorizontalSash(c *ui.Context, p theme.Palette, key string, size *float3
 // wincIconBtn renders Winc's signature borderless icon button: transparent at
 // rest, soft rounded Hover background, tinted active state, zero boxy border.
 func wincIconBtn(c *ui.Context, p theme.Palette, key string, ic theme.IconSpec, size float32, active, disabled bool, tip string) bool {
-	btn := ui.Row(c.Key(key)).Width(size).Height(size).Center().Radius(theme.RadiusRow).
+	btn := ui.Row(c.Key(key)).Width(size).Height(size).Shrink(0).Center().Radius(theme.RadiusRow).
 		Transition(theme.HoverTransition())
 	if !disabled {
 		btn.Cursor(ui.CursorPointer)
@@ -113,8 +113,17 @@ func wincIconBtn(c *ui.Context, p theme.Palette, key string, ic theme.IconSpec, 
 		btn.Background(p.Hover)
 		fg = p.Text
 	}
+	iconSz := float32(14)
+	switch {
+	case size >= 28:
+		iconSz = 16
+	case size >= 25:
+		iconSz = 15
+	case size < 21:
+		iconSz = 12
+	}
 	btn.Children(func() {
-		theme.DrawIcon(c, ic, 13.5, fg)
+		theme.DrawIcon(c, ic, iconSz, fg)
 	})
 	if disabled {
 		return false
@@ -124,7 +133,7 @@ func wincIconBtn(c *ui.Context, p theme.Palette, key string, ic theme.IconSpec, 
 
 // wincColoredIconBtn renders a borderless icon button with a semantic accent tint.
 func wincColoredIconBtn(c *ui.Context, p theme.Palette, key string, ic theme.IconSpec, size float32, tint ui.Color, tip string) bool {
-	btn := ui.Row(c.Key(key)).Width(size).Height(size).Center().Radius(theme.RadiusRow).
+	btn := ui.Row(c.Key(key)).Width(size).Height(size).Shrink(0).Center().Radius(theme.RadiusRow).
 		Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
 	if tip != "" {
 		btn.Label(tip).Tooltip(tip)
@@ -132,8 +141,12 @@ func wincColoredIconBtn(c *ui.Context, p theme.Palette, key string, ic theme.Ico
 	if btn.Hovered() {
 		btn.Background(p.Hover)
 	}
+	iconSz := float32(14)
+	if size >= 26 {
+		iconSz = 15
+	}
 	btn.Children(func() {
-		theme.DrawIcon(c, ic, 13, tint)
+		theme.DrawIcon(c, ic, iconSz, tint)
 	})
 	return btn.Clicked()
 }

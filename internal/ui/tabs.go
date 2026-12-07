@@ -59,10 +59,29 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 
 	var reorderSrc, reorderDst string
 	var listBtn ui.Element
+	activeTabKey := ""
+	if diffActive {
+		activeTabKey = "dtab:" + a.activeDiffKey
+	} else if a.activeAbs != "" {
+		activeTabKey = "tab:" + a.activeAbs
+	}
+	shouldRevealActive := activeTabKey != "" && activeTabKey != a.lastScrolledTabKey
 
 	bar.Children(func() {
-		// Horizontally scrollable file tabs + independent Diff Tabs
-		ui.ScrollHorizontal(c).Grow(1).MinWidth(0).FillHeight().Gap(3).AlignItems(ui.Center).Children(func() {
+		// Subtle left overflow button (appears only when tab strip is scrolled right)
+		if a.tabBarScroll.X > 2 {
+			if wincIconBtn(c, p, "tab-scroll-left", theme.IconBack, 20, false, false, a.tr("向左滚动标签", "Scroll tabs left")) {
+				target := a.tabBarScroll.X - 220
+				if target < 0 {
+					target = 0
+				}
+				a.tabBarScroll.ScrollTo(target, 0, ui.Smooth)
+			}
+		}
+
+		// Horizontally scrollable file tabs + independent Diff Tabs (auto-scrolls active tab into view)
+		ui.ScrollHorizontal(c.Key("editor-tab-strip")).TrackScroll(&a.tabBarScroll).Scrollbars(false).
+			Grow(1).MinWidth(0).FillHeight().Gap(3).AlignItems(ui.Center).Children(func() {
 			lastWasActive := false
 			renderedAny := false
 
@@ -74,7 +93,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				}
 				active := !diffActive && abs == a.activeAbs
 				if renderedAny && !active && !lastWasActive {
-					ui.Box(c).Width(1).Height(theme.TabDividerHeight).Background(p.TabDivider)
+					ui.Box(c).Width(1).Height(theme.TabDividerHeight).Shrink(0).Background(p.TabDivider)
 				}
 				renderedAny = true
 				lastWasActive = active
@@ -91,8 +110,16 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 
 				pill := ui.Row(c.Key("tab:"+abs)).Height(theme.TabHeight).Shrink(0).Padding(0, 6, 0, 9).Gap(5).
 					AlignItems(ui.Center).Radius(theme.RadiusTab).Cursor(ui.CursorPointer).
+					Tooltip(relSlash).
 					Transition(theme.SlideTransition()).
 					Drag(tabDragPayload{Abs: abs})
+				if active && shouldRevealActive {
+					pill.ScrollIntoView(ui.ScrollIntoViewOptions{
+						Inline:    ui.ScrollNearest,
+						Animation: &ui.Smooth,
+					})
+					a.lastScrolledTabKey = activeTabKey
+				}
 
 				hovered := pill.Hovered()
 				draggedPayload, isDragOver := ui.DragOver[tabDragPayload](pill)
@@ -124,7 +151,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					if gitCode != "" {
 						nameCol = a.treeGitColor(p, gitCode, false)
 					}
-					nameLbl := ui.Text(c, base).FontSize(12).TextColor(nameCol).SingleLine()
+					nameLbl := ui.Text(c, base).FontSize(12).TextColor(nameCol).MaxWidth(180).SingleLine().Ellipsis("…")
 					if active {
 						nameLbl.Bold()
 					}
@@ -132,7 +159,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 						nameLbl.Italic()
 					}
 					if parentDir != "" {
-						ui.Text(c, parentDir).FontSize(10.5).TextColor(p.TextDim).SingleLine()
+						ui.Text(c, parentDir).FontSize(10.5).TextColor(p.TextDim).MaxWidth(90).SingleLine().Ellipsis("…")
 					}
 
 					// Right slot: modified dot when dirty & unhovered, close × on hover or active
@@ -226,12 +253,22 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					return
 				}
 				if pill.Clicked() {
+					prevAbs := a.activeAbs
+					if prevAbs != "" && prevAbs != abs {
+						a.pushHistory()
+						a.maybeAutoSaveOnFocusLeave(prevAbs)
+					}
 					if !diffActive && a.activeAbs == abs && a.provisionalAbs == abs {
 						a.provisionalAbs = ""
 					}
 					a.activeDiffKey = ""
 					a.page = 0
 					a.activeAbs = abs
+					a.lastScrolledTabKey = ""
+					pill.ScrollIntoView(ui.ScrollIntoViewOptions{
+						Inline:    ui.ScrollNearest,
+						Animation: &ui.Smooth,
+					})
 					a.recordTabVisit(abs)
 					if a.cfg.AutoFollowTree {
 						a.revealFileInTree(t.doc.RelPath)
@@ -244,7 +281,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				dtCur := dt
 				active := a.activeDiffKey == dtCur.Key
 				if renderedAny && !active && !lastWasActive {
-					ui.Box(c).Width(1).Height(theme.TabDividerHeight).Background(p.TabDivider)
+					ui.Box(c).Width(1).Height(theme.TabDividerHeight).Shrink(0).Background(p.TabDivider)
 				}
 				renderedAny = true
 				lastWasActive = active
@@ -252,6 +289,13 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				pill := ui.Row(c.Key("dtab:"+dtCur.Key)).Height(theme.TabHeight).Shrink(0).Padding(0, 6, 0, 9).Gap(5).
 					AlignItems(ui.Center).Radius(theme.RadiusTab).Cursor(ui.CursorPointer).
 					Transition(theme.SlideTransition())
+				if active && shouldRevealActive {
+					pill.ScrollIntoView(ui.ScrollIntoViewOptions{
+						Inline:    ui.ScrollNearest,
+						Animation: &ui.Smooth,
+					})
+					a.lastScrolledTabKey = activeTabKey
+				}
 				hovered := pill.Hovered()
 				if active {
 					pill.Background(p.TabFill).BorderWidth(1).BorderColor(p.TabEdge)
@@ -320,6 +364,11 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				if pill.Clicked() {
 					a.activeDiffKey = dtCur.Key
 					a.page = 1
+					a.lastScrolledTabKey = ""
+					pill.ScrollIntoView(ui.ScrollIntoViewOptions{
+						Inline:    ui.ScrollNearest,
+						Animation: &ui.Smooth,
+					})
 					if dtCur.Kind == diffTabFile && dtCur.RelPath != "" {
 						a.gitDiffRelPath = dtCur.RelPath
 						a.gitDiffStaged = dtCur.Staged
@@ -330,6 +379,17 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				}
 			}
 		})
+
+		// Subtle right overflow button (appears only when more tabs extend past right edge)
+		if a.tabBarScroll.MaxX > 2 && a.tabBarScroll.X < a.tabBarScroll.MaxX-2 {
+			if wincIconBtn(c, p, "tab-scroll-right", theme.IconForward, 20, false, false, a.tr("向右滚动标签", "Scroll tabs right")) {
+				target := a.tabBarScroll.X + 220
+				if target > a.tabBarScroll.MaxX {
+					target = a.tabBarScroll.MaxX
+				}
+				a.tabBarScroll.ScrollTo(target, 0, ui.Smooth)
+			}
+		}
 
 		// Right: Minimalist Winc action cluster (+ Quick Open, ⌄ Tab List, and contextual-only Debug/AI pills)
 		ui.Row(c).Gap(3).Shrink(0).AlignItems(ui.Center).Children(func() {
@@ -381,7 +441,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				a.openQuickOpen()
 			}
 
-			listBtn = ui.Row(c.Key("tab-list-menu")).Width(24).Height(24).Center().Radius(theme.RadiusRow).
+			listBtn = ui.Row(c.Key("tab-list-menu")).Width(24).Height(24).Shrink(0).Center().Radius(theme.RadiusRow).
 				Cursor(ui.CursorPointer).Transition(theme.HoverTransition()).
 				Label(a.tr("打开的标签列表", "Open tabs list"))
 			fg := p.TextMuted
@@ -403,6 +463,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 
 	if reorderSrc != "" && reorderDst != "" {
 		a.reorderTab(reorderSrc, reorderDst)
+		a.lastScrolledTabKey = ""
 	}
 
 	// Tab List Popover Menu anchored directly below the ⌄ button.

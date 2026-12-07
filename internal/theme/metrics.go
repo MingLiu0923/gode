@@ -18,7 +18,7 @@ const (
 	TopBarHeight     float32 = 38
 	TabHeight        float32 = 26
 	TabDividerHeight float32 = 14
-	StatusBarHeight  float32 = 26
+	StatusBarHeight  float32 = 36
 	TrafficLightPad  float32 = 114
 	SidebarDefaultW  float32 = 248
 	SidebarMinW      float32 = 180

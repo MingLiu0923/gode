@@ -29,7 +29,7 @@ type treeDragItem struct {
 var iconSortOrder = theme.IconSpec{
 	SFName:   "arrow.up.arrow.down",
 	Weight:   sfsymbols.Regular,
-	Fallback: ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><line x1="5.2" y1="3" x2="5.2" y2="13"/><polyline points="2.8 5.4 5.2 3 7.6 5.4"/><line x1="10.8" y1="13" x2="10.8" y2="3"/><polyline points="8.4 10.6 10.8 13 13.2 10.6"/></svg>`)),
+	Fallback: ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="m21 16-4 4-4-4"/><path d="M17 20V4"/><path d="m3 8 4-4 4 4"/><path d="M7 4v16"/></svg>`)),
 }
 
 type cachedModEntry struct {
@@ -38,9 +38,110 @@ type cachedModEntry struct {
 }
 
 var (
-	treeModMu    sync.RWMutex
-	treeModCache = map[string]cachedModEntry{}
+	treeModMu       sync.RWMutex
+	treeModCache    = map[string]cachedModEntry{}
+	treeModCacheGen uint64
+
+	treeMemoMu sync.Mutex
+	treeMemos  = map[*App]*fileTreeMemo{}
 )
+
+type fileTreeMemoKey struct {
+	rootDir        string
+	filesLen       int
+	firstFile      string
+	lastFile       string
+	dirsLen        int
+	gitBranch      string
+	gitConflicts   int
+	gitStaged      int
+	gitUnstaged    int
+	gitIgnored     int
+	filter         string
+	sortByModTime  bool
+	compactFolders bool
+	modGen         uint64
+}
+
+type fileTreeMemo struct {
+	key         fileTreeMemoKey
+	nodes       []*treeNode
+	expandedSig uint64
+	filterAct   bool
+	flat        []flatTreeRow
+}
+
+func computeExpandedSig(m map[string]bool) uint64 {
+	var h uint64 = 14695981039346656037
+	var count uint64
+	for k, v := range m {
+		if !v {
+			continue
+		}
+		count++
+		var kh uint64 = 14695981039346656037
+		for i := 0; i < len(k); i++ {
+			kh ^= uint64(k[i])
+			kh *= 1099511628211
+		}
+		h ^= kh
+	}
+	return h ^ (count * 1099511628211)
+}
+
+func (a *App) cachedVisibleFileTree() ([]*treeNode, []flatTreeRow, bool) {
+	firstF, lastF := "", ""
+	if n := len(a.files); n > 0 {
+		firstF = a.files[0].RelPath
+		lastF = a.files[n-1].RelPath
+	}
+	treeModMu.RLock()
+	gen := treeModCacheGen
+	treeModMu.RUnlock()
+
+	key := fileTreeMemoKey{
+		rootDir:        a.eng.RootDir(),
+		filesLen:       len(a.files),
+		firstFile:      firstF,
+		lastFile:       lastF,
+		dirsLen:        len(a.workspaceDirs),
+		gitBranch:      a.gitStatus.Branch,
+		gitConflicts:   len(a.gitStatus.Conflicts),
+		gitStaged:      len(a.gitStatus.Staged),
+		gitUnstaged:    len(a.gitStatus.Unstaged),
+		gitIgnored:     len(a.gitStatus.Ignored),
+		filter:         a.treeFilter,
+		sortByModTime:  a.fileTreeSortByModTime,
+		compactFolders: a.fileTreeCompactFolders,
+		modGen:         gen,
+	}
+	filterActive := strings.TrimSpace(a.treeFilter) != ""
+	expSig := computeExpandedSig(a.expandedDirs)
+
+	treeMemoMu.Lock()
+	memo := treeMemos[a]
+	if memo == nil {
+		if len(treeMemos) > 32 {
+			clear(treeMemos)
+		}
+		memo = &fileTreeMemo{}
+		treeMemos[a] = memo
+	}
+	treeRebuilt := false
+	if memo.nodes == nil || memo.key != key {
+		memo.nodes = buildFileTreeOrdered(a.files, a.workspaceDirs, a.gitStatus, a.treeFilter, a.eng.RootDir(), a.fileTreeSortByModTime, a.fileTreeCompactFolders)
+		memo.key = key
+		treeRebuilt = true
+	}
+	if treeRebuilt || memo.flat == nil || memo.expandedSig != expSig || memo.filterAct != filterActive {
+		memo.flat = flattenVisibleTree(memo.nodes, a.expandedDirs, filterActive)
+		memo.expandedSig = expSig
+		memo.filterAct = filterActive
+	}
+	nodes, flat := memo.nodes, memo.flat
+	treeMemoMu.Unlock()
+	return nodes, flat, filterActive
+}
 
 func cachedPathModTime(absPath string) int64 {
 	if absPath == "" {
@@ -70,6 +171,7 @@ func cachedPathModTime(absPath string) int64 {
 func invalidateTreeModTimeCache() {
 	treeModMu.Lock()
 	treeModCache = map[string]cachedModEntry{}
+	treeModCacheGen++
 	treeModMu.Unlock()
 }
 
@@ -124,10 +226,10 @@ func mapGitStatusToTreeCode(st git.FileStatus) string {
 // buildFileTree converts workspace files, directories, and Git status/ignored maps
 // into a Winc-style sorted tree with bubbled folder Git dots and Compact Middle Folders.
 func buildFileTree(files []engine.FileEntry, dirs []string, gs git.StatusSnapshot, filter string) []*treeNode {
-	return buildFileTreeOrdered(files, dirs, gs, filter, "", false)
+	return buildFileTreeOrdered(files, dirs, gs, filter, "", false, true)
 }
 
-func buildFileTreeOrdered(files []engine.FileEntry, dirs []string, gs git.StatusSnapshot, filter, rootDir string, sortByModTime bool) []*treeNode {
+func buildFileTreeOrdered(files []engine.FileEntry, dirs []string, gs git.StatusSnapshot, filter, rootDir string, sortByModTime, compactFolders bool) []*treeNode {
 	filter = strings.ToLower(strings.TrimSpace(filter))
 	root := &treeNode{isDir: true}
 	dirMap := map[string]*treeNode{"": root}
@@ -292,9 +394,9 @@ func buildFileTreeOrdered(files []engine.FileEntry, dirs []string, gs git.Status
 	}
 	sortAndAggregate(root)
 
-	// Winc / GoLand Compact Middle Folders: merge single-child directory chains
-	// (e.g. `consumer / handler`) when not filtering.
-	if filter == "" {
+	// Optional Compact Middle Folders (OFF by default so folders show clean 1-level
+	// hierarchy like `request` -> `v1` instead of glued `request / v1`).
+	if compactFolders && filter == "" {
 		var compact func(list []*treeNode) []*treeNode
 		compact = func(list []*treeNode) []*treeNode {
 			for i, n := range list {
@@ -302,7 +404,7 @@ func buildFileTreeOrdered(files []engine.FileEntry, dirs []string, gs git.Status
 					continue
 				}
 				n.children = compact(n.children)
-				for len(n.children) == 1 && n.children[0].isDir && n.ignored == n.children[0].ignored {
+				for !n.ignored && len(n.segments) < 3 && len(n.children) == 1 && n.children[0].isDir && !n.children[0].ignored && len(n.segments)+len(n.children[0].segments) <= 3 {
 					child := n.children[0]
 					n.segments = append(n.segments, child.segments...)
 					n.name = strings.Join(n.segments, " / ")
@@ -666,10 +768,10 @@ func (a *App) sidebarView(c *ui.Context, p theme.Palette) {
 		ui.Row(c).Height(theme.TopBarHeight).Padding(0, 8, 0, theme.TrafficLightPad).AlignItems(ui.Center).
 			DragWindow().Children(func() {
 			ui.Box(c).Grow(1)
-			ui.Row(c.Key("sb-seg-group")).Height(26).Padding(2).Gap(2).Radius(theme.RadiusTab).
+			ui.Row(c.Key("sb-seg-group")).Height(28).Padding(2).Gap(2).Radius(theme.RadiusTab).
 				Background(p.Hover).AlignItems(ui.Center).Children(func() {
 				segBtn := func(idx int, key string, ic theme.IconSpec, tip string) {
-					btn := ui.Row(c.Key(key)).Width(28).Height(22).Center().Radius(theme.RadiusRow).
+					btn := ui.Row(c.Key(key)).Width(30).Height(24).Shrink(0).Center().Radius(theme.RadiusRow).
 						Label(tip).Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
 					fg := p.TextMuted
 					if a.sidebarTab == idx {
@@ -689,7 +791,7 @@ func (a *App) sidebarView(c *ui.Context, p theme.Palette) {
 								pill.Shadow(0, 1, 2, 0, ui.RGBA(0, 0, 0, 0.08))
 							}
 						}
-						theme.DrawIcon(c, ic, 13, fg)
+						theme.DrawIcon(c, ic, 15, fg)
 						if idx == 2 && a.gitStatus.IsRepo {
 							if len(a.gitStatus.Conflicts) > 0 {
 								ui.Box(c).Absolute().Right(3).Top(3).Width(5).Height(5).Radius(2.5).Background(p.Error)
@@ -718,18 +820,20 @@ func (a *App) sidebarView(c *ui.Context, p theme.Palette) {
 			badgeFg = ui.Hex("#24272E")
 		}
 
-		ui.Row(c).Height(34).Padding(0, 8, 0, 10).Gap(4).AlignItems(ui.Center).Children(func() {
-			projBtn := ui.Row(c.Key("sb-proj-btn")).Height(26).Padding(0, 6, 0, 2).Gap(7).
-				AlignItems(ui.Center).Radius(theme.RadiusRow)
+		ui.Row(c).Height(34).Padding(0, 6, 0, 8).Gap(4).AlignItems(ui.Center).Children(func() {
+			projBtn := ui.Row(c.Key("sb-proj-btn")).Height(26).Padding(0, 4, 0, 2).Gap(5).
+				AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+				Transition(theme.HoverTransition())
 			if projBtn.Hovered() {
 				projBtn.Background(p.Hover)
 			}
 			projBtn.Children(func() {
-				ui.Row(c).Width(20).Height(20).Center().Radius(5).Background(badgeBg).Children(func() {
-					ui.Text(c, mono).FontSize(9.5).Bold().TextColor(badgeFg)
+				// Winc circular 20x20 project monogram avatar (e.g. `HA harbor ⌄`)
+				ui.Row(c).Width(20).Height(20).Shrink(0).Center().Radius(10).Background(badgeBg).Children(func() {
+					ui.Text(c, mono).FontSize(9).Bold().TextColor(badgeFg).SingleLine()
 				})
-				ui.Text(c, projName).FontSize(12.5).Bold().TextColor(p.Text)
-				theme.DrawIcon(c, theme.IconChevD, 9, p.TextMuted)
+				ui.Text(c, projName).FontSize(12.5).TextColor(p.Text).MaxWidth(116).SingleLine().Ellipsis("…")
+				theme.DrawIcon(c, theme.IconChevD, 11, p.TextDim)
 			})
 			projBtn.ContextMenu(func(m *ui.Menu) {
 				followLbl := "开启切换文件自动跟随"
@@ -758,6 +862,14 @@ func (a *App) sidebarView(c *ui.Context, p theme.Palette) {
 					a.fileTreeSortByModTime = !a.fileTreeSortByModTime
 					invalidateTreeModTimeCache()
 				}
+				compactLbl := a.tr("合并单子目录 (Compact Folders)", "Compact Middle Folders")
+				if a.fileTreeCompactFolders {
+					compactLbl = a.tr("✓ 合并单子目录 (Compact Folders)", "✓ Compact Middle Folders")
+				}
+				if m.Item(compactLbl).Chosen() {
+					a.fileTreeCompactFolders = !a.fileTreeCompactFolders
+					invalidateTreeModTimeCache()
+				}
 				m.Separator()
 				if m.Item("复制工作区路径").Chosen() {
 					c.WriteClipboard(a.eng.RootDir())
@@ -773,50 +885,39 @@ func (a *App) sidebarView(c *ui.Context, p theme.Palette) {
 
 			ui.Box(c).Grow(1)
 
-			// Winc's file-tree toolbar icons on Files view (+ sort order toggle!)
-			if a.sidebarTab == 0 {
-				sortTip := a.tr("排序：按名称（点击切换按修改时间）", "Sort: Name (click for Modified Time)")
-				if a.fileTreeSortByModTime {
-					sortTip = a.tr("排序：按修改时间（点击切换按名称）", "Sort: Modified Time (click for Name)")
-				}
-				if wincIconBtn(c, p, "sb-sort", iconSortOrder, 22, a.fileTreeSortByModTime, false, sortTip) {
-					a.fileTreeSortByModTime = !a.fileTreeSortByModTime
-					invalidateTreeModTimeCache()
-					if a.fileTreeSortByModTime {
-						a.statusMsg = a.tr("文件树已切换为按修改时间排序", "File tree sorted by modified time")
-					} else {
-						a.statusMsg = a.tr("文件树已切换为按名称排序", "File tree sorted by name")
+			// Winc's exact 5 calm file-tree toolbar icons on Files view (sort lives cleanly in project menu)
+			ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
+				if a.sidebarTab == 0 {
+					if wincIconBtn(c, p, "sb-new-file", theme.IconNewFile, 22, a.treeEditMode == "new_file", false, "新建文件") {
+						a.beginTreeCreate("new_file", a.treeTargetDir())
+					}
+					if wincIconBtn(c, p, "sb-new-dir", theme.IconNewFolder, 22, a.treeEditMode == "new_folder", false, "新建目录") {
+						a.beginTreeCreate("new_folder", a.treeTargetDir())
+					}
+					if wincIconBtn(c, p, "sb-refresh", theme.IconClock, 22, false, false, "刷新文件树与 Git 状态") {
+						invalidateTreeModTimeCache()
+						a.refreshFiles()
+						a.refreshGit()
+						a.statusMsg = "已刷新工作区与 Git 状态"
+					}
+					if wincIconBtn(c, p, "sb-collapse", theme.IconCollapseAll, 22, false, false, "全部折叠目录") {
+						a.collapseAllTreeDirs()
+						a.statusMsg = "已折叠全部目录"
+					}
+					if wincIconBtn(c, p, "sb-locate", theme.IconLocate, 22, false, false, "定位并跟随当前打开的文件") {
+						if rel := a.activeRelPath(); rel != "" {
+							a.revealFileInTree(rel)
+							a.statusMsg = "已定位至 " + rel
+						}
+					}
+				} else {
+					if wincIconBtn(c, p, "sb-refresh", theme.IconClock, 22, false, false, "刷新") {
+						invalidateTreeModTimeCache()
+						a.refreshFiles()
+						a.refreshGit()
 					}
 				}
-				if wincIconBtn(c, p, "sb-new-file", theme.IconNewFile, 22, a.treeEditMode == "new_file", false, "新建文件") {
-					a.beginTreeCreate("new_file", a.treeTargetDir())
-				}
-				if wincIconBtn(c, p, "sb-new-dir", theme.IconNewFolder, 22, a.treeEditMode == "new_folder", false, "新建目录") {
-					a.beginTreeCreate("new_folder", a.treeTargetDir())
-				}
-				if wincIconBtn(c, p, "sb-refresh", theme.IconClock, 22, false, false, "刷新文件树与 Git 状态") {
-					invalidateTreeModTimeCache()
-					a.refreshFiles()
-					a.refreshGit()
-					a.statusMsg = "已刷新工作区与 Git 状态"
-				}
-				if wincIconBtn(c, p, "sb-collapse", theme.IconCollapseAll, 22, false, false, "全部折叠目录") {
-					a.collapseAllTreeDirs()
-					a.statusMsg = "已折叠全部目录"
-				}
-				if wincIconBtn(c, p, "sb-locate", theme.IconLocate, 22, false, false, "定位并跟随当前打开的文件") {
-					if rel := a.activeRelPath(); rel != "" {
-						a.revealFileInTree(rel)
-						a.statusMsg = "已定位至 " + rel
-					}
-				}
-			} else {
-				if wincIconBtn(c, p, "sb-refresh", theme.IconClock, 22, false, false, "刷新") {
-					invalidateTreeModTimeCache()
-					a.refreshFiles()
-					a.refreshGit()
-				}
-			}
+			})
 		})
 
 		switch a.sidebarTab {
@@ -842,12 +943,10 @@ func (a *App) explorerSidebarBody(c *ui.Context, p theme.Palette) {
 		})
 	}
 
-	nodes := buildFileTreeOrdered(a.files, a.workspaceDirs, a.gitStatus, a.treeFilter, a.eng.RootDir(), a.fileTreeSortByModTime)
-	filterActive := strings.TrimSpace(a.treeFilter) != ""
-	flat := flattenVisibleTree(nodes, a.expandedDirs, filterActive)
+	_, flat, filterActive := a.cachedVisibleFileTree()
 
 	// Programmatic Auto-Follow smooth scroll to the active file!
-	const rowPitch float32 = 26.0
+	const rowPitch float32 = 24.0
 	if a.pendingTreeReveal != "" {
 		for idx, item := range flat {
 			if !item.node.isDir && item.node.relPath == a.pendingTreeReveal {
@@ -914,7 +1013,7 @@ func (a *App) explorerSidebarBody(c *ui.Context, p theme.Palette) {
 			})
 			return
 		}
-		ui.Column(c).Padding(2, 6, 12, 6).Gap(1).Children(func() {
+		ui.Column(c).Padding(2, 6, 10, 6).Gap(0).Children(func() {
 			for _, item := range flat {
 				n := item.node
 				depth := item.depth
@@ -998,9 +1097,12 @@ func (a *App) renderTreeIndentGuides(c *ui.Context, p theme.Palette, depth int) 
 	if depth <= 0 {
 		return
 	}
-	guideCol := p.IndentGuide
+	guideCol := p.Border.Alpha(0.75)
+	if p.Dark {
+		guideCol = p.Border.Alpha(0.9)
+	}
 	for lvl := 0; lvl < depth; lvl++ {
-		x := float32(10 + lvl*14)
+		x := float32(12 + lvl*16)
 		ui.Box(c).Absolute().Left(x).Top(0).Bottom(0).Width(1).Background(guideCol)
 	}
 }
@@ -1022,10 +1124,10 @@ func (a *App) treeGitColor(p theme.Palette, code string, ignored bool) ui.Color 
 }
 
 func (a *App) renderTreeDirRow(c *ui.Context, p theme.Palette, n *treeNode, depth int, open bool) bool {
-	indent := float32(6 + depth*14)
+	indent := float32(8 + depth*16)
 	isSelectedDir := a.treeSelectedDir == n.relPath && a.activeRelPath() == ""
 
-	row := ui.Row(c.Key("dir:"+n.relPath)).Height(25).Padding(0, 8, 0, indent).Gap(5).
+	row := ui.Row(c.Key("dir:"+n.relPath)).Height(24).Padding(0, 10, 0, indent).Gap(5).
 		AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
 		Transition(theme.HoverTransition()).
 		Drag(treeDragItem{RelPath: n.relPath, IsDir: true})
@@ -1048,34 +1150,34 @@ func (a *App) renderTreeDirRow(c *ui.Context, p theme.Palette, n *treeNode, dept
 		if open {
 			chev = theme.IconChevD
 		}
-		theme.DrawIcon(c, chev, 9, p.TextDim)
+		theme.DrawIcon(c, chev, 12, p.TextMuted.Alpha(0.78))
 
 		folderCol := p.TextMuted
 		if n.ignored {
 			folderCol = p.TextDim
 		}
-		theme.DrawIcon(c, theme.IconFolder, 13.5, folderCol)
+		theme.DrawIcon(c, theme.IconFolder, 14, folderCol)
 
 		nameCol := a.treeGitColor(p, n.gitCode, n.ignored)
 		if len(n.segments) > 1 {
-			// Compact middle folders: `consumer / handler` (muted `/`, Winc style!)
+			// Compact middle folders: `.agents / skills` (muted `/`, Winc style!)
 			ui.Row(c).Grow(1).MinWidth(0).Gap(3).AlignItems(ui.Center).Clip().Children(func() {
 				for si, seg := range n.segments {
 					if si > 0 {
-						ui.Text(c, "/").FontSize(11.5).TextColor(p.TextDim)
+						ui.Text(c, "/").FontSize(12).TextColor(p.TextDim)
 					}
-					ui.Text(c, seg).FontSize(12).TextColor(nameCol).SingleLine().Ellipsis("…")
+					ui.Text(c, seg).FontSize(12.5).TextColor(nameCol).SingleLine().Ellipsis("…")
 				}
 			})
 		} else {
-			ui.Text(c, n.name).FontSize(12).TextColor(nameCol).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+			ui.Text(c, n.name).FontSize(12.5).TextColor(nameCol).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 		}
 
 		if n.errors > 0 {
 			ui.Textf(c, "%d", n.errors).FontSize(10).Bold().TextColor(p.Error)
 		} else if n.gitCode != "" && !n.ignored {
-			// Exact Winc 6px colored dot on far right of folders with Git changes!
-			ui.Box(c).Width(6).Height(6).Radius(3).Background(a.treeGitColor(p, n.gitCode, false))
+			// Crisp Winc 5px circular dot aligned on the right edge of changed folders
+			ui.Box(c).Width(5).Height(5).Radius(2.5).Shrink(0).Background(a.treeGitColor(p, n.gitCode, false))
 		}
 	})
 
@@ -1140,13 +1242,17 @@ func (a *App) renderTreeDirRow(c *ui.Context, p theme.Palette, n *treeNode, dept
 }
 
 func (a *App) renderTreeFileRow(c *ui.Context, p theme.Palette, n *treeNode, depth int, selected bool) {
-	indent := float32(6 + depth*14 + 14)
-	row := ui.Row(c.Key("file:"+n.relPath)).Height(25).Padding(0, 8, 0, indent).Gap(6).
+	indent := float32(8 + depth*16 + 14)
+	row := ui.Row(c.Key("file:"+n.relPath)).Height(24).Padding(0, 10, 0, indent).Gap(6).
 		AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
 		Transition(theme.HoverTransition()).
 		Drag(treeDragItem{RelPath: n.relPath, IsDir: false})
 	if selected {
-		row.Background(p.CurrentFile)
+		if p.Dark {
+			row.Background(p.Accent.Alpha(0.24))
+		} else {
+			row.Background(p.Accent.Alpha(0.13))
+		}
 	} else if row.Hovered() {
 		row.Background(p.Hover)
 	}
@@ -1155,10 +1261,10 @@ func (a *App) renderTreeFileRow(c *ui.Context, p theme.Palette, n *treeNode, dep
 		a.renderTreeIndentGuides(c, p, depth)
 		theme.DrawFileIcon(c, n.name, p)
 		nameCol := a.treeGitColor(p, n.gitCode, n.ignored)
-		txt := ui.Text(c, n.name).FontSize(12).TextColor(nameCol).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-		if selected {
-			txt.Bold()
+		if selected && n.gitCode == "" {
+			nameCol = p.Text
 		}
+		ui.Text(c, n.name).FontSize(12.5).TextColor(nameCol).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 		if n.errors > 0 {
 			ui.Textf(c, "%d", n.errors).FontSize(10).Bold().TextColor(p.Error)
 		}
@@ -1169,7 +1275,7 @@ func (a *App) renderTreeFileRow(c *ui.Context, p theme.Palette, n *treeNode, dep
 			} else if letter == "C" {
 				letter = "!"
 			}
-			ui.Text(c, letter).FontSize(10).Bold().TextColor(a.treeGitColor(p, n.gitCode, false))
+			ui.Text(c, letter).FontSize(10.5).TextColor(a.treeGitColor(p, n.gitCode, false))
 		}
 	})
 
@@ -1269,8 +1375,8 @@ func (a *App) outlineSectionView(c *ui.Context, p theme.Palette) {
 				chev = theme.IconChevD
 			}
 			theme.DrawIcon(c, chev, 9, p.TextDim)
-			ui.Text(c, "大纲 · Outline").FontSize(11).Bold().TextColor(p.TextMuted).Grow(1)
-			if len(syms) > 0 {
+			ui.Text(c, a.tr("大纲", "Outline")).FontSize(11.5).TextColor(p.TextMuted).Grow(1)
+			if a.outlineOpen && len(syms) > 0 {
 				ui.Textf(c, "%d", len(syms)).FontSize(10.5).TextColor(p.TextDim)
 			}
 		})

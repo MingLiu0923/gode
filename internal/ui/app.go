@@ -92,9 +92,11 @@ type App struct {
 	onWindowClosed    func()
 	onInstallCLI      func() (string, error)
 
-	cfgPath  string
-	cfg      config.Settings
-	bindings []keymap.Binding
+	cfgPath              string
+	cfg                  config.Settings
+	bindings             []keymap.Binding
+	editorBindingsSig    string
+	cachedEditorBindings []editor.Binding
 
 	win           *mygo.Window
 	files         []engine.FileEntry
@@ -121,9 +123,10 @@ type App struct {
 	treeEditMode   string // "", "new_file", "new_folder", "rename"
 	treeEditTarget string
 	treeEditValue  string
-	treeEditErr    string
-	fileTreeSortByModTime bool
-	tabListMenuOpen       bool
+	treeEditErr            string
+	fileTreeSortByModTime  bool
+	fileTreeCompactFolders bool
+	tabListMenuOpen        bool
 	minimapDragging       bool
 	lastSyncedTheme       theme.ID
 
@@ -266,9 +269,15 @@ type App struct {
 	updateNeedsRelaunch bool
 	updateActionErr     string
 
-	navChoices []engine.NavChoice
+	navChoices        []engine.NavChoice
 	navBack           []navEntry
 	navForward        []navEntry
+	navigatingHistory bool
+	lastEditLoc       *navEntry
+	zenHidden         bool
+	zenPrevSidebar    bool
+	zenPrevBottom     bool
+	zenPrevGitLog     bool
 	statusMsg         string
 	pendingClipboard  string
 
@@ -351,8 +360,12 @@ type App struct {
 	ideaMergeErr      string
 	ideaMergeFocusIdx int
 
-	syncMu     sync.Mutex
-	syncTimers map[string]*time.Timer
+	syncMu                sync.Mutex
+	syncTimers            map[string]*time.Timer
+	autoSaveTimers        map[string]*time.Timer
+	tabBarScroll          ui.ScrollState
+	lastScrolledTabKey    string
+	formatterCustomInputs map[string]string
 }
 
 // NewApp constructs a configured App ready for either live execution via Run or
@@ -402,13 +415,16 @@ func newApp(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit bool) *App {
 		gitStashesExpanded:   false,
 		expandedVars:         make(map[int]bool),
 		varChildren:          make(map[int][]dap.Variable),
-		testFilter:           "all",
-		profileKind:          "cpu",
-		syncTimers:           make(map[string]*time.Timer),
+		testFilter:            "all",
+		profileKind:           "cpu",
+		syncTimers:            make(map[string]*time.Timer),
+		autoSaveTimers:        make(map[string]*time.Timer),
+		formatterCustomInputs: make(map[string]string),
 	}
 	eng.SetGUIAttached(true)
 	eng.SetMCPPolicy(cfg.MCPMode, false)
 	eng.ConfigureLSPs(cfg.BuildLSPConfigs())
+	a.applyFormatterConfig(eng)
 	config.RecordRecentWorkspace(&a.cfg, eng.RootDir())
 	_ = config.Save(cfgPath, a.cfg)
 	if cfgPath == config.DefaultPath() {
@@ -674,6 +690,7 @@ func (a *App) refreshFiles() {
 		a.files = files
 	}
 	a.workspaceDirs = a.eng.ListWorkspaceDirs()
+	invalidateTreeModTimeCache()
 }
 
 func (a *App) activeRelPath() string {
@@ -688,6 +705,13 @@ func (a *App) openFileTab(path string) {
 	if err != nil {
 		a.statusMsg = err.Error()
 		return
+	}
+	prevAbs := a.activeAbs
+	if prevAbs != "" && prevAbs != tab.doc.AbsPath {
+		if !a.navigatingHistory {
+			a.pushHistory()
+		}
+		a.maybeAutoSaveOnFocusLeave(prevAbs)
 	}
 	a.activeDiffKey = ""
 	a.page = 0
@@ -715,6 +739,13 @@ func (a *App) openFilePreview(path string) {
 		return
 	}
 	abs := tab.doc.AbsPath
+	prevAbs := a.activeAbs
+	if prevAbs != "" && prevAbs != abs {
+		if !a.navigatingHistory {
+			a.pushHistory()
+		}
+		a.maybeAutoSaveOnFocusLeave(prevAbs)
+	}
 	a.activeDiffKey = ""
 	a.page = 0
 	// If already open, activate it (and pin if clicking the current preview tab again).
@@ -1082,6 +1113,7 @@ func (a *App) smartJump(doc *engine.Document, offset int) {
 		a.win.Update(func() {
 			if err != nil {
 				a.statusMsg = "Jump failed: " + err.Error()
+				a.notifyToast(a.tr("跳转失败", "Navigation Failed"), err.Error(), "warning")
 				return
 			}
 			if res.IsSelfDeclaration {
@@ -1106,6 +1138,7 @@ func (a *App) smartJump(doc *engine.Document, offset int) {
 				return
 			}
 			a.statusMsg = "未找到定义或实现"
+			a.notifyToast(a.tr("未找到定义或实现", "No Definition Found"), filepath.Base(doc.RelPath), "info")
 		})
 	}()
 }
@@ -1121,10 +1154,12 @@ func (a *App) jumpImplementations(doc *engine.Document, offset int) {
 		a.win.Update(func() {
 			if err != nil {
 				a.statusMsg = "Implementation: " + err.Error()
+				a.notifyToast(a.tr("查找实现失败", "Implementation Lookup Failed"), err.Error(), "warning")
 				return
 			}
 			if len(locs) == 0 {
 				a.statusMsg = "未找到接口实现"
+				a.notifyToast(a.tr("未找到接口实现", "No Implementations Found"), filepath.Base(doc.RelPath), "info")
 				return
 			}
 			if len(locs) == 1 {
@@ -1155,10 +1190,12 @@ func (a *App) jumpRawDefinition(doc *engine.Document, offset int) {
 		a.win.Update(func() {
 			if err != nil {
 				a.statusMsg = "Definition: " + err.Error()
+				a.notifyToast(a.tr("跳转定义失败", "Definition Lookup Failed"), err.Error(), "warning")
 				return
 			}
 			if len(locs) == 0 {
 				a.statusMsg = "未找到符号声明"
+				a.notifyToast(a.tr("未找到符号声明", "No Declaration Found"), filepath.Base(doc.RelPath), "info")
 				return
 			}
 			a.navChoices = nil
@@ -1196,7 +1233,9 @@ func (a *App) goBack() {
 	}
 	last := a.navBack[len(a.navBack)-1]
 	a.navBack = a.navBack[:len(a.navBack)-1]
+	a.navigatingHistory = true
 	a.navigateTo(last.absPath, last.line, last.col)
+	a.navigatingHistory = false
 }
 
 func (a *App) goForward() {
@@ -1209,7 +1248,9 @@ func (a *App) goForward() {
 	}
 	next := a.navForward[len(a.navForward)-1]
 	a.navForward = a.navForward[:len(a.navForward)-1]
+	a.navigatingHistory = true
 	a.navigateTo(next.absPath, next.line, next.col)
+	a.navigatingHistory = false
 }
 
 func (a *App) navigateTo(absPath string, line, col int) {
@@ -1229,19 +1270,119 @@ func (a *App) navigateTo(absPath string, line, col int) {
 	tab.editor.GoTo(editor.Pos{Line: line - 1, Col: col - 1})
 }
 
+func (a *App) applyFormatterConfig(eng *engine.Engine) {
+	if eng == nil {
+		return
+	}
+	eng.SetFormatterConfig(engine.FormatterConfig{
+		Formatters:      a.cfg.Formatters,
+		OrganizeImports: a.cfg.FormatOrganizeImports,
+	})
+}
+
 func (a *App) scheduleLSPSync(doc *engine.Document) {
+	if doc == nil {
+		return
+	}
+	if t, ok := a.tabs[doc.AbsPath]; ok && t != nil && t.editor != nil {
+		pos := t.editor.CursorPos()
+		a.lastEditLoc = &navEntry{absPath: doc.AbsPath, line: pos.Line + 1, col: pos.Col + 1}
+	}
+	mode := a.cfg.EffectiveAutoSaveMode()
+	delay := time.Duration(a.cfg.EffectiveAutoSaveDelayMs()) * time.Millisecond
+	scheduledVer := doc.Buffer.Version()
+
 	a.syncMu.Lock()
-	defer a.syncMu.Unlock()
 	if t, ok := a.syncTimers[doc.AbsPath]; ok {
 		t.Stop()
 	}
-	autoSave := a.cfg.AutoSave
 	a.syncTimers[doc.AbsPath] = time.AfterFunc(220*time.Millisecond, func() {
 		a.eng.SyncDocument(doc)
-		if autoSave && doc.Buffer.Modified() && !doc.BinaryFile {
-			_ = a.eng.SaveFile(context.Background(), doc.AbsPath)
-		}
 	})
+	if t, ok := a.autoSaveTimers[doc.AbsPath]; ok {
+		t.Stop()
+		delete(a.autoSaveTimers, doc.AbsPath)
+	}
+	if mode == "afterDelay" && !doc.BinaryFile && !doc.LargeFile {
+		a.autoSaveTimers[doc.AbsPath] = time.AfterFunc(delay, func() {
+			a.autoSaveDocument(doc, scheduledVer)
+		})
+	}
+	a.syncMu.Unlock()
+}
+
+func (a *App) stopAllTimers() {
+	a.syncMu.Lock()
+	for k, t := range a.syncTimers {
+		t.Stop()
+		delete(a.syncTimers, k)
+	}
+	for k, t := range a.autoSaveTimers {
+		t.Stop()
+		delete(a.autoSaveTimers, k)
+	}
+	a.syncMu.Unlock()
+}
+
+// maybeAutoSaveOnFocusLeave saves dirty buffers when AutoSaveMode is "onFocusChange".
+// Passing a non-empty absPath saves only that tab (on tab switch); passing "" flushes
+// all dirty open tabs (on window blur).
+func (a *App) maybeAutoSaveOnFocusLeave(absPath string) {
+	if a.cfg.EffectiveAutoSaveMode() != "onFocusChange" {
+		return
+	}
+	var docs []*engine.Document
+	if absPath != "" {
+		if tab, ok := a.tabs[absPath]; ok && tab != nil && tab.doc != nil && tab.doc.Buffer.Modified() && !tab.doc.BinaryFile && !tab.doc.LargeFile {
+			docs = append(docs, tab.doc)
+		}
+	} else {
+		for _, abs := range a.openOrder {
+			if tab, ok := a.tabs[abs]; ok && tab != nil && tab.doc != nil && tab.doc.Buffer.Modified() && !tab.doc.BinaryFile && !tab.doc.LargeFile {
+				docs = append(docs, tab.doc)
+			}
+		}
+	}
+	if len(docs) == 0 {
+		return
+	}
+	if a.win == nil {
+		// Deterministic synchronous path for headless tests.
+		for _, d := range docs {
+			a.autoSaveDocument(d, d.Buffer.Version())
+		}
+		return
+	}
+	for _, d := range docs {
+		doc := d
+		ver := doc.Buffer.Version()
+		go a.autoSaveDocument(doc, ver)
+	}
+}
+
+func (a *App) autoSaveDocument(doc *engine.Document, expectedVer uint64) {
+	if doc == nil || doc.BinaryFile || doc.LargeFile || !doc.Buffer.Modified() {
+		return
+	}
+	if expectedVer != 0 && doc.Buffer.Version() != expectedVer {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	// Optionally format before saving during auto-save; if formatting fails (e.g.
+	// incomplete syntax while user paused mid-edit), still save safely without errors.
+	if a.cfg.FmtOnSave && a.cfg.FmtOnAutoSave {
+		_, _ = a.eng.FormatDocument(ctx, doc)
+	}
+	if err := a.eng.SaveFile(ctx, doc.AbsPath); err != nil {
+		return
+	}
+	if a.win != nil {
+		a.win.Update(func() {
+			a.refreshGit()
+		})
+	}
 }
 
 func (a *App) currentTab() *editorTab {
@@ -1535,7 +1676,243 @@ func (a *App) loadGitDiffIntoTab(dt *diffTab) {
 	}()
 }
 
-// handleShortcuts dynamically dispatches active user/IDEA/Winc shortcuts.
+func (a *App) focusedEditor(tab *editorTab) (*editorTab, *editor.State) {
+	if a.splitOpen && a.splitEditor != nil && a.splitEditor.Focused() {
+		if stTab, ok := a.tabs[a.splitAbs]; ok && stTab != nil {
+			return stTab, a.splitEditor
+		}
+		return tab, a.splitEditor
+	}
+	if tab != nil && tab.editor != nil && tab.editor.Focused() {
+		return tab, tab.editor
+	}
+	return nil, nil
+}
+
+func (a *App) hasBlockingModal() bool {
+	return a.quickOpen || a.cmdPaletteOpen || a.symbolPickerOpen || a.renameOpen ||
+		a.quickFixOpen || a.projectPickerOpen || a.searchDialogOpen || a.usagesOpen ||
+		a.branchPickerOpen || a.newBranchOpen || a.conflictsModalOpen || a.ideaMergeOpen ||
+		a.tabSwitcherOpen || a.settingsOpen || a.dirtyCloseOpen || a.gotoLineOpen ||
+		a.smartStepOpen || a.aiReviewOpen || a.wsSymbolsOpen || a.bookmarksOpen ||
+		a.runConfigOpen || a.recentFilesOpen || a.peekDefOpen
+}
+
+func (a *App) jumpLastEditLocation() {
+	if a.lastEditLoc == nil {
+		a.statusMsg = a.tr("暂无上次编辑位置记录", "No last edit location yet")
+		return
+	}
+	loc := *a.lastEditLoc
+	a.pushHistory()
+	a.navigateTo(loc.absPath, loc.line, loc.col)
+}
+
+func (a *App) switchAdjacentTab(delta int) {
+	if len(a.openOrder) <= 1 {
+		return
+	}
+	idx := slices.Index(a.openOrder, a.activeAbs)
+	if idx < 0 {
+		idx = 0
+	}
+	next := (idx + delta + len(a.openOrder)) % len(a.openOrder)
+	a.openFileTab(a.openOrder[next])
+}
+
+func (a *App) jumpToTestFile(tab *editorTab) {
+	if tab == nil || tab.doc == nil {
+		return
+	}
+	abs := tab.doc.AbsPath
+	ext := filepath.Ext(abs)
+	base := strings.TrimSuffix(filepath.Base(abs), ext)
+	dir := filepath.Dir(abs)
+
+	var candidates []string
+	switch strings.ToLower(ext) {
+	case ".go":
+		if strings.HasSuffix(base, "_test") {
+			candidates = append(candidates, filepath.Join(dir, strings.TrimSuffix(base, "_test")+".go"))
+		} else {
+			candidates = append(candidates, filepath.Join(dir, base+"_test.go"))
+		}
+	case ".java", ".kt":
+		if strings.HasSuffix(base, "Test") {
+			implName := strings.TrimSuffix(base, "Test") + ext
+			candidates = append(candidates,
+				filepath.Join(dir, implName),
+				filepath.Join(strings.Replace(dir, string(filepath.Separator)+"test"+string(filepath.Separator), string(filepath.Separator)+"main"+string(filepath.Separator), 1), implName),
+			)
+		} else {
+			testName := base + "Test" + ext
+			candidates = append(candidates,
+				filepath.Join(dir, testName),
+				filepath.Join(strings.Replace(dir, string(filepath.Separator)+"main"+string(filepath.Separator), string(filepath.Separator)+"test"+string(filepath.Separator), 1), testName),
+			)
+		}
+	case ".ts", ".tsx", ".js", ".jsx":
+		if strings.HasSuffix(base, ".test") {
+			candidates = append(candidates, filepath.Join(dir, strings.TrimSuffix(base, ".test")+ext))
+		} else if strings.HasSuffix(base, ".spec") {
+			candidates = append(candidates, filepath.Join(dir, strings.TrimSuffix(base, ".spec")+ext))
+		} else {
+			candidates = append(candidates,
+				filepath.Join(dir, base+".test"+ext),
+				filepath.Join(dir, base+".spec"+ext),
+			)
+		}
+	case ".py":
+		if strings.HasPrefix(base, "test_") {
+			candidates = append(candidates, filepath.Join(dir, strings.TrimPrefix(base, "test_")+".py"))
+		} else if strings.HasSuffix(base, "_test") {
+			candidates = append(candidates, filepath.Join(dir, strings.TrimSuffix(base, "_test")+".py"))
+		} else {
+			candidates = append(candidates,
+				filepath.Join(dir, "test_"+base+".py"),
+				filepath.Join(dir, base+"_test.py"),
+			)
+		}
+	}
+	for _, cand := range candidates {
+		if _, err := os.Stat(cand); err == nil {
+			a.openFileTab(cand)
+			a.statusMsg = a.tr("已切换到 ", "Switched to ") + filepath.Base(cand)
+			return
+		}
+	}
+	a.statusMsg = a.tr("未找到对应的测试 / 源码文件", "No matching test or source file found")
+}
+
+func (a *App) jumpMethod(tab *editorTab, dir int) {
+	if tab == nil || tab.doc == nil {
+		return
+	}
+	syms := a.ensureTabOutline(tab)
+	if len(syms) == 0 {
+		return
+	}
+	curLine := tab.editor.CursorPos().Line + 1
+	targetLine := 0
+	if dir > 0 {
+		for _, s := range syms {
+			if s.StartLine > curLine {
+				targetLine = s.StartLine
+				break
+			}
+		}
+		if targetLine == 0 {
+			targetLine = syms[0].StartLine
+		}
+	} else {
+		for i := len(syms) - 1; i >= 0; i-- {
+			if syms[i].StartLine < curLine {
+				targetLine = syms[i].StartLine
+				break
+			}
+		}
+		if targetLine == 0 {
+			targetLine = syms[len(syms)-1].StartLine
+		}
+	}
+	if targetLine > 0 {
+		a.pushHistory()
+		tab.editor.GoTo(editor.Pos{Line: targetLine - 1, Col: 0})
+	}
+}
+
+func (a *App) toggleCaseSelection(ed *editor.State) {
+	if ed == nil || ed.Buffer == nil {
+		return
+	}
+	sel := ed.Selection()
+	start, end := sel.Anchor, sel.Head
+	if start > end {
+		start, end = end, start
+	}
+	if start == end {
+		ed.Run(editor.SelectLarger)
+		sel = ed.Selection()
+		start, end = sel.Anchor, sel.Head
+		if start > end {
+			start, end = end, start
+		}
+	}
+	if start == end {
+		return
+	}
+	text := ed.Buffer.Slice(start, end)
+	if text == strings.ToUpper(text) && text != strings.ToLower(text) {
+		ed.Run(editor.Lowercase)
+	} else {
+		ed.Run(editor.Uppercase)
+	}
+}
+
+func (a *App) toggleHideAllToolWindows() {
+	if !a.zenHidden && (a.showSidebar || a.showBottom || a.showGitLog) {
+		a.zenPrevSidebar = a.showSidebar
+		a.zenPrevBottom = a.showBottom
+		a.zenPrevGitLog = a.showGitLog
+		a.showSidebar = false
+		a.showBottom = false
+		a.showGitLog = false
+		a.zenHidden = true
+	} else if a.zenHidden {
+		a.showSidebar = a.zenPrevSidebar
+		a.showBottom = a.zenPrevBottom
+		a.showGitLog = a.zenPrevGitLog
+		a.zenHidden = false
+	} else {
+		a.showSidebar = true
+	}
+}
+
+func (a *App) runDefaultProjectAction(tab *editorTab) {
+	if len(a.runConfigs.Configs) > 0 {
+		idx := a.runConfigSelIdx
+		if idx < 0 || idx >= len(a.runConfigs.Configs) {
+			idx = 0
+		}
+		a.runTaskInTerminal(a.runConfigs.Configs[idx])
+		return
+	}
+	if tab != nil && tab.doc != nil && tab.doc.LanguageID == "go" {
+		if isPackageMainFile(tab) {
+			pkg := "."
+			if dir := filepath.ToSlash(filepath.Dir(filepath.ToSlash(tab.doc.RelPath))); dir != "." && dir != "" {
+				pkg = "./" + dir
+			}
+			a.runMainInTerminal(pkg)
+			return
+		}
+		a.runTestsFiltered(a.currentPkgPattern(), "")
+		return
+	}
+	if detected := config.DetectProjectRunConfigs(a.eng.RootDir()); len(detected) > 0 {
+		a.runTaskInTerminal(detected[0])
+		return
+	}
+	a.runMainInTerminal(".")
+}
+
+func (a *App) debugDefaultProjectAction(tab *editorTab) {
+	if tab != nil && tab.doc != nil && tab.doc.LanguageID == "go" {
+		if isPackageMainFile(tab) {
+			pkg := "."
+			if dir := filepath.ToSlash(filepath.Dir(filepath.ToSlash(tab.doc.RelPath))); dir != "." && dir != "" {
+				pkg = "./" + dir
+			}
+			a.launchDebugPackage("debug", pkg)
+			return
+		}
+		a.launchDebugCurrentPkg("test")
+		return
+	}
+	a.launchDebugPackage("debug", ".")
+}
+
+// handleShortcuts dynamically dispatches active user/IDEA/Winc/VSCode shortcuts.
 func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	triggered := func(id keymap.ActionID) bool {
 		for _, b := range a.bindings {
@@ -1547,6 +1924,7 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 		}
 		return false
 	}
+	isIdea := a.cfg.KeymapPreset == "" || a.cfg.KeymapPreset == "idea"
 
 	// Always allow ⌘P in addition to IDEA's ⇧⌘O for Quick Open ergonomics.
 	if triggered(keymap.ActionSearchEverywhere) || c.Shortcut(ui.Cmd, ui.KeyP) {
@@ -1571,16 +1949,16 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 			a.openCommandPalette()
 		}
 	}
-	// Go-to-Symbol in File: ⌘F12 (GoLand File Structure) or ⌘R
-	if c.Shortcut(ui.Cmd, ui.KeyF12) || c.Shortcut(ui.Cmd, ui.KeyR) {
+	// Go-to-Symbol in File: ⌘F12 (GoLand File Structure)
+	if triggered(keymap.ActionFileStructure) {
 		if a.symbolPickerOpen {
 			a.symbolPickerOpen = false
 		} else {
 			a.openSymbolPicker()
 		}
 	}
-	// GoLand Recent Files (⌘E, includes closed files)
-	if c.Shortcut(ui.Cmd, ui.KeyE) {
+	// GoLand Recent Files (⌘E or ⇧⌘E, includes closed files)
+	if c.Shortcut(ui.Cmd, ui.KeyE) || c.Shortcut(ui.Cmd|ui.Shift, ui.KeyE) {
 		if a.recentFilesOpen {
 			a.recentFilesOpen = false
 		} else {
@@ -1590,33 +1968,54 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 		}
 	}
 	// GoLand Quick Definition Peek (⌘Y or ⌥Space)
-	if (c.Shortcut(ui.Cmd, ui.KeyY) || c.Shortcut(ui.Alt, ui.KeySpace)) && tab != nil {
+	if (triggered(keymap.ActionQuickDefinition) || c.Shortcut(ui.Alt, ui.KeySpace)) && tab != nil {
 		if a.peekDefOpen {
 			a.peekDefOpen = false
 		} else {
 			a.openQuickDefinitionPeek(tab.doc, tab.editor.Cursor())
 		}
 	}
-	// GoLand Workspace Symbols: ⌘⌥O
-	if c.Shortcut(ui.Cmd|ui.Alt, ui.KeyO) {
+	// GoLand Workspace Symbols: ⌥⌘O
+	if triggered(keymap.ActionGotoSymbol) {
 		if a.wsSymbolsOpen {
 			a.wsSymbolsOpen = false
 		} else {
 			a.openWorkspaceSymbols()
 		}
 	}
-	// Bookmarks: F3 toggle on current line, ⌘F3 open Bookmarks picker
+	// Bookmarks: F3 toggle on current line, ⌘F3 or ⌘2 open Bookmarks picker
 	if c.Shortcut(0, ui.KeyF3) && tab != nil {
 		a.toggleBookmark()
 	}
-	if c.Shortcut(ui.Cmd, ui.KeyF3) {
+	if c.Shortcut(ui.Cmd, ui.KeyF3) || (isIdea && c.Shortcut(ui.Cmd, ui.Key2)) {
 		a.bookmarksOpen = !a.bookmarksOpen
 	}
-	// In-File Find (⌘F) & Replace (⌥⌘F)
+	// Navigation Back / Forward (IDEA: ⌥⌘← / ⌥⌘→ plus ⌘[ / ⌘] secondary aliases!)
+	if triggered(keymap.ActionBack) || (isIdea && c.Shortcut(ui.Cmd, ui.KeyBracketLeft)) {
+		a.goBack()
+		tab = a.currentTab()
+	}
+	if triggered(keymap.ActionForward) || (isIdea && c.Shortcut(ui.Cmd, ui.KeyBracketRight)) {
+		a.goForward()
+		tab = a.currentTab()
+	}
+	if triggered(keymap.ActionLastEditLocation) {
+		a.jumpLastEditLocation()
+		tab = a.currentTab()
+	}
+	if triggered(keymap.ActionPrevTab) {
+		a.switchAdjacentTab(-1)
+		tab = a.currentTab()
+	}
+	if triggered(keymap.ActionNextTab) {
+		a.switchAdjacentTab(1)
+		tab = a.currentTab()
+	}
+	// In-File Find (⌘F) & Replace (IDEA: ⌘R, Winc/VSCode: ⌥⌘F)
 	if triggered(keymap.ActionFind) {
 		a.openFindBar(false)
 	}
-	if c.Shortcut(ui.Cmd|ui.Alt, ui.KeyF) {
+	if triggered(keymap.ActionReplace) || c.Shortcut(ui.Cmd|ui.Alt, ui.KeyF) {
 		a.openFindBar(true)
 	}
 	if triggered(keymap.ActionShowSettings) {
@@ -1629,6 +2028,31 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	if triggered(keymap.ActionToggleSidebar) {
 		a.showSidebar = !a.showSidebar
 	}
+	if triggered(keymap.ActionToggleDebugWindow) {
+		if a.showBottom && a.bottomTab == bottomDebug {
+			a.showBottom = false
+		} else {
+			a.showBottom = true
+			a.bottomTab = bottomDebug
+		}
+	}
+	if triggered(keymap.ActionToggleProblems) {
+		if a.showBottom && a.bottomTab == bottomProblems {
+			a.showBottom = false
+		} else {
+			a.showBottom = true
+			a.bottomTab = bottomProblems
+		}
+	}
+	if triggered(keymap.ActionToggleOutline) {
+		if a.showSidebar && a.sidebarTab == 0 && a.outlineOpen {
+			a.outlineOpen = false
+		} else {
+			a.showSidebar = true
+			a.sidebarTab = 0
+			a.outlineOpen = true
+		}
+	}
 	if triggered(keymap.ActionToggleBottomPanel) || triggered(keymap.ActionToggleTerminal) {
 		if a.showBottom && a.bottomTab == bottomTerminal {
 			a.showBottom = false
@@ -1637,6 +2061,9 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 			a.bottomTab = bottomTerminal
 		}
 	}
+	if triggered(keymap.ActionHideAllWindows) {
+		a.toggleHideAllToolWindows()
+	}
 	if triggered(keymap.ActionTabSwitcher) && len(a.openOrder) > 1 {
 		a.tabSwitcherOpen = !a.tabSwitcherOpen
 		a.tabSwitchIdx = 1 % len(a.openOrder)
@@ -1644,8 +2071,7 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	if triggered(keymap.ActionFindInPath) {
 		a.openSearchDialog("")
 	}
-	// Replace in Files (⇧⌘R)
-	if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyR) {
+	if triggered(keymap.ActionReplaceInPath) || c.Shortcut(ui.Cmd|ui.Shift, ui.KeyR) {
 		a.searchReplaceOpen = true
 		a.openSearchDialog("")
 	}
@@ -1656,6 +2082,12 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 		a.showSidebar = true
 		a.sidebarTab = 2
 		a.refreshGit()
+	}
+	if triggered(keymap.ActionVcsPull) && a.gitStatus.IsRepo {
+		a.runGitOp("Git Pull", func(ctx context.Context) error { return a.gitRepo.Pull(ctx) })
+	}
+	if triggered(keymap.ActionVcsPush) && a.gitStatus.IsRepo {
+		a.runGitOp("Git Push", func(ctx context.Context) error { return a.gitRepo.Push(ctx) })
 	}
 	// Move active tab left / right (⇧⌘[ / ⇧⌘])
 	if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyBracketLeft) && tab != nil {
@@ -1668,7 +2100,7 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	if c.Shortcut(ui.Cmd, ui.KeyBackslash) {
 		a.toggleSplitPane()
 	}
-	if c.Shortcut(ui.Cmd, ui.KeyL) && tab != nil {
+	if triggered(keymap.ActionGotoLine) && tab != nil {
 		a.gotoLineOpen = true
 		pos := tab.editor.CursorPos()
 		a.gotoLineInput = fmt.Sprintf("%d", pos.Line+1)
@@ -1700,7 +2132,7 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 				}
 			}
 		}
-		if triggered(keymap.ActionReformatCode) {
+		if triggered(keymap.ActionReformatCode) || triggered(keymap.ActionOptimizeImports) {
 			go a.formatTab(tab)
 		}
 		if triggered(keymap.ActionToggleDiff) {
@@ -1713,19 +2145,20 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 				a.page = 1 - a.page
 			}
 		}
-		if triggered(keymap.ActionBack) {
-			a.goBack()
-		}
-		if triggered(keymap.ActionForward) {
-			a.goForward()
-		}
 		if triggered(keymap.ActionGotoDeclaration) {
 			a.smartJump(tab.doc, tab.editor.Cursor())
 		}
 		if triggered(keymap.ActionGotoImplementation) {
 			a.jumpImplementations(tab.doc, tab.editor.Cursor())
 		}
-		if triggered(keymap.ActionFindUsages) {
+		if triggered(keymap.ActionGotoTypeDeclaration) {
+			a.jumpTypeDefinition(tab.doc, tab.editor.Cursor())
+		}
+		if triggered(keymap.ActionGotoTest) {
+			a.jumpToTestFile(tab)
+			tab = a.currentTab()
+		}
+		if triggered(keymap.ActionFindUsages) || c.Shortcut(ui.Alt|ui.Cmd, ui.KeyF7) {
 			a.findUsages(tab.doc, tab.editor.Cursor())
 		}
 		if triggered(keymap.ActionRenameElement) {
@@ -1735,27 +2168,56 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 			sel := tab.editor.Selection()
 			a.openQuickFixRange(tab.doc, sel.Anchor, sel.Head)
 		}
-		// GoLand Type Definition (⇧⌘B)
-		if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyB) {
-			a.jumpTypeDefinition(tab.doc, tab.editor.Cursor())
+		if triggered(keymap.ActionSelectInTree) {
+			a.showSidebar = true
+			a.sidebarTab = 0
+			a.revealFileInTree(filepath.ToSlash(tab.doc.RelPath))
 		}
-		// Native MyGo Code Folding (⌘- Fold, ⌘= Unfold, ⇧⌘- Fold Imports)
+		if triggered(keymap.ActionPrevMethod) {
+			a.jumpMethod(tab, -1)
+		}
+		if triggered(keymap.ActionNextMethod) {
+			a.jumpMethod(tab, +1)
+		}
+		if triggered(keymap.ActionFindNext) {
+			if a.findBarOpen && a.findQuery != "" {
+				a.findMatchIdx++
+			} else {
+				tab.editor.Run(editor.FindNext)
+			}
+		}
+		if triggered(keymap.ActionFindPrev) {
+			if a.findBarOpen && a.findQuery != "" {
+				a.findMatchIdx--
+			} else {
+				tab.editor.Run(editor.FindPrevious)
+			}
+		}
+		// Native MyGo Code Folding (⌘- Fold, ⌘= Unfold; ⇧⌘-/⇧⌘= bound directly in st.Bindings)
 		if c.Shortcut(ui.Cmd, ui.KeyMinus) {
 			tab.editor.Fold(tab.editor.CursorPos().Line)
 		}
 		if c.Shortcut(ui.Cmd, ui.KeyEqual) {
 			tab.editor.Unfold(tab.editor.CursorPos().Line)
 		}
-		if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyMinus) {
-			tab.editor.FoldImports()
+		// Focused-editor custom actions (pure editor.Command bindings live directly on st.Bindings
+		// via buildEditorBindings so MyGo's Zed defaults never hijack IDEA/Winc/VS Code keys!)
+		if !a.hasBlockingModal() {
+			if _, ed := a.focusedEditor(tab); ed != nil {
+				if triggered(keymap.ActionDuplicateLine) {
+					sel := ed.Selection()
+					if sel.Anchor != sel.Head {
+						ed.Run(editor.DuplicateSelection)
+					} else {
+						ed.Run(editor.DuplicateLinesDown)
+					}
+				}
+				if triggered(keymap.ActionToggleCase) {
+					a.toggleCaseSelection(ed)
+				}
+			}
 		}
-		// Native MyGo Multi-Cursor (⌃G SelectNext, ⌃⌘G SelectAllMatches, ⌥⌘↑/↓ AddCursor)
-		if c.Shortcut(ui.Ctrl, ui.KeyG) {
-			tab.editor.Run(editor.SelectNext)
-		}
-		if c.Shortcut(ui.Ctrl|ui.Cmd, ui.KeyG) {
-			tab.editor.Run(editor.SelectAllMatches)
-		}
+		// Native MyGo Multi-Cursor (⌥⌘↑/↓ AddCursor; ⌃G / ⌃⌘G bound in st.Bindings)
 		if c.Shortcut(ui.Alt|ui.Cmd, ui.KeyUp) {
 			tab.editor.Run(editor.AddCursorAbove)
 		}
@@ -1766,13 +2228,19 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 			pos := tab.editor.CursorPos()
 			_, _ = a.eng.ToggleBreakpoint(context.Background(), tab.doc.AbsPath, pos.Line+1, "", "user")
 		}
-		// GoLand Next / Previous Error (F2 / ⇧F2; skips F2 if VSCode preset bound F2 to Rename)
-		if !a.renameOpen && c.Shortcut(0, ui.KeyF2) {
+		// Next / Previous Error (IDEA: F2 / ⇧F2; VSCode: F8 / ⇧F8)
+		if !a.renameOpen && triggered(keymap.ActionNextError) {
 			a.jumpDiagnostic(tab, +1)
 		}
-		if c.Shortcut(ui.Shift, ui.KeyF2) {
+		if triggered(keymap.ActionPrevError) {
 			a.jumpDiagnostic(tab, -1)
 		}
+	}
+	if triggered(keymap.ActionRunProject) {
+		a.runDefaultProjectAction(tab)
+	}
+	if triggered(keymap.ActionDebugProject) {
+		a.debugDefaultProjectAction(tab)
 	}
 	if triggered(keymap.ActionResume) {
 		a.controlDebug("continue")
@@ -1785,6 +2253,12 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	}
 	if triggered(keymap.ActionSmartStepInto) {
 		a.triggerSmartStepInto()
+	}
+	if triggered(keymap.ActionStepOut) {
+		a.controlDebug("step_out")
+	}
+	if triggered(keymap.ActionStopDebug) {
+		a.controlDebug("stop")
 	}
 	if a.gutterRunMenuOpen && c.Shortcut(0, ui.KeyEscape) {
 		a.gutterRunMenuOpen = false
@@ -1846,8 +2320,14 @@ func (a *App) jumpTypeDefinition(doc *engine.Document, offset int) {
 			return
 		}
 		a.win.Update(func() {
-			if err != nil || len(locs) == 0 {
+			if err != nil {
+				a.statusMsg = "Type definition: " + err.Error()
+				a.notifyToast(a.tr("跳转类型定义失败", "Type Definition Failed"), err.Error(), "warning")
+				return
+			}
+			if len(locs) == 0 {
 				a.statusMsg = "未找到该符号的类型定义"
+				a.notifyToast(a.tr("未找到该符号的类型定义", "No Type Definition Found"), filepath.Base(doc.RelPath), "info")
 				return
 			}
 			a.pushHistory()
@@ -2264,13 +2744,16 @@ func (a *App) workspaceColumn(c *ui.Context, p theme.Palette, tab *editorTab) {
 func (a *App) formatTab(tab *editorTab) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, err := a.eng.FormatFile(ctx, tab.doc.AbsPath)
+	res, err := a.eng.FormatFile(ctx, tab.doc.AbsPath)
 	if a.win == nil {
 		return
 	}
 	a.win.Update(func() {
 		if err != nil {
 			a.statusMsg = "格式化失败: " + err.Error()
+			a.notifyToast(a.tr("格式化失败", "Format Failed"), err.Error(), "warning")
+		} else if res != nil && res.Formatter != "" && res.Formatter != "none" {
+			a.statusMsg = fmt.Sprintf("已使用 %s 格式化 %s", res.Formatter, tab.doc.RelPath)
 		} else {
 			a.statusMsg = "已整理导入并格式化 " + tab.doc.RelPath
 		}
@@ -2280,7 +2763,7 @@ func (a *App) formatTab(tab *editorTab) {
 func (a *App) formatAndSaveTab(tab *editorTab) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, fmtErr := a.eng.FormatFile(ctx, tab.doc.AbsPath)
+	res, fmtErr := a.eng.FormatFile(ctx, tab.doc.AbsPath)
 	saveErr := a.eng.SaveFile(ctx, tab.doc.AbsPath)
 	if a.win == nil {
 		return
@@ -2288,14 +2771,20 @@ func (a *App) formatAndSaveTab(tab *editorTab) {
 	a.win.Update(func() {
 		if saveErr != nil {
 			a.statusMsg = "保存失败: " + saveErr.Error()
+			a.notifyToast(a.tr("保存失败", "Save Failed"), saveErr.Error(), "error")
 			return
 		}
 		a.refreshFiles()
 		a.refreshGit()
 		if fmtErr == nil {
-			a.statusMsg = "已整理导入并保存 " + tab.doc.RelPath
+			if res != nil && res.Formatter != "" && res.Formatter != "none" {
+				a.statusMsg = fmt.Sprintf("已使用 %s 格式化并保存 %s", res.Formatter, tab.doc.RelPath)
+			} else {
+				a.statusMsg = "已整理导入并保存 " + tab.doc.RelPath
+			}
 		} else {
 			a.statusMsg = "已保存 " + tab.doc.RelPath
+			a.notifyToast(a.tr("已保存（格式化未完成）", "Saved (Formatter Warning)"), fmtErr.Error(), "warning")
 		}
 	})
 }

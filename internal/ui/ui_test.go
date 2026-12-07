@@ -650,7 +650,7 @@ func TestRightClickContextMenusEndToEnd(t *testing.T) {
 	}
 
 	// 2. Expand Outline section (collapsed by default like Winc) & right-click symbol -> Copy Symbol Name updates clipboard!
-	if err := tt.Click("大纲 · Outline"); err != nil {
+	if err := tt.Click("大纲"); err != nil {
 		t.Fatalf("Click expand Outline: %v", err)
 	}
 	tt.Frame()

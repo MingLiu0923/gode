@@ -108,6 +108,7 @@ func (a *App) refreshGit() {
 		} else {
 			a.gitSelectedFiles = nil
 		}
+		invalidateTreeModTimeCache()
 		return
 	}
 
@@ -136,6 +137,7 @@ func (a *App) refreshGit() {
 			a.gitLogAuthors = snap.authors
 			a.gitSelectedSHA = selSHA
 			a.gitSelectedFiles = selFiles
+			invalidateTreeModTimeCache()
 		})
 	}()
 }

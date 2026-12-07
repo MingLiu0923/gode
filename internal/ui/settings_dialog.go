@@ -13,6 +13,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"gode/internal/config"
+	"gode/internal/engine"
 	"gode/internal/keymap"
 	"gode/internal/lsp"
 	"gode/internal/theme"
@@ -27,12 +28,13 @@ type settingsNavItem struct {
 }
 
 var settingsNavItems = []settingsNavItem{
-	{id: "general", zhLabel: "通用", enLabel: "General", icon: theme.IconSliders, keywords: "general language locale startup autosave hot exit"},
+	{id: "general", zhLabel: "通用", enLabel: "General", icon: theme.IconSliders, keywords: "general language locale startup autosave save hot exit"},
 	{id: "appearance", zhLabel: "外观", enLabel: "Appearance", icon: theme.IconPalette, keywords: "appearance theme light dark vscode custom layout"},
 	{id: "editor", zhLabel: "编辑器", enLabel: "Editor", icon: theme.IconCode, keywords: "editor font size thicken ligatures minimap sticky wrap cursor tab blame inlay error lens codelens"},
-	{id: "terminal", zhLabel: "终端", enLabel: "Terminal", icon: theme.IconTerm, keywords: "terminal shell zsh bash fish venv prompt cursor blink weight debug"},
-	{id: "lsp", zhLabel: "语言服务器", enLabel: "LSP Servers", icon: theme.IconCube, keywords: "lsp gopls vtsls pyright rust jdtls language server format"},
+	{id: "formatting", zhLabel: "格式化", enLabel: "Formatting", icon: theme.IconSymbol, keywords: "format formatting formatter autosave auto save fmt gofmt goimports gofumpt gopls prettier biome ruff black rustfmt java imports"},
+	{id: "lsp", zhLabel: "语言服务器", enLabel: "LSP Servers", icon: theme.IconCube, keywords: "lsp gopls vtsls pyright rust jdtls language server"},
 	{id: "git", zhLabel: "Git", enLabel: "Git", icon: theme.IconGit, keywords: "git diff split unified blame whitespace"},
+	{id: "terminal", zhLabel: "终端", enLabel: "Terminal", icon: theme.IconTerm, keywords: "terminal shell zsh bash fish venv prompt cursor blink weight debug"},
 	{id: "keymap", zhLabel: "快捷键", enLabel: "Keymap", icon: theme.IconKeyboard, keywords: "keymap shortcut idea goland vscode winc xml"},
 	{id: "modules", zhLabel: "模块", enLabel: "Modules", icon: theme.IconPanel, keywords: "modules git terminal lsp debug dap mcp enable disable"},
 	{id: "mcp", zhLabel: "AI 与 MCP", enLabel: "AI & MCP", icon: theme.IconAI, keywords: "ai mcp passenger permission ask auto deny follow agent"},
@@ -66,10 +68,12 @@ func (a *App) openSettings(page string) {
 }
 
 func (a *App) persistSettings() {
+	a.cfg.AutoSave = a.cfg.EffectiveAutoSaveMode() != "off"
 	a.bindings = keymap.Resolve(a.cfg.KeymapPreset, a.cfg.KeymapOverrides)
 	if a.eng != nil {
 		a.eng.SetMCPPolicy(a.cfg.MCPMode, a.eng.MCPSessionAllowed())
 		a.eng.ConfigureLSPs(a.cfg.BuildLSPConfigs())
+		a.applyFormatterConfig(a.eng)
 	}
 	_ = config.Save(a.cfgPath, a.cfg)
 }
@@ -173,6 +177,8 @@ func (a *App) settingsModal(c *ui.Context, p theme.Palette) {
 							a.settingsAppearancePage(c, p)
 						case "editor":
 							a.settingsEditorPage(c, p)
+						case "formatting":
+							a.settingsFormattingPage(c, p)
 						case "terminal":
 							a.settingsTerminalPage(c, p)
 						case "lsp":
@@ -283,10 +289,22 @@ func (a *App) settingsGeneralPage(c *ui.Context, p theme.Palette) {
 			a.tr("记住窗口位置和大小", "Remember Window Bounds"),
 			a.tr("下次启动时恢复上次退出前的窗口尺寸与屏幕坐标", "Restore window geometry across launches"),
 			&a.cfg.RememberWindowBounds, false)
-		a.settingsSwitchRow(c, p, "gen-autosave",
+		a.settingsSegRow(c, p, "gen-autosave-mode",
 			a.tr("自动保存", "Auto-Save"),
-			a.tr("编辑后自动将修改写回磁盘，无需频繁手动 ⌘S", "Automatically write dirty buffers to disk"),
-			&a.cfg.AutoSave, false)
+			a.tr("支持停顿延迟保存或切换标签/失焦自动保存（可在「格式化」页配置延迟与 fmt）", "Save automatically after delay or on tab/window focus change"),
+			a.cfg.EffectiveAutoSaveMode(),
+			[]wincSegOption{
+				{Value: "off", Label: a.tr("关闭", "Off")},
+				{Value: "afterDelay", Label: a.tr("延迟保存", "After Delay")},
+				{Value: "onFocusChange", Label: a.tr("切页/失焦", "On Focus Change")},
+			},
+			false,
+			func(v string) {
+				a.cfg.AutoSaveMode = v
+				a.cfg.AutoSave = v != "off"
+				a.persistSettings()
+			},
+		)
 		a.settingsSwitchRow(c, p, "gen-hotexit",
 			a.tr("热退出 · 保留未保存缓冲区", "Hot Exit · Preserve Unsaved Buffers"),
 			a.tr("退出或重启时无损保存未落盘修改，下次启动自动还原编辑状态", "Keep unsaved buffer edits across restarts without prompting"),
@@ -814,7 +832,7 @@ func (a *App) settingsEditorPage(c *ui.Context, p theme.Palette) {
 			&a.cfg.InsertSpaces, false)
 		a.settingsSwitchRow(c, p, "ed-fmt",
 			a.tr("保存时自动格式化", "Format on Save"),
-			a.tr("按 ⌘S 时自动调用语言服务器格式化并整理 imports", "Run LSP formatting and import organization on save"),
+			a.tr("按 ⌘S 或自动保存时调用已选格式化工具（在「格式化」页可按语言选择 gofmt / goimports / gofumpt / Prettier 等）", "Run selected formatter on save (configure per-language tools in Formatting)"),
 			&a.cfg.FmtOnSave, false)
 		a.settingsSwitchRow(c, p, "ed-autofollow",
 			a.tr("自动跟随文件树", "Auto-Follow File Tree"),
@@ -954,6 +972,240 @@ func (a *App) settingsTerminalPage(c *ui.Context, p theme.Palette) {
 			a.tr("调试与终端面板停靠在右侧", "Dock Terminal & Debug on Right"),
 			a.tr("关闭时停靠在编辑器下方浮岛", "When disabled, panels dock below the editor"),
 			&a.cfg.PanelDockRight, true)
+	})
+}
+
+func (a *App) settingsFormattingPage(c *ui.Context, p theme.Palette) {
+	autoMode := a.cfg.EffectiveAutoSaveMode()
+	settingsCard(c, p, a.tr("自动保存与保存时格式化", "Auto-Save & Format on Save"), func() {
+		a.settingsSegRow(c, p, "fmt-autosave-mode",
+			a.tr("自动保存模式", "Auto-Save Mode"),
+			a.tr("选择「延迟保存」在停顿后自动落盘，或「切页/失焦」在切换标签/窗口时自动保存", "Save after idle delay or when switching tabs / leaving the window"),
+			autoMode,
+			[]wincSegOption{
+				{Value: "off", Label: a.tr("关闭", "Off")},
+				{Value: "afterDelay", Label: a.tr("延迟保存", "After Delay")},
+				{Value: "onFocusChange", Label: a.tr("切页/失焦", "On Focus")},
+			},
+			false,
+			func(v string) {
+				a.cfg.AutoSaveMode = v
+				a.cfg.AutoSave = v != "off"
+				a.persistSettings()
+			},
+		)
+		if autoMode == "afterDelay" {
+			curDelay := strconv.Itoa(a.cfg.EffectiveAutoSaveDelayMs())
+			a.settingsSegRow(c, p, "fmt-autosave-delay",
+				a.tr("自动保存延迟", "Auto-Save Delay"),
+				a.tr("停止输入后等待多久自动触发保存（避免打字中途频繁落盘）", "Idle delay after the last keystroke before auto-saving"),
+				curDelay,
+				[]wincSegOption{
+					{Value: "500", Label: "0.5s"},
+					{Value: "1000", Label: "1s"},
+					{Value: "2000", Label: "2s"},
+					{Value: "3000", Label: "3s"},
+				},
+				false,
+				func(v string) {
+					if ms, err := strconv.Atoi(v); err == nil && ms >= 200 {
+						a.cfg.AutoSaveDelayMs = ms
+						a.persistSettings()
+					}
+				},
+			)
+		}
+		a.settingsSwitchRow(c, p, "fmt-onsave",
+			a.tr("保存时自动格式化 (Format on Save)", "Format on Save"),
+			a.tr("按 ⌘S 保存文件时自动使用下方所选格式化工具执行格式化", "Format buffer with the configured language formatter on ⌘S"),
+			&a.cfg.FmtOnSave, false)
+		a.settingsSwitchRow(c, p, "fmt-onautosave",
+			a.tr("自动保存时同步格式化", "Format on Auto-Save"),
+			a.tr("开启自动保存时一并执行格式化；若代码尚未写完存在语法错误则静默跳过格式化并安全保存", "Also format during auto-save; silently skips formatting on incomplete syntax"),
+			&a.cfg.FmtOnAutoSave, false)
+		a.settingsSwitchRow(c, p, "fmt-imports",
+			a.tr("格式化时自动整理 Imports", "Organize Imports on Format"),
+			a.tr("自动补全缺失导入并清理未使用的 import（对 Go / TS / Python 等支持 LSP 的语言生效）", "Automatically add missing imports and remove unused imports during formatting"),
+			&a.cfg.FormatOrganizeImports, true)
+	})
+
+	type langFmtSpec struct {
+		group   string
+		titleZh string
+		titleEn string
+		descZh  string
+		descEn  string
+		options []wincSegOption
+		hint    string
+	}
+	specs := []langFmtSpec{
+		{
+			group:   "go",
+			titleZh: "Go",
+			titleEn: "Go",
+			descZh:  ".go 文件（支持 gopls / gofmt / goimports / gofumpt 或自定义命令）",
+			descEn:  ".go files (gopls / gofmt / goimports / gofumpt or custom command)",
+			options: []wincSegOption{
+				{Value: "auto", Label: a.tr("自动", "Auto")},
+				{Value: "gopls", Label: "gopls"},
+				{Value: "gofmt", Label: "gofmt"},
+				{Value: "goimports", Label: "goimports"},
+				{Value: "gofumpt", Label: "gofumpt"},
+				{Value: "none", Label: a.tr("关闭", "Off")},
+			},
+			hint: "gofumpt -extra",
+		},
+		{
+			group:   "web",
+			titleZh: "TypeScript / JS / JSON / CSS / Markdown",
+			titleEn: "TypeScript / JS / JSON / CSS / Markdown",
+			descZh:  "前端与配置文件（自动优先检测项目 node_modules/.bin 中的 Biome / Prettier）",
+			descEn:  "Web & config files (prefers workspace node_modules/.bin)",
+			options: []wincSegOption{
+				{Value: "auto", Label: a.tr("自动", "Auto")},
+				{Value: "prettier", Label: "Prettier"},
+				{Value: "biome", Label: "Biome"},
+				{Value: "lsp", Label: "LSP"},
+				{Value: "none", Label: a.tr("关闭", "Off")},
+			},
+			hint: "prettier --stdin-filepath {file}",
+		},
+		{
+			group:   "python",
+			titleZh: "Python",
+			titleEn: "Python",
+			descZh:  ".py / .pyi 文件",
+			descEn:  ".py / .pyi files",
+			options: []wincSegOption{
+				{Value: "auto", Label: a.tr("自动", "Auto")},
+				{Value: "ruff", Label: "Ruff"},
+				{Value: "black", Label: "Black"},
+				{Value: "lsp", Label: "LSP"},
+				{Value: "none", Label: a.tr("关闭", "Off")},
+			},
+			hint: "ruff format --stdin-filename {file} -",
+		},
+		{
+			group:   "rust",
+			titleZh: "Rust",
+			titleEn: "Rust",
+			descZh:  ".rs 文件",
+			descEn:  ".rs files",
+			options: []wincSegOption{
+				{Value: "auto", Label: a.tr("自动", "Auto")},
+				{Value: "rustfmt", Label: "rustfmt"},
+				{Value: "lsp", Label: "LSP"},
+				{Value: "none", Label: a.tr("关闭", "Off")},
+			},
+			hint: "rustfmt --edition 2021 --emit stdout",
+		},
+		{
+			group:   "java",
+			titleZh: "Java",
+			titleEn: "Java",
+			descZh:  ".java 文件",
+			descEn:  ".java files",
+			options: []wincSegOption{
+				{Value: "auto", Label: a.tr("自动", "Auto")},
+				{Value: "google-java-format", Label: "google-java-format"},
+				{Value: "lsp", Label: "LSP"},
+				{Value: "none", Label: a.tr("关闭", "Off")},
+			},
+			hint: "google-java-format --aosp -",
+		},
+	}
+
+	root := ""
+	if a.eng != nil {
+		root = a.eng.RootDir()
+	}
+
+	settingsCard(c, p, a.tr("各语言格式化工具（参考 Winc 按语言配置）", "Formatters by Language"), func() {
+		for idx, sp := range specs {
+			spec := sp
+			bw := float32(1)
+			if idx == len(specs)-1 {
+				bw = 0
+			}
+			cur := a.cfg.FormatterFor(spec.group)
+			isPreset := false
+			for _, opt := range spec.options {
+				if strings.EqualFold(opt.Value, cur) {
+					isPreset = true
+					cur = opt.Value
+					break
+				}
+			}
+			segVal := cur
+			if !isPreset {
+				segVal = "__custom__"
+			}
+			binPath, installed := engine.DetectFormatterTool(root, a.cfg.FormatterFor(spec.group))
+
+			ui.Column(c.Key("fmt-lang:"+spec.group)).Padding(10, 14).Gap(8).
+				BorderWidth(0, 0, bw, 0).BorderColor(p.Border).Children(func() {
+				ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
+					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, a.tr(spec.titleZh, spec.titleEn)).FontSize(12.5).Bold().TextColor(p.Text)
+							dotCol := p.Success
+							badgeTxt := a.tr("就绪", "Ready")
+							if cur == "none" {
+								dotCol = p.TextDim
+								badgeTxt = a.tr("已禁用", "Disabled")
+							} else if !installed {
+								dotCol = p.Warning
+								badgeTxt = a.tr("未检测到命令", "Not found")
+							} else if binPath != "" && binPath != "LSP" {
+								badgeTxt = filepath.Base(binPath)
+							}
+							ui.Row(c).Height(18).Padding(0, 6).Gap(4).AlignItems(ui.Center).Radius(9).
+								Background(dotCol.Alpha(0.14)).Tooltip(binPath).Children(func() {
+								ui.Box(c).Width(5).Height(5).Radius(2.5).Shrink(0).Background(dotCol)
+								ui.Text(c, badgeTxt).FontSize(10).TextColor(dotCol).SingleLine()
+							})
+						})
+						ui.Text(c, a.tr(spec.descZh, spec.descEn)).FontSize(11).TextColor(p.TextMuted)
+					})
+				})
+				ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
+					wincSegControl(c, p, "fmt-seg:"+spec.group, segVal, spec.options, func(v string) {
+						a.cfg.SetFormatter(spec.group, v)
+						delete(a.formatterCustomInputs, spec.group)
+						a.persistSettings()
+					})
+				})
+				if a.formatterCustomInputs == nil {
+					a.formatterCustomInputs = map[string]string{}
+				}
+				customVal := a.formatterCustomInputs[spec.group]
+				if !isPreset && customVal == "" {
+					customVal = a.cfg.FormatterFor(spec.group)
+				}
+				prevCustom := customVal
+				ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
+					ui.Text(c, a.tr("自定义命令", "Custom CLI")).FontSize(11).TextColor(p.TextDim).Width(64).Shrink(0)
+					inp := ui.TextInput(c.Key("fmt-custom:"+spec.group), &customVal).Grow(1).
+						Placeholder(a.tr("可选：输入通过 stdin/stdout 工作的命令，如 ", "Optional stdin/stdout command, e.g. ") + spec.hint)
+					if customVal != prevCustom {
+						a.formatterCustomInputs[spec.group] = customVal
+					}
+					if inp.Submitted() || (customVal != prevCustom && strings.TrimSpace(customVal) != "" && !isPreset) {
+						if trimmed := strings.TrimSpace(customVal); trimmed != "" {
+							a.cfg.SetFormatter(spec.group, trimmed)
+							a.persistSettings()
+						}
+					}
+					if strings.TrimSpace(customVal) != "" {
+						if wincPillBtn(c, p, "fmt-apply:"+spec.group, a.tr("应用", "Apply"), !isPreset && customVal == a.cfg.FormatterFor(spec.group)) {
+							a.cfg.SetFormatter(spec.group, strings.TrimSpace(customVal))
+							a.persistSettings()
+							a.notifyToast(a.tr("已更新格式化工具", "Formatter Updated"), spec.titleEn+" → "+strings.TrimSpace(customVal), "info")
+						}
+					}
+				})
+			})
+		}
 	})
 }
 
