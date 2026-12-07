@@ -62,7 +62,43 @@ func (e *Engine) ensureWithinRoot(relPath string) (string, string, error) {
 		return "", "", errors.New("路径超出当前工作区范围")
 	}
 	// Rebuild from the root so case-insensitive matches (Windows) keep canonical casing.
-	return filepath.Join(e.rootDir, rel), filepath.ToSlash(rel), nil
+	abs = filepath.Join(e.rootDir, rel)
+	if err := e.ensureParentResolvesWithinRoot(abs); err != nil {
+		return "", "", err
+	}
+	return abs, filepath.ToSlash(rel), nil
+}
+
+// ensureParentResolvesWithinRoot rejects paths whose parent directory chain escapes
+// the workspace through a symlink (e.g. `link -> /outside` makes `link/x` lexically
+// "inside" but physically outside). Only the parent chain is resolved: the final
+// element is left alone so renaming or deleting a symlink entry affects just the link.
+// Both sides are resolved so roots behind symlinks (macOS /var -> /private/var) match.
+func (e *Engine) ensureParentResolvesWithinRoot(abs string) error {
+	realRoot, err := filepath.EvalSymlinks(e.rootDir)
+	if err != nil {
+		return fmt.Errorf("无法解析工作区根目录: %w", err)
+	}
+	existing := filepath.Dir(abs)
+	for {
+		if _, statErr := os.Lstat(existing); statErr == nil {
+			break
+		}
+		parent := filepath.Dir(existing)
+		if parent == existing {
+			break
+		}
+		existing = parent
+	}
+	realParent, err := filepath.EvalSymlinks(existing)
+	if err != nil {
+		return fmt.Errorf("无法解析路径: %w", err)
+	}
+	rel, err := filepath.Rel(realRoot, realParent)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return errors.New("路径经符号链接指向工作区之外，已拒绝操作")
+	}
+	return nil
 }
 
 // CreateFile creates a new empty file (and any missing parent dirs) in the workspace.
@@ -71,7 +107,7 @@ func (e *Engine) CreateFile(relPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, statErr := os.Stat(abs); statErr == nil {
+	if _, statErr := os.Lstat(abs); statErr == nil {
 		return "", fmt.Errorf("已存在同名文件或目录: %s", filepath.Base(abs))
 	}
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
@@ -115,7 +151,7 @@ func (e *Engine) DuplicateFile(relPath string) (string, error) {
 		if cErr != nil {
 			return "", cErr
 		}
-		if _, statErr := os.Stat(candAbs); os.IsNotExist(statErr) {
+		if _, statErr := os.Lstat(candAbs); os.IsNotExist(statErr) {
 			if err := os.WriteFile(candAbs, data, 0o644); err != nil {
 				return "", err
 			}
@@ -132,7 +168,7 @@ func (e *Engine) CreateDir(relPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, statErr := os.Stat(abs); statErr == nil {
+	if _, statErr := os.Lstat(abs); statErr == nil {
 		return "", fmt.Errorf("已存在同名目录或文件: %s", filepath.Base(abs))
 	}
 	if err := os.MkdirAll(abs, 0o755); err != nil {
@@ -157,7 +193,7 @@ func (e *Engine) RenamePath(oldRel, newRel string) (string, error) {
 	if oldAbs == newAbs {
 		return newAbs, nil
 	}
-	if _, statErr := os.Stat(newAbs); statErr == nil {
+	if _, statErr := os.Lstat(newAbs); statErr == nil {
 		return "", fmt.Errorf("目标已存在: %s", filepath.Base(newAbs))
 	}
 	if err := os.MkdirAll(filepath.Dir(newAbs), 0o755); err != nil {
