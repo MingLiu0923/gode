@@ -3,6 +3,7 @@ package mcpserver_test
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -56,6 +57,9 @@ func main() {
 	defer cancel()
 
 	if err := eng.StartLSP(ctx, lsp.GoplsConfig()); err != nil {
+		if strings.Contains(err.Error(), "not found") {
+			t.Skipf("skipping gopls integration test: %v", err)
+		}
 		t.Fatalf("StartLSP (gopls): %v", err)
 	}
 
@@ -323,6 +327,10 @@ func BenchmarkAdd(b *testing.B) {
 	// Set breakpoint on line 5 (`return sum`) in calc.go
 	callTool("debug_toggle_breakpoint", map[string]any{"path": "calc.go", "line": 5})
 
+	if !hasDlvBinary() {
+		t.Skip("skipping Delve DAP assertions: dlv not installed in PATH or GOPATH/bin")
+	}
+
 	// Launch `dlv dap` in test mode
 	callTool("debug_launch", map[string]any{
 		"mode":    "test",
@@ -355,4 +363,16 @@ func BenchmarkAdd(b *testing.B) {
 
 	// Continue to finish cleanly
 	callTool("debug_control", map[string]any{"action": "continue"})
+}
+
+func hasDlvBinary() bool {
+	if _, err := exec.LookPath("dlv"); err == nil {
+		return true
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		if _, err := os.Stat(filepath.Join(home, "go", "bin", "dlv")); err == nil {
+			return true
+		}
+	}
+	return false
 }
