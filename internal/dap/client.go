@@ -113,6 +113,7 @@ type Client struct {
 	snap    Snapshot
 
 	onChange func(Snapshot)
+	closing  atomic.Bool
 	closed   atomic.Bool
 	done     chan struct{}
 }
@@ -568,18 +569,31 @@ func (c *Client) ExpandVariable(ctx context.Context, varRef int) ([]Variable, er
 	return out, nil
 }
 
-// Close terminates the debug session and cleans up the dlv subprocess.
+// Close terminates the debug session gracefully by sending a DAP disconnect
+// request before marking the client closed and reaping the dlv subprocess.
 func (c *Client) Close() error {
-	if !c.closed.CompareAndSwap(false, true) {
+	if !c.closing.CompareAndSwap(false, true) {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	_, _ = c.request(ctx, "disconnect", map[string]any{"terminateDebuggee": true})
 	cancel()
-	_ = c.conn.Close()
+
+	c.closed.Store(true)
+	if c.conn != nil {
+		_ = c.conn.Close()
+	}
 	if c.cmd != nil && c.cmd.Process != nil {
-		_ = c.cmd.Process.Kill()
-		_ = c.cmd.Wait()
+		waitCh := make(chan error, 1)
+		go func() {
+			waitCh <- c.cmd.Wait()
+		}()
+		select {
+		case <-waitCh:
+		case <-time.After(500 * time.Millisecond):
+			_ = c.cmd.Process.Kill()
+			<-waitCh
+		}
 	}
 	c.stateMu.Lock()
 	c.snap.State = "exited"

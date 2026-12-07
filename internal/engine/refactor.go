@@ -19,6 +19,7 @@ import (
 type CodeActionInfo struct {
 	Title       string             `json:"title"`
 	Kind        string             `json:"kind,omitempty"`
+	LanguageID  string             `json:"language_id,omitempty"`
 	IsPreferred bool               `json:"is_preferred,omitempty"`
 	Edit        *lsp.WorkspaceEdit `json:"edit,omitempty"`
 	Command     *lsp.Command       `json:"command,omitempty"`
@@ -27,9 +28,9 @@ type CodeActionInfo struct {
 // PrepareRenameAtOffset validates whether the symbol at byte offset can be renamed
 // and returns its current identifier text.
 func (e *Engine) PrepareRenameAtOffset(ctx context.Context, doc *Document, offset int) (string, error) {
-	client := e.getLSP()
+	client := e.getLSPForDoc(doc)
 	if client == nil {
-		return "", errors.New("gopls 尚未就绪")
+		return "", e.lspNotReadyError(doc)
 	}
 	e.syncDocToLSP(doc)
 	pos := offsetToLSPPos(doc.Buffer, offset)
@@ -62,9 +63,9 @@ func (e *Engine) RenameAtOffset(ctx context.Context, doc *Document, offset int, 
 	if newName == "" {
 		return nil, errors.New("新符号名不能为空")
 	}
-	client := e.getLSP()
+	client := e.getLSPForDoc(doc)
 	if client == nil {
-		return nil, errors.New("gopls 尚未就绪")
+		return nil, e.lspNotReadyError(doc)
 	}
 	e.syncDocToLSP(doc)
 	pos := offsetToLSPPos(doc.Buffer, offset)
@@ -73,23 +74,22 @@ func (e *Engine) RenameAtOffset(ctx context.Context, doc *Document, offset int, 
 		return nil, err
 	}
 	if wsEdit == nil {
-		return nil, errors.New("gopls 未返回可应用的重命名改动")
+		return nil, errors.New("LSP 未返回可应用的重命名改动")
 	}
 	return e.ApplyWorkspaceEdit(ctx, wsEdit)
 }
 
-// CodeActionsAtOffset queries gopls for Quick Fixes at a single cursor byte offset.
+// CodeActionsAtOffset queries the document's LSP for Quick Fixes at a single cursor byte offset.
 func (e *Engine) CodeActionsAtOffset(ctx context.Context, doc *Document, offset int) ([]CodeActionInfo, error) {
 	return e.CodeActionsForRange(ctx, doc, offset, offset)
 }
 
-// CodeActionsForRange queries gopls for Quick Fixes and selection-aware refactors
-// (Extract Function, Extract Variable, Fill Struct, Invert If, Organize Imports)
+// CodeActionsForRange queries the document's LSP for Quick Fixes and selection-aware refactors
 // across the selected byte range [startOffset, endOffset].
 func (e *Engine) CodeActionsForRange(ctx context.Context, doc *Document, startOffset, endOffset int) ([]CodeActionInfo, error) {
-	client := e.getLSP()
+	client := e.getLSPForDoc(doc)
 	if client == nil {
-		return nil, errors.New("gopls 尚未就绪")
+		return nil, e.lspNotReadyError(doc)
 	}
 	e.syncDocToLSP(doc)
 	if startOffset > endOffset {
@@ -125,17 +125,19 @@ func (e *Engine) CodeActionsForRange(ctx context.Context, doc *Document, startOf
 		out = append(out, CodeActionInfo{
 			Title:       ca.Title,
 			Kind:        ca.Kind,
+			LanguageID:  doc.LanguageID,
 			IsPreferred: ca.IsPreferred,
 			Edit:        ca.Edit,
 			Command:     ca.Command,
 		})
 	}
-	if !hasOrg && doc.LanguageID == "go" {
+	if !hasOrg {
 		if orgActions, oErr := client.CodeActions(ctx, doc.URI, rng, nil, []string{"source.organizeImports"}); oErr == nil {
 			for _, ca := range orgActions {
 				out = append(out, CodeActionInfo{
 					Title:       ca.Title,
 					Kind:        ca.Kind,
+					LanguageID:  doc.LanguageID,
 					IsPreferred: ca.IsPreferred,
 					Edit:        ca.Edit,
 					Command:     ca.Command,
@@ -174,9 +176,14 @@ func (e *Engine) ApplyCodeAction(ctx context.Context, action CodeActionInfo) ([]
 		touched = append(touched, files...)
 	}
 	if action.Command != nil {
-		client := e.getLSP()
+		client := e.getLSPForLang(action.LanguageID)
 		if client == nil {
-			return touched, errors.New("gopls 尚未就绪")
+			if active := e.allActiveLSPs(); len(active) > 0 {
+				client = active[0]
+			}
+		}
+		if client == nil {
+			return touched, errors.New("LSP 尚未就绪")
 		}
 		if err := client.ExecuteCommand(ctx, *action.Command); err != nil {
 			return touched, err
@@ -185,13 +192,13 @@ func (e *Engine) ApplyCodeAction(ctx context.Context, action CodeActionInfo) ([]
 	return touched, nil
 }
 
-// OrganizeImports asks gopls for `source.organizeImports` on doc and applies it
-// (auto-adding missing stdlib/module imports and removing unused imports).
+// OrganizeImports asks the document's LSP server for `source.organizeImports`
+// and applies it when supported.
 func (e *Engine) OrganizeImports(ctx context.Context, doc *Document) (bool, error) {
-	if doc == nil || doc.LanguageID != "go" {
+	if doc == nil {
 		return false, nil
 	}
-	client := e.getLSP()
+	client := e.getLSPForDoc(doc)
 	if client == nil {
 		return false, nil
 	}
@@ -256,7 +263,7 @@ func (e *Engine) ApplyWorkspaceEdit(ctx context.Context, wsEdit *lsp.WorkspaceEd
 			rel = absPath
 		}
 		touched = append(touched, filepath.ToSlash(rel))
-		if client := e.getLSP(); client != nil {
+		if client := e.getLSPForPath(absPath); client != nil {
 			_ = client.DidChangeWatchedFiles([]lsp.FileEvent{{
 				URI:  lsp.PathToURI(absPath),
 				Type: lsp.FileChanged,
@@ -362,7 +369,7 @@ func (e *Engine) ApplyCompletionAutoImport(ctx context.Context, doc *Document, l
 
 	edits := matched.AdditionalTextEdits
 	if len(edits) == 0 && len(matched.Data) > 0 {
-		if client := e.getLSP(); client != nil {
+		if client := e.getLSPForDoc(doc); client != nil {
 			if resolved, err := client.ResolveCompletionItem(ctx, *matched); err == nil && resolved != nil {
 				edits = resolved.AdditionalTextEdits
 			}
@@ -377,9 +384,9 @@ func (e *Engine) ApplyCompletionAutoImport(ctx context.Context, doc *Document, l
 	return true, nil
 }
 
-// SignatureHelpAtOffset queries gopls textDocument/signatureHelp at byte offset.
+// SignatureHelpAtOffset queries the document's LSP textDocument/signatureHelp at byte offset.
 func (e *Engine) SignatureHelpAtOffset(ctx context.Context, doc *Document, offset int) (*SignatureHelpInfo, error) {
-	client := e.getLSP()
+	client := e.getLSPForDoc(doc)
 	if client == nil || doc == nil {
 		return nil, nil
 	}
@@ -405,11 +412,11 @@ func (e *Engine) SignatureHelpAtOffset(ctx context.Context, doc *Document, offse
 	}, nil
 }
 
-// InlayHintsForRange queries gopls textDocument/inlayHint for lines [startLine0, endLine0]
+// InlayHintsForRange queries the document's LSP textDocument/inlayHint for lines [startLine0, endLine0]
 // and returns MyGo editor.Inlay items ready for State.SetInlays.
 func (e *Engine) InlayHintsForRange(ctx context.Context, doc *Document, startLine0, endLine0 int) ([]editor.Inlay, error) {
-	client := e.getLSP()
-	if client == nil || doc == nil || doc.LanguageID != "go" {
+	client := e.getLSPForDoc(doc)
+	if client == nil || doc == nil {
 		return nil, nil
 	}
 	e.syncDocToLSP(doc)
@@ -452,9 +459,9 @@ func (e *Engine) InlayHintsForRange(ctx context.Context, doc *Document, startLin
 
 // TypeDefinitionAtOffset jumps to the type definition of the expression at offset.
 func (e *Engine) TypeDefinitionAtOffset(ctx context.Context, doc *Document, offset int) ([]LocationInfo, error) {
-	client := e.getLSP()
+	client := e.getLSPForDoc(doc)
 	if client == nil || doc == nil {
-		return nil, errors.New("gopls 尚未就绪")
+		return nil, e.lspNotReadyError(doc)
 	}
 	e.syncDocToLSP(doc)
 	pos := offsetToLSPPos(doc.Buffer, offset)
@@ -480,31 +487,48 @@ func (e *Engine) TypeDefinitionAtOffset(ctx context.Context, doc *Document, offs
 	return out, nil
 }
 
-// WorkspaceSymbols searches symbols across the entire workspace via gopls workspace/symbol.
+// WorkspaceSymbols searches symbols across all active workspace language servers.
 func (e *Engine) WorkspaceSymbols(ctx context.Context, query string) ([]SymbolEntry, error) {
-	client := e.getLSP()
-	if client == nil {
-		return nil, errors.New("gopls 尚未就绪")
+	clients := e.allActiveLSPs()
+	if len(clients) == 0 {
+		return nil, errors.New("尚无已就绪的语言服务器")
 	}
-	raw, err := client.WorkspaceSymbols(ctx, query)
-	if err != nil {
-		return nil, err
-	}
-	out := make([]SymbolEntry, 0, len(raw))
-	for _, s := range raw {
-		p := filepath.Clean(lsp.URIToPath(s.Location.URI))
-		rel, rErr := filepath.Rel(e.rootDir, p)
-		if rErr != nil {
-			rel = p
+	var out []SymbolEntry
+	var firstErr error
+	seen := make(map[string]bool)
+	for _, client := range clients {
+		raw, err := client.WorkspaceSymbols(ctx, query)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
-		out = append(out, SymbolEntry{
-			Name:      s.Name,
-			Kind:      lsp.SymbolKindName(s.Kind),
-			Signature: filepath.ToSlash(rel),
-			StartLine: s.Location.Range.Start.Line + 1,
-			EndLine:   s.Location.Range.End.Line + 1,
-			Tag:       symbolTag(lsp.SymbolKindName(s.Kind)),
-		})
+		for _, s := range raw {
+			p := filepath.Clean(lsp.URIToPath(s.Location.URI))
+			rel, rErr := filepath.Rel(e.rootDir, p)
+			if rErr != nil {
+				rel = p
+			}
+			relSlash := filepath.ToSlash(rel)
+			line := s.Location.Range.Start.Line + 1
+			dedupKey := fmt.Sprintf("%s:%d:%s", relSlash, line, s.Name)
+			if seen[dedupKey] {
+				continue
+			}
+			seen[dedupKey] = true
+			out = append(out, SymbolEntry{
+				Name:      s.Name,
+				Kind:      lsp.SymbolKindName(s.Kind),
+				Signature: relSlash,
+				StartLine: line,
+				EndLine:   s.Location.Range.End.Line + 1,
+				Tag:       symbolTag(lsp.SymbolKindName(s.Kind)),
+			})
+		}
+	}
+	if len(out) == 0 && firstErr != nil {
+		return nil, firstErr
 	}
 	return out, nil
 }

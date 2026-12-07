@@ -1,9 +1,11 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -22,6 +24,93 @@ import (
 	"gode/internal/lsp"
 )
 
+// MaxLSPFileBytes is the file size threshold (2 MiB) above which documents are
+// marked LargeFile and skipped from LSP DidOpen/DidChange synchronization so
+// language servers never stall on huge files.
+const MaxLSPFileBytes = 2 << 20
+
+const binaryProbeBytes = 8 << 10
+
+// IsLargeFile reports whether sizeBytes exceeds MaxLSPFileBytes.
+func IsLargeFile(sizeBytes int64) bool {
+	return sizeBytes > MaxLSPFileBytes
+}
+
+// IsBinaryBytes inspects up to the first 8 KiB of b and reports whether the
+// payload looks like binary data (contains a NUL byte or excessive non-UTF8 /
+// control bytes).
+func IsBinaryBytes(b []byte) bool {
+	if len(b) == 0 {
+		return false
+	}
+	probe := b
+	truncated := false
+	if len(probe) > binaryProbeBytes {
+		probe = probe[:binaryProbeBytes]
+		truncated = true
+	}
+	if bytes.IndexByte(probe, 0) >= 0 {
+		return true
+	}
+
+	var controlBytes, invalidUTF8 int
+	for i := 0; i < len(probe); {
+		r, size := utf8.DecodeRune(probe[i:])
+		if r == utf8.RuneError && size == 1 {
+			// Avoid misclassifying a valid multi-byte UTF-8 rune split at the 8 KiB probe cut.
+			if truncated && len(probe)-i < utf8.UTFMax {
+				break
+			}
+			invalidUTF8++
+			i++
+			continue
+		}
+		if r < 0x20 && r != '\t' && r != '\n' && r != '\r' && r != '\f' && r != '\v' && r != 0x1b {
+			controlBytes++
+		} else if r == 0x7f {
+			controlBytes++
+		}
+		i += size
+	}
+
+	n := len(probe)
+	if controlBytes*10 > n {
+		return true
+	}
+	if (controlBytes+invalidUTF8)*10 > n*3 {
+		return true
+	}
+	return false
+}
+
+// InspectFile probes size and binary classification for absPath without loading
+// large files completely into memory.
+func InspectFile(absPath string) (FileMeta, error) {
+	info, err := os.Stat(absPath)
+	if err != nil {
+		return FileMeta{}, err
+	}
+	meta := FileMeta{
+		SizeBytes: info.Size(),
+		LargeFile: IsLargeFile(info.Size()),
+	}
+	if info.IsDir() || info.Size() == 0 {
+		return meta, nil
+	}
+	f, err := os.Open(absPath)
+	if err != nil {
+		return meta, err
+	}
+	defer f.Close()
+	buf := make([]byte, min(int64(binaryProbeBytes), info.Size()))
+	n, rErr := io.ReadFull(f, buf)
+	if rErr != nil && !errors.Is(rErr, io.EOF) && !errors.Is(rErr, io.ErrUnexpectedEOF) {
+		return meta, rErr
+	}
+	meta.BinaryFile = IsBinaryBytes(buf[:n])
+	return meta, nil
+}
+
 // Document holds the live editor.Buffer (shared directly with MyGo's ui/editor)
 // alongside its on-disk baseline buffer for DiffView and LSP sync tracking.
 type Document struct {
@@ -29,14 +118,50 @@ type Document struct {
 	RelPath    string
 	URI        string
 	LanguageID string
+	LargeFile  bool
+	BinaryFile bool
+	SizeBytes  int64
 
 	Original *editor.Buffer // Baseline on-disk text for gutter diff & DiffView
 	Buffer   *editor.Buffer // Live editable buffer shared by GUI and MCP
 
-	mu              sync.Mutex
-	lspOpened       bool
-	lspVersion      int
-	lastSyncedVer   uint64
+	mu            sync.Mutex
+	lspClient     *lsp.Client
+	lspVersion    int
+	lastSyncedVer uint64
+}
+
+// Meta returns size and large/binary flags for doc.
+func (d *Document) Meta() FileMeta {
+	if d == nil {
+		return FileMeta{}
+	}
+	return FileMeta{
+		SizeBytes:  d.SizeBytes,
+		LargeFile:  d.LargeFile,
+		BinaryFile: d.BinaryFile,
+	}
+}
+
+// LSPServerState summarizes one configured language server for statusbar & Settings UI.
+type LSPServerState struct {
+	Key         string   `json:"key"`
+	Name        string   `json:"name"`
+	Command     string   `json:"command"`
+	Args        []string `json:"args,omitempty"`
+	LanguageIDs []string `json:"language_ids"`
+	Extensions  []string `json:"extensions,omitempty"`
+	Installed   bool     `json:"installed"`
+	Status      string   `json:"status"`
+	Active      bool     `json:"active"`
+}
+
+type lspEntry struct {
+	key      string
+	cfg      lsp.ServerConfig
+	client   *lsp.Client
+	status   string
+	starting bool
 }
 
 // Engine is the core IDE workspace engine. It can run embedded inside the MyGo
@@ -56,9 +181,14 @@ type Engine struct {
 	cursorLine  int // 1-based
 	cursorCol   int // 1-based
 
-	lspMu     sync.RWMutex
-	lspClient *lsp.Client
-	lspStatus string
+	lspMu         sync.RWMutex
+	lspConfigs    map[string]lsp.ServerConfig
+	lspConfigOrd  []string
+	lspLangToKey  map[string]string
+	lspExtToLang  map[string]string
+	lspEntries    map[string]*lspEntry
+	lspPrimaryKey string
+	lspAutoStart  bool
 
 	dapMu     sync.RWMutex
 	dapClient *dap.Client
@@ -104,16 +234,22 @@ func New(rootDir string, mode string) (*Engine, error) {
 	if mode == "" {
 		mode = "headless"
 	}
-	return &Engine{
-		rootDir:     absRoot,
-		mode:        mode,
-		docs:        make(map[string]*Document),
-		diags:       make(map[string][]lsp.Diagnostic),
-		compCache:   make(map[string][]lsp.CompletionItem),
-		breakpoints: make(map[string]map[int]Breakpoint),
-		aiEdited:    make(map[string]bool),
-		lspStatus:   "starting",
-	}, nil
+	eng := &Engine{
+		rootDir:       absRoot,
+		mode:          mode,
+		docs:          make(map[string]*Document),
+		diags:         make(map[string][]lsp.Diagnostic),
+		compCache:     make(map[string][]lsp.CompletionItem),
+		breakpoints:   make(map[string]map[int]Breakpoint),
+		aiEdited:      make(map[string]bool),
+		lspConfigs:    make(map[string]lsp.ServerConfig),
+		lspLangToKey:  make(map[string]string),
+		lspExtToLang:  make(map[string]string),
+		lspEntries:    make(map[string]*lspEntry),
+		lspPrimaryKey: "go",
+	}
+	eng.ConfigureLSPs(lsp.BuiltinServerConfigs(true))
+	return eng, nil
 }
 
 // RootDir returns the absolute workspace root directory.
@@ -145,16 +281,162 @@ func (e *Engine) notifyNavigate(absPath string, line, col int) {
 	}
 }
 
-// StartLSP launches gopls (or the configured LSP server) for the workspace.
+// SetAutoStartLSP enables or disables lazy on-open LSP startup when a document
+// of a configured language is opened.
+func (e *Engine) SetAutoStartLSP(enabled bool) {
+	e.lspMu.Lock()
+	e.lspAutoStart = enabled
+	e.lspMu.Unlock()
+}
+
+// ConfigureLSPs replaces the active multi-language LSP routing table (built-in
+// Go / TypeScript / Python / Rust / Java + user custom servers). Running servers
+// whose configuration was removed or changed are closed cleanly.
+func (e *Engine) ConfigureLSPs(configs []lsp.ServerConfig) {
+	var toClose []*lsp.Client
+
+	e.lspMu.Lock()
+	nextConfigs := make(map[string]lsp.ServerConfig, len(configs))
+	nextOrd := make([]string, 0, len(configs))
+	nextLangToKey := make(map[string]string, len(configs)*2)
+	nextExtToLang := make(map[string]string, len(configs)*2)
+
+	for _, cfg := range configs {
+		key := cfg.CanonicalKey()
+		if key == "" || strings.TrimSpace(cfg.Command) == "" {
+			continue
+		}
+		if cfg.Name == "" {
+			cfg.Name = filepath.Base(cfg.Command)
+		}
+		if cfg.LanguageID == "" {
+			cfg.LanguageID = key
+		}
+		if _, dup := nextConfigs[key]; !dup {
+			nextOrd = append(nextOrd, key)
+		}
+		nextConfigs[key] = cfg
+		for _, lid := range cfg.AllLanguageIDs() {
+			nextLangToKey[lid] = key
+		}
+		for _, ext := range cfg.Extensions {
+			ext = strings.ToLower(strings.TrimSpace(ext))
+			if ext == "" {
+				continue
+			}
+			if !strings.HasPrefix(ext, ".") {
+				ext = "." + ext
+			}
+			// Preserve built-in fine-grained language IDs (e.g. .tsx -> typescriptreact)
+			// while allowing custom extensions (e.g. .zig -> zig, .proto -> proto).
+			if detectBuiltinLanguageID("file"+ext) == "plaintext" {
+				nextExtToLang[ext] = cfg.LanguageID
+			}
+		}
+	}
+
+	for key, ent := range e.lspEntries {
+		newCfg, ok := nextConfigs[key]
+		if !ok || !sameServerConfig(ent.cfg, newCfg) {
+			if ent.client != nil {
+				toClose = append(toClose, ent.client)
+			}
+			delete(e.lspEntries, key)
+		}
+	}
+	e.lspConfigs = nextConfigs
+	e.lspConfigOrd = nextOrd
+	e.lspLangToKey = nextLangToKey
+	e.lspExtToLang = nextExtToLang
+	if e.lspPrimaryKey == "" || nextConfigs[e.lspPrimaryKey].Command == "" {
+		if _, ok := nextConfigs["go"]; ok {
+			e.lspPrimaryKey = "go"
+		} else if len(nextOrd) > 0 {
+			e.lspPrimaryKey = nextOrd[0]
+		}
+	}
+	e.lspMu.Unlock()
+
+	for _, c := range toClose {
+		_ = c.Close()
+	}
+	e.notifyChange()
+}
+
+func sameServerConfig(a, b lsp.ServerConfig) bool {
+	if a.Command != b.Command || a.DisableAutoModReadonly != b.DisableAutoModReadonly || a.LanguageID != b.LanguageID {
+		return false
+	}
+	return slices.Equal(a.Args, b.Args)
+}
+
+// StartLSP launches a specific language server and registers it in the multi-LSP
+// router under cfg.CanonicalKey() (preserving backward compatibility with gopls).
 func (e *Engine) StartLSP(ctx context.Context, cfg lsp.ServerConfig) error {
-	e.setLSPStatus("starting")
-	client, err := lsp.Start(ctx, cfg, e.rootDir, e.handleDiagnostics, e.setLSPStatus)
+	key := cfg.CanonicalKey()
+	if key == "" {
+		return errors.New("lsp server config missing language ID")
+	}
+	if cfg.Name == "" {
+		cfg.Name = filepath.Base(cfg.Command)
+	}
+	if cfg.LanguageID == "" {
+		cfg.LanguageID = key
+	}
+
+	var prevClient *lsp.Client
+	e.lspMu.Lock()
+	if _, exists := e.lspConfigs[key]; !exists {
+		e.lspConfigOrd = append(e.lspConfigOrd, key)
+	}
+	e.lspConfigs[key] = cfg
+	for _, lid := range cfg.AllLanguageIDs() {
+		e.lspLangToKey[lid] = key
+	}
+	for _, ext := range cfg.Extensions {
+		ext = strings.ToLower(strings.TrimSpace(ext))
+		if ext != "" && detectBuiltinLanguageID("file"+ext) == "plaintext" {
+			if !strings.HasPrefix(ext, ".") {
+				ext = "." + ext
+			}
+			e.lspExtToLang[ext] = cfg.LanguageID
+		}
+	}
+	ent := e.lspEntries[key]
+	if ent == nil {
+		ent = &lspEntry{key: key}
+		e.lspEntries[key] = ent
+	}
+	prevClient = ent.client
+	ent.client = nil
+	ent.cfg = cfg
+	ent.status = "starting"
+	ent.starting = true
+	if e.lspPrimaryKey == "" || key == "go" {
+		e.lspPrimaryKey = key
+	}
+	e.lspMu.Unlock()
+
+	if prevClient != nil {
+		_ = prevClient.Close()
+	}
+	e.notifyChange()
+
+	client, err := lsp.Start(ctx, cfg, e.rootDir, e.handleDiagnostics, func(status string) {
+		e.setLSPStatusForKey(key, status)
+	})
 	if err != nil {
-		e.setLSPStatus("unavailable: " + err.Error())
+		e.lspMu.Lock()
+		if cur := e.lspEntries[key]; cur == ent {
+			cur.starting = false
+			cur.status = "unavailable: " + err.Error()
+		}
+		e.lspMu.Unlock()
+		e.notifyChange()
 		return err
 	}
-	// Wire server-initiated workspace/applyEdit so gopls refactors (Extract Function,
-	// Extract Variable, Fill Struct, Inline Call, Add Import) take effect live!
+
+	// Wire server-initiated workspace/applyEdit so LSP refactors take effect live!
 	client.SetApplyEditHandler(func(edit lsp.WorkspaceEdit) error {
 		_, applyErr := e.ApplyWorkspaceEdit(context.Background(), &edit)
 		if applyErr == nil {
@@ -162,16 +444,27 @@ func (e *Engine) StartLSP(ctx context.Context, cfg lsp.ServerConfig) error {
 		}
 		return applyErr
 	})
+
 	e.lspMu.Lock()
-	e.lspClient = client
-	e.lspStatus = client.ReadyStatus()
+	if cur := e.lspEntries[key]; cur == ent {
+		cur.client = client
+		cur.status = client.ReadyStatus()
+		cur.starting = false
+	} else {
+		// Entry was replaced or closed while starting.
+		e.lspMu.Unlock()
+		_ = client.Close()
+		return nil
+	}
 	e.lspMu.Unlock()
 
-	// Sync any documents that were opened before gopls finished initializing.
+	// Sync any open documents belonging to this server's language(s).
 	e.mu.RLock()
 	docs := make([]*Document, 0, len(e.docs))
 	for _, d := range e.docs {
-		docs = append(docs, d)
+		if e.serverKeyForLang(d.LanguageID) == key {
+			docs = append(docs, d)
+		}
 	}
 	e.mu.RUnlock()
 	for _, d := range docs {
@@ -181,7 +474,148 @@ func (e *Engine) StartLSP(ctx context.Context, cfg lsp.ServerConfig) error {
 	return nil
 }
 
-// Close shuts down background language servers, file watcher, and debuggers.
+// StartLSPByKey starts or restarts a configured LSP server by its canonical key
+// (e.g. "go", "typescript", "python", "rust", "java", or a custom key).
+func (e *Engine) StartLSPByKey(ctx context.Context, key string) error {
+	key = strings.ToLower(strings.TrimSpace(key))
+	e.lspMu.RLock()
+	cfg, ok := e.lspConfigs[key]
+	e.lspMu.RUnlock()
+	if !ok {
+		return fmt.Errorf("no LSP server configured for %q", key)
+	}
+	return e.StartLSP(ctx, cfg)
+}
+
+// StartWorkspaceLSPs inspects workspace root markers (go.mod, tsconfig.json,
+// pyproject.toml, Cargo.toml, pom.xml, etc.) and launches matching configured
+// LSP servers concurrently in the background.
+func (e *Engine) StartWorkspaceLSPs(ctx context.Context) {
+	e.lspMu.RLock()
+	ordered := make([]lsp.ServerConfig, 0, len(e.lspConfigOrd))
+	for _, key := range e.lspConfigOrd {
+		if cfg, ok := e.lspConfigs[key]; ok {
+			ordered = append(ordered, cfg)
+		}
+	}
+	e.lspMu.RUnlock()
+
+	var matched []lsp.ServerConfig
+	for _, cfg := range ordered {
+		if e.workspaceHasMarkers(cfg.RootMarkers) {
+			matched = append(matched, cfg)
+		}
+	}
+	// If no markers matched any configured language yet, still check Go as a fallback
+	// when a .go file exists at top level, without failing non-Go repos.
+	if len(matched) == 0 {
+		for _, cfg := range ordered {
+			if cfg.CanonicalKey() == "go" && e.workspaceHasExt(".go") {
+				matched = append(matched, cfg)
+				break
+			}
+		}
+	}
+	if len(matched) > 0 {
+		e.lspMu.Lock()
+		e.lspPrimaryKey = matched[0].CanonicalKey()
+		e.lspMu.Unlock()
+	}
+
+	var wg sync.WaitGroup
+	for _, cfg := range matched {
+		if lsp.ResolveBinary(cfg.Command) == "" {
+			e.setLSPStatusForKey(cfg.CanonicalKey(), "not installed ("+cfg.Command+")")
+			continue
+		}
+		serverCfg := cfg
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = e.StartLSP(ctx, serverCfg)
+		}()
+	}
+	wg.Wait()
+}
+
+func (e *Engine) workspaceHasMarkers(markers []string) bool {
+	for _, m := range markers {
+		if m == "" {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(e.rootDir, m)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) workspaceHasExt(ext string) bool {
+	entries, err := os.ReadDir(e.rootDir)
+	if err != nil {
+		return false
+	}
+	for _, ent := range entries {
+		if !ent.IsDir() && strings.EqualFold(filepath.Ext(ent.Name()), ext) {
+			return true
+		}
+	}
+	return false
+}
+
+// EnsureLSPForDoc lazily starts the configured LSP server for doc's language in
+// the background when auto-start is enabled and the server is idle.
+func (e *Engine) EnsureLSPForDoc(doc *Document) {
+	if doc == nil || doc.LargeFile || doc.BinaryFile {
+		return
+	}
+	e.ensureLSPForLang(doc.LanguageID)
+}
+
+func (e *Engine) ensureLSPForLang(langID string) {
+	e.lspMu.Lock()
+	if !e.lspAutoStart {
+		e.lspMu.Unlock()
+		return
+	}
+	key := e.lspLangToKey[strings.ToLower(strings.TrimSpace(langID))]
+	if key == "" {
+		e.lspMu.Unlock()
+		return
+	}
+	cfg, ok := e.lspConfigs[key]
+	if !ok || strings.TrimSpace(cfg.Command) == "" {
+		e.lspMu.Unlock()
+		return
+	}
+	ent := e.lspEntries[key]
+	if ent != nil && (ent.client != nil || ent.starting || ent.status != "" && ent.status != "idle") {
+		e.lspMu.Unlock()
+		return
+	}
+	if ent == nil {
+		ent = &lspEntry{key: key, cfg: cfg}
+		e.lspEntries[key] = ent
+	}
+	if lsp.ResolveBinary(cfg.Command) == "" {
+		ent.status = "not installed (" + cfg.Command + ")"
+		e.lspMu.Unlock()
+		e.notifyChange()
+		return
+	}
+	ent.starting = true
+	ent.status = "starting"
+	e.lspMu.Unlock()
+	e.notifyChange()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		_ = e.StartLSP(ctx, cfg)
+	}()
+}
+
+// Close shuts down all background language servers, file watcher, and debuggers.
 func (e *Engine) Close() error {
 	e.StopWatcher()
 	e.dapMu.Lock()
@@ -193,33 +627,184 @@ func (e *Engine) Close() error {
 	}
 
 	e.lspMu.Lock()
-	c := e.lspClient
-	e.lspClient = nil
-	e.lspMu.Unlock()
-	if c != nil {
-		return c.Close()
+	clients := make([]*lsp.Client, 0, len(e.lspEntries))
+	for _, ent := range e.lspEntries {
+		if ent.client != nil {
+			clients = append(clients, ent.client)
+			ent.client = nil
+		}
+		ent.starting = false
 	}
-	return nil
+	e.lspEntries = make(map[string]*lspEntry)
+	e.lspMu.Unlock()
+
+	var firstErr error
+	for _, c := range clients {
+		if err := c.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
-func (e *Engine) setLSPStatus(status string) {
+func (e *Engine) setLSPStatusForKey(key, status string) {
 	e.lspMu.Lock()
-	e.lspStatus = status
+	ent := e.lspEntries[key]
+	if ent == nil {
+		ent = &lspEntry{key: key, cfg: e.lspConfigs[key]}
+		e.lspEntries[key] = ent
+	}
+	ent.status = status
+	if status == "disconnected" {
+		ent.client = nil
+		ent.starting = false
+	}
 	e.lspMu.Unlock()
 	e.notifyChange()
 }
 
-// LSPStatus returns the current human-readable status of gopls.
+// LSPStatus returns the human-readable status of the primary workspace LSP server.
 func (e *Engine) LSPStatus() string {
 	e.lspMu.RLock()
 	defer e.lspMu.RUnlock()
-	return e.lspStatus
+	if ent := e.lspEntries[e.lspPrimaryKey]; ent != nil && ent.status != "" {
+		return ent.status
+	}
+	for _, key := range e.lspConfigOrd {
+		if ent := e.lspEntries[key]; ent != nil && ent.status != "" {
+			return ent.status
+		}
+	}
+	return "idle"
 }
 
-func (e *Engine) getLSP() *lsp.Client {
+// LSPStatusForLanguage returns the server display name and live status for a
+// document LanguageID (e.g. "typescript" -> ("vtsls", "ready")).
+func (e *Engine) LSPStatusForLanguage(langID string) (name, status string) {
 	e.lspMu.RLock()
 	defer e.lspMu.RUnlock()
-	return e.lspClient
+	key := e.lspLangToKey[strings.ToLower(strings.TrimSpace(langID))]
+	if key == "" {
+		return "", ""
+	}
+	cfg, ok := e.lspConfigs[key]
+	if !ok {
+		return "", ""
+	}
+	name = cfg.Name
+	if name == "" {
+		name = cfg.Command
+	}
+	if ent := e.lspEntries[key]; ent != nil && ent.status != "" {
+		return name, ent.status
+	}
+	return name, "idle"
+}
+
+// LSPServerStates returns all configured language servers in display order along
+// with binary installation detection and live connection status.
+func (e *Engine) LSPServerStates() []LSPServerState {
+	e.lspMu.RLock()
+	defer e.lspMu.RUnlock()
+	out := make([]LSPServerState, 0, len(e.lspConfigOrd))
+	for _, key := range e.lspConfigOrd {
+		cfg, ok := e.lspConfigs[key]
+		if !ok {
+			continue
+		}
+		status := "idle"
+		active := false
+		if ent := e.lspEntries[key]; ent != nil {
+			if ent.status != "" {
+				status = ent.status
+			}
+			active = ent.client != nil
+		}
+		out = append(out, LSPServerState{
+			Key:         key,
+			Name:        cfg.Name,
+			Command:     cfg.Command,
+			Args:        append([]string(nil), cfg.Args...),
+			LanguageIDs: cfg.AllLanguageIDs(),
+			Extensions:  append([]string(nil), cfg.Extensions...),
+			Installed:   lsp.ResolveBinary(cfg.Command) != "",
+			Status:      status,
+			Active:      active,
+		})
+	}
+	return out
+}
+
+// HasActiveLSPForDoc reports whether an active LSP client is running for doc.
+func (e *Engine) HasActiveLSPForDoc(doc *Document) bool {
+	return e.getLSPForDoc(doc) != nil
+}
+
+// IsLSPReadyForDoc reports whether doc's language server is running and ready.
+func (e *Engine) IsLSPReadyForDoc(doc *Document) bool {
+	if doc == nil {
+		return false
+	}
+	_, status := e.LSPStatusForLanguage(doc.LanguageID)
+	return e.getLSPForDoc(doc) != nil && (strings.Contains(status, "ready") || strings.Contains(status, "connected"))
+}
+
+func (e *Engine) serverKeyForLang(langID string) string {
+	e.lspMu.RLock()
+	defer e.lspMu.RUnlock()
+	return e.lspLangToKey[strings.ToLower(strings.TrimSpace(langID))]
+}
+
+func (e *Engine) getLSPForLang(langID string) *lsp.Client {
+	e.lspMu.RLock()
+	key := e.lspLangToKey[strings.ToLower(strings.TrimSpace(langID))]
+	if key == "" {
+		e.lspMu.RUnlock()
+		return nil
+	}
+	ent := e.lspEntries[key]
+	var c *lsp.Client
+	if ent != nil {
+		c = ent.client
+	}
+	e.lspMu.RUnlock()
+	return c
+}
+
+func (e *Engine) getLSPForDoc(doc *Document) *lsp.Client {
+	if doc == nil {
+		return nil
+	}
+	return e.getLSPForLang(doc.LanguageID)
+}
+
+func (e *Engine) getLSPForPath(absPath string) *lsp.Client {
+	return e.getLSPForLang(e.detectLanguageIDForPath(absPath))
+}
+
+func (e *Engine) allActiveLSPs() []*lsp.Client {
+	e.lspMu.RLock()
+	defer e.lspMu.RUnlock()
+	out := make([]*lsp.Client, 0, len(e.lspEntries))
+	for _, key := range e.lspConfigOrd {
+		if ent := e.lspEntries[key]; ent != nil && ent.client != nil {
+			out = append(out, ent.client)
+		}
+	}
+	return out
+}
+
+func (e *Engine) lspNotReadyError(doc *Document) error {
+	if doc != nil {
+		if name, status := e.LSPStatusForLanguage(doc.LanguageID); name != "" {
+			if status != "" && status != "idle" {
+				return fmt.Errorf("%s is not ready (%s)", name, status)
+			}
+			return fmt.Errorf("%s is not running", name)
+		}
+		return fmt.Errorf("no LSP server configured for %s", doc.LanguageID)
+	}
+	return errors.New("lsp server is not running")
 }
 
 func (e *Engine) handleDiagnostics(uri string, diags []lsp.Diagnostic) {
@@ -262,7 +847,10 @@ func (e *Engine) SetActiveCursor(absPath string, line, col int) {
 }
 
 // GetOrOpenDocument loads a file into a shared Document (with editor.Buffer) and
-// notifies gopls via textDocument/didOpen if applicable.
+// notifies the language server via textDocument/didOpen if applicable.
+// Files exceeding MaxLSPFileBytes are opened safely with doc.LargeFile=true while
+// skipping LSP DidOpen/DidChange; binary files are flagged doc.BinaryFile=true
+// with empty buffers and skipped from LSP.
 func (e *Engine) GetOrOpenDocument(path string) (*Document, error) {
 	abs, rel, err := e.ResolvePath(path)
 	if err != nil {
@@ -276,24 +864,43 @@ func (e *Engine) GetOrOpenDocument(path string) (*Document, error) {
 	}
 	e.mu.RUnlock()
 
-	data, err := os.ReadFile(abs)
+	meta, err := InspectFile(abs)
 	if err != nil {
 		return nil, fmt.Errorf("read %s: %w", rel, err)
 	}
-	text := string(data)
+
+	var text string
+	if !meta.BinaryFile {
+		data, rErr := os.ReadFile(abs)
+		if rErr != nil {
+			return nil, fmt.Errorf("read %s: %w", rel, rErr)
+		}
+		meta.SizeBytes = int64(len(data))
+		meta.LargeFile = IsLargeFile(meta.SizeBytes)
+		if IsBinaryBytes(data) {
+			meta.BinaryFile = true
+		} else {
+			text = string(data)
+		}
+	}
+
 	orig := editor.NewBuffer(text)
 	buf := editor.NewBuffer(text)
-	lang := editor.LanguageForText(filepath.Base(abs), text)
-	if lang != nil {
-		orig.SetLanguage(lang)
-		buf.SetLanguage(lang)
+	if !meta.BinaryFile && !meta.LargeFile {
+		if lang := editor.LanguageForText(filepath.Base(abs), text); lang != nil {
+			orig.SetLanguage(lang)
+			buf.SetLanguage(lang)
+		}
 	}
 
 	doc := &Document{
 		AbsPath:    abs,
 		RelPath:    rel,
 		URI:        lsp.PathToURI(abs),
-		LanguageID: detectLanguageID(abs),
+		LanguageID: e.detectLanguageIDForPath(abs),
+		LargeFile:  meta.LargeFile,
+		BinaryFile: meta.BinaryFile,
+		SizeBytes:  meta.SizeBytes,
 		Original:   orig,
 		Buffer:     buf,
 	}
@@ -311,11 +918,57 @@ func (e *Engine) GetOrOpenDocument(path string) (*Document, error) {
 	}
 	e.mu.Unlock()
 
-	e.syncDocToLSP(doc)
+	if !doc.LargeFile && !doc.BinaryFile {
+		e.EnsureLSPForDoc(doc)
+		e.syncDocToLSP(doc)
+	}
 	return doc, nil
 }
 
-// SyncDocument pushes buffer edits to gopls if the Buffer.Version() changed.
+// CloseDocument removes absPath from the open document cache and sends
+// textDocument/didClose if an LSP client is attached for its language.
+func (e *Engine) CloseDocument(absPath string) {
+	if strings.TrimSpace(absPath) == "" {
+		return
+	}
+	clean := filepath.Clean(absPath)
+	if !filepath.IsAbs(clean) {
+		if resolved, _, err := e.ResolvePath(absPath); err == nil {
+			clean = resolved
+		}
+	}
+
+	e.mu.Lock()
+	doc, ok := e.docs[clean]
+	if ok {
+		delete(e.docs, clean)
+		delete(e.compCache, clean)
+		if e.activeFile == clean {
+			e.activeFile = ""
+			e.cursorLine = 0
+			e.cursorCol = 0
+		}
+	}
+	e.mu.Unlock()
+	if !ok || doc == nil {
+		return
+	}
+
+	doc.mu.Lock()
+	client := doc.lspClient
+	uri := doc.URI
+	doc.lspClient = nil
+	doc.mu.Unlock()
+
+	if client == nil && !doc.LargeFile && !doc.BinaryFile {
+		client = e.getLSPForDoc(doc)
+	}
+	if client != nil && uri != "" {
+		_ = client.DidClose(uri)
+	}
+}
+
+// SyncDocument pushes buffer edits to the document's language server if Buffer.Version() changed.
 func (e *Engine) SyncDocument(doc *Document) {
 	if doc == nil {
 		return
@@ -324,8 +977,15 @@ func (e *Engine) SyncDocument(doc *Document) {
 }
 
 func (e *Engine) syncDocToLSP(doc *Document) {
-	client := e.getLSP()
-	if client == nil || (doc.LanguageID != "go" && doc.LanguageID != "go.mod" && doc.LanguageID != "go.work") {
+	if doc == nil || doc.LargeFile || doc.BinaryFile {
+		return
+	}
+	if doc.Buffer != nil && int64(doc.Buffer.Len()) > MaxLSPFileBytes {
+		doc.LargeFile = true
+		return
+	}
+	client := e.getLSPForDoc(doc)
+	if client == nil {
 		return
 	}
 
@@ -333,10 +993,10 @@ func (e *Engine) syncDocToLSP(doc *Document) {
 	defer doc.mu.Unlock()
 
 	ver := doc.Buffer.Version()
-	if !doc.lspOpened {
+	if doc.lspClient != client {
 		doc.lspVersion = 1
 		doc.lastSyncedVer = ver
-		doc.lspOpened = true
+		doc.lspClient = client
 		_ = client.DidOpen(doc.URI, doc.LanguageID, doc.lspVersion, doc.Buffer.String())
 		return
 	}
@@ -379,12 +1039,12 @@ func (e *Engine) EditorDiagnostics(doc *Document) []editor.Diagnostic {
 	return out
 }
 
-// Complete queries gopls for code completion at a byte offset in doc and maps
-// the result directly to MyGo editor.Completion items.
+// Complete queries the document's LSP server for code completion at a byte offset
+// and maps the result directly to MyGo editor.Completion items.
 func (e *Engine) Complete(ctx context.Context, doc *Document, offset int) ([]editor.Completion, error) {
-	client := e.getLSP()
+	client := e.getLSPForDoc(doc)
 	if client == nil {
-		return nil, errors.New("lsp not ready")
+		return nil, e.lspNotReadyError(doc)
 	}
 	e.syncDocToLSP(doc)
 	pos := offsetToLSPPos(doc.Buffer, offset)
@@ -423,11 +1083,11 @@ func (e *Engine) Complete(ctx context.Context, doc *Document, offset int) ([]edi
 	return out, nil
 }
 
-// HoverAtOffset queries gopls hover at a byte offset for GUI display.
+// HoverAtOffset queries the document's LSP server hover at a byte offset for GUI display.
 func (e *Engine) HoverAtOffset(ctx context.Context, doc *Document, offset int) (text string, start, end int, err error) {
-	client := e.getLSP()
+	client := e.getLSPForDoc(doc)
 	if client == nil {
-		return "", 0, 0, errors.New("lsp not ready")
+		return "", 0, 0, e.lspNotReadyError(doc)
 	}
 	e.syncDocToLSP(doc)
 	pos := offsetToLSPPos(doc.Buffer, offset)
@@ -637,6 +1297,24 @@ func (e *Engine) DiagnosticCounts() (errs, warns int) {
 
 // --- engine.Service implementation ---
 
+const maxWorkspaceWalkEntries = 30000
+
+func shouldSkipWorkspaceDir(rootDir, name string) bool {
+	if name == ".git" || name == "node_modules" || name == ".codegraph" || name == ".next" || name == ".venv" || name == "__pycache__" {
+		return true
+	}
+	home, _ := os.UserHomeDir()
+	cleanRoot := filepath.Clean(rootDir)
+	isBroadRoot := filepath.Dir(cleanRoot) == cleanRoot || (home != "" && cleanRoot == filepath.Clean(home))
+	if isBroadRoot {
+		switch name {
+		case "System", "Volumes", "Library", "Applications", "private", "dev", "proc", "sys", ".Trash", "Pictures", "Movies", "Music":
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Engine) ListFiles(_ context.Context, pattern string) ([]FileEntry, error) {
 	pattern = strings.ToLower(strings.TrimSpace(pattern))
 	var entries []FileEntry
@@ -656,14 +1334,12 @@ func (e *Engine) ListFiles(_ context.Context, pattern string) ([]FileEntry, erro
 		if err != nil {
 			return nil
 		}
+		if len(entries) >= maxWorkspaceWalkEntries {
+			return filepath.SkipAll
+		}
 		name := d.Name()
 		if d.IsDir() {
-			if name == ".git" {
-				return filepath.SkipDir
-			}
-			// Do not recurse into huge dependency/artifact directories,
-			// though top-level entries are still surfaced via ListWorkspaceDirs.
-			if name == "node_modules" || name == ".codegraph" {
+			if path != e.rootDir && shouldSkipWorkspaceDir(e.rootDir, name) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -753,12 +1429,15 @@ func (e *Engine) OpenFile(_ context.Context, path string, line, col int) (*ReadR
 	e.notifyNavigate(doc.AbsPath, line, col)
 	e.notifyChange()
 	return &ReadResult{
-		Path:      doc.AbsPath,
-		RelPath:   doc.RelPath,
-		Content:   doc.Buffer.String(),
-		LineCount: doc.Buffer.LineCount(),
-		Modified:  doc.Buffer.Modified(),
-		Version:   doc.Buffer.Version(),
+		Path:       doc.AbsPath,
+		RelPath:    doc.RelPath,
+		Content:    doc.Buffer.String(),
+		LineCount:  doc.Buffer.LineCount(),
+		Modified:   doc.Buffer.Modified(),
+		Version:    doc.Buffer.Version(),
+		LargeFile:  doc.LargeFile,
+		BinaryFile: doc.BinaryFile,
+		SizeBytes:  doc.SizeBytes,
 	}, nil
 }
 
@@ -787,12 +1466,15 @@ func (e *Engine) ReadFile(_ context.Context, path string, startLine, endLine int
 		}
 	}
 	return &ReadResult{
-		Path:      doc.AbsPath,
-		RelPath:   doc.RelPath,
-		Content:   content,
-		LineCount: total,
-		Modified:  doc.Buffer.Modified(),
-		Version:   doc.Buffer.Version(),
+		Path:       doc.AbsPath,
+		RelPath:    doc.RelPath,
+		Content:    content,
+		LineCount:  total,
+		Modified:   doc.Buffer.Modified(),
+		Version:    doc.Buffer.Version(),
+		LargeFile:  doc.LargeFile,
+		BinaryFile: doc.BinaryFile,
+		SizeBytes:  doc.SizeBytes,
 	}, nil
 }
 
@@ -800,6 +1482,9 @@ func (e *Engine) EditFile(_ context.Context, req EditRequest) (*EditResult, erro
 	doc, err := e.GetOrOpenDocument(req.Path)
 	if err != nil {
 		return nil, err
+	}
+	if doc.BinaryFile {
+		return nil, fmt.Errorf("cannot edit binary file %s", doc.RelPath)
 	}
 
 	if req.FullFile {
@@ -852,6 +1537,12 @@ func (e *Engine) SaveFile(_ context.Context, path string) error {
 }
 
 func (e *Engine) saveDocument(doc *Document) error {
+	if doc == nil {
+		return errors.New("document is nil")
+	}
+	if doc.BinaryFile {
+		return fmt.Errorf("cannot save binary file %s as text", doc.RelPath)
+	}
 	var sb strings.Builder
 	if _, err := doc.Buffer.WriteTo(&sb); err != nil {
 		return err
@@ -861,10 +1552,60 @@ func (e *Engine) saveDocument(doc *Document) error {
 	}
 	doc.Buffer.MarkSaved()
 	doc.Original.Reset(doc.Buffer.String())
-	if client := e.getLSP(); client != nil && doc.LanguageID == "go" {
-		_ = client.DidSave(doc.URI, doc.Buffer.String())
+	doc.SizeBytes = int64(sb.Len())
+	doc.LargeFile = IsLargeFile(doc.SizeBytes)
+	if !doc.LargeFile {
+		if client := e.getLSPForDoc(doc); client != nil {
+			_ = client.DidSave(doc.URI, doc.Buffer.String())
+		}
 	}
 	return nil
+}
+
+// ApplyCodeActionViaService applies a CodeAction's WorkspaceEdit using the
+// standard Service ReadFile/EditFile/FormatFile methods so it works uniformly
+// across IPC proxies and local engines.
+func ApplyCodeActionViaService(ctx context.Context, svc Service, action CodeActionInfo) ([]string, error) {
+	if action.Edit != nil {
+		fileEdits := action.Edit.FileEdits()
+		if len(fileEdits) == 0 {
+			return nil, nil
+		}
+		uris := make([]string, 0, len(fileEdits))
+		for uri := range fileEdits {
+			uris = append(uris, uri)
+		}
+		sort.Strings(uris)
+		touched := make([]string, 0, len(uris))
+		for _, uri := range uris {
+			absPath := filepath.Clean(lsp.URIToPath(uri))
+			rd, err := svc.ReadFile(ctx, absPath, 0, 0)
+			if err != nil {
+				return touched, fmt.Errorf("read %s: %w", absPath, err)
+			}
+			tmpBuf := editor.NewBuffer(rd.Content)
+			applyLSPEditsToBuffer(tmpBuf, fileEdits[uri])
+			res, err := svc.EditFile(ctx, EditRequest{
+				Path:     absPath,
+				NewText:  tmpBuf.String(),
+				FullFile: true,
+			})
+			if err != nil {
+				return touched, fmt.Errorf("edit %s: %w", absPath, err)
+			}
+			if res != nil && res.RelPath != "" {
+				touched = append(touched, res.RelPath)
+			} else {
+				touched = append(touched, rd.RelPath)
+			}
+		}
+		sort.Strings(touched)
+		return touched, nil
+	}
+	if action.Command != nil {
+		return nil, fmt.Errorf("code action %q requires server command %q which is only supported on direct engine connections", action.Title, action.Command.Command)
+	}
+	return nil, fmt.Errorf("code action %q contains neither workspace edits nor a command", action.Title)
 }
 
 func (e *Engine) Diagnostics(_ context.Context, path string) ([]DiagnosticInfo, error) {
@@ -918,13 +1659,13 @@ func (e *Engine) Diagnostics(_ context.Context, path string) ([]DiagnosticInfo, 
 }
 
 func (e *Engine) Hover(ctx context.Context, path string, line, col int) (*HoverInfo, error) {
-	client := e.getLSP()
-	if client == nil {
-		return nil, errors.New("gopls is not running")
-	}
 	doc, err := e.GetOrOpenDocument(path)
 	if err != nil {
 		return nil, err
+	}
+	client := e.getLSPForDoc(doc)
+	if client == nil {
+		return nil, e.lspNotReadyError(doc)
 	}
 	e.syncDocToLSP(doc)
 	pos := lsp.Position{Line: max(0, line-1), Character: max(0, col-1)}
@@ -957,13 +1698,13 @@ func (e *Engine) Implementations(ctx context.Context, path string, line, col int
 }
 
 func (e *Engine) queryLocations(ctx context.Context, path string, line, col int, fn func(*lsp.Client, string, lsp.Position) ([]lsp.Location, error)) ([]LocationInfo, error) {
-	client := e.getLSP()
-	if client == nil {
-		return nil, errors.New("gopls is not running")
-	}
 	doc, err := e.GetOrOpenDocument(path)
 	if err != nil {
 		return nil, err
+	}
+	client := e.getLSPForDoc(doc)
+	if client == nil {
+		return nil, e.lspNotReadyError(doc)
 	}
 	e.syncDocToLSP(doc)
 	pos := lsp.Position{Line: max(0, line-1), Character: max(0, col-1)}
@@ -990,13 +1731,13 @@ func (e *Engine) queryLocations(ctx context.Context, path string, line, col int,
 }
 
 func (e *Engine) DocumentSymbols(ctx context.Context, path string) ([]SymbolInfo, error) {
-	client := e.getLSP()
-	if client == nil {
-		return nil, errors.New("gopls is not running")
-	}
 	doc, err := e.GetOrOpenDocument(path)
 	if err != nil {
 		return nil, err
+	}
+	client := e.getLSPForDoc(doc)
+	if client == nil {
+		return nil, e.lspNotReadyError(doc)
 	}
 	e.syncDocToLSP(doc)
 	syms, err := client.DocumentSymbols(ctx, doc.URI)
@@ -1006,47 +1747,117 @@ func (e *Engine) DocumentSymbols(ctx context.Context, path string) ([]SymbolInfo
 	return convertSymbols(syms), nil
 }
 
-func (e *Engine) FormatFile(ctx context.Context, path string) (*EditResult, error) {
-	client := e.getLSP()
-	if client == nil {
-		return nil, errors.New("gopls is not running")
+// EditorConfigFor resolves the effective .editorconfig settings for absPath
+// within the workspace root so callers (editor tabs, statusbar, formatters)
+// can inspect indent style, tab size, EOL, and whitespace normalization rules.
+func (e *Engine) EditorConfigFor(absPath string) EditorConfig {
+	if strings.TrimSpace(absPath) == "" {
+		return EditorConfig{}
 	}
-	doc, err := e.GetOrOpenDocument(path)
-	if err != nil {
-		return nil, err
-	}
-	e.syncDocToLSP(doc)
-	// Organize imports first (GoLand-style auto-import & prune unused imports on format/save).
-	_, _ = e.OrganizeImports(ctx, doc)
-	edits, err := client.Formatting(ctx, doc.URI, 4, false)
-	if err != nil {
-		return nil, err
-	}
-	if len(edits) > 0 {
-		bufEdits := make([]editor.Edit, 0, len(edits))
-		for _, ed := range edits {
-			bufEdits = append(bufEdits, editor.Edit{
-				Start: lspPosToOffset(doc.Buffer, ed.Range.Start),
-				End:   lspPosToOffset(doc.Buffer, ed.Range.End),
-				Text:  ed.NewText,
-			})
+	if !filepath.IsAbs(absPath) {
+		if resolved, _, err := e.ResolvePath(absPath); err == nil {
+			absPath = resolved
 		}
-		// Apply from bottom to top so earlier offsets remain valid.
-		sort.Slice(bufEdits, func(i, j int) bool { return bufEdits[i].Start > bufEdits[j].Start })
-		doc.Buffer.Transact(func() {
-			for _, be := range bufEdits {
-				doc.Buffer.EditRemote(be)
+	}
+	return ParseEditorConfig(e.rootDir, absPath)
+}
+
+// FormatDocument formats doc using its active LSP server first (honoring
+// .editorconfig indent settings), falling back to an installed external CLI
+// formatter (gofumpt/goimports/gofmt/go/format, biome/prettier, ruff/black,
+// rustfmt, google-java-format), and finally applying configured .editorconfig
+// EOL/trailing-whitespace/final-newline normalization.
+func (e *Engine) FormatDocument(ctx context.Context, doc *Document) (*EditResult, error) {
+	if doc == nil {
+		return nil, errors.New("document is nil")
+	}
+	if doc.BinaryFile {
+		return nil, fmt.Errorf("cannot format binary file %s", doc.RelPath)
+	}
+
+	ec := e.EditorConfigFor(doc.AbsPath)
+	tabSize, insertSpaces := formatIndentForLanguage(doc.LanguageID)
+	tabSize = ec.EffectiveTabSize(tabSize)
+	insertSpaces = ec.EffectiveInsertSpaces(insertSpaces)
+
+	startVer := doc.Buffer.Version()
+	formatted := false
+
+	if client := e.getLSPForDoc(doc); client != nil && !doc.LargeFile {
+		e.syncDocToLSP(doc)
+		// Organize imports first (auto-import & prune unused imports on format/save).
+		_, _ = e.OrganizeImports(ctx, doc)
+		edits, err := client.Formatting(ctx, doc.URI, tabSize, insertSpaces)
+		if err == nil {
+			if len(edits) > 0 {
+				bufEdits := make([]editor.Edit, 0, len(edits))
+				for _, ed := range edits {
+					bufEdits = append(bufEdits, editor.Edit{
+						Start: lspPosToOffset(doc.Buffer, ed.Range.Start),
+						End:   lspPosToOffset(doc.Buffer, ed.Range.End),
+						Text:  ed.NewText,
+					})
+				}
+				// Apply from bottom to top so earlier offsets remain valid.
+				sort.Slice(bufEdits, func(i, j int) bool { return bufEdits[i].Start > bufEdits[j].Start })
+				doc.Buffer.Transact(func() {
+					for _, be := range bufEdits {
+						doc.Buffer.EditRemote(be)
+					}
+				})
 			}
-		})
+			formatted = true
+		}
+	}
+
+	if !formatted {
+		src := doc.Buffer.String()
+		out, _, fErr := FormatWithExternalTool(ctx, e.rootDir, doc.AbsPath, src)
+		if fErr == nil {
+			if out != src {
+				doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: out})
+			}
+			formatted = true
+		} else if !errors.Is(fErr, ErrNoFormatter) {
+			return nil, fErr
+		} else if !ec.HasNormalization() {
+			return nil, e.lspNotReadyError(doc)
+		}
+	}
+
+	if ec.HasNormalization() {
+		textNormCfg := ec
+		textNormCfg.EndOfLine = ""
+		if textNormCfg.HasNormalization() {
+			cur := doc.Buffer.String()
+			if norm := textNormCfg.ApplyNormalization(cur); norm != cur {
+				doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: norm})
+			}
+		}
+		if eol := ec.LineEndingString(); eol != "" && (doc.Buffer.LineEnding() != eol || doc.Buffer.MixedLineEndings()) {
+			doc.Buffer.SetLineEnding(eol)
+		}
+	}
+
+	if doc.Buffer.Version() != startVer {
 		e.syncDocToLSP(doc)
 		e.notifyChange()
 	}
+
 	return &EditResult{
 		Path:     doc.AbsPath,
 		RelPath:  doc.RelPath,
 		Modified: doc.Buffer.Modified(),
 		Version:  doc.Buffer.Version(),
 	}, nil
+}
+
+func (e *Engine) FormatFile(ctx context.Context, path string) (*EditResult, error) {
+	doc, err := e.GetOrOpenDocument(path)
+	if err != nil {
+		return nil, err
+	}
+	return e.FormatDocument(ctx, doc)
 }
 
 func (e *Engine) ToggleBreakpoint(_ context.Context, path string, line int, condition, source string) (bool, error) {
@@ -1415,7 +2226,35 @@ func isIgnoredBinaryExt(ext string) bool {
 	}
 }
 
+func formatIndentForLanguage(langID string) (tabSize int, insertSpaces bool) {
+	switch langID {
+	case "go", "go.mod", "go.work":
+		return 4, false
+	case "typescript", "typescriptreact", "javascript", "javascriptreact", "json", "yaml":
+		return 2, true
+	default:
+		return 4, true
+	}
+}
+
+func (e *Engine) detectLanguageIDForPath(path string) string {
+	ext := strings.ToLower(filepath.Ext(path))
+	if ext != "" {
+		e.lspMu.RLock()
+		customLang := e.lspExtToLang[ext]
+		e.lspMu.RUnlock()
+		if customLang != "" {
+			return customLang
+		}
+	}
+	return detectBuiltinLanguageID(path)
+}
+
 func detectLanguageID(path string) string {
+	return detectBuiltinLanguageID(path)
+}
+
+func detectBuiltinLanguageID(path string) string {
 	base := strings.ToLower(filepath.Base(path))
 	switch base {
 	case "go.mod":
@@ -1428,12 +2267,32 @@ func detectLanguageID(path string) string {
 		return "go"
 	case ".rs":
 		return "rust"
-	case ".py":
+	case ".py", ".pyi":
 		return "python"
-	case ".ts", ".tsx":
+	case ".java":
+		return "java"
+	case ".ts", ".mts", ".cts":
 		return "typescript"
-	case ".js", ".jsx":
+	case ".tsx":
+		return "typescriptreact"
+	case ".js", ".mjs", ".cjs":
 		return "javascript"
+	case ".jsx":
+		return "javascriptreact"
+	case ".c", ".h":
+		return "c"
+	case ".cc", ".cpp", ".cxx", ".hpp", ".hh":
+		return "cpp"
+	case ".swift":
+		return "swift"
+	case ".kt", ".kts":
+		return "kotlin"
+	case ".zig":
+		return "zig"
+	case ".proto":
+		return "proto"
+	case ".lua":
+		return "lua"
 	case ".json":
 		return "json"
 	case ".md":

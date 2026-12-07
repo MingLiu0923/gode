@@ -210,10 +210,18 @@ func verifyChecksum(ctx context.Context, checksumURL, assetName, gotHex string) 
 	}
 	want, ok := parseChecksumFor(string(body), assetName)
 	if !ok {
-		return nil // checksum file did not list this asset
+		return fmt.Errorf("SHA256SUMS does not contain a checksum entry for %s", filepath.Base(assetName))
 	}
 	if !strings.EqualFold(want, gotHex) {
-		return fmt.Errorf("SHA256 mismatch for %s (got %s, want %s)", assetName, gotHex[:12], want[:12])
+		gotShort := gotHex
+		if len(gotShort) > 12 {
+			gotShort = gotShort[:12]
+		}
+		wantShort := want
+		if len(wantShort) > 12 {
+			wantShort = wantShort[:12]
+		}
+		return fmt.Errorf("SHA256 mismatch for %s (got %s, want %s)", assetName, gotShort, wantShort)
 	}
 	return nil
 }

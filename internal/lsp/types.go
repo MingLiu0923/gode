@@ -10,24 +10,61 @@ import (
 
 // ServerConfig describes how to launch a language server.
 // GoplsConfig returns the default Go configuration; additional languages
-// (Rust, Python, TypeScript, etc.) can plug in by supplying their own config.
+// (TypeScript, Python, Rust, Java, or custom servers) plug in via BuiltinServerConfigs
+// or user settings.
 type ServerConfig struct {
 	Name                   string
 	Command                string
 	Args                   []string
-	LanguageID             string
-	Extensions             []string
+	LanguageID             string         // Canonical routing key, e.g. "go", "typescript", "python", "rust", "java"
+	LanguageIDs            []string       // All document LanguageIDs handled by this server
+	Extensions             []string       // File extensions handled by this server (e.g. ".ts", ".tsx")
+	RootMarkers            []string       // Workspace marker files used for auto-start detection
+	InitOptions            map[string]any // Optional custom initializationOptions
+	Settings               map[string]any // Optional workspace/configuration payload
 	DisableAutoModReadonly bool
+}
+
+// CanonicalKey returns the normalized routing key for this server configuration.
+func (c ServerConfig) CanonicalKey() string {
+	k := strings.ToLower(strings.TrimSpace(c.LanguageID))
+	if k != "" {
+		return k
+	}
+	if len(c.LanguageIDs) > 0 {
+		return strings.ToLower(strings.TrimSpace(c.LanguageIDs[0]))
+	}
+	return strings.ToLower(strings.TrimSpace(c.Name))
+}
+
+// AllLanguageIDs returns every document LanguageID routed to this server.
+func (c ServerConfig) AllLanguageIDs() []string {
+	seen := make(map[string]bool, len(c.LanguageIDs)+1)
+	var out []string
+	add := func(id string) {
+		id = strings.ToLower(strings.TrimSpace(id))
+		if id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	add(c.LanguageID)
+	for _, id := range c.LanguageIDs {
+		add(id)
+	}
+	return out
 }
 
 // GoplsConfig returns the default ServerConfig for Go via gopls.
 func GoplsConfig() ServerConfig {
 	return ServerConfig{
-		Name:       "gopls",
-		Command:    "gopls",
-		Args:       []string{"serve"},
-		LanguageID: "go",
-		Extensions: []string{".go", ".mod", ".work"},
+		Name:        "gopls",
+		Command:     "gopls",
+		Args:        []string{"serve"},
+		LanguageID:  "go",
+		LanguageIDs: []string{"go", "go.mod", "go.work"},
+		Extensions:  []string{".go", ".mod", ".work"},
+		RootMarkers: []string{"go.mod", "go.work"},
 	}
 }
 

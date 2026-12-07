@@ -15,7 +15,49 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
+
+const maxStderrBytes = 64 << 10 // 64 KiB bounded tail buffer for LSP stderr
+
+// boundedBuffer keeps at most max trailing bytes written by a long-running LSP
+// subprocess so noisy servers cannot cause unbounded memory growth.
+type boundedBuffer struct {
+	mu  sync.Mutex
+	max int
+	buf []byte
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := len(p)
+	if b.max <= 0 {
+		return n, nil
+	}
+	if len(p) >= b.max {
+		b.buf = append(b.buf[:0], p[len(p)-b.max:]...)
+		return n, nil
+	}
+	if overflow := len(b.buf) + len(p) - b.max; overflow > 0 {
+		copy(b.buf, b.buf[overflow:])
+		b.buf = b.buf[:len(b.buf)-overflow]
+	}
+	b.buf = append(b.buf, p...)
+	return n, nil
+}
+
+func (b *boundedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return string(b.buf)
+}
+
+func (b *boundedBuffer) Len() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return len(b.buf)
+}
 
 type rpcMessage struct {
 	JSONRPC string           `json:"jsonrpc"`
@@ -48,7 +90,7 @@ type Client struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
 	stdout *bufio.Reader
-	stderr bytes.Buffer
+	stderr boundedBuffer
 
 	writeMu sync.Mutex
 	nextID  atomic.Int64
@@ -61,6 +103,7 @@ type Client struct {
 	applyMu       sync.RWMutex
 	onApplyEdit   func(edit WorkspaceEdit) error
 
+	closing     atomic.Bool
 	closed      atomic.Bool
 	done        chan struct{}
 	buildFlags  []string
@@ -74,17 +117,29 @@ func Start(ctx context.Context, cfg ServerConfig, rootDir string, onDiag func(ur
 		return nil, fmt.Errorf("resolve root dir: %w", err)
 	}
 
-	binPath, err := exec.LookPath(cfg.Command)
-	if err != nil {
-		// Also check common GOPATH/bin locations when launched from GUI environments.
-		if fallback := findToolFallback(cfg.Command); fallback != "" {
-			binPath = fallback
-		} else {
-			return nil, fmt.Errorf("language server %q not found in PATH: %w", cfg.Command, err)
+	binPath := ResolveBinary(cfg.Command)
+	if binPath == "" {
+		return nil, fmt.Errorf("language server %q not found in PATH", cfg.Command)
+	}
+
+	args := append([]string(nil), cfg.Args...)
+	// Eclipse jdtls requires an isolated -data workspace directory; supply one automatically
+	// when launching jdtls directly and the user did not specify -data explicitly.
+	baseCmd := strings.TrimSuffix(filepath.Base(cfg.Command), filepath.Ext(cfg.Command))
+	if strings.EqualFold(baseCmd, "jdtls") {
+		hasDataFlag := false
+		for _, a := range args {
+			if a == "-data" || strings.HasPrefix(a, "-data=") {
+				hasDataFlag = true
+				break
+			}
+		}
+		if !hasDataFlag {
+			args = append(args, "-data", jdtlsDataDir(absRoot))
 		}
 	}
 
-	cmd := exec.Command(binPath, cfg.Args...)
+	cmd := exec.Command(binPath, args...)
 	cmd.Dir = absRoot
 	env := os.Environ()
 	var initBuildFlags []string
@@ -111,6 +166,7 @@ func Start(ctx context.Context, cfg ServerConfig, rootDir string, onDiag func(ur
 		cmd:           cmd,
 		stdin:         stdin,
 		stdout:        bufio.NewReaderSize(stdout, 64*1024),
+		stderr:        boundedBuffer{max: maxStderrBytes},
 		pending:       make(map[int64]chan pendingResponse),
 		onDiagnostics: onDiag,
 		onStatus:      onStatus,
@@ -198,8 +254,19 @@ func findToolFallback(name string) string {
 		filepath.Join(home, "go", "bin", name),
 		filepath.Join(home, "go_path", "bin", name),
 		filepath.Join(home, "gopath", "bin", name),
-		"/usr/local/go/bin/" + name,
+		filepath.Join(home, ".cargo", "bin", name),
+		filepath.Join(home, ".local", "bin", name),
+		filepath.Join(home, ".local", "share", "nvim", "mason", "bin", name),
+		filepath.Join(home, ".volta", "bin", name),
+		filepath.Join(home, ".bun", "bin", name),
+		filepath.Join(home, ".npm-global", "bin", name),
+		filepath.Join(home, "Library", "pnpm", name),
+		filepath.Join(home, ".local", "share", "pnpm", name),
+		filepath.Join(home, ".pyenv", "shims", name),
+		filepath.Join(home, ".sdkman", "candidates", "java", "current", "bin", name),
 		"/opt/homebrew/bin/" + name,
+		"/usr/local/bin/" + name,
+		"/usr/local/go/bin/" + name,
 	}
 	for _, p := range candidates {
 		if info, err := os.Stat(p); err == nil && !info.IsDir() {
@@ -301,20 +368,39 @@ func (c *Client) initialize(ctx context.Context) error {
 		},
 	}
 
-	initOpts := map[string]any{
-		"hints": map[string]any{
-			"assignVariableTypes":    true,
-			"compositeLiteralFields": true,
-			"constantValues":         true,
-			"functionTypeParameters": true,
-			"parameterNames":         true,
-			"rangeVariableTypes":     true,
-		},
+	if len(c.cfg.InitOptions) > 0 {
+		params["initializationOptions"] = c.cfg.InitOptions
+	} else if c.cfg.CanonicalKey() == "go" {
+		initOpts := map[string]any{
+			"hints": map[string]any{
+				"assignVariableTypes":    true,
+				"compositeLiteralFields": true,
+				"constantValues":         true,
+				"functionTypeParameters": true,
+				"parameterNames":         true,
+				"rangeVariableTypes":     true,
+			},
+		}
+		if len(c.buildFlags) > 0 {
+			initOpts["buildFlags"] = c.buildFlags
+		}
+		params["initializationOptions"] = initOpts
+	} else if c.cfg.CanonicalKey() == "typescript" {
+		params["initializationOptions"] = map[string]any{
+			"hostInfo": "gode",
+			"preferences": map[string]any{
+				"includeInlayParameterNameHints":              "literals",
+				"includeInlayFunctionLikeReturnTypeHints":     true,
+				"includeInlayVariableTypeHints":               false,
+				"includeInlayPropertyDeclarationTypeHints":    true,
+				"includeInlayFunctionParameterTypeHints":      true,
+				"includeInlayEnumMemberValueHints":            true,
+				"importModuleSpecifierPreference":             "shortest",
+				"includeCompletionsForModuleExports":          true,
+				"includeCompletionsWithInsertText":            true,
+			},
+		}
 	}
-	if len(c.buildFlags) > 0 {
-		initOpts["buildFlags"] = c.buildFlags
-	}
-	params["initializationOptions"] = initOpts
 
 	var initResult json.RawMessage
 	if err := c.Call(ctx, "initialize", params, &initResult); err != nil {
@@ -323,16 +409,37 @@ func (c *Client) initialize(ctx context.Context) error {
 	return c.Notify("initialized", map[string]any{})
 }
 
-// Close shuts down the language server gracefully.
+// Stderr returns the trailing captured stderr output (capped at 64 KiB).
+func (c *Client) Stderr() string {
+	return c.stderr.String()
+}
+
+// Close shuts down the language server gracefully by attempting a best-effort
+// LSP shutdown request (500ms timeout) before sending the exit notification.
 func (c *Client) Close() error {
-	if !c.closed.CompareAndSwap(false, true) {
+	if !c.closing.CompareAndSwap(false, true) {
 		return nil
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	_ = c.Call(ctx, "shutdown", nil, nil)
+	cancel()
 	_ = c.Notify("exit", nil)
-	_ = c.stdin.Close()
+
+	c.closed.Store(true)
+	if c.stdin != nil {
+		_ = c.stdin.Close()
+	}
 	if c.cmd != nil && c.cmd.Process != nil {
-		_ = c.cmd.Process.Kill()
-		_ = c.cmd.Wait()
+		waitCh := make(chan error, 1)
+		go func() {
+			waitCh <- c.cmd.Wait()
+		}()
+		select {
+		case <-waitCh:
+		case <-time.After(300 * time.Millisecond):
+			_ = c.cmd.Process.Kill()
+			<-waitCh
+		}
 	}
 	return nil
 }
@@ -510,25 +617,41 @@ func (c *Client) handleServerRequest(msg rpcMessage) {
 	switch msg.Method {
 	case "workspace/configuration":
 		var params struct {
-			Items []json.RawMessage `json:"items"`
+			Items []struct {
+				Section string `json:"section"`
+			} `json:"items"`
 		}
 		_ = json.Unmarshal(msg.Params, &params)
 		res := make([]any, len(params.Items))
-		for i := range res {
-			cfgMap := map[string]any{
-				"hints": map[string]any{
-					"assignVariableTypes":    true,
-					"compositeLiteralFields": true,
-					"constantValues":         true,
-					"functionTypeParameters": true,
-					"parameterNames":         true,
-					"rangeVariableTypes":     true,
-				},
+		for i, item := range params.Items {
+			if len(c.cfg.Settings) > 0 {
+				if item.Section != "" {
+					if sub, ok := c.cfg.Settings[item.Section]; ok {
+						res[i] = sub
+						continue
+					}
+				}
+				res[i] = c.cfg.Settings
+				continue
 			}
-			if len(c.buildFlags) > 0 {
-				cfgMap["buildFlags"] = c.buildFlags
+			if c.cfg.CanonicalKey() == "go" {
+				cfgMap := map[string]any{
+					"hints": map[string]any{
+						"assignVariableTypes":    true,
+						"compositeLiteralFields": true,
+						"constantValues":         true,
+						"functionTypeParameters": true,
+						"parameterNames":         true,
+						"rangeVariableTypes":     true,
+					},
+				}
+				if len(c.buildFlags) > 0 {
+					cfgMap["buildFlags"] = c.buildFlags
+				}
+				res[i] = cfgMap
+				continue
 			}
-			res[i] = cfgMap
+			res[i] = map[string]any{}
 		}
 		result = res
 	case "workspace/applyEdit":

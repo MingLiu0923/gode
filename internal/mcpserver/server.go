@@ -101,22 +101,28 @@ func registerWorkspaceTools(srv *mcp.Server, svc engine.Service) {
 	})
 
 	type searchArgs struct {
-		Query         string `json:"query" jsonschema:"text or regular expression to search for across workspace files"`
-		FileMask      string `json:"file_mask,omitempty" jsonschema:"optional glob mask such as '*.go'"`
-		CaseSensitive bool   `json:"case_sensitive,omitempty" jsonschema:"match exact letter casing"`
-		Regex         bool   `json:"regex,omitempty" jsonschema:"interpret query as a Go regular expression"`
-		MaxResults    int    `json:"max_results,omitempty" jsonschema:"maximum matches to return (default 200)"`
+		Query            string `json:"query" jsonschema:"text or regular expression to search for across workspace files"`
+		FileMask         string `json:"file_mask,omitempty" jsonschema:"optional glob mask such as '*.go'"`
+		PathGlob         string `json:"path_glob,omitempty" jsonschema:"optional comma-separated path globs such as '*.go,internal/**/*.go'"`
+		CaseSensitive    bool   `json:"case_sensitive,omitempty" jsonschema:"match exact letter casing"`
+		Regex            bool   `json:"regex,omitempty" jsonschema:"interpret query as a Go regular expression"`
+		WholeWord        bool   `json:"whole_word,omitempty" jsonschema:"match whole identifier/word boundaries only"`
+		RespectGitIgnore *bool  `json:"respect_gitignore,omitempty" jsonschema:"respect .gitignore rules (default true)"`
+		MaxResults       int    `json:"max_results,omitempty" jsonschema:"maximum matches to return (default 2000)"`
 	}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "workspace_search",
-		Description: "Full-text or regex search across the workspace (including live unsaved GUI editor buffers) with surrounding preview lines.",
+		Description: "Full-text or regex search across the workspace (including live unsaved GUI editor buffers, respecting .gitignore) with surrounding preview lines.",
 	}, "", func(ctx context.Context, args searchArgs) (*mcp.CallToolResult, error) {
 		matches, err := svc.WorkspaceSearch(ctx, engine.SearchRequest{
-			Query:         args.Query,
-			FileMask:      args.FileMask,
-			CaseSensitive: args.CaseSensitive,
-			Regex:         args.Regex,
-			MaxResults:    args.MaxResults,
+			Query:            args.Query,
+			FileMask:         args.FileMask,
+			PathGlob:         args.PathGlob,
+			CaseSensitive:    args.CaseSensitive,
+			Regex:            args.Regex,
+			WholeWord:        args.WholeWord,
+			RespectGitIgnore: args.RespectGitIgnore,
+			MaxResults:       args.MaxResults,
 		})
 		if err != nil {
 			return nil, err
@@ -430,18 +436,20 @@ func registerDebugTools(srv *mcp.Server, svc engine.Service) {
 
 func registerGoTools(srv *mcp.Server, svc engine.Service) {
 	type testArgs struct {
-		Package string `json:"package,omitempty" jsonschema:"Go package pattern (default './...')"`
-		Run     string `json:"run,omitempty" jsonschema:"optional -run test name regex"`
-		Race    bool   `json:"race,omitempty" jsonschema:"enable Go race detector (-race)"`
+		Package  string `json:"package,omitempty" jsonschema:"Go package pattern (default './...')"`
+		Run      string `json:"run,omitempty" jsonschema:"optional -run test name regex"`
+		Race     bool   `json:"race,omitempty" jsonschema:"enable Go race detector (-race)"`
+		Coverage bool   `json:"coverage,omitempty" jsonschema:"enable statement coverage profiling (-coverprofile) and return coverage_pct summary"`
 	}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "go_test_run",
-		Description: "Run `go test -json` and return structured pass/fail counts with concise failure logs (also updates the GUI Tests panel).",
+		Description: "Run `go test -json` and return structured pass/fail counts with concise failure logs and optional coverage summary (also updates the GUI Tests panel).",
 	}, "exec", func(ctx context.Context, args testArgs) (*mcp.CallToolResult, error) {
 		rep, err := svc.RunTests(ctx, gotools.TestRequest{
-			Package: args.Package,
-			Run:     args.Run,
-			Race:    args.Race,
+			Package:  args.Package,
+			Run:      args.Run,
+			Race:     args.Race,
+			Coverage: args.Coverage,
 		})
 		if err != nil {
 			return nil, err
@@ -574,6 +582,56 @@ func registerGoTools(srv *mcp.Server, svc engine.Service) {
 		return jsonResult(acts), nil
 	})
 
+	type applyCodeActArgs struct {
+		Path    string `json:"path" jsonschema:"workspace-relative or absolute file path"`
+		Line    int    `json:"line" jsonschema:"1-based start line"`
+		Col     int    `json:"col" jsonschema:"1-based start column"`
+		EndLine int    `json:"end_line,omitempty" jsonschema:"optional 1-based end line for selection refactors"`
+		EndCol  int    `json:"end_col,omitempty" jsonschema:"optional 1-based end column"`
+		Index   *int   `json:"index,omitempty" jsonschema:"0-based index of the code action returned by lsp_code_actions"`
+		Title   string `json:"title,omitempty" jsonschema:"exact or substring match on the code action title"`
+	}
+	addGuardedTool(srv, svc, &mcp.Tool{
+		Name:        "lsp_apply_code_action",
+		Description: "Apply an LSP Quick Fix, Organize Imports, or refactoring code action by index or title (routed through the workspace permission guard and live buffer edit path).",
+	}, "write", func(ctx context.Context, args applyCodeActArgs) (*mcp.CallToolResult, error) {
+		acts, err := svc.CodeActions(ctx, args.Path, args.Line, args.Col, args.EndLine, args.EndCol)
+		if err != nil {
+			return nil, err
+		}
+		chosen, idx, err := selectCodeAction(acts, args.Index, args.Title)
+		if err != nil {
+			return nil, err
+		}
+		var touched []string
+		if applier, ok := svc.(engine.CodeActionApplier); ok {
+			touched, err = applier.ApplyCodeAction(ctx, chosen)
+			if err == nil {
+				if marker, ok := svc.(interface {
+					ResolvePath(string) (string, string, error)
+					MarkAgentEdited(string)
+				}); ok {
+					for _, f := range touched {
+						if abs, _, rErr := marker.ResolvePath(f); rErr == nil {
+							marker.MarkAgentEdited(abs)
+						}
+					}
+				}
+			}
+		} else {
+			touched, err = engine.ApplyCodeActionViaService(ctx, svc, chosen)
+		}
+		if err != nil {
+			return nil, err
+		}
+		return jsonResult(map[string]any{
+			"applied":       chosen.Title,
+			"kind":          chosen.Kind,
+			"index":         idx,
+			"updated_files": touched,
+		}), nil
+	})
+
 	type typeDefArgs struct {
 		Path string `json:"path" jsonschema:"workspace-relative or absolute file path"`
 		Line int    `json:"line" jsonschema:"1-based line number"`
@@ -687,6 +745,42 @@ func registerGitTools(srv *mcp.Server, svc engine.Service) {
 		}
 		return jsonResult(map[string]string{"committed": args.Message}), nil
 	})
+}
+
+func selectCodeAction(actions []engine.CodeActionInfo, index *int, title string) (engine.CodeActionInfo, int, error) {
+	if len(actions) == 0 {
+		return engine.CodeActionInfo{}, -1, fmt.Errorf("no code actions available at this location")
+	}
+	if index != nil {
+		if *index < 0 || *index >= len(actions) {
+			return engine.CodeActionInfo{}, -1, fmt.Errorf("code action index %d out of range (0..%d)", *index, len(actions)-1)
+		}
+		return actions[*index], *index, nil
+	}
+	want := strings.TrimSpace(title)
+	if want != "" {
+		for i, act := range actions {
+			if strings.EqualFold(strings.TrimSpace(act.Title), want) {
+				return act, i, nil
+			}
+		}
+		lowerWant := strings.ToLower(want)
+		for i, act := range actions {
+			if strings.Contains(strings.ToLower(act.Title), lowerWant) {
+				return act, i, nil
+			}
+		}
+		return engine.CodeActionInfo{}, -1, fmt.Errorf("no code action matching title %q (available: %s)", want, formatActionList(actions))
+	}
+	return engine.CodeActionInfo{}, -1, fmt.Errorf("either index or title is required (available: %s)", formatActionList(actions))
+}
+
+func formatActionList(actions []engine.CodeActionInfo) string {
+	parts := make([]string, 0, len(actions))
+	for i, a := range actions {
+		parts = append(parts, fmt.Sprintf("[%d] %s", i, a.Title))
+	}
+	return strings.Join(parts, ", ")
 }
 
 func textResult(text string) *mcp.CallToolResult {

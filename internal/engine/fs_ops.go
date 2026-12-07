@@ -24,6 +24,9 @@ func (e *Engine) ListWorkspaceDirs() []string {
 		if err != nil || !d.IsDir() || path == e.rootDir {
 			return nil
 		}
+		if len(dirs) >= maxWorkspaceWalkEntries {
+			return filepath.SkipAll
+		}
 		name := d.Name()
 		if name == ".git" {
 			return filepath.SkipDir
@@ -33,7 +36,7 @@ func (e *Engine) ListWorkspaceDirs() []string {
 			return nil
 		}
 		dirs = append(dirs, filepath.ToSlash(rel))
-		if name == "node_modules" || name == ".codegraph" {
+		if shouldSkipWorkspaceDir(e.rootDir, name) {
 			return filepath.SkipDir
 		}
 		return nil
@@ -131,7 +134,9 @@ func (e *Engine) CreateDir(relPath string) (string, error) {
 	return abs, nil
 }
 
-// RenamePath renames a file or directory within the workspace and updates any open Document entry.
+// RenamePath renames a file or directory within the workspace, closes old LSP
+// document URIs via CloseDocument, and updates open Document entries (including
+// files nested inside a renamed directory).
 func (e *Engine) RenamePath(oldRel, newRel string) (string, error) {
 	oldAbs, _, err := e.ensureWithinRoot(oldRel)
 	if err != nil {
@@ -154,24 +159,91 @@ func (e *Engine) RenamePath(oldRel, newRel string) (string, error) {
 		return "", err
 	}
 
-	e.mu.Lock()
-	if doc, ok := e.docs[oldAbs]; ok {
-		delete(e.docs, oldAbs)
-		doc.AbsPath = newAbs
-		doc.RelPath = newCleanRel
-		doc.URI = lsp.PathToURI(newAbs)
-		e.docs[newAbs] = doc
+	oldPrefix := oldAbs + string(os.PathSeparator)
+	type movedDoc struct {
+		oldAbs    string
+		newAbs    string
+		newRel    string
+		doc       *Document
+		wasActive bool
+		line, col int
 	}
-	if e.aiEdited[oldAbs] {
-		delete(e.aiEdited, oldAbs)
-		e.aiEdited[newAbs] = true
+
+	e.mu.Lock()
+	var toMove []movedDoc
+	for k, doc := range e.docs {
+		if k != oldAbs && !strings.HasPrefix(k, oldPrefix) {
+			continue
+		}
+		targetAbs := newAbs
+		targetRel := newCleanRel
+		if k != oldAbs {
+			suffix := strings.TrimPrefix(k, oldPrefix)
+			targetAbs = filepath.Clean(filepath.Join(newAbs, suffix))
+			if rel, rErr := filepath.Rel(e.rootDir, targetAbs); rErr == nil {
+				targetRel = filepath.ToSlash(rel)
+			} else {
+				targetRel = targetAbs
+			}
+		}
+		wasActive := e.activeFile == k
+		toMove = append(toMove, movedDoc{
+			oldAbs:    k,
+			newAbs:    targetAbs,
+			newRel:    targetRel,
+			doc:       doc,
+			wasActive: wasActive,
+			line:      e.cursorLine,
+			col:       e.cursorCol,
+		})
+	}
+	// Remap aiEdited & drop stale diagnostics for old paths.
+	var aiRemap [][2]string
+	for k := range e.aiEdited {
+		if k == oldAbs {
+			aiRemap = append(aiRemap, [2]string{k, newAbs})
+		} else if strings.HasPrefix(k, oldPrefix) {
+			aiRemap = append(aiRemap, [2]string{k, filepath.Clean(filepath.Join(newAbs, strings.TrimPrefix(k, oldPrefix)))})
+		}
+	}
+	for _, pair := range aiRemap {
+		delete(e.aiEdited, pair[0])
+		e.aiEdited[pair[1]] = true
+	}
+	for k := range e.diags {
+		if k == oldAbs || strings.HasPrefix(k, oldPrefix) {
+			delete(e.diags, k)
+		}
 	}
 	e.mu.Unlock()
+
+	for _, m := range toMove {
+		e.CloseDocument(m.oldAbs)
+		m.doc.mu.Lock()
+		m.doc.AbsPath = m.newAbs
+		m.doc.RelPath = m.newRel
+		m.doc.URI = lsp.PathToURI(m.newAbs)
+		m.doc.LanguageID = e.detectLanguageIDForPath(m.newAbs)
+		m.doc.mu.Unlock()
+
+		e.mu.Lock()
+		e.docs[m.newAbs] = m.doc
+		if m.wasActive {
+			e.activeFile = m.newAbs
+			e.cursorLine = m.line
+			e.cursorCol = m.col
+		}
+		e.mu.Unlock()
+
+		e.syncDocToLSP(m.doc)
+	}
+
 	e.notifyChange()
 	return newAbs, nil
 }
 
-// DeletePath removes a file or directory from the workspace and cleans open document maps.
+// DeletePath removes a file or directory from the workspace and closes any open
+// documents (including matching children for deleted directories) via CloseDocument.
 func (e *Engine) DeletePath(relPath string) error {
 	abs, _, err := e.ensureWithinRoot(relPath)
 	if err != nil {
@@ -181,15 +253,29 @@ func (e *Engine) DeletePath(relPath string) error {
 		return err
 	}
 	prefix := abs + string(os.PathSeparator)
-	e.mu.Lock()
+
+	e.mu.RLock()
+	var toClose []string
 	for k := range e.docs {
 		if k == abs || strings.HasPrefix(k, prefix) {
-			delete(e.docs, k)
+			toClose = append(toClose, k)
 		}
 	}
+	e.mu.RUnlock()
+
+	for _, k := range toClose {
+		e.CloseDocument(k)
+	}
+
+	e.mu.Lock()
 	for k := range e.aiEdited {
 		if k == abs || strings.HasPrefix(k, prefix) {
 			delete(e.aiEdited, k)
+		}
+	}
+	for k := range e.diags {
+		if k == abs || strings.HasPrefix(k, prefix) {
+			delete(e.diags, k)
 		}
 	}
 	e.mu.Unlock()

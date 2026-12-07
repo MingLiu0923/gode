@@ -2,7 +2,13 @@ package ipc
 
 import (
 	"context"
+	"errors"
+	"io"
+	"net"
+	"os"
+	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"gode/internal/dap"
@@ -67,8 +73,44 @@ func (a *AutoAttachService) probe(force bool) engine.Service {
 	return a.fallback
 }
 
+// isTransportError reports whether err represents a broken IPC transport or
+// connection (rather than a domain/permission error returned by the GUI).
+func isTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, io.ErrClosedPipe) ||
+		errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, os.ErrClosed) ||
+		errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ECONNABORTED) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "connection reset") ||
+		strings.Contains(msg, "connection refused") ||
+		strings.Contains(msg, "closed pipe") ||
+		strings.Contains(msg, "use of closed network connection")
+}
+
 func (a *AutoAttachService) detachOnConnErr(svc engine.Service, err error) {
-	if err == nil || svc == a.fallback {
+	if err == nil || svc == a.fallback || !isTransportError(err) {
 		return
 	}
 	a.mu.Lock()
@@ -217,6 +259,18 @@ func (a *AutoAttachService) RenameSymbol(ctx context.Context, path string, line,
 func (a *AutoAttachService) CodeActions(ctx context.Context, path string, line, col, endLine, endCol int) ([]engine.CodeActionInfo, error) {
 	s := a.target()
 	v, err := s.CodeActions(ctx, path, line, col, endLine, endCol)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) ApplyCodeAction(ctx context.Context, action engine.CodeActionInfo) ([]string, error) {
+	s := a.target()
+	if applier, ok := s.(engine.CodeActionApplier); ok {
+		v, err := applier.ApplyCodeAction(ctx, action)
+		a.detachOnConnErr(s, err)
+		return v, err
+	}
+	v, err := engine.ApplyCodeActionViaService(ctx, s, action)
 	a.detachOnConnErr(s, err)
 	return v, err
 }

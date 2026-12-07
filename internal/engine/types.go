@@ -92,14 +92,24 @@ type Breakpoint struct {
 	Source    string `json:"source"` // "user" or "ai"
 }
 
+// FileMeta summarizes size and content classification for a workspace file.
+type FileMeta struct {
+	SizeBytes  int64 `json:"size_bytes"`
+	LargeFile  bool  `json:"large_file,omitempty"`
+	BinaryFile bool  `json:"binary_file,omitempty"`
+}
+
 // ReadResult holds live buffer text (including unsaved GUI edits).
 type ReadResult struct {
-	Path      string `json:"path"`
-	RelPath   string `json:"rel_path"`
-	Content   string `json:"content"`
-	LineCount int    `json:"line_count"`
-	Modified  bool   `json:"modified"`
-	Version   uint64 `json:"version"`
+	Path       string `json:"path"`
+	RelPath    string `json:"rel_path"`
+	Content    string `json:"content"`
+	LineCount  int    `json:"line_count"`
+	Modified   bool   `json:"modified"`
+	Version    uint64 `json:"version"`
+	LargeFile  bool   `json:"large_file,omitempty"`
+	BinaryFile bool   `json:"binary_file,omitempty"`
+	SizeBytes  int64  `json:"size_bytes,omitempty"`
 }
 
 // EditRequest describes a live-buffer edit made by an AI agent or tool.
@@ -196,4 +206,10 @@ type Service interface {
 	GitCommit(ctx context.Context, message string) error
 	RequestMCPPermission(ctx context.Context, tool, risk, argsJSON string) error
 	RecordMCPCall(ctx context.Context, rec MCPCallRecord) error
+}
+
+// CodeActionApplier is an optional extension interface implemented by Service
+// backends that can apply LSP CodeActions directly (including server commands).
+type CodeActionApplier interface {
+	ApplyCodeAction(ctx context.Context, action CodeActionInfo) ([]string, error)
 }
