@@ -4,6 +4,53 @@
   "version": "0.3.0",
   "out": "build",
   "copyright": "Copyright (c) 2026 banmashushu (MIT License)",
+  "urlSchemes": [
+    "gode"
+  ],
+  "fileAssociations": [
+    {
+      "ext": ["go", "mod", "work"],
+      "name": "Go Source File",
+      "mimeType": "text/x-go",
+      "role": "Editor"
+    },
+    {
+      "ext": ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"],
+      "name": "TypeScript / JavaScript Source File",
+      "mimeType": "text/javascript",
+      "role": "Editor"
+    },
+    {
+      "ext": ["py", "pyi"],
+      "name": "Python Source File",
+      "mimeType": "text/x-python",
+      "role": "Editor"
+    },
+    {
+      "ext": ["rs"],
+      "name": "Rust Source File",
+      "mimeType": "text/x-rustsrc",
+      "role": "Editor"
+    },
+    {
+      "ext": ["java", "kt", "kts"],
+      "name": "JVM Source File",
+      "mimeType": "text/x-java-source",
+      "role": "Editor"
+    },
+    {
+      "ext": ["c", "h", "cpp", "cc", "cxx", "hpp", "swift", "zig"],
+      "name": "Systems Source File",
+      "mimeType": "text/x-c",
+      "role": "Editor"
+    },
+    {
+      "ext": ["json", "yaml", "yml", "toml", "xml", "md", "markdown", "sql", "proto", "sh", "zsh", "bash", "html", "css", "scss", "txt"],
+      "name": "Source & Configuration File",
+      "mimeType": "text/plain",
+      "role": "Editor"
+    }
+  ],
   "macos": {
     "minimumSystemVersion": "13.0",
     "infoPlist": {
