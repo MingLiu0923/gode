@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -17,6 +18,18 @@ import (
 	"gode/internal/keymap"
 	"gode/internal/theme"
 )
+
+func cleanupTestApp(t *testing.T, app *App) {
+	t.Helper()
+	t.Cleanup(func() {
+		hadTerms := len(app.termSessions) > 0
+		app.closeAllTerminals()
+		if hadTerms && runtime.GOOS == "windows" {
+			// Allow ConPTY child shell processes to release the TempDir CWD handle on Windows.
+			time.Sleep(150 * time.Millisecond)
+		}
+	})
+}
 
 func TestPhase1IslandShellSettingsAndIdeaImport(t *testing.T) {
 	ws := t.TempDir()
@@ -37,6 +50,7 @@ func TestPhase1IslandShellSettingsAndIdeaImport(t *testing.T) {
 
 	cfgPath := filepath.Join(t.TempDir(), "settings.json")
 	app := NewApp(eng, "MCP", cfgPath)
+	cleanupTestApp(t, app)
 	app.openFileTab(f1)
 	app.openFileTab(f2)
 
@@ -123,6 +137,7 @@ func (s *StreamSvcImpl) StartOnboarding(id string) error {
 
 	cfgPath := filepath.Join(t.TempDir(), "settings.json")
 	app := NewApp(eng, "MCP", cfgPath)
+	cleanupTestApp(t, app)
 	app.navigateTo(goFile, 11, 1) // Inside (*StreamSvcImpl).StartOnboarding -> triggers Sticky Scroll!
 
 	tester := ui.NewTester(app.view, 1280, 800)
@@ -242,6 +257,7 @@ func TestPhase3GitBezierDiffBranchTreeAndIdeaMergeUI(t *testing.T) {
 
 	cfgPath := filepath.Join(t.TempDir(), "settings.json")
 	app := NewApp(eng, "MCP", cfgPath)
+	cleanupTestApp(t, app)
 	app.openFileTab(filepath.Join(ws, "stream.go"))
 
 	tester := ui.NewTester(app.view, 1360, 860)
@@ -338,6 +354,7 @@ func BenchmarkAdd(b *testing.B) {
 
 	cfgPath := filepath.Join(t.TempDir(), "settings.json")
 	app := NewApp(eng, "MCP", cfgPath)
+	cleanupTestApp(t, app)
 	tester := ui.NewTester(app.view, 1360, 860)
 	tester.Frame()
 
@@ -448,6 +465,7 @@ func TestWincExplorerAutoFollowCompactFoldersAndOverlays(t *testing.T) {
 
 	cfgPath := filepath.Join(t.TempDir(), "settings.json")
 	app := NewApp(eng, "MCP", cfgPath)
+	cleanupTestApp(t, app)
 	tester := ui.NewTester(app.view, 1380, 880)
 	tester.Frame()
 
@@ -548,6 +566,7 @@ func TestLSPRenameQuickFixAndProjectSwitcherUI(t *testing.T) {
 
 	cfgPath := filepath.Join(t.TempDir(), "settings.json")
 	app := NewApp(eng, "MCP", cfgPath)
+	cleanupTestApp(t, app)
 	var switchedTo string
 	app.onWorkspaceSwitch = func(newEng *engine.Engine) {
 		switchedTo = newEng.RootDir()
@@ -607,6 +626,7 @@ func TestRightClickContextMenusEndToEnd(t *testing.T) {
 
 	cfgPath := filepath.Join(t.TempDir(), "settings.json")
 	app := NewApp(eng, "MCP", cfgPath)
+	cleanupTestApp(t, app)
 	app.openFileTab(helperGo)
 	app.openFileTab(mainGo)
 
