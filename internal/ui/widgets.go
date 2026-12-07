@@ -1,17 +1,107 @@
 package ui
 
 import (
+	"github.com/egoist/mygo/plugins/glass"
+	"github.com/egoist/mygo/plugins/loading"
 	"github.com/egoist/mygo/ui"
 
 	"gode/internal/theme"
 )
 
+type segPillMatch struct {
+	Key string
+}
+
+// wincVerticalSash renders an invisible 6px Island-gap vertical resize handle
+// that softly illuminates a sleek 2px pill on hover/drag and resets on double-click.
+func wincVerticalSash(c *ui.Context, p theme.Palette, key string, size *float32, minV, maxV, defV float32, invert bool) bool {
+	sash := ui.Row(c.Key(key)).Width(theme.IslandGap).Shrink(0).FillHeight().
+		Center().Cursor(ui.CursorResizeEW)
+	dragging := sash.Dragging()
+	if dx, _, ok := sash.Dragged(); ok {
+		if invert {
+			*size -= dx
+		} else {
+			*size += dx
+		}
+		if *size < minV {
+			*size = minV
+		}
+		if *size > maxV {
+			*size = maxV
+		}
+		dragging = true
+	}
+	if sash.DoubleClicked() {
+		*size = defV
+	}
+	active := dragging || sash.Hovered()
+	sash.Children(func() {
+		pillCol := ui.Transparent
+		pillH := float32(28)
+		if dragging {
+			pillCol = p.Accent
+			pillH = 56
+		} else if active {
+			pillCol = p.Accent.Alpha(0.55)
+			pillH = 38
+		}
+		ui.Box(c.Key(key+":pill")).Width(2).Height(pillH).Radius(1).
+			Background(pillCol).Transition(theme.SlideTransition())
+	})
+	return dragging
+}
+
+// wincHorizontalSash renders an invisible 6px Island-gap horizontal resize handle
+// for bottom-docked panels (Terminal / Git Log / Debug).
+func wincHorizontalSash(c *ui.Context, p theme.Palette, key string, size *float32, minV, maxV, defV float32, invert bool) bool {
+	sash := ui.Row(c.Key(key)).Height(theme.IslandGap).Shrink(0).FillWidth().
+		Center().Cursor(ui.CursorResizeNS)
+	dragging := sash.Dragging()
+	if _, dy, ok := sash.Dragged(); ok {
+		if invert {
+			*size -= dy
+		} else {
+			*size += dy
+		}
+		if *size < minV {
+			*size = minV
+		}
+		if *size > maxV {
+			*size = maxV
+		}
+		dragging = true
+	}
+	if sash.DoubleClicked() {
+		*size = defV
+	}
+	active := dragging || sash.Hovered()
+	sash.Children(func() {
+		pillCol := ui.Transparent
+		pillW := float32(32)
+		if dragging {
+			pillCol = p.Accent
+			pillW = 64
+		} else if active {
+			pillCol = p.Accent.Alpha(0.55)
+			pillW = 44
+		}
+		ui.Box(c.Key(key+":pill")).Width(pillW).Height(2).Radius(1).
+			Background(pillCol).Transition(theme.SlideTransition())
+	})
+	return dragging
+}
+
 // wincIconBtn renders Winc's signature borderless icon button: transparent at
 // rest, soft rounded Hover background, tinted active state, zero boxy border.
 func wincIconBtn(c *ui.Context, p theme.Palette, key string, ic theme.IconSpec, size float32, active, disabled bool, tip string) bool {
-	btn := ui.Row(c.Key(key)).Width(size).Height(size).Center().Radius(theme.RadiusRow)
+	btn := ui.Row(c.Key(key)).Width(size).Height(size).Center().Radius(theme.RadiusRow).
+		Transition(theme.HoverTransition())
+	if !disabled {
+		btn.Cursor(ui.CursorPointer)
+	}
 	if tip != "" {
-		btn.Label(tip)
+		btn.Label(tip).Tooltip(tip)
 	}
 	fg := p.TextMuted
 	if disabled {
@@ -34,9 +124,10 @@ func wincIconBtn(c *ui.Context, p theme.Palette, key string, ic theme.IconSpec, 
 
 // wincColoredIconBtn renders a borderless icon button with a semantic accent tint.
 func wincColoredIconBtn(c *ui.Context, p theme.Palette, key string, ic theme.IconSpec, size float32, tint ui.Color, tip string) bool {
-	btn := ui.Row(c.Key(key)).Width(size).Height(size).Center().Radius(theme.RadiusRow)
+	btn := ui.Row(c.Key(key)).Width(size).Height(size).Center().Radius(theme.RadiusRow).
+		Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
 	if tip != "" {
-		btn.Label(tip)
+		btn.Label(tip).Tooltip(tip)
 	}
 	if btn.Hovered() {
 		btn.Background(p.Hover)
@@ -49,7 +140,8 @@ func wincColoredIconBtn(c *ui.Context, p theme.Palette, key string, ic theme.Ico
 
 // wincPillBtn renders a compact Winc/IDEA-style rounded action button.
 func wincPillBtn(c *ui.Context, p theme.Palette, key, label string, primary bool) bool {
-	btn := ui.Row(c.Key(key)).Height(24).Padding(0, 10).Gap(5).Center().Radius(theme.RadiusRow)
+	btn := ui.Row(c.Key(key)).Height(24).Padding(0, 10).Gap(5).Center().Radius(theme.RadiusRow).
+		Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
 	fg := p.Text
 	if primary {
 		btn.Background(p.AccentFill)
@@ -72,17 +164,28 @@ func wincPillBtn(c *ui.Context, p theme.Palette, key, label string, primary bool
 	return btn.Clicked()
 }
 
-// wincModeSeg renders Winc's compact 2-option segmented toggle (e.g. 代码 | 差异).
+// wincModeSeg renders Winc's compact 2-option segmented toggle (e.g. 代码 | 差异)
+// with a matched-geometry sliding pill indicator.
 func wincModeSeg(c *ui.Context, p theme.Palette, key string, selected *int, optA, optB string) {
-	ui.Row(c.Key(key)).Height(26).Padding(2).Gap(2).Radius(theme.RadiusTab).Background(p.Hover).AlignItems(ui.Center).Children(func() {
+	ui.Row(c.Key(key)).Height(26).Padding(2).Gap(2).Radius(theme.RadiusTab).
+		Background(p.Hover).AlignItems(ui.Center).Children(func() {
 		drawOpt := func(idx int, label string) {
-			el := ui.Row(c.Key(label)).Height(22).Padding(0, 10).Center().Radius(theme.RadiusRow)
-			if *selected == idx {
-				el.Background(p.CurrentFile)
-			} else if el.Hovered() {
+			el := ui.Row(c.Key(label)).Height(22).Padding(0, 10).Center().Radius(theme.RadiusRow).
+				Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+			if *selected != idx && el.Hovered() {
 				el.Background(p.Hover)
 			}
 			el.Children(func() {
+				if *selected == idx {
+					pill := ui.Box(c.Key("seg-pill")).Absolute().Fill().ZIndex(-1).Radius(theme.RadiusRow).
+						Background(p.CardBg).BorderWidth(1).BorderColor(p.Border).
+						Transition(theme.PillMatchTransition(segPillMatch{Key: key}))
+					if p.Dark {
+						pill.Background(p.CurrentFile).BorderColor(p.PopupBorder)
+					} else {
+						pill.Shadow(0, 1, 2, 0, ui.RGBA(0, 0, 0, 0.08))
+					}
+				}
 				txt := ui.Text(c, label).FontSize(11.5)
 				if *selected == idx {
 					txt.Bold().TextColor(p.Text)
@@ -104,9 +207,9 @@ func wincSep(c *ui.Context, p theme.Palette) {
 	ui.Box(c).Width(1).Height(14).Background(p.Border)
 }
 
-// wincDialog wraps MyGo's ui.DialogBase with Winc's exact single-frame card
-// chrome (no double-boxed padding around dialogs!), crisp 1px border, soft shadow,
-// and optional light dim scrim.
+// wincDialog wraps MyGo's ui.DialogBase with Winc's exact single-frame Liquid
+// Glass card chrome (no double-boxed padding around dialogs!), crisp 1px border,
+// soft shadow, and optional light dim scrim.
 func wincDialog(c *ui.Context, p theme.Palette, open *bool, width, height float32, dimBackdrop bool, body func()) {
 	ui.DialogBase(c, open, func(backdrop, panel ui.Element) {
 		if dimBackdrop {
@@ -115,10 +218,13 @@ func wincDialog(c *ui.Context, p theme.Palette, open *bool, width, height float3
 			backdrop.Background(ui.Transparent)
 		}
 		shadowAlpha := float32(0.44)
+		tintAlpha := float32(0.88)
 		if !p.Dark {
 			shadowAlpha = 0.16
+			tintAlpha = 0.90
 		}
-		panel.Padding(0).Radius(theme.RadiusIsland).Background(p.PopupBg).
+		panel.Padding(0).Radius(theme.RadiusIsland).
+			Material(glass.Glass{Tint: p.PopupBg.Alpha(tintAlpha), Clarity: 0.35}).
 			BorderWidth(1).BorderColor(p.PopupBorder).Clip().
 			Shadow(0, 14, 38, 0, ui.RGBA(0, 0, 0, shadowAlpha)).
 			Transition(theme.DialogTransition())
@@ -132,17 +238,20 @@ func wincDialog(c *ui.Context, p theme.Palette, open *bool, width, height float3
 	})
 }
 
-// wincFloatingCard renders a lightweight Winc peek/picker floating card (places.rs,
-// tab_switch.rs, picker.rs): zero dark backdrop dimming, auto-hugging height,
-// RADIUS_BAR (8px), crisp 1px border, and soft elevation shadow.
+// wincFloatingCard renders a lightweight Winc Liquid Glass peek/picker floating
+// card (places.rs, tab_switch.rs, picker.rs): zero dark backdrop dimming,
+// auto-hugging height, RADIUS_BAR (8px), crisp 1px border, and soft elevation shadow.
 func wincFloatingCard(c *ui.Context, p theme.Palette, open *bool, width float32, body func()) {
 	ui.DialogBase(c, open, func(backdrop, panel ui.Element) {
 		backdrop.Background(ui.Transparent)
 		shadowAlpha := float32(0.42)
+		tintAlpha := float32(0.90)
 		if !p.Dark {
 			shadowAlpha = 0.14
+			tintAlpha = 0.92
 		}
-		panel.Padding(0).Radius(theme.RadiusBar).Background(p.PopupBg).
+		panel.Padding(0).Radius(theme.RadiusBar).
+			Material(glass.Glass{Tint: p.PopupBg.Alpha(tintAlpha), Clarity: 0.32}).
 			BorderWidth(1).BorderColor(p.PopupBorder).Clip().
 			Shadow(0, 10, 30, 0, ui.RGBA(0, 0, 0, shadowAlpha)).
 			Transition(theme.PopupTransition())
@@ -153,10 +262,63 @@ func wincFloatingCard(c *ui.Context, p theme.Palette, open *bool, width float32,
 	})
 }
 
+// wincSpinner renders a smooth MyGo loading.Arc progress spinner.
+func wincSpinner(c *ui.Context, size float32, col ui.Color) ui.Element {
+	return loading.Arc(c, loading.Options{
+		Size:   size,
+		Color:  col,
+		Easing: loading.EaseInOut,
+	})
+}
+
+type wincSegOption struct {
+	Value string
+	Label string
+}
+
+// wincSegControl renders a sleek Winc N-way segmented control with a
+// matched-geometry sliding pill indicator (e.g. 跟随系统 | 浅色 | 深色).
+func wincSegControl(c *ui.Context, p theme.Palette, key, current string, opts []wincSegOption, onChange func(string)) {
+	ui.Row(c.Key(key)).Height(26).Padding(2).Gap(2).Radius(theme.RadiusTab).
+		Background(p.Hover).AlignItems(ui.Center).Children(func() {
+		for _, opt := range opts {
+			o := opt
+			active := o.Value == current
+			el := ui.Row(c.Key(key+":"+o.Value)).Height(22).Padding(0, 10).Center().Radius(theme.RadiusRow).
+				Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+			if !active && el.Hovered() {
+				el.Background(p.Hover)
+			}
+			el.Children(func() {
+				if active {
+					pill := ui.Box(c.Key("segc-pill")).Absolute().Fill().ZIndex(-1).Radius(theme.RadiusRow).
+						Background(p.CardBg).BorderWidth(1).BorderColor(p.Border).
+						Transition(theme.PillMatchTransition(segPillMatch{Key: key}))
+					if p.Dark {
+						pill.Background(p.CurrentFile).BorderColor(p.PopupBorder)
+					} else {
+						pill.Shadow(0, 1, 2, 0, ui.RGBA(0, 0, 0, 0.08))
+					}
+				}
+				txt := ui.Text(c, o.Label).FontSize(11.5)
+				if active {
+					txt.Bold().TextColor(p.Text)
+				} else {
+					txt.TextColor(p.TextMuted)
+				}
+			})
+			if el.Clicked() && !active && onChange != nil {
+				onChange(o.Value)
+			}
+		}
+	})
+}
+
 // wincDangerBtn renders a compact destructive/deny pill button in Winc style.
 func wincDangerBtn(c *ui.Context, p theme.Palette, key, label string) bool {
 	b := ui.Row(c.Key(key)).Height(26).Padding(0, 11).AlignItems(ui.Center).
-		Radius(theme.RadiusRow).BorderWidth(1).BorderColor(p.Error.Alpha(0.45))
+		Radius(theme.RadiusRow).BorderWidth(1).BorderColor(p.Error.Alpha(0.45)).
+		Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
 	if b.Hovered() {
 		b.Background(p.Error.Alpha(0.24))
 	} else {

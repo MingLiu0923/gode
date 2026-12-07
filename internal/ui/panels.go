@@ -3,14 +3,20 @@ package ui
 import (
 	"context"
 	"fmt"
+	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/egoist/mygo/plugins/loading"
 	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
 
+	"gode/internal/config"
 	"gode/internal/dap"
 	"gode/internal/gotools"
 	"gode/internal/theme"
@@ -34,10 +40,369 @@ type evalHistoryItem struct {
 }
 
 type termSession struct {
-	id   int
-	name string
-	term *terminal.Terminal
-	err  string
+	id                 int
+	name               string
+	shellPath          string
+	venvName           string
+	term               *terminal.Terminal
+	err                string
+	appliedTheme       theme.ID
+	appliedDark        bool
+	appliedFont        string
+	appliedSize        float32
+	appliedWeight      int
+	appliedThicken     bool
+	appliedCursorStyle string
+	appliedCursorBlink bool
+	lastSearchQuery    string
+	searchTarget       bool
+	viewHandle         ui.Handle
+	searchHandle       ui.Handle
+}
+
+type shellProfile struct {
+	Name string
+	Path string
+}
+
+type detectedRunConfigsCacheEntry struct {
+	configs   []config.RunConfig
+	checkedAt time.Time
+}
+
+var (
+	detectedRunConfigsMu    sync.Mutex
+	detectedRunConfigsCache = map[string]detectedRunConfigsCacheEntry{}
+)
+
+func terminalFontWeight(weight string) int {
+	switch strings.ToLower(strings.TrimSpace(weight)) {
+	case "medium":
+		return 500
+	case "semibold":
+		return 600
+	case "bold":
+		return 700
+	default:
+		return 400
+	}
+}
+
+func terminalCursorStyle(style string) terminal.CursorStyle {
+	switch strings.ToLower(strings.TrimSpace(style)) {
+	case "block":
+		return terminal.CursorBlock
+	case "underline":
+		return terminal.CursorUnderline
+	default:
+		return terminal.CursorBar
+	}
+}
+
+func terminalCursorDECSCUSR(style string, blink bool) string {
+	var code int
+	switch strings.ToLower(strings.TrimSpace(style)) {
+	case "block":
+		if blink {
+			code = 1
+		} else {
+			code = 2
+		}
+	case "underline":
+		if blink {
+			code = 3
+		} else {
+			code = 4
+		}
+	default: // "bar"
+		if blink {
+			code = 5
+		} else {
+			code = 6
+		}
+	}
+	return fmt.Sprintf("\x1b[%d q", code)
+}
+
+func (a *App) terminalFontSpec(p theme.Palette) terminal.Font {
+	size := a.cfg.FontSize
+	if size < 10 || size > 24 {
+		size = 13
+	}
+	fam := strings.TrimSpace(a.cfg.FontFamily)
+	if fam == "" {
+		fam = "JetBrains Mono, Menlo, monospace"
+	} else if !strings.Contains(strings.ToLower(fam), "monospace") {
+		fam += ", Menlo, monospace"
+	}
+	return terminal.Font{
+		Family:     fam,
+		Size:       size,
+		Weight:     terminalFontWeight(a.cfg.TerminalFontWeight),
+		LineHeight: 1.24,
+		Thicken:    a.cfg.FontThicken,
+	}
+}
+
+func (a *App) terminalSpawnPalette() theme.Palette {
+	sysDark := true
+	if strings.EqualFold(strings.TrimSpace(a.cfg.ThemeMode), "light") {
+		sysDark = false
+	}
+	if a.cfg.Theme != "" && a.cfg.Theme != a.lastSyncedTheme {
+		return theme.Resolve(a.cfg.Theme, sysDark)
+	}
+	return theme.Resolve(theme.ID(a.cfg.EffectiveTheme(sysDark)), sysDark)
+}
+
+func (a *App) syncTerminalAppearance(sess *termSession, p theme.Palette) {
+	if sess == nil || sess.term == nil {
+		return
+	}
+	if sess.appliedTheme != p.ID || sess.appliedDark != p.Dark {
+		tt := p.BuildTerminalTheme()
+		sess.term.SetTheme(tt, tt)
+		sess.term.SetMinimumContrast(1.25)
+		sess.appliedTheme = p.ID
+		sess.appliedDark = p.Dark
+	}
+	font := a.terminalFontSpec(p)
+	if sess.appliedFont != font.Family ||
+		sess.appliedSize != font.Size ||
+		sess.appliedWeight != font.Weight ||
+		sess.appliedThicken != font.Thicken {
+		sess.term.SetFont(font)
+		sess.appliedFont = font.Family
+		sess.appliedSize = font.Size
+		sess.appliedWeight = font.Weight
+		sess.appliedThicken = font.Thicken
+	}
+	curStyle := strings.ToLower(strings.TrimSpace(a.cfg.TerminalCursorStyle))
+	if curStyle == "" {
+		curStyle = "bar"
+	}
+	curBlink := a.cfg.TerminalCursorBlink
+	if sess.appliedCursorStyle != curStyle || sess.appliedCursorBlink != curBlink {
+		if sess.appliedCursorStyle != "" {
+			sess.term.Feed([]byte(terminalCursorDECSCUSR(curStyle, curBlink)))
+		}
+		sess.appliedCursorStyle = curStyle
+		sess.appliedCursorBlink = curBlink
+	}
+}
+
+func (a *App) openTerminalLink(link, baseDir string) bool {
+	raw := strings.TrimSpace(link)
+	if raw == "" || strings.HasPrefix(raw, "http://") || strings.HasPrefix(raw, "https://") {
+		return false
+	}
+	pathPart := raw
+	line, col := 1, 1
+	// Parse trailing :line[:col]
+	if parts := strings.Split(raw, ":"); len(parts) >= 2 {
+		if n, err := strconv.Atoi(parts[len(parts)-1]); err == nil && n > 0 {
+			if len(parts) >= 3 {
+				if ln, err2 := strconv.Atoi(parts[len(parts)-2]); err2 == nil && ln > 0 {
+					pathPart = strings.Join(parts[:len(parts)-2], ":")
+					line, col = ln, n
+				}
+			}
+			if pathPart == raw {
+				pathPart = strings.Join(parts[:len(parts)-1], ":")
+				line = n
+			}
+		}
+	}
+	abs := pathPart
+	if !filepath.IsAbs(abs) {
+		if baseDir != "" {
+			abs = filepath.Join(baseDir, pathPart)
+		} else {
+			abs = filepath.Join(a.eng.RootDir(), pathPart)
+		}
+	}
+	abs = filepath.Clean(abs)
+	if _, err := a.eng.GetOrOpenDocument(abs); err != nil {
+		return false
+	}
+	a.navigateTo(abs, line, col)
+	return true
+}
+
+func detectAvailableShells(defaultShell string) []shellProfile {
+	var candidates []string
+	if ds := strings.TrimSpace(defaultShell); ds != "" {
+		candidates = append(candidates, ds)
+	}
+	if envShell := strings.TrimSpace(os.Getenv("SHELL")); envShell != "" {
+		candidates = append(candidates, envShell)
+	}
+	if runtime.GOOS == "windows" {
+		for _, bin := range []string{"pwsh.exe", "powershell.exe", "cmd.exe", "nu.exe", "bash.exe"} {
+			if p, err := exec.LookPath(bin); err == nil {
+				candidates = append(candidates, p)
+			}
+		}
+		if comspec := strings.TrimSpace(os.Getenv("COMSPEC")); comspec != "" {
+			candidates = append(candidates, comspec)
+		}
+	} else {
+		candidates = append(candidates,
+			"/bin/zsh",
+			"/opt/homebrew/bin/zsh",
+			"/usr/local/bin/zsh",
+			"/bin/bash",
+			"/opt/homebrew/bin/bash",
+			"/usr/local/bin/bash",
+			"/opt/homebrew/bin/fish",
+			"/usr/local/bin/fish",
+			"/usr/bin/fish",
+			"/opt/homebrew/bin/nu",
+			"/usr/local/bin/nu",
+			"/usr/bin/nu",
+			"/opt/homebrew/bin/pwsh",
+			"/usr/local/bin/pwsh",
+			"/usr/bin/pwsh",
+			"/bin/sh",
+		)
+		for _, bin := range []string{"zsh", "bash", "fish", "nu", "pwsh"} {
+			if p, err := exec.LookPath(bin); err == nil {
+				candidates = append(candidates, p)
+			}
+		}
+	}
+
+	seenPath := make(map[string]bool, len(candidates))
+	out := make([]shellProfile, 0, 8)
+	for _, raw := range candidates {
+		cleaned := strings.TrimSpace(raw)
+		if cleaned == "" {
+			continue
+		}
+		if !filepath.IsAbs(cleaned) {
+			if looked, err := exec.LookPath(cleaned); err == nil {
+				cleaned = looked
+			} else {
+				continue
+			}
+		}
+		cleaned = filepath.Clean(cleaned)
+		if seenPath[cleaned] {
+			continue
+		}
+		info, err := os.Stat(cleaned)
+		if err != nil || info.IsDir() {
+			continue
+		}
+		seenPath[cleaned] = true
+		name := strings.TrimSuffix(filepath.Base(cleaned), ".exe")
+		out = append(out, shellProfile{Name: name, Path: cleaned})
+	}
+	return out
+}
+
+func detectProjectVenv(dirs ...string) (venvDir, binDir, label string) {
+	seen := make(map[string]bool, len(dirs))
+	for _, dir := range dirs {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			continue
+		}
+		clean := filepath.Clean(dir)
+		if seen[clean] {
+			continue
+		}
+		seen[clean] = true
+		for _, name := range []string{".venv", "venv"} {
+			cand := filepath.Join(clean, name)
+			info, err := os.Stat(cand)
+			if err != nil || !info.IsDir() {
+				continue
+			}
+			if runtime.GOOS == "windows" {
+				scriptsDir := filepath.Join(cand, "Scripts")
+				for _, act := range []string{"activate", "activate.bat", "Activate.ps1"} {
+					if fi, err := os.Stat(filepath.Join(scriptsDir, act)); err == nil && !fi.IsDir() {
+						return cand, scriptsDir, name
+					}
+				}
+			} else {
+				bDir := filepath.Join(cand, "bin")
+				if fi, err := os.Stat(filepath.Join(bDir, "activate")); err == nil && !fi.IsDir() {
+					return cand, bDir, name
+				}
+			}
+		}
+	}
+	return "", "", ""
+}
+
+func buildVenvEnv(venvDir, binDir string) []string {
+	if venvDir == "" || binDir == "" {
+		return nil
+	}
+	sep := string(os.PathListSeparator)
+	curPath := os.Getenv("PATH")
+	var newPath string
+	if curPath == "" {
+		newPath = binDir
+	} else if strings.HasPrefix(curPath, binDir+sep) || curPath == binDir {
+		newPath = curPath
+	} else {
+		newPath = binDir + sep + curPath
+	}
+	return []string{
+		"VIRTUAL_ENV=" + venvDir,
+		"PATH=" + newPath,
+	}
+}
+
+func resolveShellCommand(shellPath string) (resolved string, cmd []string) {
+	raw := strings.TrimSpace(shellPath)
+	if raw == "" {
+		return "", nil
+	}
+	if !filepath.IsAbs(raw) {
+		if looked, err := exec.LookPath(raw); err == nil {
+			raw = looked
+		} else {
+			return "", nil
+		}
+	}
+	cleaned := filepath.Clean(raw)
+	info, err := os.Stat(cleaned)
+	if err != nil || info.IsDir() {
+		return "", nil
+	}
+	base := strings.ToLower(strings.TrimSuffix(filepath.Base(cleaned), ".exe"))
+	switch base {
+	case "zsh", "bash", "fish":
+		return cleaned, []string{cleaned, "-l"}
+	default:
+		return cleaned, []string{cleaned}
+	}
+}
+
+func (a *App) defaultShellBaseName() string {
+	shellPath := strings.TrimSpace(a.cfg.DefaultShell)
+	if shellPath == "" {
+		shellPath = strings.TrimSpace(os.Getenv("SHELL"))
+	}
+	if shellPath == "" {
+		switch runtime.GOOS {
+		case "windows":
+			return "pwsh"
+		case "darwin":
+			return "zsh"
+		default:
+			return "sh"
+		}
+	}
+	base := strings.TrimSuffix(filepath.Base(shellPath), ".exe")
+	if base == "" || base == "." {
+		return "zsh"
+	}
+	return base
 }
 
 func (a *App) spawnTerminalSession(name string) *termSession {
@@ -45,18 +410,109 @@ func (a *App) spawnTerminalSession(name string) *termSession {
 }
 
 func (a *App) spawnTerminalSessionInDir(name, dir string) *termSession {
+	return a.spawnTerminalSessionWithShell(name, dir, "")
+}
+
+func (a *App) spawnTerminalSessionWithShell(name, dir, shellPath string) *termSession {
+	return a.spawnTerminalSessionOpts(name, dir, shellPath, false)
+}
+
+func (a *App) spawnTerminalSessionOpts(name, dir, shellPath string, forceVenv bool) *termSession {
 	a.nextTermSeq++
 	id := a.nextTermSeq
+	rootDir := ""
+	if a.eng != nil {
+		rootDir = a.eng.RootDir()
+	}
 	if dir == "" {
-		dir = a.eng.RootDir()
+		dir = rootDir
 	}
+
+	effectiveShell := strings.TrimSpace(shellPath)
+	if effectiveShell == "" {
+		effectiveShell = strings.TrimSpace(a.cfg.DefaultShell)
+	}
+	resolvedShell, cmd := resolveShellCommand(effectiveShell)
+
+	baseName := a.defaultShellBaseName()
+	if resolvedShell != "" {
+		if b := strings.TrimSuffix(filepath.Base(resolvedShell), ".exe"); b != "" && b != "." {
+			baseName = b
+		}
+	}
+
+	var extraEnv []string
+	var venvName string
+	if forceVenv || a.cfg.TerminalShellIntegration {
+		if venvDir, binDir, vLabel := detectProjectVenv(dir, rootDir); venvDir != "" {
+			extraEnv = append(extraEnv, buildVenvEnv(venvDir, binDir)...)
+			venvName = vLabel
+		}
+	}
+	if prompt := strings.TrimSpace(a.cfg.TerminalPrompt); prompt != "" {
+		extraEnv = append(extraEnv, "PS1="+a.cfg.TerminalPrompt)
+	}
+
 	if name == "" {
-		name = fmt.Sprintf("zsh #%d", id)
+		if forceVenv && venvName != "" {
+			name = baseName + " · " + venvName
+		} else {
+			exists := false
+			for _, s := range a.termSessions {
+				if s.name == baseName {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				name = baseName
+			} else {
+				name = fmt.Sprintf("%s %d", baseName, id)
+			}
+		}
 	}
-	sess := &termSession{id: id, name: name}
+
+	p := a.terminalSpawnPalette()
+	termTheme := p.BuildTerminalTheme()
+	font := a.terminalFontSpec(p)
+	curStyleName := strings.ToLower(strings.TrimSpace(a.cfg.TerminalCursorStyle))
+	if curStyleName == "" {
+		curStyleName = "bar"
+	}
+	curBlink := a.cfg.TerminalCursorBlink
+
+	sess := &termSession{
+		id:                 id,
+		name:               name,
+		shellPath:          resolvedShell,
+		venvName:           venvName,
+		appliedTheme:       p.ID,
+		appliedDark:        p.Dark,
+		appliedFont:        font.Family,
+		appliedSize:        font.Size,
+		appliedWeight:      font.Weight,
+		appliedThicken:     font.Thicken,
+		appliedCursorStyle: curStyleName,
+		appliedCursorBlink: curBlink,
+	}
 	term, err := terminal.New(terminal.Options{
+		Command:          cmd,
 		Dir:              dir,
-		ShellIntegration: true,
+		Env:              extraEnv,
+		ShellIntegration: a.cfg.TerminalShellIntegration,
+		Theme:            termTheme,
+		DarkTheme:        termTheme,
+		Font:             font,
+		Cursor:           terminalCursorStyle(curStyleName),
+		NoBlink:          !curBlink,
+		OpenLink: func(link string) bool {
+			return a.openTerminalLink(link, dir)
+		},
+		OnSearch: func(terminal.SearchStatus) {
+			if a.win != nil {
+				a.win.Invalidate()
+			}
+		},
 		OnExit: func(int) {
 			if a.win != nil {
 				a.win.Update(func() {
@@ -68,6 +524,7 @@ func (a *App) spawnTerminalSessionInDir(name, dir string) *termSession {
 	if err != nil {
 		sess.err = err.Error()
 	} else {
+		term.SetMinimumContrast(1.25)
 		sess.term = term
 	}
 	a.termSessions = append(a.termSessions, sess)
@@ -75,17 +532,27 @@ func (a *App) spawnTerminalSessionInDir(name, dir string) *termSession {
 	return sess
 }
 
-func (a *App) ensureTerminalSession() *termSession {
+func (a *App) findTermSession(id int) *termSession {
+	if id == 0 {
+		return nil
+	}
 	for _, s := range a.termSessions {
-		if s.id == a.activeTermID {
+		if s.id == id {
 			return s
 		}
+	}
+	return nil
+}
+
+func (a *App) ensureTerminalSession() *termSession {
+	if s := a.findTermSession(a.activeTermID); s != nil {
+		return s
 	}
 	if len(a.termSessions) > 0 {
 		a.activeTermID = a.termSessions[0].id
 		return a.termSessions[0]
 	}
-	return a.spawnTerminalSession("zsh · " + filepath.Base(a.eng.RootDir()))
+	return a.spawnTerminalSession(a.defaultShellBaseName())
 }
 
 func (a *App) closeTerminalSession(id int) {
@@ -95,12 +562,24 @@ func (a *App) closeTerminalSession(id int) {
 				_ = s.term.Close()
 			}
 			a.termSessions = append(a.termSessions[:i], a.termSessions[i+1:]...)
+			if a.termSplitID == id {
+				a.termSplitID = 0
+				a.termSplitOpen = false
+			}
 			if a.activeTermID == id {
-				if len(a.termSessions) > 0 {
+				if a.termSplitOpen && a.termSplitID != 0 && a.findTermSession(a.termSplitID) != nil {
+					a.activeTermID = a.termSplitID
+					a.termSplitID = 0
+					a.termSplitOpen = false
+				} else if len(a.termSessions) > 0 {
 					a.activeTermID = a.termSessions[len(a.termSessions)-1].id
 				} else {
 					a.activeTermID = 0
 				}
+			}
+			if len(a.termSessions) < 2 {
+				a.termSplitOpen = false
+				a.termSplitID = 0
 			}
 			return
 		}
@@ -118,6 +597,8 @@ func (a *App) closeOtherTerminals(keepID int) {
 	}
 	a.termSessions = kept
 	a.activeTermID = keepID
+	a.termSplitOpen = false
+	a.termSplitID = 0
 }
 
 func (a *App) closeAllTerminals() {
@@ -128,85 +609,185 @@ func (a *App) closeAllTerminals() {
 	}
 	a.termSessions = nil
 	a.activeTermID = 0
+	a.termSplitOpen = false
+	a.termSplitID = 0
+	a.termSearchOpen = false
+	a.termSearchQuery = ""
+}
+
+func (a *App) toggleTerminalSplit() {
+	if a.termSplitOpen {
+		a.termSplitOpen = false
+		return
+	}
+	primary := a.ensureTerminalSession()
+	a.termSplitOpen = true
+	if primary == nil {
+		return
+	}
+	if sec := a.findTermSession(a.termSplitID); sec != nil && sec.id != primary.id {
+		return
+	}
+	prevActive := primary.id
+	sec := a.spawnTerminalSession("")
+	a.termSplitID = sec.id
+	a.activeTermID = prevActive
+}
+
+func (a *App) closeTerminalSearch() {
+	a.termSearchOpen = false
+	for _, s := range a.termSessions {
+		if s.term != nil {
+			s.term.EndSearch()
+		}
+		s.lastSearchQuery = ""
+	}
+}
+
+func (a *App) cachedDetectedRunConfigs() []config.RunConfig {
+	root := ""
+	if a.eng != nil {
+		root = strings.TrimSpace(a.eng.RootDir())
+	}
+	if root == "" {
+		return nil
+	}
+	detectedRunConfigsMu.Lock()
+	entry, ok := detectedRunConfigsCache[root]
+	detectedRunConfigsMu.Unlock()
+	if ok && time.Since(entry.checkedAt) < 5*time.Second {
+		return entry.configs
+	}
+	cfgs := config.DetectProjectRunConfigs(root)
+	detectedRunConfigsMu.Lock()
+	detectedRunConfigsCache[root] = detectedRunConfigsCacheEntry{
+		configs:   cfgs,
+		checkedAt: time.Now(),
+	}
+	detectedRunConfigsMu.Unlock()
+	return cfgs
+}
+
+func (a *App) mergedRunConfigs() []config.RunConfig {
+	detected := a.cachedDetectedRunConfigs()
+	out := make([]config.RunConfig, 0, len(a.runConfigs.Configs)+len(detected))
+	seen := make(map[string]bool, len(a.runConfigs.Configs)+len(detected))
+	for _, rc := range a.runConfigs.Configs {
+		out = append(out, rc)
+		seen[rc.Name] = true
+	}
+	for _, rc := range detected {
+		if !seen[rc.Name] {
+			out = append(out, rc)
+			seen[rc.Name] = true
+		}
+	}
+	return out
+}
+
+func (a *App) selectedTerminalRunConfig(all []config.RunConfig) (config.RunConfig, bool) {
+	if len(all) == 0 {
+		return config.RunConfig{}, false
+	}
+	if active := strings.TrimSpace(a.runConfigs.Active); active != "" {
+		for _, rc := range all {
+			if rc.Name == active {
+				return rc, true
+			}
+		}
+	}
+	return all[0], true
+}
+
+func (a *App) runCommandInTerminal(title, cmdLine, workDir string) *termSession {
+	a.showBottom = true
+	a.bottomTab = bottomTerminal
+	if workDir == "" && a.eng != nil {
+		workDir = a.eng.RootDir()
+	}
+	if strings.TrimSpace(title) == "" {
+		title = "run"
+	}
+	sess := a.spawnTerminalSessionInDir(title, workDir)
+	trimmed := strings.TrimSpace(cmdLine)
+	if trimmed != "" && sess != nil && sess.term != nil {
+		line := trimmed + "\n"
+		go func(t *terminal.Terminal, cmd string) {
+			time.Sleep(180 * time.Millisecond)
+			t.Send([]byte(cmd))
+		}(sess.term, line)
+	}
+	if trimmed != "" {
+		a.statusMsg = a.tr("正在终端运行: ", "Running in terminal: ") + trimmed
+	}
+	return sess
+}
+
+func (a *App) runTaskInTerminal(rc config.RunConfig) {
+	workDir := ""
+	if a.eng != nil {
+		workDir = a.eng.RootDir()
+	}
+	if wd := rc.EffectiveWorkDir(); wd != "" {
+		if filepath.IsAbs(wd) {
+			workDir = wd
+		} else if workDir != "" {
+			workDir = filepath.Join(workDir, wd)
+		} else {
+			workDir = wd
+		}
+	}
+	rcCopy := rc
+	kind := rcCopy.EffectiveKind()
+	if (kind == "go-run" || kind == "go-test" || kind == "go-build") &&
+		strings.TrimSpace(rcCopy.BuildFlags) == "" &&
+		a.eng != nil && strings.Contains(a.eng.LSPStatus(), "-mod=readonly") {
+		rcCopy.BuildFlags = "-mod=readonly"
+	}
+	title := strings.TrimSpace(rc.Name)
+	if title == "" {
+		title = "run"
+	}
+	a.runCommandInTerminal(title, rcCopy.ShellCommand(), workDir)
+}
+
+func (a *App) terminalSearchTarget(c *ui.Context, primary, secondary *termSession, isSplit bool) *termSession {
+	if primary != nil && primary.viewHandle.FocusWithin(c) {
+		primary.searchTarget = true
+		if secondary != nil {
+			secondary.searchTarget = false
+		}
+	} else if isSplit && secondary != nil && secondary.viewHandle.FocusWithin(c) {
+		secondary.searchTarget = true
+		if primary != nil {
+			primary.searchTarget = false
+		}
+	}
+	if isSplit && secondary != nil && secondary.searchTarget {
+		return secondary
+	}
+	return primary
 }
 
 // bottomDrawerView renders Winc's floating Dockable Panel Island Card.
+// When Terminal is active, renders Winc's pure minimalist 32px zero-divider
+// Terminal Island; secondary tool panels render a refined compact tool header.
 func (a *App) bottomDrawerView(c *ui.Context, p theme.Palette) {
 	diags, _ := a.eng.Diagnostics(context.Background(), "")
 	dbg, _ := a.eng.DebugState(context.Background())
 
-	ui.Column(c).Fill().Background(p.CardBg).Radius(theme.RadiusIsland).
+	ui.Column(c.Key("panel-card")).Fill().Background(p.CardBg).Radius(theme.RadiusIsland).
 		BorderWidth(1).BorderColor(p.Border).Clip().Children(func() {
-		// Compact Winc panel tab header
-		ui.Row(c).Height(34).Padding(0, 10).Gap(4).AlignItems(ui.Center).
-			BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-			tabBtn := func(idx int, label string) {
-				b := ui.Row(c.Key("ptab:"+label)).Height(24).Padding(0, 10).Radius(theme.RadiusRow).AlignItems(ui.Center)
-				if a.bottomTab == idx {
-					b.Background(p.CurrentFile)
-				} else if b.Hovered() {
-					b.Background(p.Hover)
-				}
-				b.Children(func() {
-					txt := ui.Text(c, label).FontSize(12)
-					if a.bottomTab == idx {
-						txt.Bold().TextColor(p.Text)
-					} else {
-						txt.TextColor(p.TextMuted)
-					}
-				})
-				if b.Clicked() {
-					a.bottomTab = idx
-				}
-			}
+		if a.bottomTab == bottomTerminal {
+			a.terminalIslandView(c, p, diags, dbg)
+			return
+		}
 
-			gitLogLbl := "Git Log"
-			if len(a.gitCommits) > 0 {
-				gitLogLbl = fmt.Sprintf("Git Log (%d)", len(a.gitCommits))
-			}
-			tabBtn(bottomGitLog, gitLogLbl)
-			tabBtn(bottomTerminal, "Terminal")
-			dbgLabel := "Debug"
-			if dbg != nil && dbg.State != "" && dbg.State != "idle" && dbg.State != "exited" {
-				dbgLabel = fmt.Sprintf("Debug (%s)", dbg.State)
-			}
-			tabBtn(bottomDebug, dbgLabel)
-			tabBtn(bottomProblems, fmt.Sprintf("Problems (%d)", len(diags)))
-			testsLbl := "Tests"
-			if rep := a.eng.LastTestReport(); rep != nil {
-				testsLbl = fmt.Sprintf("Tests (%d/%d)", rep.Passed, len(rep.Cases))
-			}
-			tabBtn(bottomTests, testsLbl)
-			tabBtn(bottomProfiler, "Profiler (pprof)")
-			mcpLogs := a.eng.MCPActivity()
-			mcpLbl := "MCP"
-			if len(mcpLogs) > 0 {
-				mcpLbl = fmt.Sprintf("MCP (%d)", len(mcpLogs))
-			}
-			tabBtn(bottomMCP, mcpLbl)
-			if len(a.usagesItems) > 0 || a.bottomTab == bottomUsages {
-				tabBtn(bottomUsages, fmt.Sprintf("Usages (%d)", len(a.usagesItems)))
-			}
-
-			ui.Box(c).Grow(1)
-			if wincIconBtn(c, p, "panel-dock", theme.IconDockR, 22, a.cfg.PanelDockRight, false, "切换停靠：底部 ↔ 右侧") {
-				a.cfg.PanelDockRight = !a.cfg.PanelDockRight
-				a.persistSettings()
-			}
-			if wincIconBtn(c, p, "panel-max", theme.IconMax, 22, a.panelMax, false, "最大化 / 还原面板") {
-				a.panelMax = !a.panelMax
-			}
-			if wincIconBtn(c, p, "panel-close", theme.IconClose, 22, false, false, "隐藏面板 (⌘J)") {
-				a.showBottom = false
-				a.panelMax = false
-			}
-		})
+		a.toolDrawerHeaderView(c, p, diags, dbg)
 
 		switch a.bottomTab {
 		case bottomGitLog:
 			a.gitLogPanelView(c, p)
-		case bottomTerminal:
-			a.terminalPanelView(c, p)
 		case bottomDebug:
 			a.debugPanelView(c, p, dbg)
 		case bottomProblems:
@@ -223,98 +804,799 @@ func (a *App) bottomDrawerView(c *ui.Context, p theme.Palette) {
 	})
 }
 
-func (a *App) terminalPanelView(c *ui.Context, p theme.Palette) {
-	active := a.ensureTerminalSession()
-
-	ui.Row(c).Grow(1).FillWidth().AlignItems(ui.Stretch).Children(func() {
-		// Active Ghostty Terminal View
-		ui.Box(c).Grow(1).MinWidth(0).FillHeight().Children(func() {
-			if active == nil || active.err != "" {
-				msg := "终端暂不可用"
-				if active != nil && active.err != "" {
-					msg = active.err
+func (a *App) resolveSplitSessions() (primary, secondary *termSession, isSplit bool) {
+	primary = a.ensureTerminalSession()
+	if a.termSplitOpen && primary != nil {
+		secondary = a.findTermSession(a.termSplitID)
+		if secondary == nil || secondary.id == primary.id {
+			for _, s := range a.termSessions {
+				if s.id != primary.id {
+					secondary = s
+					break
 				}
-				ui.Column(c).Fill().Center().Gap(6).Children(func() {
-					ui.Text(c, "终端暂不可用").Bold().TextColor(p.Text)
-					ui.Text(c, msg).FontSize(12).TextColor(p.TextMuted)
+			}
+		}
+		isSplit = secondary != nil && secondary.id != primary.id
+	}
+	return primary, secondary, isSplit
+}
+
+func (a *App) terminalIslandView(c *ui.Context, p theme.Palette, diags []engineDiagnostic, dbg *dap.Snapshot) {
+	primary, secondary, isSplit := a.resolveSplitSessions()
+	searchTarget := a.terminalSearchTarget(c, primary, secondary, isSplit)
+
+	termRoot := ui.Column(c.Key("term-island-root")).Fill()
+	if termRoot.Shortcut(ui.Cmd, ui.KeyF) {
+		wasOpen := a.termSearchOpen
+		a.termSearchOpen = true
+		a.findBarOpen = false
+		if searchTarget != nil {
+			if wasOpen {
+				searchTarget.searchHandle.Focus(c)
+				searchTarget.searchHandle.SelectAll(c)
+			}
+			if searchTarget.term != nil && a.termSearchQuery != "" {
+				searchTarget.term.Search(a.termSearchQuery)
+				searchTarget.lastSearchQuery = a.termSearchQuery
+			}
+		}
+	}
+	if a.termSearchOpen {
+		if termRoot.Shortcut(0, ui.KeyEscape) {
+			a.closeTerminalSearch()
+			if searchTarget != nil && searchTarget.term != nil {
+				searchTarget.viewHandle.Focus(c)
+			}
+		}
+		if termRoot.Shortcut(ui.Cmd, ui.KeyG) && searchTarget != nil && searchTarget.term != nil {
+			searchTarget.term.SearchNext()
+		}
+		if termRoot.Shortcut(ui.Cmd|ui.Shift, ui.KeyG) && searchTarget != nil && searchTarget.term != nil {
+			searchTarget.term.SearchPrevious()
+		}
+	}
+
+	termRoot.Children(func() {
+		a.terminalHeaderView(c, p, diags, dbg, primary, secondary, isSplit, searchTarget)
+		a.terminalPanelView(c, p)
+	})
+}
+
+func (a *App) terminalHeaderView(c *ui.Context, p theme.Palette, diags []engineDiagnostic, dbg *dap.Snapshot, primary, secondary *termSession, isSplit bool, searchTarget *termSession) {
+	allRunConfigs := a.mergedRunConfigs()
+	activeRC, hasRC := a.selectedTerminalRunConfig(allRunConfigs)
+	errs, warns := a.eng.DiagnosticCounts()
+	pendingPerm := a.eng.PendingPermission()
+	hasDebugPause := dbg != nil && dbg.State == "paused"
+	hasActiveRun := a.testRunning || a.isProfilingActive() || (dbg != nil && dbg.State == "running")
+
+	// Pure Winc 32px Terminal Header with zero bottom divider line (seamless CardBg)
+	ui.Row(c.Key("term-hdr")).Height(32).FillWidth().Padding(0, 8).Gap(6).
+		AlignItems(ui.Center).Children(func() {
+		// Left: Compact terminal session pills + "+" + "⌄" shell profile picker
+		ui.ScrollHorizontal(c.Key("term-pills-scroll")).Grow(1).MinWidth(0).FillHeight().
+			Gap(3).AlignItems(ui.Center).Children(func() {
+			var activateID, closeID, closeOthersID, splitWithID int
+			var clearSess *termSession
+
+			for _, s := range a.termSessions {
+				sess := s
+				isPrimary := sess.id == a.activeTermID
+				isSecondary := isSplit && secondary != nil && sess.id == secondary.id
+
+				pill := ui.Row(c.Key(fmt.Sprintf("tpill:%d", sess.id))).Height(24).Shrink(0).
+					Gap(5).AlignItems(ui.Center).Radius(6).
+					Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+
+				tip := sess.name
+				if sess.term != nil {
+					if liveTitle := strings.TrimSpace(sess.term.Title()); liveTitle != "" {
+						tip = liveTitle
+					}
+				}
+				if sess.venvName != "" {
+					tip += " (" + sess.venvName + ")"
+				}
+				pill.Label(tip)
+
+				hovered := pill.Hovered()
+				showClose := isPrimary || isSecondary || hovered
+				if showClose {
+					pill.Padding(0, 5, 0, 8)
+				} else {
+					pill.Padding(0, 8)
+				}
+				if isPrimary {
+					pill.Background(p.TabFill)
+					if !p.Dark {
+						pill.BorderWidth(1).BorderColor(p.TabEdge.Alpha(0.32))
+					}
+				} else if isSecondary {
+					pill.Background(p.CurrentFile)
+				} else if hovered {
+					pill.Background(p.Hover)
+				}
+
+				var pillClosed bool
+				pill.Children(func() {
+					icCol := p.TextDim
+					if isPrimary {
+						icCol = p.Accent
+					} else if isSecondary {
+						icCol = p.TextMuted
+					} else if hovered {
+						icCol = p.TextMuted
+					}
+					theme.DrawIcon(c, theme.IconTerm, 11, icCol)
+
+					lbl := ui.Text(c, sess.name).FontSize(11.5).MaxWidth(136).SingleLine().Ellipsis("…")
+					if isPrimary {
+						lbl.Bold().TextColor(p.Text)
+					} else if isSecondary {
+						lbl.TextColor(p.Text)
+					} else {
+						lbl.TextColor(p.TextMuted)
+					}
+
+					if sess.venvName != "" && !strings.Contains(sess.name, sess.venvName) {
+						ui.Text(c, sess.venvName).FontSize(9.5).TextColor(p.GitAdd)
+					}
+
+					if showClose {
+						cb := ui.Row(c.Key(fmt.Sprintf("tpill-close:%d", sess.id))).Width(16).Height(16).
+							Center().Radius(4).Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+						cbHovered := cb.Hovered()
+						if cbHovered {
+							cb.Background(p.Hover)
+						}
+						cb.Children(func() {
+							xCol := p.TextMuted
+							if cbHovered {
+								xCol = p.Text
+							}
+							theme.DrawIcon(c, theme.IconClose, 9, xCol)
+						})
+						if cb.Clicked() {
+							pillClosed = true
+							closeID = sess.id
+						}
+					}
 				})
-				return
+
+				pill.ContextMenu(func(m *ui.Menu) {
+					if m.Item(a.tr("新建终端", "New Terminal")).Chosen() {
+						a.spawnTerminalSession("")
+					}
+					if m.Item(a.tr("在拆分窗格中打开", "Open in Split Pane")).Disabled(isSecondary).Chosen() {
+						splitWithID = sess.id
+					}
+					if m.Item(a.tr("清空终端", "Clear Terminal")).Disabled(sess.term == nil).Chosen() {
+						clearSess = sess
+					}
+					m.Separator()
+					if m.Item(a.tr("关闭此终端", "Close Terminal")).Danger().Chosen() {
+						closeID = sess.id
+					}
+					if m.Item(a.tr("关闭其他终端", "Close Other Terminals")).Disabled(len(a.termSessions) <= 1).Chosen() {
+						closeOthersID = sess.id
+					}
+				})
+
+				if pill.Clicked() && !pillClosed {
+					activateID = sess.id
+				}
 			}
-			if active.term != nil {
-				terminal.View(c.Key(fmt.Sprintf("term-%d", active.id)), active.term).Fill()
+
+			if clearSess != nil && clearSess.term != nil {
+				clearSess.term.ClearScreen()
+				clearSess.term.ClearScrollback()
 			}
+			if splitWithID > 0 {
+				if splitWithID == a.activeTermID {
+					a.toggleTerminalSplit()
+				} else {
+					a.termSplitID = splitWithID
+					a.termSplitOpen = true
+				}
+			}
+			if closeOthersID > 0 {
+				a.closeOtherTerminals(closeOthersID)
+			}
+			if closeID > 0 {
+				wasLast := len(a.termSessions) <= 1
+				a.closeTerminalSession(closeID)
+				if wasLast {
+					a.showBottom = false
+					a.panelMax = false
+				}
+			} else if activateID > 0 {
+				if isSplit && secondary != nil && activateID == secondary.id {
+					secondary.viewHandle.Focus(c)
+				} else {
+					a.activeTermID = activateID
+					if s := a.findTermSession(activateID); s != nil && s.term != nil {
+						s.viewHandle.Focus(c)
+					}
+				}
+			}
+
+			// Borderless "+" button right beside the last session pill
+			if wincIconBtn(c, p, "term-hdr-add", theme.IconPlus, 22, false, false, a.tr("新建终端", "New Terminal")) {
+				a.spawnTerminalSession("")
+			}
+
+			// Borderless "⌄" Shell Profile Picker (detected system shells + Python .venv)
+			shellBtn := ui.Row(c.Key("term-shell-picker")).Width(20).Height(22).Shrink(0).
+				Center().Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+				Transition(theme.HoverTransition()).Label(a.tr("选择 Shell 配置文件", "Select Shell Profile"))
+			shellFG := p.TextMuted
+			if shellBtn.Hovered() {
+				shellBtn.Background(p.Hover)
+				shellFG = p.Text
+			}
+			shellBtn.Children(func() {
+				theme.DrawIcon(c, theme.IconChevD, 10, shellFG)
+			})
+			shellBtn.PopoverMenuButton(func(m *ui.Menu) {
+				shells := detectAvailableShells(a.cfg.DefaultShell)
+				defPath := ""
+				if resolved, _ := resolveShellCommand(a.cfg.DefaultShell); resolved != "" {
+					defPath = resolved
+				} else if resolved, _ := resolveShellCommand(os.Getenv("SHELL")); resolved != "" {
+					defPath = resolved
+				}
+				for _, sh := range shells {
+					prof := sh
+					it := m.Item(prof.Name).Subtitle(prof.Path)
+					if defPath != "" && prof.Path == defPath {
+						it.Trailing(a.tr("默认", "Default"))
+					}
+					if it.Chosen() {
+						a.spawnTerminalSessionWithShell(prof.Name, a.eng.RootDir(), prof.Path)
+					}
+				}
+				if venvDir, _, venvLabel := detectProjectVenv(a.eng.RootDir()); venvDir != "" {
+					m.Separator()
+					if m.Item(fmt.Sprintf("Python (%s)", venvLabel)).
+						Subtitle(venvDir).
+						Trailing(a.tr("虚拟环境", "venv")).
+						Chosen() {
+						a.spawnTerminalSessionOpts("", a.eng.RootDir(), "", true)
+					}
+				}
+				m.Separator()
+				if m.Item(a.tr("拆分终端", "Split Terminal")).Chosen() {
+					a.toggleTerminalSplit()
+				}
+				if m.Item(a.tr("清空当前终端", "Clear Active Terminal")).
+					Disabled(primary == nil || primary.term == nil).Chosen() {
+					primary.term.ClearScreen()
+					primary.term.ClearScrollback()
+				}
+			})
 		})
 
-		// Winc right-hand Multi-Session Terminal Sidebar (view/terminal/tabs.rs)
-		ui.Column(c).Width(176).Shrink(0).FillHeight().Background(p.GroupBg).
-			BorderWidth(0, 0, 0, 1).BorderColor(p.Border).Children(func() {
-			ui.Row(c).Height(28).Padding(0, 8).AlignItems(ui.Center).
-				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-				ui.Textf(c, "终端会话 (%d)", len(a.termSessions)).FontSize(10.5).Bold().TextColor(p.TextMuted).Grow(1)
-				if wincIconBtn(c, p, "term-add", theme.IconPlus, 20, false, false, "新建终端会话") {
-					a.spawnTerminalSession("")
+		// Right: Compact Run Config chip + green ▶ + Tools ⌄ + Find + Split + Max + Dock + Collapse ⌄
+		ui.Row(c.Key("term-hdr-right")).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
+			// Compact Run Configuration dropdown chip
+			runLabel := a.tr("运行", "Run")
+			if hasRC {
+				runLabel = activeRC.Name
+			}
+			rcBtn := ui.Row(c.Key("term-runcfg-picker")).Height(22).Padding(0, 6).Gap(4).
+				AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+				Transition(theme.HoverTransition()).Label(a.tr("选择运行配置", "Select Run Configuration"))
+			rcFG := p.TextMuted
+			if rcBtn.Hovered() {
+				rcBtn.Background(p.Hover)
+				rcFG = p.Text
+			}
+			rcBtn.Children(func() {
+				ui.Text(c, runLabel).FontSize(11.5).TextColor(rcFG).MaxWidth(132).SingleLine().Ellipsis("…")
+				theme.DrawIcon(c, theme.IconChevD, 9.5, p.TextDim)
+			})
+			rcBtn.PopoverMenuButton(func(m *ui.Menu) {
+				if len(allRunConfigs) == 0 {
+					m.Item(a.tr("未检测到项目任务", "No project tasks detected")).Disabled(true)
+				} else {
+					for _, item := range allRunConfigs {
+						rc := item
+						it := m.Item(rc.Name).Subtitle(rc.ShellCommand()).Checked(hasRC && rc.Name == activeRC.Name)
+						if rc.AutoDetected {
+							it.Trailing(a.tr("自动", "Auto"))
+						}
+						if it.Chosen() {
+							a.runConfigs.Active = rc.Name
+							if !rc.AutoDetected {
+								a.persistRunConfigs()
+							}
+						}
+					}
 				}
+				m.Separator()
+				if m.Item(a.tr("编辑运行配置...", "Edit Run Configurations...")).Chosen() {
+					a.openRunConfigModal(nil)
+				}
+			}, ui.PopoverMenuButtonOptions{At: ui.AnchorBottomEnd, Self: ui.AnchorTopEnd})
+
+			// Crisp green ▶ Run button
+			runTip := a.tr("运行项目", "Run Project")
+			if hasRC {
+				runTip = a.tr("运行: ", "Run: ") + activeRC.Name
+			}
+			if wincColoredIconBtn(c, p, "term-run-play", theme.IconPlay, 22, p.GitAdd, runTip) {
+				if hasRC {
+					a.runTaskInTerminal(activeRC)
+				} else {
+					a.runMainInTerminal(".")
+				}
+			}
+
+			// Compact Tools ("工具 ⌄") dropdown button with subtle status dot / spinner
+			toolsBtn := ui.Row(c.Key("term-tools-picker")).Height(22).Padding(0, 6).Gap(4).
+				AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+				Transition(theme.HoverTransition()).Label(a.tr("切换开发工具面板", "Switch Tool Panel"))
+			toolsFG := p.TextMuted
+			if toolsBtn.Hovered() {
+				toolsBtn.Background(p.Hover)
+				toolsFG = p.Text
+			}
+			toolsBtn.Children(func() {
+				if hasActiveRun {
+					loading.Arc(c, loading.Options{Size: 10, Color: p.Accent})
+				} else if errs > 0 {
+					ui.Box(c).Width(5).Height(5).Radius(2.5).Background(p.Error)
+				} else if warns > 0 || hasDebugPause || pendingPerm != nil {
+					ui.Box(c).Width(5).Height(5).Radius(2.5).Background(p.Warning)
+				}
+				ui.Text(c, a.tr("工具", "Tools")).FontSize(11).TextColor(toolsFG)
+				theme.DrawIcon(c, theme.IconChevD, 9.5, p.TextDim)
 			})
-			ui.Scroll(c).Grow(1).FillWidth().Children(func() {
-				ui.Column(c).Padding(4).Gap(2).Children(func() {
-					var closeID int
-					for _, s := range a.termSessions {
-						sess := s
-						cur := sess.id == a.activeTermID
-						row := ui.Row(c.Key(fmt.Sprintf("tsess:%d", sess.id))).Height(26).Padding(0, 6).Gap(6).
-							AlignItems(ui.Center).Radius(theme.RadiusRow)
-						if cur {
-							row.Background(p.Selected)
-						} else if row.Hovered() {
-							row.Background(p.Hover)
-						}
-						row.Children(func() {
-							icCol := p.TextMuted
-							if cur {
-								icCol = p.GitAdd
-							}
-							theme.DrawIcon(c, theme.IconTerm, 12, icCol)
-							lbl := ui.Text(c, sess.name).FontSize(11.5).Grow(1)
-							if cur {
-								lbl.Bold().TextColor(p.Text)
-							} else {
-								lbl.TextColor(p.TextMuted)
-							}
-							if len(a.termSessions) > 1 {
-								cb := ui.Row(c.Key(fmt.Sprintf("tclose:%d", sess.id))).Width(16).Height(16).Center().Radius(4)
-								if cb.Hovered() {
-									cb.Background(p.Hover)
-								}
-								cb.Children(func() {
-									theme.DrawIcon(c, theme.IconClose, 9, p.TextDim)
-								})
-								if cb.Clicked() {
-									closeID = sess.id
-								}
-							}
-						})
-						row.ContextMenu(func(m *ui.Menu) {
-							if m.Item("新建终端会话").Chosen() {
-								a.spawnTerminalSession("")
-							}
-							if m.Item("关闭此终端").Disabled(len(a.termSessions) <= 1).Danger().Chosen() {
-								closeID = sess.id
-							}
-							if m.Item("关闭其他终端").Disabled(len(a.termSessions) <= 1).Chosen() {
-								a.closeOtherTerminals(sess.id)
-							}
-						})
-						if row.Clicked() && closeID == 0 {
-							a.activeTermID = sess.id
-						}
+			toolsBtn.PopoverMenuButton(func(m *ui.Menu) {
+				dbgItem := m.Item(a.tr("调试 (Debug)", "Debug"))
+				if dbg != nil && dbg.State != "" && dbg.State != "idle" && dbg.State != "exited" {
+					dbgItem.Trailing(dbg.State)
+				}
+				if dbgItem.Chosen() {
+					a.bottomTab = bottomDebug
+				}
+
+				probItem := m.Item(a.tr("问题 (Problems)", "Problems"))
+				if len(diags) > 0 {
+					probItem.Trailing(fmt.Sprintf("%d", len(diags)))
+				}
+				if probItem.Chosen() {
+					a.bottomTab = bottomProblems
+				}
+
+				testsItem := m.Item(a.tr("测试 (Tests)", "Tests"))
+				if a.testRunning {
+					testsItem.Trailing(a.tr("运行中", "Running"))
+				} else if rep := a.eng.LastTestReport(); rep != nil && len(rep.Cases) > 0 {
+					testsItem.Trailing(fmt.Sprintf("%d/%d", rep.Passed, len(rep.Cases)))
+				}
+				if testsItem.Chosen() {
+					a.bottomTab = bottomTests
+				}
+
+				profItem := m.Item(a.tr("性能 (Profiler)", "Profiler"))
+				if a.isProfilingActive() {
+					profItem.Trailing(a.tr("采样中", "Profiling"))
+				}
+				if profItem.Chosen() {
+					a.bottomTab = bottomProfiler
+				}
+
+				mcpLogs := a.eng.MCPActivity()
+				mcpItem := m.Item(a.tr("MCP 网关", "MCP"))
+				if pendingPerm != nil {
+					mcpItem.Trailing(a.tr("待审批", "Pending"))
+				} else if len(mcpLogs) > 0 {
+					mcpItem.Trailing(fmt.Sprintf("%d", len(mcpLogs)))
+				}
+				if mcpItem.Chosen() {
+					a.bottomTab = bottomMCP
+				}
+
+				usagesItem := m.Item(a.tr("用法 (Usages)", "Usages"))
+				if len(a.usagesItems) > 0 {
+					usagesItem.Trailing(fmt.Sprintf("%d", len(a.usagesItems)))
+				}
+				if usagesItem.Chosen() {
+					a.bottomTab = bottomUsages
+				}
+
+				m.Separator()
+				gitItem := m.Item(a.tr("Git 日志", "Git Log"))
+				if len(a.gitCommits) > 0 {
+					gitItem.Trailing(fmt.Sprintf("%d", len(a.gitCommits)))
+				}
+				if gitItem.Chosen() {
+					a.bottomTab = bottomGitLog
+					a.refreshGit()
+				}
+			}, ui.PopoverMenuButtonOptions{At: ui.AnchorBottomEnd, Self: ui.AnchorTopEnd})
+
+			wincSep(c, p)
+
+			// Terminal Find toggle (⌘F)
+			if wincIconBtn(c, p, "term-find-btn", theme.IconSearch, 22, a.termSearchOpen, false, a.tr("在终端中查找 (⌘F)", "Find in Terminal (⌘F)")) {
+				if a.termSearchOpen {
+					a.closeTerminalSearch()
+					if searchTarget != nil && searchTarget.term != nil {
+						searchTarget.viewHandle.Focus(c)
 					}
-					if closeID > 0 {
-						a.closeTerminalSession(closeID)
+				} else {
+					a.termSearchOpen = true
+					a.findBarOpen = false
+					if searchTarget != nil && searchTarget.term != nil && a.termSearchQuery != "" {
+						searchTarget.term.Search(a.termSearchQuery)
+						searchTarget.lastSearchQuery = a.termSearchQuery
 					}
-				})
-			})
+				}
+			}
+
+			// Split Terminal Pane toggle (◫)
+			if wincIconBtn(c, p, "term-split-btn", theme.IconSplit, 22, a.termSplitOpen, false, a.tr("拆分终端窗格", "Split Terminal Pane")) {
+				a.toggleTerminalSplit()
+			}
+
+			// Maximize / Restore
+			if wincIconBtn(c, p, "term-panel-max", theme.IconMax, 22, a.panelMax, false, a.tr("最大化 / 还原面板", "Maximize / Restore Panel")) {
+				a.panelMax = !a.panelMax
+			}
+
+			// Dock Bottom / Dock Right
+			dockIc := theme.IconDockR
+			if a.cfg.PanelDockRight {
+				dockIc = theme.IconPanel
+			}
+			if wincIconBtn(c, p, "term-panel-dock", dockIc, 22, a.cfg.PanelDockRight, false, a.tr("切换停靠：底部 ↔ 右侧", "Toggle Dock: Bottom ↔ Right")) {
+				a.cfg.PanelDockRight = !a.cfg.PanelDockRight
+				a.persistSettings()
+			}
+
+			// Collapse ⌄
+			if wincIconBtn(c, p, "term-panel-collapse", theme.IconChevD, 22, false, false, a.tr("折叠终端面板 (⌘J)", "Collapse Panel (⌘J)")) {
+				a.showBottom = false
+				a.panelMax = false
+			}
 		})
 	})
+}
+
+// toolDrawerHeaderView renders the refined single-row header for secondary tool
+// panels (Debug, Problems, Tests, Profiler, MCP, Usages, and legacy Git Log).
+func (a *App) toolDrawerHeaderView(c *ui.Context, p theme.Palette, diags []engineDiagnostic, dbg *dap.Snapshot) {
+	ui.Row(c.Key("tool-hdr")).Height(34).FillWidth().Padding(0, 8, 0, 8).Gap(6).
+		AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+		// Quick back-to-Terminal button (>_ 终端)
+		backBtn := ui.Row(c.Key("tool-back-term")).Height(22).Shrink(0).Padding(0, 7).Gap(4).
+			AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+			Transition(theme.HoverTransition()).Label(a.tr("返回终端", "Back to Terminal"))
+		if backBtn.Hovered() {
+			backBtn.Background(p.CurrentFile)
+		} else {
+			backBtn.Background(p.Hover)
+		}
+		backBtn.Children(func() {
+			theme.DrawIcon(c, theme.IconTerm, 11.5, p.GitAdd)
+			ui.Text(c, a.tr("终端", "Terminal")).FontSize(11).Bold().TextColor(p.Text)
+		})
+		if backBtn.Clicked() {
+			a.bottomTab = bottomTerminal
+		}
+
+		wincSep(c, p)
+
+		// Tool tabs with matched-geometry sliding pill (.ZIndex(-1)) & live loading.Arc spinners
+		ui.ScrollHorizontal(c.Key("tool-tabs-scroll")).Grow(1).MinWidth(0).FillHeight().
+			Gap(2).AlignItems(ui.Center).Children(func() {
+			tabBtn := func(idx int, key string, ic theme.IconSpec, label, badge string, badgeCol ui.Color, spinning bool) {
+				active := a.bottomTab == idx
+				b := ui.Row(c.Key("ptab:"+key)).Height(24).Shrink(0).Padding(0, 8).Gap(5).
+					Radius(theme.RadiusRow).AlignItems(ui.Center).Cursor(ui.CursorPointer).
+					Transition(theme.HoverTransition())
+				if !active && b.Hovered() {
+					b.Background(p.Hover)
+				}
+				b.Children(func() {
+					if active {
+						pill := ui.Box(c.Key("ptab-pill")).Absolute().Fill().ZIndex(-1).Radius(theme.RadiusRow).
+							Background(p.CurrentFile).BorderWidth(1).BorderColor(p.Border).
+							Transition(theme.PillMatchTransition(segPillMatch{Key: "tool-panel-tab"}))
+						if !p.Dark {
+							pill.Background(p.CardBg).Shadow(0, 1, 2, 0, ui.RGBA(0, 0, 0, 0.06))
+						}
+					}
+					if spinning {
+						loading.Arc(c, loading.Options{Size: 11, Color: p.Accent})
+					} else {
+						icCol := p.TextMuted
+						if active {
+							icCol = p.Accent
+						}
+						theme.DrawIcon(c, ic, 12, icCol)
+					}
+					txt := ui.Text(c, label).FontSize(11.5)
+					if active {
+						txt.Bold().TextColor(p.Text)
+					} else {
+						txt.TextColor(p.TextMuted)
+					}
+					if badge != "" {
+						ui.Row(c).Height(15).Padding(0, 5).Center().Radius(7.5).
+							Background(badgeCol.Alpha(0.16)).Children(func() {
+							ui.Text(c, badge).FontSize(9.5).Bold().TextColor(badgeCol)
+						})
+					}
+				})
+				if b.Clicked() {
+					a.bottomTab = idx
+				}
+			}
+
+			if a.bottomTab == bottomGitLog {
+				gitBadge := ""
+				if len(a.gitCommits) > 0 {
+					gitBadge = fmt.Sprintf("%d", len(a.gitCommits))
+				}
+				tabBtn(bottomGitLog, "git", theme.IconGit, a.tr("Git 日志", "Git Log"), gitBadge, p.TextMuted, false)
+			}
+
+			dbgBadge := ""
+			dbgBadgeCol := p.Accent
+			dbgSpinning := false
+			if dbg != nil && dbg.State != "" && dbg.State != "idle" && dbg.State != "exited" {
+				dbgBadge = dbg.State
+				if dbg.State == "paused" {
+					dbgBadgeCol = p.Warning
+				} else {
+					dbgBadgeCol = p.Success
+					dbgSpinning = dbg.State == "running"
+				}
+			}
+			tabBtn(bottomDebug, "dbg", theme.IconDebug, a.tr("调试", "Debug"), dbgBadge, dbgBadgeCol, dbgSpinning)
+
+			probBadge := ""
+			probCol := p.Warning
+			if len(diags) > 0 {
+				probBadge = fmt.Sprintf("%d", len(diags))
+				errs, _ := a.eng.DiagnosticCounts()
+				if errs > 0 {
+					probCol = p.Error
+				}
+			}
+			tabBtn(bottomProblems, "prob", theme.IconAlert, a.tr("问题", "Problems"), probBadge, probCol, false)
+
+			testsBadge := ""
+			testsCol := p.GitAdd
+			if rep := a.eng.LastTestReport(); rep != nil && len(rep.Cases) > 0 {
+				testsBadge = fmt.Sprintf("%d/%d", rep.Passed, len(rep.Cases))
+				if rep.Failed > 0 {
+					testsCol = p.Error
+				}
+			}
+			tabBtn(bottomTests, "tests", theme.IconTest, a.tr("测试", "Tests"), testsBadge, testsCol, a.testRunning)
+
+			tabBtn(bottomProfiler, "prof", theme.IconProfiler, a.tr("性能", "Profiler"), "", p.TextMuted, a.isProfilingActive())
+
+			mcpLogs := a.eng.MCPActivity()
+			mcpBadge := ""
+			mcpCol := p.AIViolet
+			if a.eng.PendingPermission() != nil {
+				mcpBadge = "!"
+				mcpCol = p.Warning
+			} else if len(mcpLogs) > 0 {
+				mcpBadge = fmt.Sprintf("%d", len(mcpLogs))
+			}
+			tabBtn(bottomMCP, "mcp", theme.IconAI, "MCP", mcpBadge, mcpCol, false)
+
+			if len(a.usagesItems) > 0 || a.bottomTab == bottomUsages {
+				tabBtn(bottomUsages, "usages", theme.IconSearch, a.tr("用法", "Usages"), fmt.Sprintf("%d", len(a.usagesItems)), p.Accent, false)
+			}
+		})
+
+		// Contextual actions + dock/max/collapse controls
+		ui.Row(c.Key("tool-hdr-right")).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
+			if a.bottomTab == bottomGitLog && a.gitStatus.IsRepo {
+				if wincIconBtn(c, p, "gitlog-bt-toggle", theme.IconSidebar, 22, a.branchTreeOpen, false, a.tr("展开/折叠分支树", "Toggle Branch Tree")) {
+					a.branchTreeOpen = !a.branchTreeOpen
+				}
+				if wincIconBtn(c, p, "gitlog-new-br", theme.IconPlus, 22, false, false, a.tr("新建分支", "New Branch")) {
+					a.openNewBranchForm(false)
+				}
+				if wincIconBtn(c, p, "gitlog-refresh", theme.IconClock, 22, false, false, a.tr("刷新提交历史", "Refresh Git Log")) {
+					a.refreshGit()
+				}
+				wincSep(c, p)
+			}
+			dockIc := theme.IconDockR
+			if a.cfg.PanelDockRight {
+				dockIc = theme.IconPanel
+			}
+			if wincIconBtn(c, p, "panel-dock", dockIc, 22, a.cfg.PanelDockRight, false, a.tr("切换停靠：底部 ↔ 右侧", "Toggle Dock: Bottom ↔ Right")) {
+				a.cfg.PanelDockRight = !a.cfg.PanelDockRight
+				a.persistSettings()
+			}
+			if wincIconBtn(c, p, "panel-max", theme.IconMax, 22, a.panelMax, false, a.tr("最大化 / 还原面板", "Maximize / Restore Panel")) {
+				a.panelMax = !a.panelMax
+			}
+			if wincIconBtn(c, p, "panel-collapse", theme.IconChevD, 22, false, false, a.tr("折叠面板 (⌘J)", "Collapse Panel (⌘J)")) {
+				a.showBottom = false
+				a.panelMax = false
+			}
+		})
+	})
+}
+
+func (a *App) activeTerminalSession() *termSession {
+	if s := a.findTermSession(a.activeTermID); s != nil {
+		return s
+	}
+	if len(a.termSessions) > 0 {
+		return a.termSessions[0]
+	}
+	return nil
+}
+
+func (a *App) terminalPanelView(c *ui.Context, p theme.Palette) {
+	primary, secondary, isSplit := a.resolveSplitSessions()
+	a.syncTerminalAppearance(primary, p)
+	if isSplit {
+		a.syncTerminalAppearance(secondary, p)
+	}
+	searchTarget := a.terminalSearchTarget(c, primary, secondary, isSplit)
+
+	ui.Column(c.Key("term-body")).Grow(1).FillWidth().MinHeight(0).Children(func() {
+		// Sleek 28px In-Terminal Find Strip (⌘F / 🔍)
+		if a.termSearchOpen {
+			a.terminalSearchStrip(c, p, searchTarget, isSplit)
+		}
+
+		// Live Ghostty Terminal Stage (single pane or horizontal split side-by-side)
+		ui.Row(c.Key("term-stage")).Grow(1).FillWidth().MinHeight(0).AlignItems(ui.Stretch).Children(func() {
+			a.renderTerminalPane(c, p, primary, "term-pane-primary", isSplit)
+			if isSplit {
+				ui.Box(c.Key("term-split-div")).Width(1).Shrink(0).FillHeight().Background(p.Border)
+				a.renderTerminalPane(c, p, secondary, "term-pane-split", true)
+			}
+		})
+	})
+}
+
+func (a *App) terminalSearchStrip(c *ui.Context, p theme.Palette, target *termSession, isSplit bool) {
+	if target != nil && target.term != nil && a.termSearchQuery != target.lastSearchQuery {
+		target.lastSearchQuery = a.termSearchQuery
+		if a.termSearchQuery == "" {
+			target.term.EndSearch()
+		} else {
+			target.term.Search(a.termSearchQuery)
+		}
+	}
+
+	var st terminal.SearchStatus
+	if target != nil && target.term != nil {
+		st = target.term.SearchStatus()
+	}
+
+	ui.Row(c.Key("term-search-strip")).Height(28).FillWidth().Padding(0, 8).Gap(6).
+		AlignItems(ui.Center).Background(p.GroupBg).
+		BorderWidth(1, 0, 1, 0).BorderColor(p.Border).Children(func() {
+		theme.DrawIcon(c, theme.IconSearch, 11.5, p.TextDim)
+
+		if isSplit && target != nil {
+			ui.Row(c).Height(18).Padding(0, 5).Center().Radius(4).Background(p.Hover).Children(func() {
+				ui.Text(c, target.name).FontSize(10).TextColor(p.TextMuted).MaxWidth(76).SingleLine().Ellipsis("…")
+			})
+		}
+
+		inp := ui.TextInput(c.Key("term-search-input"), &a.termSearchQuery).
+			AutoFocus().Grow(1).MinWidth(80).Height(22).
+			Placeholder(a.tr("在终端输出中查找...", "Find in terminal..."))
+		if target != nil {
+			inp.Bind(&target.searchHandle)
+		}
+		if inp.Shortcut(ui.Shift, ui.KeyEnter) && target != nil && target.term != nil && a.termSearchQuery != "" {
+			target.term.SearchPrevious()
+		} else if inp.Submitted() && target != nil && target.term != nil && a.termSearchQuery != "" {
+			target.term.SearchNext()
+		}
+
+		if a.termSearchQuery != "" {
+			if st.Searching {
+				ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+					loading.Arc(c, loading.Options{Size: 10, Color: p.Accent})
+					ui.Textf(c, "%d…", st.Total).FontSize(10.5).TextColor(p.TextDim)
+				})
+			} else if st.Total > 0 {
+				ui.Textf(c, "%d / %d", st.Selected, st.Total).FontSize(10.5).TextColor(p.TextMuted)
+			} else {
+				ui.Text(c, a.tr("无匹配", "No matches")).FontSize(10.5).TextColor(p.Error.Alpha(0.85))
+			}
+		}
+
+		noMatches := target == nil || target.term == nil || st.Total == 0
+		if wincIconBtn(c, p, "term-search-prev", theme.IconPush, 20, false, noMatches, a.tr("上一个匹配 (⇧⌘G)", "Previous Match (⇧⌘G)")) {
+			target.term.SearchPrevious()
+		}
+		if wincIconBtn(c, p, "term-search-next", theme.IconPull, 20, false, noMatches, a.tr("下一个匹配 (⌘G)", "Next Match (⌘G)")) {
+			target.term.SearchNext()
+		}
+		if wincIconBtn(c, p, "term-search-close", theme.IconClose, 20, false, false, a.tr("关闭查找 (Esc)", "Close Find (Esc)")) {
+			a.closeTerminalSearch()
+			if target != nil && target.term != nil {
+				target.viewHandle.Focus(c)
+			}
+		}
+	})
+}
+
+func (a *App) renderTerminalPane(c *ui.Context, p theme.Palette, sess *termSession, keyPrefix string, isSplit bool) {
+	pane := ui.Box(c.Key(keyPrefix)).Grow(1).MinWidth(0).FillHeight().Background(p.CardBg)
+	hovered := pane.Hovered()
+	focused := sess != nil && sess.viewHandle.FocusWithin(c)
+
+	var closeSplit bool
+	pane.Children(func() {
+		if sess == nil || sess.err != "" {
+			msg := a.tr("终端暂不可用", "Terminal unavailable")
+			if sess != nil && sess.err != "" {
+				msg = sess.err
+			}
+			ui.Column(c).Fill().Center().Gap(6).Children(func() {
+				theme.DrawIcon(c, theme.IconTerm, 20, p.TextDim)
+				ui.Text(c, a.tr("终端暂不可用", "Terminal Unavailable")).FontSize(12.5).Bold().TextColor(p.Text)
+				ui.Text(c, msg).FontSize(11.5).TextColor(p.TextMuted)
+			})
+		} else if sess.term != nil {
+			ui.Box(c.Key(keyPrefix+":inner")).Fill().Padding(4, 10, 8, 10).Children(func() {
+				terminal.View(c.Key(fmt.Sprintf("term-view-%d", sess.id)), sess.term).
+					Bind(&sess.viewHandle).Fill()
+			})
+		}
+
+		// Subtle top focus accent hairline in split mode
+		if isSplit {
+			barCol := ui.Transparent
+			if focused {
+				barCol = p.Accent.Alpha(0.60)
+			}
+			ui.Box(c.Key(keyPrefix+":focusbar")).Absolute().Top(0).Left(0).Right(0).Height(1.5).
+				Background(barCol).Transition(theme.HoverTransition())
+		}
+
+		// Tiny hover × button to close the split pane cleanly
+		if isSplit && sess != nil && hovered {
+			cb := ui.Row(c.Key(keyPrefix+":close")).Absolute().Top(4).Right(6).
+				Width(18).Height(18).Center().Radius(4).Cursor(ui.CursorPointer).
+				Transition(theme.HoverTransition()).Label(a.tr("关闭此拆分终端", "Close Split Pane"))
+			cbHover := cb.Hovered()
+			if cbHover {
+				cb.Background(p.Hover)
+			} else {
+				cb.Background(p.GroupBg.Alpha(0.85))
+			}
+			cb.Children(func() {
+				col := p.TextMuted
+				if cbHover {
+					col = p.Text
+				}
+				theme.DrawIcon(c, theme.IconClose, 9.5, col)
+			})
+			if cb.Clicked() {
+				closeSplit = true
+			}
+		}
+	})
+
+	if closeSplit && sess != nil {
+		a.closeTerminalSession(sess.id)
+		return
+	}
+	if pane.Clicked() && sess != nil && sess.term != nil {
+		sess.viewHandle.Focus(c)
+	}
 }
 
 func (a *App) debugPanelView(c *ui.Context, p theme.Palette, dbg *dap.Snapshot) {
@@ -769,25 +2051,16 @@ func (a *App) runMainInTerminal(pkg string) {
 	if pkg == "" {
 		pkg = "."
 	}
-	a.showBottom = true
-	a.bottomTab = bottomTerminal
 	label := "run · " + filepath.Base(pkg)
 	if pkg == "." {
 		label = "run · " + filepath.Base(a.eng.RootDir())
 	}
-	sess := a.spawnTerminalSession(label)
 	cmd := "go run "
 	if strings.Contains(a.eng.LSPStatus(), "-mod=readonly") {
 		cmd += "-mod=readonly "
 	}
-	cmd += pkg + "\n"
-	if sess != nil && sess.term != nil {
-		go func(t *terminal.Terminal, line string) {
-			time.Sleep(180 * time.Millisecond)
-			t.Send([]byte(line))
-		}(sess.term, cmd)
-	}
-	a.statusMsg = "正在终端运行: " + strings.TrimSpace(cmd)
+	cmd += pkg
+	a.runCommandInTerminal(label, cmd, a.eng.RootDir())
 }
 
 func (a *App) launchDebugCurrentPkg(mode string) {
@@ -972,19 +2245,22 @@ func (a *App) runCurrentPkgTests() {
 	}
 	a.showBottom = true
 	a.bottomTab = bottomTests
-	a.statusMsg = "正在运行 go test " + pkg + "..."
+	a.testRunning = true
+	a.statusMsg = fmt.Sprintf(a.tr("正在运行 go test %s...", "Running go test %s..."), pkg)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		rep, err := a.eng.RunTests(ctx, gotools.TestRequest{Package: pkg})
 		if a.win == nil {
+			a.testRunning = false
 			return
 		}
 		a.win.Update(func() {
+			a.testRunning = false
 			if err != nil {
-				a.statusMsg = "测试运行失败: " + err.Error()
+				a.statusMsg = a.tr("测试运行失败: ", "Tests failed: ") + err.Error()
 			} else {
-				a.statusMsg = fmt.Sprintf("Tests %s: %d 通过, %d 失败", pkg, rep.Passed, rep.Failed)
+				a.statusMsg = fmt.Sprintf(a.tr("Tests %s: %d 通过, %d 失败", "Tests %s: %d passed, %d failed"), pkg, rep.Passed, rep.Failed)
 			}
 		})
 	}()
@@ -1000,7 +2276,7 @@ func (a *App) runCurrentPkgProfile(kind string) {
 	}
 	a.showBottom = true
 	a.bottomTab = bottomProfiler
-	a.statusMsg = fmt.Sprintf("正在采集 %s (%s)...", pkg, kind)
+	a.statusMsg = fmt.Sprintf(a.tr("正在采集 %s (%s)...", "Profiling %s (%s)..."), pkg, kind)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
@@ -1012,7 +2288,7 @@ func (a *App) runCurrentPkgProfile(kind string) {
 			if err != nil {
 				a.statusMsg = "Profile: " + err.Error()
 			} else {
-				a.statusMsg = "性能采样完成: " + pkg
+				a.statusMsg = a.tr("性能采样完成: ", "Profile complete: ") + pkg
 			}
 		})
 	}()

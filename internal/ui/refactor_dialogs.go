@@ -14,7 +14,6 @@ import (
 	"gode/internal/config"
 	"gode/internal/engine"
 	"gode/internal/git"
-	"gode/internal/lsp"
 	"gode/internal/theme"
 )
 
@@ -353,7 +352,7 @@ func (a *App) pickFolderAndSwitch() {
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 			Parent:      a.win,
-			Title:       "打开 Go 项目目录",
+			Title:       "打开项目文件夹",
 			ButtonLabel: "打开",
 			Directory:   true,
 		})
@@ -365,6 +364,50 @@ func (a *App) pickFolderAndSwitch() {
 			a.switchWorkspace(target)
 		})
 	}()
+}
+
+func (a *App) pickFolderAndOpenNewWindow() {
+	a.projectPickerOpen = false
+	if a.win == nil {
+		return
+	}
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent:      a.win,
+			Title:       "在新窗口中打开项目文件夹",
+			ButtonLabel: "新窗口打开",
+			Directory:   true,
+		})
+		if err != nil || len(paths) == 0 || strings.TrimSpace(paths[0]) == "" {
+			return
+		}
+		target := filepath.Clean(paths[0])
+		a.win.Update(func() {
+			a.openWorkspaceInNewWindow(target)
+		})
+	}()
+}
+
+func (a *App) openWorkspaceInNewWindow(dir string) {
+	dir = filepath.Clean(strings.TrimSpace(dir))
+	if dir == "" {
+		return
+	}
+	info, err := os.Stat(dir)
+	if err != nil || !info.IsDir() {
+		a.statusMsg = "无法打开目录: " + dir
+		return
+	}
+	a.projectPickerOpen = false
+	config.RecordRecentWorkspace(&a.cfg, dir)
+	a.persistSettings()
+	if a.onOpenNewWindow != nil {
+		a.onOpenNewWindow(dir)
+		a.statusMsg = "已在新窗口打开项目: " + filepath.Base(dir)
+		return
+	}
+	// Fallback when running standalone/headless without multi-window launcher
+	a.switchWorkspace(dir)
 }
 
 // switchWorkspace hot-switches the live window to a new project directory:
@@ -440,15 +483,18 @@ func (a *App) switchWorkspace(dir string) {
 		a.onWorkspaceSwitch(newEng)
 	}
 
-	// Start gopls & FS watcher for the new workspace asynchronously; close old engine cleanly.
+	// Configure multi-language LSPs & FS watcher for the new workspace asynchronously; close old engine cleanly.
+	lspConfigs := a.cfg.BuildLSPConfigs()
+	newEng.ConfigureLSPs(lspConfigs)
+	newEng.SetAutoStartLSP(true)
 	go func() {
 		if oldEng != nil {
 			_ = oldEng.Close()
 		}
 		newEng.StartWatcher(1200 * time.Millisecond)
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
-		_ = newEng.StartLSP(ctx, lsp.GoplsConfig())
+		newEng.StartWorkspaceLSPs(ctx)
 	}()
 
 	a.statusMsg = "已切换项目: " + filepath.Base(dir)
@@ -467,9 +513,12 @@ func (a *App) projectPickerModal(c *ui.Context, p theme.Palette) {
 	wincFloatingCard(c, p, &a.projectPickerOpen, 460, func() {
 		ui.Column(c).FillWidth().MaxHeight(440).Children(func() {
 			// Header
-			ui.Row(c).Height(40).Padding(0, 12).Gap(8).AlignItems(ui.Center).Background(p.GroupBg).
+			ui.Row(c).Height(42).Padding(0, 12).Gap(6).AlignItems(ui.Center).Background(p.GroupBg).
 				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-				ui.Text(c, "切换工作区与最近项目").FontSize(12).Bold().TextColor(p.Text).Grow(1)
+				ui.Text(c, "项目与多窗口工作区").FontSize(12).Bold().TextColor(p.Text).Grow(1)
+				if wincPillBtn(c, p, "proj-new-win", "新窗口打开...", false) {
+					a.pickFolderAndOpenNewWindow()
+				}
 				if wincPillBtn(c, p, "proj-open-dir", "打开目录...", true) {
 					a.pickFolderAndSwitch()
 				}
@@ -489,12 +538,15 @@ func (a *App) projectPickerModal(c *ui.Context, p theme.Palette) {
 						name := filepath.Base(target)
 						active := target == curRoot
 						row := ui.Row(c.Key("recproj:"+target)).Height(36).Padding(0, 10).Gap(10).
-							AlignItems(ui.Center).Radius(theme.RadiusRow)
+							AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+							Transition(theme.HoverTransition())
+						hovered := row.Hovered()
 						if active {
-							row.Background(p.Selected)
-						} else if row.Hovered() {
+							row.Background(p.CurrentFile)
+						} else if hovered {
 							row.Background(p.Hover)
 						}
+						var openedNewWin bool
 						row.Children(func() {
 							ui.Row(c).Width(22).Height(22).Center().Radius(5).Background(badgeBg).Children(func() {
 								ui.Text(c, projectMonogram(name)).FontSize(9.5).Bold().TextColor(badgeFg)
@@ -508,11 +560,32 @@ func (a *App) projectPickerModal(c *ui.Context, p theme.Palette) {
 								}
 								ui.Text(c, target).FontSize(10).TextColor(p.TextDim).SingleLine().Ellipsis("…")
 							})
-							if active {
+							if hovered {
+								if wincIconBtn(c, p, "recproj-nw:"+target, theme.IconOpenExternal, 22, false, false, "在新窗口中打开此项目") {
+									openedNewWin = true
+									a.openWorkspaceInNewWindow(target)
+								}
+							} else if active {
 								ui.Text(c, "✓ 当前").FontSize(10.5).Bold().TextColor(p.Accent)
 							}
 						})
-						if row.Clicked() {
+						row.ContextMenu(func(m *ui.Menu) {
+							if m.Item("在当前窗口打开").Disabled(active).Chosen() {
+								a.switchWorkspace(target)
+							}
+							if m.Item("在新窗口中打开").Chosen() {
+								a.openWorkspaceInNewWindow(target)
+							}
+							m.Separator()
+							if m.Item("在访达中显示").Chosen() {
+								revealInOSFileManager(target)
+							}
+							if m.Item("复制路径").Chosen() {
+								c.WriteClipboard(target)
+								a.statusMsg = "已复制 " + target
+							}
+						})
+						if row.Clicked() && !openedNewWin {
 							if active {
 								a.projectPickerOpen = false
 							} else {

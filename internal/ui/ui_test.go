@@ -654,6 +654,8 @@ func TestRightClickContextMenusEndToEnd(t *testing.T) {
 		t.Fatalf("Click expand Outline: %v", err)
 	}
 	tt.Frame()
+	tt.Advance(220 * time.Millisecond)
+	tt.Frame()
 	if err := tt.RightClick("HelloWorld"); err != nil {
 		t.Fatalf("RightClick Outline HelloWorld: %v", err)
 	}

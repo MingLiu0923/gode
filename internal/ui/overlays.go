@@ -556,20 +556,86 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 			},
 		},
 		{
-			ID: "theme-dark", Category: "外观", Title: "切换主题：墨蓝 Dark (Winc 默认)",
+			ID: "theme-dark", Category: "外观", Title: "切换主题：深色模式 (Dark)",
 			Shortcut: "",
 			Run: func() {
-				a.cfg.Theme = theme.Dark
+				a.setThemeMode("dark")
+			},
+		},
+		{
+			ID: "theme-light", Category: "外观", Title: "切换主题：浅色模式 (Light)",
+			Shortcut: "",
+			Run: func() {
+				a.setThemeMode("light")
+			},
+		},
+		{
+			ID: "theme-system", Category: "外观", Title: "切换主题：跟随系统 (System)",
+			Shortcut: "",
+			Run: func() {
+				a.setThemeMode("system")
+			},
+		},
+		{
+			ID: "toggle-minimap", Category: "视图", Title: "切换代码缩略图 (Toggle Minimap)",
+			Shortcut: "",
+			Run: func() {
+				a.cfg.Minimap = !a.cfg.Minimap
 				a.persistSettings()
 			},
 		},
 		{
-			ID: "theme-light", Category: "外观", Title: "切换主题：晴空 Light (Winc 浅色)",
+			ID: "toggle-locale", Category: "外观", Title: "切换界面语言：简体中文 / English",
 			Shortcut: "",
 			Run: func() {
-				a.cfg.Theme = theme.Light
+				if a.cfg.Locale == "en" {
+					a.cfg.Locale = "zh-Hans"
+				} else {
+					a.cfg.Locale = "en"
+				}
+				SetUILocale(a.cfg.Locale)
 				a.persistSettings()
 			},
+		},
+		{
+			ID: "all-changes-diff", Category: "Git", Title: "查看所有未提交更改 Diff (All Uncommitted Changes)",
+			Shortcut: "",
+			Run: func() {
+				a.openAllChangesDiffTab(false)
+			},
+		},
+		{
+			ID: "toggle-full-gitlog", Category: "Git", Title: "切换全宽 Git 日志面板 (Toggle Full-Width Git Log)",
+			Shortcut: a.shortcutHint(keymap.ActionGitLog),
+			Run: func() {
+				a.toggleGitLogPanel()
+			},
+		},
+		{
+			ID: "split-terminal", Category: "终端", Title: "水平分屏内置终端 (Split Terminal Pane)",
+			Shortcut: "",
+			Run: func() {
+				a.showBottom = true
+				a.bottomTab = bottomTerminal
+				a.toggleTerminalSplit()
+			},
+		},
+		{
+			ID: "install-cli", Category: "系统", Title: "安装 'gode' 命令行工具 (Install CLI)",
+			Shortcut: "",
+			Run: func() {
+				a.triggerInstallCLI()
+			},
+		},
+		{
+			ID: "open-folder", Category: "项目", Title: "打开本地项目文件夹...",
+			Shortcut: "⌘O",
+			Run:      func() { a.pickFolderAndSwitch() },
+		},
+		{
+			ID: "open-folder-new-window", Category: "项目", Title: "在新窗口中打开项目文件夹（多项目并行开发）...",
+			Shortcut: "⇧⌘N",
+			Run:      func() { a.pickFolderAndOpenNewWindow() },
 		},
 		{
 			ID: "settings", Category: "窗口", Title: "打开设置与 IDEA 快捷键导入",

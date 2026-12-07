@@ -13,62 +13,134 @@ import (
 	"gode/internal/theme"
 )
 
-// refreshGit asynchronously updates Git status, branches, worktrees, and log
-// off the UI thread and publishes via Window.Update.
+// refreshGit asynchronously updates Git status, branches, worktrees, numstat,
+// distinct authors, and filtered commit log off the UI thread and publishes via Window.Update.
 func (a *App) refreshGit() {
 	if a.gitRepo == nil {
 		return
 	}
-	run := func() (git.StatusSnapshot, []git.BranchInfo, []git.BranchInfo, []string, []git.WorktreeInfo, []git.Commit) {
+	repo := a.gitRepo
+	filter := git.LogFilter{
+		Query:  a.gitLogQuery,
+		Branch: a.gitBranchFilter,
+		Author: a.gitLogAuthorFilter,
+		Since:  a.gitLogDateFilter,
+		Path:   a.gitLogPathFilter,
+		Limit:  120,
+	}
+	curSelSHA := a.gitSelectedSHA
+
+	type gitSnapshot struct {
+		status      git.StatusSnapshot
+		local       []git.BranchInfo
+		remote      []git.BranchInfo
+		tags        []string
+		worktrees   []git.WorktreeInfo
+		commits     []git.Commit
+		numStaged   map[string]git.LineStat
+		numUnstaged map[string]git.LineStat
+		authors     []string
+	}
+
+	run := func() gitSnapshot {
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
-		st := a.gitRepo.Status(ctx)
+		st := repo.Status(ctx)
 		if !st.IsRepo {
-			return st, nil, nil, nil, nil, nil
+			return gitSnapshot{
+				status:      st,
+				numStaged:   map[string]git.LineStat{},
+				numUnstaged: map[string]git.LineStat{},
+			}
 		}
-		local, remote, tags, wts := a.gitRepo.Branches(ctx)
-		commits := a.gitRepo.Log(ctx, 60, a.gitBranchFilter, a.gitLogQuery)
-		return st, local, remote, tags, wts, commits
+		local, remote, tags, wts := repo.Branches(ctx)
+		commits := repo.LogFiltered(ctx, filter)
+		numStaged, numUnstaged, _ := repo.NumStat(ctx)
+		if numStaged == nil {
+			numStaged = map[string]git.LineStat{}
+		}
+		if numUnstaged == nil {
+			numUnstaged = map[string]git.LineStat{}
+		}
+		authors, _ := repo.DistinctAuthors(ctx, 50)
+		return gitSnapshot{
+			status:      st,
+			local:       local,
+			remote:      remote,
+			tags:        tags,
+			worktrees:   wts,
+			commits:     commits,
+			numStaged:   numStaged,
+			numUnstaged: numUnstaged,
+			authors:     authors,
+		}
 	}
+
+	resolveSelected := func(commits []git.Commit, current string) string {
+		if len(commits) == 0 {
+			return ""
+		}
+		if current != "" {
+			for _, cm := range commits {
+				if cm.SHA == current || cm.FullSHA == current {
+					return cm.SHA
+				}
+			}
+		}
+		return commits[0].SHA
+	}
+
 	if a.win == nil {
-		a.gitStatus, a.gitLocalBranches, a.gitRemoteBranches, a.gitTags, a.gitWorktrees, a.gitCommits = run()
-		if a.gitSelectedSHA == "" && len(a.gitCommits) > 0 {
-			a.gitSelectedSHA = a.gitCommits[0].SHA
-			a.gitSelectedFiles = a.gitRepo.CommitFiles(context.Background(), a.gitSelectedSHA)
+		snap := run()
+		a.gitStatus = snap.status
+		a.gitLocalBranches = snap.local
+		a.gitRemoteBranches = snap.remote
+		a.gitTags = snap.tags
+		a.gitWorktrees = snap.worktrees
+		a.gitCommits = snap.commits
+		a.gitNumStatStaged = snap.numStaged
+		a.gitNumStatUnstaged = snap.numUnstaged
+		a.gitLogAuthors = snap.authors
+		selSHA := resolveSelected(snap.commits, curSelSHA)
+		a.gitSelectedSHA = selSHA
+		if selSHA != "" {
+			a.gitSelectedFiles = repo.CommitFiles(context.Background(), selSHA)
+		} else {
+			a.gitSelectedFiles = nil
 		}
 		return
 	}
+
+	win := a.win
 	go func() {
-		st, local, remote, tags, wts, commits := run()
+		snap := run()
+		selSHA := resolveSelected(snap.commits, curSelSHA)
 		var selFiles []git.CommitFile
-		selSHA := a.gitSelectedSHA
-		if selSHA == "" && len(commits) > 0 {
-			selSHA = commits[0].SHA
-		}
 		if selSHA != "" {
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			defer cancel()
-			selFiles = a.gitRepo.CommitFiles(ctx, selSHA)
+			selFiles = repo.CommitFiles(ctx, selSHA)
 		}
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
-			a.gitStatus = st
-			a.gitLocalBranches = local
-			a.gitRemoteBranches = remote
-			a.gitTags = tags
-			a.gitWorktrees = wts
-			a.gitCommits = commits
-			if selSHA != "" {
-				a.gitSelectedSHA = selSHA
-				a.gitSelectedFiles = selFiles
+		win.Update(func() {
+			if a.gitRepo != repo {
+				return
 			}
+			a.gitStatus = snap.status
+			a.gitLocalBranches = snap.local
+			a.gitRemoteBranches = snap.remote
+			a.gitTags = snap.tags
+			a.gitWorktrees = snap.worktrees
+			a.gitCommits = snap.commits
+			a.gitNumStatStaged = snap.numStaged
+			a.gitNumStatUnstaged = snap.numUnstaged
+			a.gitLogAuthors = snap.authors
+			a.gitSelectedSHA = selSHA
+			a.gitSelectedFiles = selFiles
 		})
 	}()
 }
 
-// runGitOp executes a mutating git action off the UI thread, reports status, and refreshes Git state.
+// runGitOp executes a mutating git action off the UI thread, reports status/toast, and refreshes Git state.
 func (a *App) runGitOp(label string, fn func(ctx context.Context) error) {
 	if a.gitRepo == nil {
 		return
@@ -81,312 +153,1157 @@ func (a *App) runGitOp(label string, fn func(ctx context.Context) error) {
 	}
 	if a.win == nil {
 		if err := execFn(); err != nil {
-			a.statusMsg = label + "失败: " + err.Error()
+			a.statusMsg = label + a.tr("失败: ", " failed: ") + err.Error()
 		} else {
-			a.statusMsg = label + "完成"
+			a.statusMsg = label + a.tr("完成", " done")
 		}
 		a.refreshGit()
 		return
 	}
+	win := a.win
 	go func() {
 		err := execFn()
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
+		win.Update(func() {
 			if err != nil {
-				a.statusMsg = label + "失败: " + err.Error()
+				a.statusMsg = label + a.tr("失败: ", " failed: ") + err.Error()
+				a.notifyToast(label+a.tr("失败", " Failed"), err.Error(), "error")
 			} else {
-				a.statusMsg = label + "完成"
+				a.statusMsg = label + a.tr("完成", " done")
 			}
 			a.refreshFiles()
 			a.refreshGit()
-			if a.page == 1 && a.gitDiffRelPath != "" {
+			if dt := a.activeDiffTab(); dt != nil {
+				a.loadGitDiffIntoTab(dt)
+			} else if a.page == 1 && a.gitDiffRelPath != "" {
 				a.loadGitDiff(a.gitDiffRelPath, a.gitDiffStaged)
 			}
 		})
 	}()
 }
 
-// changesSidebarBody renders Winc's full Git sidebar panel (View 2).
+// wincMicroCheckbox draws a crisp Winc-style 14x14 rounded checkbox without heavy OS chrome.
+func wincMicroCheckbox(c *ui.Context, p theme.Palette, key string, checked bool, tip string) bool {
+	box := ui.Box(c.Key(key)).Width(14).Height(14).Shrink(0).Radius(3.5).
+		Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+	if tip != "" {
+		box.Label(tip)
+	}
+	hovered := box.Hovered()
+	borderCol := p.TextDim.Alpha(0.75)
+	if hovered {
+		borderCol = p.TextMuted
+	}
+	fillCol := ui.Transparent
+	if checked {
+		fillCol = p.AccentFill
+		if hovered {
+			fillCol = p.Accent
+		}
+		borderCol = fillCol
+	}
+	onAccent := p.OnAccent
+	box.Draw(func(pt *ui.Painter, r ui.Rect) {
+		if checked {
+			pt.Fill(r, fillCol, 3.5)
+			chk := &ui.Path{}
+			chk.Cap(ui.RoundCap)
+			chk.MoveTo(r.X+3.2, r.Y+7.2)
+			chk.LineTo(r.X+5.9, r.Y+10.0)
+			chk.LineTo(r.X+10.9, r.Y+4.3)
+			pt.StrokePath(chk, 1.65, onAccent)
+		} else {
+			if hovered {
+				pt.Fill(r, p.Hover, 3.5)
+			}
+			pt.Stroke(r, borderCol, 3.5, 1.2)
+		}
+	})
+	return box.Clicked()
+}
+
+func sumSectionNumStat(files []git.FileStatus, stats map[string]git.LineStat) (added, deleted int) {
+	if len(stats) == 0 {
+		return 0, 0
+	}
+	for _, f := range files {
+		if st, ok := stats[f.RelPath]; ok && !st.Binary {
+			added += st.Added
+			deleted += st.Deleted
+		}
+	}
+	return added, deleted
+}
+
+func formatCompactParentDir(dir string) string {
+	dir = filepath.ToSlash(dir)
+	if dir == "" || dir == "." {
+		return ""
+	}
+	parts := strings.Split(dir, "/")
+	if len(parts) <= 2 {
+		return dir
+	}
+	return ".../" + strings.Join(parts[len(parts)-2:], "/")
+}
+
+// changesSidebarBody renders Winc's pixel-accurate Git Source Control sidebar (View 2):
+// top branch/sync bar, optional operation banner, scrollable checkbox changes list with live +N/-M,
+// pinned collapsible Worktrees & Stashes sections, and bottom-pinned Commit Composer.
 func (a *App) changesSidebarBody(c *ui.Context, p theme.Palette) {
 	if !a.gitStatus.IsRepo {
-		ui.Column(c).Fill().Center().Gap(6).Padding(16).Children(func() {
+		ui.Column(c).Grow(1).FillWidth().MinHeight(0).Center().Gap(6).Padding(16).Children(func() {
 			theme.DrawIcon(c, theme.IconGit, 20, p.TextDim)
-			ui.Text(c, "当前目录不是 Git 仓库").FontSize(12).Bold().TextColor(p.TextMuted)
+			ui.Text(c, a.tr("当前目录不是 Git 仓库", "Not a Git repository")).FontSize(12).Bold().TextColor(p.TextMuted)
 		})
 		return
 	}
+	if a.btCollapsed == nil {
+		a.btCollapsed = make(map[string]bool)
+	}
 	st := a.gitStatus
 
-	ui.Column(c).Fill().Children(func() {
-		// Remote & Stash quick toolbar
-		ui.Row(c).Padding(6, 8).Gap(4).AlignItems(ui.Center).
+	ui.Column(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
+		// 1. Top Header Bar (30px): Branch switcher pill + Pull/Push/Fetch/All-Diff/Refresh icons
+		ui.Row(c).Height(30).Shrink(0).Padding(0, 6, 0, 8).Gap(2).AlignItems(ui.Center).
 			BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-			pullLbl := "↓ Pull"
-			if st.Behind > 0 {
-				pullLbl = fmt.Sprintf("↓ Pull %d", st.Behind)
+			brChip := ui.Row(c.Key("git-sb-branch")).Height(22).Padding(0, 5).Gap(5).
+				Grow(1).MinWidth(0).AlignItems(ui.Center).Radius(theme.RadiusRow).
+				Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+			if brChip.Hovered() {
+				brChip.Background(p.Hover)
 			}
-			if wincPillBtn(c, p, "git-pull", pullLbl, false) {
-				a.runGitOp("Git Pull", func(ctx context.Context) error { return a.gitRepo.Pull(ctx) })
+			brChip.Children(func() {
+				theme.DrawIcon(c, theme.IconGit, 11.5, p.Accent)
+				brName := st.Branch
+				if brName == "" {
+					brName = "HEAD"
+				}
+				ui.Text(c, brName).FontSize(11.5).Bold().TextColor(p.Text).
+					Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				theme.DrawIcon(c, theme.IconChevD, 8.5, p.TextDim)
+			})
+			if brChip.Clicked() {
+				a.openBranchPickerModal()
 			}
-			pushLbl := "↑ Push"
-			if st.Ahead > 0 {
-				pushLbl = fmt.Sprintf("↑ Push %d", st.Ahead)
-			}
-			if wincPillBtn(c, p, "git-push", pushLbl, false) {
-				a.runGitOp("Git Push", func(ctx context.Context) error { return a.gitRepo.Push(ctx) })
-			}
-			ui.Box(c).Grow(1)
-			if wincIconBtn(c, p, "git-stash-btn", theme.IconStash, 22, false, false, "储藏当前更改 (Stash)") {
-				a.runGitOp("Git Stash", func(ctx context.Context) error { return a.gitRepo.StashSave(ctx, "") })
-			}
-			if wincIconBtn(c, p, "git-log-btn", theme.IconGit, 22, a.showBottom && a.bottomTab == bottomGitLog, false, "打开 Git 日志与分支树 (⌘9)") {
-				a.showBottom = true
-				a.bottomTab = bottomGitLog
-				a.refreshGit()
-			}
-		})
 
-		// Commit box + Amend + Commit button
-		ui.Column(c).Padding(8).Gap(6).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-			ui.TextArea(c, &a.gitCommitMsg).FillWidth().Height(52).Label("输入提交信息...")
-			ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
-				lbl := fmt.Sprintf("提交 (%d)", len(st.Staged))
-				if a.gitAmend {
-					lbl = "Amend 提交"
+			ui.Row(c).Gap(1).AlignItems(ui.Center).Shrink(0).Children(func() {
+				// Pull icon + optional behind count
+				pullBtn := ui.Row(c.Key("git-pull")).Height(22).Padding(0, 4).Gap(2).
+					Center().Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+					Label(a.tr("拉取远程 (Git Pull)", "Git Pull")).
+					Transition(theme.HoverTransition())
+				if pullBtn.Hovered() {
+					pullBtn.Background(p.Hover)
 				}
-				if wincPillBtn(c, p, "git-commit-go", lbl, true) {
-					msg := strings.TrimSpace(a.gitCommitMsg)
-					if msg == "" {
-						a.statusMsg = "请先输入提交信息"
-					} else if len(st.Staged) == 0 && !a.gitAmend {
-						a.statusMsg = "请先点击 + 暂存需要提交的文件"
-					} else {
-						amend := a.gitAmend
-						a.gitCommitMsg = ""
-						a.gitAmend = false
-						a.runGitOp("Git Commit", func(ctx context.Context) error { return a.gitRepo.Commit(ctx, msg, amend) })
+				pullBtn.Children(func() {
+					icCol := p.TextMuted
+					if st.Behind > 0 {
+						icCol = p.Accent
 					}
+					theme.DrawIcon(c, theme.IconPull, 11.5, icCol)
+					if st.Behind > 0 {
+						ui.Textf(c, "%d", st.Behind).FontSize(9.5).Bold().TextColor(p.Accent)
+					}
+				})
+				if pullBtn.Clicked() {
+					a.runGitOp("Git Pull", func(ctx context.Context) error { return a.gitRepo.Pull(ctx) })
 				}
-				ui.Box(c).Grow(1)
-				ui.Checkbox(c, &a.gitAmend, "Amend")
+
+				// Push icon + optional ahead count
+				pushBtn := ui.Row(c.Key("git-push")).Height(22).Padding(0, 4).Gap(2).
+					Center().Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+					Label(a.tr("推送远程 (Git Push)", "Git Push")).
+					Transition(theme.HoverTransition())
+				if pushBtn.Hovered() {
+					pushBtn.Background(p.Hover)
+				}
+				pushBtn.Children(func() {
+					icCol := p.TextMuted
+					if st.Ahead > 0 {
+						icCol = p.GitAdd
+					}
+					theme.DrawIcon(c, theme.IconPush, 11.5, icCol)
+					if st.Ahead > 0 {
+						ui.Textf(c, "%d", st.Ahead).FontSize(9.5).Bold().TextColor(p.GitAdd)
+					}
+				})
+				if pushBtn.Clicked() {
+					a.runGitOp("Git Push", func(ctx context.Context) error { return a.gitRepo.Push(ctx) })
+				}
+
+				if wincIconBtn(c, p, "git-fetch", theme.IconDownload, 21, false, false, a.tr("获取远程更新 (Fetch)", "Git Fetch")) {
+					a.runGitOp("Git Fetch", func(ctx context.Context) error { return a.gitRepo.Fetch(ctx) })
+				}
+				if wincIconBtn(c, p, "git-all-diff", theme.IconDiff, 21, a.activeDiffKey == "diff:all", false, a.tr("查看所有未提交更改 Diff", "View All Changes Diff")) {
+					a.openAllChangesDiffTab(false)
+				}
+				if wincIconBtn(c, p, "git-sb-refresh", theme.IconRefresh, 21, false, false, a.tr("刷新 Git 状态", "Refresh Git Status")) {
+					a.refreshGit()
+				}
 			})
 		})
 
-		// Scrollable Conflicts + Staged + Unstaged + Stashes
-		ui.Scroll(c).Grow(1).FillWidth().Children(func() {
-			ui.Column(c).Padding(6, 6, 14, 6).Gap(2).FillWidth().Children(func() {
-				// 1. Merge Conflicts (IDEA Conflicts Dialog + 3-Way Merge!)
+		// 2. Optional In-Progress Repo Operation Banner (Rebase / Merge / Cherry-Pick / Revert)
+		if st.OpState.InProgress() {
+			a.gitRepoOpBanner(c, p, st)
+		}
+
+		// 3. Scrollable Changes Section (AT THE TOP, matching Winc!)
+		ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
+			ui.Column(c).Padding(4, 6, 8, 6).Gap(2).FillWidth().Children(func() {
+				// 3a. Merge Conflicts
 				if len(st.Conflicts) > 0 {
-					ui.Row(c).Height(24).Padding(0, 6).AlignItems(ui.Center).Children(func() {
-						ui.Textf(c, "合并冲突 (%d)", len(st.Conflicts)).FontSize(11).Bold().TextColor(p.Error).Grow(1)
-						if wincPillBtn(c, p, "git-resolve-all", "解决冲突...", false) {
-							a.openConflictsDialog()
-						}
-					})
-					for _, f := range st.Conflicts {
-						cf := f
-						row := ui.Row(c.Key("cf:"+cf.RelPath)).Height(25).Padding(0, 8).Gap(6).AlignItems(ui.Center).Radius(theme.RadiusRow)
-						if row.Hovered() {
-							row.Background(p.Hover)
-						}
-						row.Children(func() {
-							ui.Text(c, "!").FontSize(11).Bold().TextColor(p.Error)
-							theme.DrawFileIcon(c, filepath.Base(cf.RelPath), p)
-							ui.Text(c, filepath.Base(cf.RelPath)).FontSize(12).Bold().TextColor(p.Error).Grow(1)
-							ui.Text(c, "冲突").FontSize(10).Bold().TextColor(p.Error)
-						})
-						row.ContextMenu(func(m *ui.Menu) {
-							if m.Item("打开 IDEA 三栏合并...").Chosen() {
-								a.openIdeaMergeModal(cf.RelPath)
-							}
-							m.Separator()
-							if m.Item("采用本地版本 (Accept Yours)").Chosen() {
-								rel := cf.RelPath
-								a.runGitOp("保留本地 "+filepath.Base(rel), func(ctx context.Context) error {
-									return a.gitRepo.ResolveSideQuickly(ctx, rel, "ours")
-								})
-							}
-							if m.Item("采用远程版本 (Accept Theirs)").Chosen() {
-								rel := cf.RelPath
-								a.runGitOp("保留远程 "+filepath.Base(rel), func(ctx context.Context) error {
-									return a.gitRepo.ResolveSideQuickly(ctx, rel, "theirs")
-								})
-							}
-							m.Separator()
-							if m.Item("打开源文件").Chosen() {
-								a.openFileTab(filepath.Join(a.gitRepo.Root(), filepath.FromSlash(cf.RelPath)))
-							}
-							if m.Item("复制相对路径").Chosen() {
-								c.WriteClipboard(cf.RelPath)
-								a.statusMsg = "已复制 " + cf.RelPath
-							}
-						})
-						if row.Clicked() {
-							a.openIdeaMergeModal(cf.RelPath)
-						}
-					}
+					a.gitConflictsSection(c, p, st)
 				}
 
-				// 2. Staged
-				ui.Row(c).Height(24).Padding(6, 6, 0, 6).AlignItems(ui.Center).Children(func() {
-					ui.Textf(c, "已暂存 (%d)", len(st.Staged)).FontSize(11).Bold().TextColor(p.TextMuted).Grow(1)
-					if len(st.Staged) > 0 {
-						if wincPillBtn(c, p, "git-unstage-all", "全部取消", false) {
-							a.runGitOp("取消全部暂存", func(ctx context.Context) error { return a.gitRepo.UnstageAll(ctx) })
-						}
-					}
-				})
-				if len(st.Staged) == 0 {
-					ui.Text(c, "无暂存文件").FontSize(11).TextColor(p.TextDim).Padding(2, 10)
-				}
-				for _, f := range st.Staged {
-					a.gitFileRow(c, p, f, true)
-				}
-
-				// 3. Unstaged
-				ui.Row(c).Height(24).Padding(8, 6, 0, 6).AlignItems(ui.Center).Children(func() {
-					ui.Textf(c, "未暂存改动 (%d)", len(st.Unstaged)).FontSize(11).Bold().TextColor(p.TextMuted).Grow(1)
-					if len(st.Unstaged) > 0 {
-						if wincPillBtn(c, p, "git-stage-all", "全部暂存", false) {
-							a.runGitOp("全部暂存", func(ctx context.Context) error { return a.gitRepo.StageAll(ctx) })
-						}
-					}
-				})
-				if len(st.Unstaged) == 0 {
-					ui.Text(c, "工作区干净 ✓").FontSize(11).TextColor(p.TextDim).Padding(2, 10)
-				}
+				// Split unstaged into tracked changes ("更改") and untracked files ("未跟踪的文件")
+				var trackedUnstaged, untracked []git.FileStatus
 				for _, f := range st.Unstaged {
-					a.gitFileRow(c, p, f, false)
+					if f.Code == "U" || f.Code == "?" {
+						untracked = append(untracked, f)
+					} else {
+						trackedUnstaged = append(trackedUnstaged, f)
+					}
 				}
 
-				// 4. Stashes
-				ui.Row(c).Height(24).Padding(10, 6, 0, 6).AlignItems(ui.Center).Children(func() {
-					ui.Textf(c, "储藏 Stashes (%d)", len(st.Stashes)).FontSize(11).Bold().TextColor(p.TextMuted).Grow(1)
-					if wincPillBtn(c, p, "git-stash-new", "+ 储藏", false) {
-						a.runGitOp("Git Stash", func(ctx context.Context) error { return a.gitRepo.StashSave(ctx, "") })
-					}
-				})
-				if len(st.Stashes) == 0 {
-					ui.Text(c, "无储藏记录").FontSize(11).TextColor(p.TextDim).Padding(2, 10)
-				}
-				for _, s := range st.Stashes {
-					stItem := s
-					sRow := ui.Row(c.Key("stash:"+stItem.ID)).Height(25).Padding(0, 8).Gap(6).AlignItems(ui.Center).Radius(theme.RadiusRow)
-					if sRow.Hovered() {
-						sRow.Background(p.Hover)
-					}
-					sRow.Children(func() {
-						ui.Text(c, stItem.ID).FontSize(10.5).Bold().TextColor(p.Accent)
-						ui.Text(c, stItem.Message).FontSize(11).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-						if wincPillBtn(c, p, "pop:"+stItem.ID, "Pop", false) {
-							a.runGitOp("弹出储藏 "+stItem.ID, func(ctx context.Context) error { return a.gitRepo.StashPop(ctx, stItem.ID) })
-						}
+				if len(st.Conflicts) == 0 && len(st.Staged) == 0 && len(st.Unstaged) == 0 {
+					ui.Column(c).FillWidth().Padding(22, 10, 18, 10).Center().Gap(4).Children(func() {
+						theme.DrawIcon(c, theme.IconTest, 18, p.GitAdd.Alpha(0.75))
+						ui.Text(c, a.tr("工作区干净", "Working tree clean")).FontSize(12).Bold().TextColor(p.TextMuted)
+						ui.Text(c, a.tr("当前分支无未提交更改", "No uncommitted changes on this branch")).FontSize(11).TextColor(p.TextDim)
 					})
-					sRow.ContextMenu(func(m *ui.Menu) {
-						id := stItem.ID
-						if m.Item("弹出并删除 (Pop)").Chosen() {
-							a.runGitOp("弹出储藏 "+id, func(ctx context.Context) error { return a.gitRepo.StashPop(ctx, id) })
+				} else {
+					// 3b. Staged Changes ("已暂存")
+					if len(st.Staged) > 0 {
+						add, del := sumSectionNumStat(st.Staged, a.gitNumStatStaged)
+						a.gitSidebarCheckSection(c, p, "_sb_staged", a.tr("已暂存", "Staged"), true, len(st.Staged), add, del,
+							func() {
+								a.runGitOp(a.tr("取消全部暂存", "Unstage All"), func(ctx context.Context) error {
+									return a.gitRepo.UnstageAll(ctx)
+								})
+							},
+							func() bool {
+								if wincIconBtn(c, p, "git-unstage-all", theme.IconMinus, 18, false, false, a.tr("取消全部暂存", "Unstage All")) {
+									a.runGitOp(a.tr("取消全部暂存", "Unstage All"), func(ctx context.Context) error {
+										return a.gitRepo.UnstageAll(ctx)
+									})
+									return true
+								}
+								return false
+							},
+							func() {
+								for _, f := range st.Staged {
+									a.gitFileRow(c, p, f, true)
+								}
+							},
+						)
+					}
+
+					// 3c. Tracked Unstaged Changes ("更改")
+					if len(trackedUnstaged) > 0 {
+						add, del := sumSectionNumStat(trackedUnstaged, a.gitNumStatUnstaged)
+						paths := make([]string, len(trackedUnstaged))
+						for i, f := range trackedUnstaged {
+							paths[i] = f.RelPath
 						}
-						if m.Item("应用并保留 (Apply)").Chosen() {
-							a.runGitOp("应用储藏 "+id, func(ctx context.Context) error { return a.gitRepo.StashApply(ctx, id) })
+						a.gitSidebarCheckSection(c, p, "_sb_unstaged", a.tr("更改", "Changes"), false, len(trackedUnstaged), add, del,
+							func() {
+								ps := append([]string(nil), paths...)
+								a.runGitOp(a.tr("暂存全部更改", "Stage Changes"), func(ctx context.Context) error {
+									return a.gitRepo.Stage(ctx, ps...)
+								})
+							},
+							func() bool {
+								if wincIconBtn(c, p, "git-stage-tracked", theme.IconPlus, 18, false, false, a.tr("暂存全部更改", "Stage All Changes")) {
+									ps := append([]string(nil), paths...)
+									a.runGitOp(a.tr("暂存全部更改", "Stage Changes"), func(ctx context.Context) error {
+										return a.gitRepo.Stage(ctx, ps...)
+									})
+									return true
+								}
+								return false
+							},
+							func() {
+								for _, f := range trackedUnstaged {
+									a.gitFileRow(c, p, f, false)
+								}
+							},
+						)
+					}
+
+					// 3d. Untracked Files ("未跟踪的文件")
+					if len(untracked) > 0 {
+						add, del := sumSectionNumStat(untracked, a.gitNumStatUnstaged)
+						paths := make([]string, len(untracked))
+						for i, f := range untracked {
+							paths[i] = f.RelPath
 						}
-						m.Separator()
-						if m.Item("删除储藏 (Drop)").Danger().Chosen() {
-							a.runGitOp("删除储藏 "+id, func(ctx context.Context) error { return a.gitRepo.StashDrop(ctx, id) })
-						}
-					})
+						a.gitSidebarCheckSection(c, p, "_sb_untracked", a.tr("未跟踪的文件", "Untracked"), false, len(untracked), add, del,
+							func() {
+								ps := append([]string(nil), paths...)
+								a.runGitOp(a.tr("暂存未跟踪文件", "Stage Untracked"), func(ctx context.Context) error {
+									return a.gitRepo.Stage(ctx, ps...)
+								})
+							},
+							func() bool {
+								if wincIconBtn(c, p, "git-stage-untracked", theme.IconPlus, 18, false, false, a.tr("暂存全部未跟踪文件", "Stage All Untracked")) {
+									ps := append([]string(nil), paths...)
+									a.runGitOp(a.tr("暂存未跟踪文件", "Stage Untracked"), func(ctx context.Context) error {
+										return a.gitRepo.Stage(ctx, ps...)
+									})
+									return true
+								}
+								return false
+							},
+							func() {
+								for _, f := range untracked {
+									a.gitFileRow(c, p, f, false)
+								}
+							},
+						)
+					}
 				}
 			})
+		})
+
+		// 4. Pinned Collapsible Worktrees ("工作树") Section
+		a.gitSidebarWorktreesSection(c, p)
+
+		// 5. Pinned Collapsible Stashes ("储藏") Section
+		a.gitSidebarStashesSection(c, p, st)
+
+		// 6. Bottom-Pinned Commit Composer (matching Winc!)
+		a.gitSidebarCommitComposer(c, p, st)
+	})
+}
+
+func (a *App) gitRepoOpBanner(c *ui.Context, p theme.Palette, st git.StatusSnapshot) {
+	op := st.OpState
+	var title string
+	switch {
+	case op.Rebasing:
+		if op.TotalSteps > 0 {
+			title = fmt.Sprintf(a.tr("正在变基 (Rebase %d/%d)", "Rebasing (%d/%d)"), op.CurrentStep, op.TotalSteps)
+		} else {
+			title = a.tr("正在变基 (Rebase)", "Rebasing")
+		}
+	case op.Merging:
+		title = a.tr("正在合并 (Merge)", "Merging")
+	case op.CherryPicking:
+		title = a.tr("正在拣选 (Cherry-Pick)", "Cherry-Picking")
+	case op.Reverting:
+		title = a.tr("正在还原 (Revert)", "Reverting")
+	default:
+		return
+	}
+	if op.Onto != "" {
+		title += " · " + op.Onto
+	}
+
+	ui.Column(c.Key("git-op-banner")).FillWidth().Padding(6, 8).Gap(5).
+		Background(p.Warning.Alpha(0.12)).BorderWidth(0, 0, 1, 0).BorderColor(p.Warning.Alpha(0.35)).Children(func() {
+		ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
+			theme.DrawIcon(c, theme.IconAlert, 11.5, p.Warning)
+			ui.Text(c, title).FontSize(11).Bold().TextColor(p.Warning).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+		})
+		ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
+			pill := func(key, label string, danger bool) bool {
+				btn := ui.Row(c.Key(key)).Height(20).Padding(0, 8).Center().Radius(4).
+					Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+				col := p.Warning
+				if danger {
+					col = p.Error
+				}
+				btn.Background(col.Alpha(0.16)).BorderWidth(1).BorderColor(col.Alpha(0.35))
+				if btn.Hovered() {
+					btn.Background(col.Alpha(0.28))
+				}
+				btn.Children(func() {
+					ui.Text(c, label).FontSize(10.5).Bold().TextColor(col)
+				})
+				return btn.Clicked()
+			}
+
+			if op.Rebasing {
+				if pill("op-rebase-cont", a.tr("继续", "Continue"), false) {
+					a.runGitOp(a.tr("继续变基", "Rebase Continue"), func(ctx context.Context) error {
+						return a.gitRepo.RebaseContinue(ctx)
+					})
+				}
+				if pill("op-rebase-abort", a.tr("中止", "Abort"), true) {
+					a.runGitOp(a.tr("中止变基", "Rebase Abort"), func(ctx context.Context) error {
+						return a.gitRepo.RebaseAbort(ctx)
+					})
+				}
+			} else if op.Merging {
+				if len(st.Conflicts) > 0 {
+					if pill("op-merge-res", a.tr("解决冲突", "Resolve"), false) {
+						a.openConflictsDialog()
+					}
+				}
+				if pill("op-merge-abort", a.tr("中止", "Abort"), true) {
+					a.runGitOp(a.tr("中止合并", "Merge Abort"), func(ctx context.Context) error {
+						return a.gitRepo.MergeAbort(ctx)
+					})
+				}
+			} else if op.CherryPicking {
+				if len(st.Conflicts) > 0 {
+					if pill("op-cp-res", a.tr("解决冲突", "Resolve"), false) {
+						a.openConflictsDialog()
+					}
+				}
+				if pill("op-cp-abort", a.tr("中止", "Abort"), true) {
+					a.runGitOp(a.tr("中止拣选", "Cherry-Pick Abort"), func(ctx context.Context) error {
+						return a.gitRepo.CherryPickAbort(ctx)
+					})
+				}
+			} else if op.Reverting && len(st.Conflicts) > 0 {
+				if pill("op-rev-res", a.tr("解决冲突", "Resolve"), false) {
+					a.openConflictsDialog()
+				}
+			}
 		})
 	})
 }
 
+func (a *App) gitConflictsSection(c *ui.Context, p theme.Palette, st git.StatusSnapshot) {
+	ui.Row(c).Height(24).Padding(0, 6).Gap(5).AlignItems(ui.Center).
+		Radius(theme.RadiusRow).Background(p.Error.Alpha(0.10)).Children(func() {
+		theme.DrawIcon(c, theme.IconAlert, 11, p.Error)
+		ui.Textf(c, a.tr("合并冲突 (%d)", "Conflicts (%d)"), len(st.Conflicts)).FontSize(11).Bold().TextColor(p.Error).Grow(1)
+		resBtn := ui.Row(c.Key("git-resolve-all")).Height(18).Padding(0, 6).Center().
+			Radius(4).Background(p.Error.Alpha(0.18)).Cursor(ui.CursorPointer).
+			Transition(theme.HoverTransition())
+		if resBtn.Hovered() {
+			resBtn.Background(p.Error.Alpha(0.28))
+		}
+		resBtn.Children(func() {
+			ui.Text(c, a.tr("解决冲突", "Resolve")).FontSize(10).Bold().TextColor(p.Error)
+		})
+		if resBtn.Clicked() {
+			a.openConflictsDialog()
+		}
+	})
+	for _, f := range st.Conflicts {
+		cf := f
+		row := ui.Row(c.Key("cf:"+cf.RelPath)).Height(26).Padding(0, 8).Gap(6).
+			AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+			Transition(theme.HoverTransition())
+		if row.Hovered() {
+			row.Background(p.Hover)
+		}
+		row.Children(func() {
+			theme.DrawFileIcon(c, filepath.Base(cf.RelPath), p)
+			ui.Text(c, filepath.Base(cf.RelPath)).FontSize(11.5).Bold().TextColor(p.Error).SingleLine().Ellipsis("…")
+			if dir := formatCompactParentDir(filepath.Dir(cf.RelPath)); dir != "" {
+				ui.Text(c, dir).FontSize(10.5).TextColor(p.TextDim).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+			} else {
+				ui.Box(c).Grow(1)
+			}
+			ui.Text(c, "U").FontSize(10).Bold().TextColor(p.Error)
+		})
+		row.ContextMenu(func(m *ui.Menu) {
+			if m.Item(a.tr("打开三栏合并...", "Open 3-Way Merge...")).Chosen() {
+				a.openIdeaMergeModal(cf.RelPath)
+			}
+			m.Separator()
+			if m.Item(a.tr("采用本地版本 (Accept Yours)", "Accept Yours")).Chosen() {
+				rel := cf.RelPath
+				a.runGitOp(a.tr("保留本地 ", "Accept Yours ")+filepath.Base(rel), func(ctx context.Context) error {
+					return a.gitRepo.ResolveSideQuickly(ctx, rel, "ours")
+				})
+			}
+			if m.Item(a.tr("采用远程版本 (Accept Theirs)", "Accept Theirs")).Chosen() {
+				rel := cf.RelPath
+				a.runGitOp(a.tr("保留远程 ", "Accept Theirs ")+filepath.Base(rel), func(ctx context.Context) error {
+					return a.gitRepo.ResolveSideQuickly(ctx, rel, "theirs")
+				})
+			}
+			m.Separator()
+			if m.Item(a.tr("打开源文件", "Open Source File")).Chosen() {
+				a.openFileTab(filepath.Join(a.gitRepo.Root(), filepath.FromSlash(cf.RelPath)))
+			}
+			if m.Item(a.tr("复制相对路径", "Copy Relative Path")).Chosen() {
+				c.WriteClipboard(cf.RelPath)
+				a.statusMsg = a.tr("已复制 ", "Copied ") + cf.RelPath
+			}
+		})
+		if row.Clicked() {
+			a.openIdeaMergeModal(cf.RelPath)
+		}
+	}
+}
+
+func (a *App) gitSidebarCheckSection(
+	c *ui.Context, p theme.Palette,
+	key, title string, checked bool, count, totalAdd, totalDel int,
+	onToggleAll func(), trailing func() bool, body func(),
+) {
+	open := !a.btCollapsed[key]
+	var actionClicked bool
+	head := ui.Row(c.Key("gssec:"+key)).Height(25).Padding(0, 6, 0, 4).Gap(5).
+		AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+		Transition(theme.HoverTransition())
+	hovered := head.Hovered()
+	if hovered {
+		head.Background(p.Hover)
+	}
+	head.Children(func() {
+		chev := theme.IconChevR
+		if open {
+			chev = theme.IconChevD
+		}
+		theme.DrawIcon(c, chev, 9, p.TextDim)
+
+		chkTip := a.tr("暂存此分组全部文件", "Stage all files in section")
+		if checked {
+			chkTip = a.tr("取消暂存此分组全部文件", "Unstage all files in section")
+		}
+		if wincMicroCheckbox(c, p, "gschk:"+key, checked, chkTip) {
+			actionClicked = true
+			if onToggleAll != nil {
+				onToggleAll()
+			}
+		}
+
+		ui.Text(c, title).FontSize(11.5).Bold().TextColor(p.TextMuted).SingleLine().Ellipsis("…")
+		ui.Box(c).Grow(1)
+
+		if hovered && trailing != nil {
+			wrap := ui.Row(c.Key("gsact:" + key)).Gap(2).AlignItems(ui.Center).Shrink(0)
+			wrap.Children(func() {
+				if trailing() {
+					actionClicked = true
+				}
+			})
+			if wrap.Clicked() {
+				actionClicked = true
+			}
+		} else {
+			if totalAdd > 0 {
+				ui.Textf(c, "+%d", totalAdd).FontSize(10.5).TextColor(p.GitAdd).SingleLine()
+			}
+			if totalDel > 0 {
+				ui.Textf(c, "-%d", totalDel).FontSize(10.5).TextColor(p.GitDel).SingleLine()
+			}
+		}
+		ui.Textf(c, "%d", count).FontSize(10.5).TextColor(p.TextDim).Padding(0, 0, 0, 2).SingleLine()
+	})
+	if head.Clicked() && !actionClicked {
+		a.btCollapsed[key] = open
+	}
+	if open {
+		ui.Column(c.Key("gsbody:" + key)).FillWidth().Gap(1).Transition(theme.TreeRevealTransition()).Children(body)
+	}
+}
+
 func (a *App) gitFileRow(c *ui.Context, p theme.Palette, f git.FileStatus, staged bool) {
 	prefix := "u:"
+	diffKey := "diff:" + f.RelPath
 	if staged {
 		prefix = "s:"
+		diffKey = "diff-staged:" + f.RelPath
 	}
-	row := ui.Row(c.Key(prefix+f.RelPath)).Height(25).Padding(0, 6).Gap(5).AlignItems(ui.Center).Radius(theme.RadiusRow)
-	if a.page == 1 && a.gitDiffRelPath == f.RelPath && a.gitDiffStaged == staged {
-		row.Background(p.Selected)
-	} else if row.Hovered() {
+	selected := a.activeDiffKey == diffKey ||
+		(a.activeDiffKey == "" && a.page == 1 && a.gitDiffRelPath == f.RelPath && a.gitDiffStaged == staged)
+
+	row := ui.Row(c.Key(prefix+f.RelPath)).Height(25).Padding(0, 6, 0, 14).Gap(5).
+		AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+		Transition(theme.HoverTransition())
+	hovered := row.Hovered()
+	if selected {
+		row.Background(p.CurrentFile)
+	} else if hovered {
 		row.Background(p.Hover)
+	}
+
+	var stat git.LineStat
+	var hasStat bool
+	if staged {
+		stat, hasStat = a.gitNumStatStaged[f.RelPath]
+	} else {
+		stat, hasStat = a.gitNumStatUnstaged[f.RelPath]
 	}
 
 	var acted bool
 	row.Children(func() {
-		theme.DrawFileIcon(c, filepath.Base(f.RelPath), p)
-		col := p.GitMod
-		switch f.Code {
-		case "A", "?":
-			col = p.GitAdd
-		case "D":
-			col = p.GitDel
-		}
-		ui.Text(c, filepath.Base(f.RelPath)).FontSize(12).TextColor(col).Grow(1)
-		ui.Text(c, f.Code).FontSize(10).Bold().TextColor(col)
+		base := filepath.Base(f.RelPath)
+		dir := formatCompactParentDir(filepath.Dir(f.RelPath))
 
-		if !staged {
-			if wincIconBtn(c, p, "disc:"+f.RelPath, theme.IconClock, 18, false, false, "还原工作区修改") {
-				acted = true
-				rel := f.RelPath
-				a.runGitOp("还原 "+filepath.Base(rel), func(ctx context.Context) error { return a.gitRepo.Discard(ctx, rel) })
-			}
-			if wincIconBtn(c, p, "stg:"+f.RelPath, theme.IconPlus, 18, false, false, "暂存文件") {
-				acted = true
-				rel := f.RelPath
-				a.runGitOp("暂存 "+filepath.Base(rel), func(ctx context.Context) error { return a.gitRepo.Stage(ctx, rel) })
-			}
-		} else {
-			if wincIconBtn(c, p, "unstg:"+f.RelPath, theme.IconClose, 18, false, false, "取消暂存") {
-				acted = true
-				rel := f.RelPath
-				a.runGitOp("取消暂存 "+filepath.Base(rel), func(ctx context.Context) error { return a.gitRepo.Unstage(ctx, rel) })
+		// Winc Checkbox: checked when staged (click unstages), unchecked when unstaged (click stages)
+		chkTip := a.tr("暂存文件", "Stage file")
+		if staged {
+			chkTip = a.tr("取消暂存", "Unstage file")
+		}
+		if wincMicroCheckbox(c, p, "chk:"+prefix+f.RelPath, staged, chkTip) {
+			acted = true
+			rel := f.RelPath
+			if staged {
+				a.runGitOp(a.tr("取消暂存 ", "Unstage ")+base, func(ctx context.Context) error {
+					return a.gitRepo.Unstage(ctx, rel)
+				})
+			} else {
+				a.runGitOp(a.tr("暂存 ", "Stage ")+base, func(ctx context.Context) error {
+					return a.gitRepo.Stage(ctx, rel)
+				})
 			}
 		}
+
+		theme.DrawFileIcon(c, base, p)
+
+		codeCol := p.GitMod
+		switch f.Code {
+		case "A", "?", "U":
+			codeCol = p.GitAdd
+		case "D":
+			codeCol = p.GitDel
+		case "R":
+			codeCol = p.AIViolet
+		}
+
+		// Two-tone filename + muted relative parent directory
+		ui.Row(c).Grow(1).MinWidth(0).Gap(5).AlignItems(ui.Center).Clip().Children(func() {
+			nameCol := p.Text
+			if f.Code == "D" {
+				nameCol = p.TextMuted
+			}
+			ui.Text(c, base).FontSize(11.5).TextColor(nameCol).Shrink(1).MinWidth(28).SingleLine().Ellipsis("…")
+			if dir != "" {
+				ui.Text(c, dir).FontSize(10.5).TextColor(p.TextDim).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+			}
+		})
+
+		// Right slot: hover quick actions OR live +N/-M line counts, plus crisp status badge
+		ui.Row(c).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
+			if hovered {
+				if !staged {
+					if wincIconBtn(c, p, "disc:"+f.RelPath, theme.IconUndo, 18, false, false, a.tr("放弃更改 (Discard)", "Discard Changes")) {
+						acted = true
+						rel := f.RelPath
+						a.runGitOp(a.tr("放弃更改 ", "Discard ")+base, func(ctx context.Context) error {
+							return a.gitRepo.DiscardFile(ctx, rel)
+						})
+					}
+					if wincIconBtn(c, p, "stg:"+f.RelPath, theme.IconPlus, 18, false, false, a.tr("暂存文件", "Stage File")) {
+						acted = true
+						rel := f.RelPath
+						a.runGitOp(a.tr("暂存 ", "Stage ")+base, func(ctx context.Context) error {
+							return a.gitRepo.Stage(ctx, rel)
+						})
+					}
+				} else {
+					if wincIconBtn(c, p, "unstg:"+f.RelPath, theme.IconMinus, 18, false, false, a.tr("取消暂存", "Unstage File")) {
+						acted = true
+						rel := f.RelPath
+						a.runGitOp(a.tr("取消暂存 ", "Unstage ")+base, func(ctx context.Context) error {
+							return a.gitRepo.Unstage(ctx, rel)
+						})
+					}
+				}
+			} else if hasStat {
+				if stat.Binary {
+					ui.Text(c, "Bin").FontSize(9.5).TextColor(p.TextDim).SingleLine()
+				} else {
+					if stat.Added > 0 {
+						ui.Textf(c, "+%d", stat.Added).FontSize(10.5).TextColor(p.GitAdd).SingleLine()
+					}
+					if stat.Deleted > 0 {
+						ui.Textf(c, "-%d", stat.Deleted).FontSize(10.5).TextColor(p.GitDel).SingleLine()
+					}
+				}
+			}
+
+			ui.Row(c).Width(13).Center().Children(func() {
+				ui.Text(c, f.Code).FontSize(10).Bold().TextColor(codeCol)
+			})
+		})
 	})
+
 	row.ContextMenu(func(m *ui.Menu) {
 		rel := f.RelPath
 		abs := filepath.Join(a.gitRepo.Root(), filepath.FromSlash(rel))
-		if m.Item("审阅文件 Diff").Chosen() {
-			a.openFileTab(abs)
-			a.page = 1
-			a.loadGitDiff(rel, staged)
+		if m.Item(a.tr("查看差异", "View Diff")).Chosen() {
+			a.openDiffTab(rel, staged)
 		}
-		if m.Item("打开源文件").Chosen() {
+		if m.Item(a.tr("打开源文件", "Open Source File")).Chosen() {
 			a.openFileTab(abs)
-			a.page = 0
 		}
 		m.Separator()
 		if staged {
-			if m.Item("取消暂存 (Unstage)").Chosen() {
-				a.runGitOp("取消暂存 "+filepath.Base(rel), func(ctx context.Context) error { return a.gitRepo.Unstage(ctx, rel) })
+			if m.Item(a.tr("取消暂存 (Unstage)", "Unstage")).Chosen() {
+				a.runGitOp(a.tr("取消暂存 ", "Unstage ")+filepath.Base(rel), func(ctx context.Context) error {
+					return a.gitRepo.Unstage(ctx, rel)
+				})
 			}
 		} else {
-			if m.Item("暂存文件 (Stage)").Chosen() {
-				a.runGitOp("暂存 "+filepath.Base(rel), func(ctx context.Context) error { return a.gitRepo.Stage(ctx, rel) })
+			if m.Item(a.tr("暂存文件 (Stage)", "Stage")).Chosen() {
+				a.runGitOp(a.tr("暂存 ", "Stage ")+filepath.Base(rel), func(ctx context.Context) error {
+					return a.gitRepo.Stage(ctx, rel)
+				})
 			}
-			if m.Item("丢弃工作区修改 (Discard)").Danger().Chosen() {
-				a.runGitOp("还原 "+filepath.Base(rel), func(ctx context.Context) error { return a.gitRepo.Discard(ctx, rel) })
+			if m.Item(a.tr("放弃更改 (Discard)", "Discard Changes")).Danger().Chosen() {
+				a.runGitOp(a.tr("放弃更改 ", "Discard ")+filepath.Base(rel), func(ctx context.Context) error {
+					return a.gitRepo.DiscardFile(ctx, rel)
+				})
 			}
 		}
 		m.Separator()
-		if m.Item("在文件树中定位").Chosen() {
+		if m.Item(a.tr("查看文件提交历史", "View File History")).Chosen() {
+			a.openFileHistory(rel)
+		}
+		if m.Item(a.tr("在文件树中定位", "Reveal in File Tree")).Chosen() {
 			a.showSidebar = true
 			a.sidebarTab = 0
 			a.revealFileInTree(rel)
 		}
-		if m.Item("复制相对路径").Chosen() {
+		if m.Item(a.tr("复制相对路径", "Copy Relative Path")).Chosen() {
 			c.WriteClipboard(rel)
-			a.statusMsg = "已复制 " + rel
+			a.notifyToast(a.tr("已复制路径", "Path Copied"), rel, "info")
 		}
 	})
+
 	if row.Clicked() && !acted {
-		abs := filepath.Join(a.gitRepo.Root(), filepath.FromSlash(f.RelPath))
-		a.openFileTab(abs)
-		a.page = 1
-		a.loadGitDiff(f.RelPath, staged)
+		a.openDiffTab(f.RelPath, staged)
 	}
+}
+
+func (a *App) gitSidebarWorktreesSection(c *ui.Context, p theme.Palette) {
+	ui.Column(c.Key("git-sb-wt-sec")).FillWidth().Shrink(0).BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
+		var addClicked bool
+		head := ui.Row(c.Key("git-sb-wt-hdr")).Height(28).Padding(0, 8, 0, 8).Gap(5).
+			AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+		hovered := head.Hovered()
+		if hovered {
+			head.Background(p.Hover)
+		}
+		head.Children(func() {
+			chev := theme.IconChevR
+			if a.gitWorktreesExpanded {
+				chev = theme.IconChevD
+			}
+			theme.DrawIcon(c, chev, 9, p.TextDim)
+			ui.Text(c, a.tr("工作树", "Worktrees")).FontSize(11.5).Bold().TextColor(p.TextMuted)
+			ui.Box(c).Grow(1)
+			if hovered {
+				if wincIconBtn(c, p, "git-sb-wt-add", theme.IconPlus, 18, false, false, a.tr("新建工作树", "New Worktree")) {
+					addClicked = true
+					a.openNewBranchForm(true)
+				}
+			}
+			ui.Textf(c, "%d", len(a.gitWorktrees)).FontSize(10.5).TextColor(p.TextDim)
+		})
+		if head.Clicked() && !addClicked {
+			a.gitWorktreesExpanded = !a.gitWorktreesExpanded
+		}
+
+		if a.gitWorktreesExpanded {
+			curRoot := filepath.Clean(a.gitRepo.Root())
+			engRoot := ""
+			if a.eng != nil {
+				engRoot = filepath.Clean(a.eng.RootDir())
+			}
+			body := func() {
+				if len(a.gitWorktrees) == 0 {
+					ui.Row(c).Height(24).Padding(0, 14).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, a.tr("无工作树", "No worktrees")).FontSize(11).TextColor(p.TextDim)
+					})
+					return
+				}
+				for _, wt := range a.gitWorktrees {
+					w := wt
+					cleanWT := filepath.Clean(w.Path)
+					isCurrent := cleanWT == curRoot || (engRoot != "" && cleanWT == engRoot)
+
+					r := ui.Row(c.Key("sbwt:"+w.Path)).Height(25).Padding(0, 8, 0, 10).Gap(5).
+						AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+						Transition(theme.HoverTransition())
+					rHover := r.Hovered()
+					if rHover {
+						r.Background(p.Hover)
+					}
+
+					var acted bool
+					r.Children(func() {
+						if isCurrent {
+							theme.DrawIcon(c, theme.IconGit, 11.5, p.Accent)
+						} else {
+							theme.DrawIcon(c, theme.IconFolder, 11.5, p.TextDim)
+						}
+
+						displayName := w.Name
+						if w.Main {
+							displayName = a.tr("主工作树", "Main Worktree")
+						}
+						nameTxt := ui.Text(c, displayName).FontSize(11.5).SingleLine().Ellipsis("…")
+						if isCurrent {
+							nameTxt.Bold().TextColor(p.Text)
+						} else {
+							nameTxt.TextColor(p.TextMuted)
+						}
+
+						if isCurrent {
+							ui.Row(c).Height(15).Padding(0, 5).Center().Radius(3.5).
+								Background(p.Accent.Alpha(0.14)).Shrink(0).Children(func() {
+								ui.Text(c, a.tr("当前", "Current")).FontSize(9.5).Bold().TextColor(p.Accent)
+							})
+							ui.Box(c).Grow(1)
+						} else {
+							sub := w.Branch
+							if sub == "" && w.Detached {
+								sub = w.HeadSHA
+							}
+							if sub != "" {
+								ui.Row(c).Grow(1).MinWidth(0).Gap(3).AlignItems(ui.Center).Clip().Children(func() {
+									theme.DrawIcon(c, theme.IconGit, 9.5, p.TextDim)
+									ui.Text(c, sub).FontSize(10.5).TextColor(p.TextDim).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+								})
+							} else {
+								ui.Box(c).Grow(1)
+							}
+						}
+
+						ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+							if rHover {
+								if wincIconBtn(c, p, "sbwt-newwin:"+w.Path, theme.IconOpenExternal, 18, false, false, a.tr("在新窗口打开", "Open in New Window")) {
+									acted = true
+									a.openWorkspaceInNewWindow(w.Path)
+								}
+							} else {
+								if w.DirtyCount > 0 {
+									ui.Textf(c, "•%d", w.DirtyCount).FontSize(10).TextColor(p.Warning).SingleLine()
+								}
+								if w.Ahead > 0 {
+									ui.Textf(c, "↑%d", w.Ahead).FontSize(10).Bold().TextColor(p.Accent).SingleLine()
+								}
+								if w.Behind > 0 {
+									ui.Textf(c, "↓%d", w.Behind).FontSize(10).TextColor(p.TextMuted).SingleLine()
+								}
+							}
+						})
+					})
+
+					r.ContextMenu(func(m *ui.Menu) {
+						wtPath := w.Path
+						wtName := w.Name
+						if m.Item(a.tr("在新窗口打开", "Open in New Window")).Chosen() {
+							a.openWorkspaceInNewWindow(wtPath)
+						}
+						if m.Item(a.tr("切换到此工作树", "Switch to Worktree")).Disabled(isCurrent).Chosen() {
+							a.switchWorkspace(wtPath)
+						}
+						m.Separator()
+						if m.Item(a.tr("复制路径", "Copy Path")).Chosen() {
+							c.WriteClipboard(wtPath)
+							a.notifyToast(a.tr("已复制路径", "Path Copied"), wtPath, "info")
+						}
+						if m.Item(a.tr("清理无效工作树 (Prune)", "Prune Worktrees")).Chosen() {
+							a.runGitOp(a.tr("清理工作树", "Prune Worktrees"), func(ctx context.Context) error {
+								return a.gitRepo.PruneWorktrees(ctx)
+							})
+						}
+						m.Separator()
+						if m.Item(a.tr("移除工作树", "Remove Worktree")).Disabled(w.Main || isCurrent).Chosen() {
+							a.runGitOp(a.tr("移除工作树 ", "Remove Worktree ")+wtName, func(ctx context.Context) error {
+								return a.gitRepo.RemoveWorktree(ctx, wtPath, false)
+							})
+						}
+						if m.Item(a.tr("强制移除工作树", "Force Remove Worktree")).Disabled(w.Main || isCurrent).Danger().Chosen() {
+							a.runGitOp(a.tr("强制移除工作树 ", "Force Remove Worktree ")+wtName, func(ctx context.Context) error {
+								return a.gitRepo.RemoveWorktree(ctx, wtPath, true)
+							})
+						}
+					})
+
+					if r.Clicked() && !acted && !isCurrent {
+						a.switchWorkspace(w.Path)
+					}
+				}
+			}
+
+			if len(a.gitWorktrees) > 4 {
+				ui.Scroll(c.Key("git-sb-wt-scroll")).MaxHeight(112).FillWidth().Children(func() {
+					ui.Column(c).Padding(0, 4, 4, 4).Gap(1).FillWidth().Children(body)
+				})
+			} else {
+				ui.Column(c.Key("git-sb-wt-body")).Padding(0, 4, 4, 4).Gap(1).FillWidth().
+					Transition(theme.TreeRevealTransition()).Children(body)
+			}
+		}
+	})
+}
+
+func (a *App) gitSidebarStashesSection(c *ui.Context, p theme.Palette, st git.StatusSnapshot) {
+	ui.Column(c.Key("git-sb-stash-sec")).FillWidth().Shrink(0).BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
+		var addClicked bool
+		head := ui.Row(c.Key("git-sb-stash-hdr")).Height(28).Padding(0, 8, 0, 8).Gap(5).
+			AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+		hovered := head.Hovered()
+		if hovered {
+			head.Background(p.Hover)
+		}
+		head.Children(func() {
+			chev := theme.IconChevR
+			if a.gitStashesExpanded {
+				chev = theme.IconChevD
+			}
+			theme.DrawIcon(c, chev, 9, p.TextDim)
+			ui.Text(c, a.tr("储藏", "Stashes")).FontSize(11.5).Bold().TextColor(p.TextMuted)
+			ui.Box(c).Grow(1)
+			if hovered {
+				if wincIconBtn(c, p, "git-sb-stash-add", theme.IconPlus, 18, false, false, a.tr("储藏当前更改 (Stash)", "Stash Changes")) {
+					addClicked = true
+					a.runGitOp("Git Stash", func(ctx context.Context) error { return a.gitRepo.StashSave(ctx, "") })
+				}
+			}
+			ui.Textf(c, "%d", len(st.Stashes)).FontSize(10.5).TextColor(p.TextDim)
+		})
+		if head.Clicked() && !addClicked {
+			a.gitStashesExpanded = !a.gitStashesExpanded
+		}
+
+		if a.gitStashesExpanded {
+			body := func() {
+				if len(st.Stashes) == 0 {
+					ui.Row(c).Height(24).Padding(0, 14).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, a.tr("暂无储藏记录", "No stashes")).FontSize(11).TextColor(p.TextDim)
+					})
+					return
+				}
+				for _, s := range st.Stashes {
+					stItem := s
+					sRow := ui.Row(c.Key("stash:"+stItem.ID)).Height(25).Padding(0, 8, 0, 10).Gap(5).
+						AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+						Transition(theme.HoverTransition())
+					rHover := sRow.Hovered()
+					if a.activeDiffKey == "diff:stash:"+stItem.ID {
+						sRow.Background(p.CurrentFile)
+					} else if rHover {
+						sRow.Background(p.Hover)
+					}
+					var acted bool
+					sRow.Children(func() {
+						theme.DrawIcon(c, theme.IconStash, 11, p.TextDim)
+						ui.Text(c, stItem.Message).FontSize(11).TextColor(p.TextMuted).
+							Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+						if rHover {
+							if wincIconBtn(c, p, "apply:"+stItem.ID, theme.IconCheck, 18, false, false, a.tr("应用并保留 (Apply)", "Apply Stash")) {
+								acted = true
+								id := stItem.ID
+								a.runGitOp(a.tr("应用储藏 ", "Apply ")+id, func(ctx context.Context) error {
+									return a.gitRepo.StashApply(ctx, id)
+								})
+							}
+							if wincIconBtn(c, p, "pop:"+stItem.ID, theme.IconUndo, 18, false, false, a.tr("弹出并删除 (Pop)", "Pop Stash")) {
+								acted = true
+								id := stItem.ID
+								a.runGitOp(a.tr("弹出储藏 ", "Pop ")+id, func(ctx context.Context) error {
+									return a.gitRepo.StashPop(ctx, id)
+								})
+							}
+						} else {
+							ui.Text(c, stItem.ID).FontSize(10).TextColor(p.TextDim).SingleLine()
+						}
+					})
+					sRow.ContextMenu(func(m *ui.Menu) {
+						id := stItem.ID
+						if m.Item(a.tr("预览储藏差异 (Diff)", "Preview Stash Diff")).Chosen() {
+							a.openStashDiffTab(id)
+						}
+						m.Separator()
+						if m.Item(a.tr("应用 (Apply)", "Apply")).Chosen() {
+							a.runGitOp(a.tr("应用储藏 ", "Apply ")+id, func(ctx context.Context) error {
+								return a.gitRepo.StashApply(ctx, id)
+							})
+						}
+						if m.Item(a.tr("弹出 (Pop)", "Pop")).Chosen() {
+							a.runGitOp(a.tr("弹出储藏 ", "Pop ")+id, func(ctx context.Context) error {
+								return a.gitRepo.StashPop(ctx, id)
+							})
+						}
+						m.Separator()
+						if m.Item(a.tr("删除 (Drop)", "Drop")).Danger().Chosen() {
+							a.runGitOp(a.tr("删除储藏 ", "Drop ")+id, func(ctx context.Context) error {
+								return a.gitRepo.StashDrop(ctx, id)
+							})
+						}
+					})
+					if sRow.Clicked() && !acted {
+						a.openStashDiffTab(stItem.ID)
+					}
+				}
+			}
+
+			if len(st.Stashes) > 4 {
+				ui.Scroll(c.Key("git-sb-stash-scroll")).MaxHeight(108).FillWidth().Children(func() {
+					ui.Column(c).Padding(0, 4, 4, 4).Gap(1).FillWidth().Children(body)
+				})
+			} else {
+				ui.Column(c.Key("git-sb-stash-body")).Padding(0, 4, 4, 4).Gap(1).FillWidth().
+					Transition(theme.TreeRevealTransition()).Children(body)
+			}
+		}
+	})
+}
+
+func (a *App) gitSidebarCommitComposer(c *ui.Context, p theme.Palette, st git.StatusSnapshot) {
+	doCommit := func(andPush bool, stageAllFirst bool) {
+		msg := strings.TrimSpace(a.gitCommitMsg)
+		if msg == "" {
+			a.statusMsg = a.tr("请先输入提交信息", "Please enter a commit message")
+			a.notifyToast(a.tr("提交信息为空", "Empty Commit Message"), a.statusMsg, "warning")
+			return
+		}
+		if !stageAllFirst && len(st.Staged) == 0 && !a.gitAmend {
+			a.statusMsg = a.tr("请先勾选需要提交的文件", "Please stage at least one file")
+			a.notifyToast(a.tr("无已暂存文件", "No Staged Files"), a.statusMsg, "warning")
+			return
+		}
+		amend := a.gitAmend
+		a.gitCommitMsg = ""
+		a.gitAmend = false
+		label := "Git Commit"
+		if andPush {
+			label = a.tr("提交并推送", "Commit & Push")
+		}
+		a.runGitOp(label, func(ctx context.Context) error {
+			if stageAllFirst {
+				if err := a.gitRepo.StageAll(ctx); err != nil {
+					return err
+				}
+			}
+			if andPush {
+				return a.gitRepo.CommitAndPush(ctx, msg, amend)
+			}
+			return a.gitRepo.Commit(ctx, msg, amend)
+		})
+	}
+
+	ui.Box(c.Key("git-commit-composer")).FillWidth().Shrink(0).Padding(8, 8, 8, 8).
+		BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
+		ui.Column(c).FillWidth().Shrink(0).Radius(theme.RadiusBar).Background(p.GroupBg).
+			BorderWidth(1).BorderColor(p.Border).Clip().Children(func() {
+			// Top row: Amend checkbox + staged file count badge
+			ui.Row(c).Height(26).Shrink(0).Padding(4, 8, 0, 8).Gap(6).AlignItems(ui.Center).Children(func() {
+				amendRow := ui.Row(c.Key("git-amend-row")).Gap(6).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+				var chkClicked bool
+				amendRow.Children(func() {
+					if wincMicroCheckbox(c, p, "git-amend-chk", a.gitAmend, a.tr("修改上次提交 (Amend)", "Amend Last Commit")) {
+						chkClicked = true
+						a.gitAmend = !a.gitAmend
+					}
+					txtCol := p.TextMuted
+					if a.gitAmend {
+						txtCol = p.Text
+					}
+					ui.Text(c, a.tr("修改上次提交", "Amend")).FontSize(11).TextColor(txtCol)
+				})
+				if amendRow.Clicked() && !chkClicked {
+					a.gitAmend = !a.gitAmend
+				}
+
+				ui.Box(c).Grow(1)
+
+				if len(st.Staged) > 0 {
+					ui.Row(c).Height(16).Padding(0, 6).Center().Radius(8).
+						Background(p.Accent.Alpha(0.14)).Children(func() {
+						ui.Textf(c, a.tr("%d 已暂存", "%d staged"), len(st.Staged)).FontSize(9.5).Bold().TextColor(p.Accent)
+					})
+				}
+			})
+
+			// Multi-line commit message input
+			ui.Box(c).FillWidth().Height(54).Shrink(0).Padding(2, 4, 2, 4).Children(func() {
+				ta := ui.TextArea(c.Key("git-commit-msg"), &a.gitCommitMsg).Fill().
+					Background(ui.Transparent).BorderWidth(0).
+					Placeholder(a.tr("提交信息 (⌘↵ 提交)", "Commit message (⌘↵ to commit)"))
+				if ta.Focused() && c.Shortcut(ui.Cmd, ui.KeyEnter) {
+					doCommit(false, false)
+				}
+			})
+
+			// Action button row: [提交] [提交并推送...]  ...  [⌄]
+			canCommit := strings.TrimSpace(a.gitCommitMsg) != "" && (len(st.Staged) > 0 || a.gitAmend)
+			ui.Row(c).Height(32).Shrink(0).Padding(0, 6, 4, 6).Gap(5).AlignItems(ui.Center).Children(func() {
+				commitBtn := ui.Row(c.Key("git-commit-go")).Height(24).Padding(0, 10).
+					Center().Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+					Transition(theme.HoverTransition())
+				if canCommit {
+					commitBtn.Background(p.AccentFill)
+					if commitBtn.Hovered() {
+						commitBtn.Background(p.Accent)
+					}
+				} else {
+					commitBtn.Background(p.Hover)
+				}
+				commitBtn.Children(func() {
+					fg := p.TextDim
+					if canCommit {
+						fg = p.OnAccent
+					}
+					lbl := a.tr("提交", "Commit")
+					txt := ui.Text(c, lbl).FontSize(11.5).TextColor(fg)
+					if canCommit {
+						txt.Bold()
+					}
+				})
+				if commitBtn.Clicked() {
+					doCommit(false, false)
+				}
+
+				pushCommitBtn := ui.Row(c.Key("git-commit-push")).Height(24).Padding(0, 9).
+					Center().Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+					BorderWidth(1).BorderColor(p.Border).Transition(theme.HoverTransition())
+				if canCommit {
+					pushCommitBtn.Background(p.Hover)
+					if pushCommitBtn.Hovered() {
+						pushCommitBtn.Background(p.CurrentFile)
+					}
+				} else {
+					pushCommitBtn.Background(ui.Transparent)
+				}
+				pushCommitBtn.Children(func() {
+					fg := p.TextDim
+					if canCommit {
+						fg = p.Text
+					}
+					ui.Text(c, a.tr("提交并推送", "Commit & Push")).FontSize(11).TextColor(fg).SingleLine()
+				})
+				if pushCommitBtn.Clicked() {
+					doCommit(true, false)
+				}
+
+				ui.Box(c).Grow(1)
+
+				moreBtn := ui.Row(c.Key("git-commit-more")).Width(22).Height(22).
+					Center().Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+					Label(a.tr("更多提交操作", "More Commit Actions")).
+					Transition(theme.HoverTransition())
+				if moreBtn.Hovered() {
+					moreBtn.Background(p.Hover)
+				}
+				moreBtn.Children(func() {
+					theme.DrawIcon(c, theme.IconChevD, 9.5, p.TextMuted)
+				})
+				moreBtn.Menu(func(m *ui.Menu) {
+					hasMsg := strings.TrimSpace(a.gitCommitMsg) != ""
+					if m.Item(a.tr("暂存全部并提交", "Stage All & Commit")).Disabled(!hasMsg).Chosen() {
+						doCommit(false, true)
+					}
+					if m.Item(a.tr("暂存全部并提交推送", "Stage All, Commit & Push")).Disabled(!hasMsg).Chosen() {
+						doCommit(true, true)
+					}
+					m.Separator()
+					if m.Item(a.tr("储藏全部更改 (Stash)", "Stash All Changes")).Chosen() {
+						a.runGitOp("Git Stash", func(ctx context.Context) error { return a.gitRepo.StashSave(ctx, "") })
+					}
+					if m.Item(a.tr("查看所有更改 Diff", "View All Changes Diff")).Chosen() {
+						a.openAllChangesDiffTab(false)
+					}
+					if m.Item(a.tr("查看 Git 日志", "Open Git Log")).Chosen() {
+						a.openGitLogPanel()
+					}
+				})
+			})
+		})
+	})
 }

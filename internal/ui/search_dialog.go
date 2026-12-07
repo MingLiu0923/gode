@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -12,6 +13,85 @@ import (
 	"gode/internal/engine"
 	"gode/internal/theme"
 )
+
+var (
+	searchTreeMu        sync.Mutex
+	searchTreeCollapsed = map[*App]map[string]bool{}
+)
+
+func isSearchNodeCollapsed(a *App, key string) bool {
+	searchTreeMu.Lock()
+	defer searchTreeMu.Unlock()
+	m := searchTreeCollapsed[a]
+	return m != nil && m[key]
+}
+
+func toggleSearchNodeCollapsed(a *App, key string) {
+	searchTreeMu.Lock()
+	defer searchTreeMu.Unlock()
+	m := searchTreeCollapsed[a]
+	if m == nil {
+		m = map[string]bool{}
+		searchTreeCollapsed[a] = m
+	}
+	if m[key] {
+		delete(m, key)
+	} else {
+		m[key] = true
+	}
+}
+
+func resetSearchTreeCollapsed(a *App) {
+	searchTreeMu.Lock()
+	delete(searchTreeCollapsed, a)
+	searchTreeMu.Unlock()
+}
+
+type searchFileGroup struct {
+	relPath string
+	base    string
+	dir     string
+	indices []int
+}
+
+type searchDirGroup struct {
+	dir   string
+	files []*searchFileGroup
+	total int
+}
+
+func groupSearchMatches(results []engine.SearchMatch) []*searchDirGroup {
+	var dirOrder []*searchDirGroup
+	dirMap := map[string]*searchDirGroup{}
+	fileMap := map[string]*searchFileGroup{}
+
+	for i, h := range results {
+		rel := filepath.ToSlash(h.RelPath)
+		dir := filepath.ToSlash(filepath.Dir(rel))
+		if dir == "." {
+			dir = ""
+		}
+		dg, ok := dirMap[dir]
+		if !ok {
+			dg = &searchDirGroup{dir: dir}
+			dirMap[dir] = dg
+			dirOrder = append(dirOrder, dg)
+		}
+		fg, ok := fileMap[rel]
+		if !ok {
+			fg = &searchFileGroup{
+				relPath: rel,
+				base:    filepath.Base(rel),
+				dir:     dir,
+			}
+			fileMap[rel] = fg
+			dg.files = append(dg.files, fg)
+		}
+		fg.indices = append(fg.indices, i)
+		dg.total++
+	}
+	return dirOrder
+}
 
 // openSearchDialog opens Winc's floating Find-in-Files modal (⌘⇧F).
 func (a *App) openSearchDialog(prefill string) {
@@ -25,10 +105,12 @@ func (a *App) openSearchDialog(prefill string) {
 
 func (a *App) runGlobalReplace(onlyAbsPath string) {
 	req := engine.SearchRequest{
-		Query:         strings.TrimSpace(a.searchQuery),
-		CaseSensitive: a.searchCase,
-		Regex:         a.searchRegex,
-		FileMask:      a.searchMask,
+		Query:            strings.TrimSpace(a.searchQuery),
+		CaseSensitive:    a.searchCase,
+		Regex:            a.searchRegex,
+		WholeWord:        a.searchWholeWord,
+		PathGlob:         a.searchMask,
+		RespectGitIgnore: engine.BoolPtr(true),
 	}
 	if req.Query == "" {
 		return
@@ -43,7 +125,7 @@ func (a *App) runGlobalReplace(onlyAbsPath string) {
 	a.refreshFiles()
 	a.refreshGit()
 	a.triggerWorkspaceSearch()
-	a.statusMsg = fmt.Sprintf("全局替换完成：共替换 %d 处（%d 个文件）", count, files)
+	a.statusMsg = fmt.Sprintf(a.tr("全局替换完成：共替换 %d 处（%d 个文件）", "Replaced %d occurrences across %d files"), count, files)
 }
 
 // triggerWorkspaceSearch runs WorkspaceSearch off the UI thread, cancelling any
@@ -52,6 +134,7 @@ func (a *App) triggerWorkspaceSearch() {
 	q := strings.TrimSpace(a.searchQuery)
 	a.searchSeq++
 	seq := a.searchSeq
+	resetSearchTreeCollapsed(a)
 	if a.searchCancel != nil {
 		a.searchCancel()
 		a.searchCancel = nil
@@ -64,11 +147,13 @@ func (a *App) triggerWorkspaceSearch() {
 	}
 
 	req := engine.SearchRequest{
-		Query:         q,
-		CaseSensitive: a.searchCase,
-		Regex:         a.searchRegex,
-		FileMask:      a.searchMask,
-		MaxResults:    200,
+		Query:            q,
+		CaseSensitive:    a.searchCase,
+		Regex:            a.searchRegex,
+		WholeWord:        a.searchWholeWord,
+		PathGlob:         a.searchMask,
+		RespectGitIgnore: engine.BoolPtr(true),
+		MaxResults:       200,
 	}
 
 	// Headless / Tester mode (no live window): run synchronously with short timeout so tests observe results deterministically.
@@ -118,83 +203,97 @@ func (a *App) triggerWorkspaceSearch() {
 	}()
 }
 
-// searchDialogModal renders Winc's floating Find-in-Files dialog (search_dialog.rs)
-// with live match list on top and syntax-contextual code preview below.
+// searchDialogModal renders Winc's floating Find-in-Files Liquid Glass dialog
+// with Whole-Word, glob filtering, List ↔ Tree grouped results, and live code preview.
 func (a *App) searchDialogModal(c *ui.Context, p theme.Palette) {
 	if !a.searchDialogOpen {
 		return
 	}
 
-	wincDialog(c, p, &a.searchDialogOpen, 780, 560, false, func() {
+	wincDialog(c, p, &a.searchDialogOpen, 800, 570, false, func() {
 		ui.Column(c).Fill().Children(func() {
 			// Top query bar
 			prevQ, prevMask := a.searchQuery, a.searchMask
-			ui.Column(c).Padding(10, 12).Gap(7).Background(p.GroupBg).
+			headerBg := p.GroupBg.Alpha(0.65)
+			ui.Column(c).Padding(10, 12).Gap(7).Background(headerBg).
 				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 				ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
 					theme.DrawIcon(c, theme.IconSearch, 13.5, p.TextMuted)
-					ui.SearchField(c, &a.searchQuery).Grow(1).AutoFocus().Placeholder("在项目中全局搜索...")
+					ui.SearchField(c, &a.searchQuery).Grow(1).AutoFocus().Placeholder(a.tr("在项目中全局搜索...", "Search across workspace..."))
 
-					if searchOptChip(c, p, "sd-case", "Aa", a.searchCase, "区分大小写") {
+					if searchOptChip(c, p, "sd-case", "Aa", a.searchCase, a.tr("区分大小写", "Match Case")) {
 						a.searchCase = !a.searchCase
 						a.triggerWorkspaceSearch()
 					}
-					if searchOptChip(c, p, "sd-regex", ".*", a.searchRegex, "正则表达式") {
+					if searchOptChip(c, p, "sd-word", "W", a.searchWholeWord, a.tr("全字匹配", "Match Whole Word")) {
+						a.searchWholeWord = !a.searchWholeWord
+						a.triggerWorkspaceSearch()
+					}
+					if searchOptChip(c, p, "sd-regex", ".*", a.searchRegex, a.tr("正则表达式", "Regular Expression")) {
 						a.searchRegex = !a.searchRegex
 						a.triggerWorkspaceSearch()
 					}
 
-					ui.TextInput(c, &a.searchMask).Width(105).Placeholder("如 *.go")
+					ui.TextInput(c, &a.searchMask).Width(118).Placeholder(a.tr("如 *.go, !*_test.go", "e.g. *.go, !*_test.go"))
 
-					if searchOptChip(c, p, "sd-rep-tog", "替换", a.searchReplaceOpen, "展开/收起全局替换 (⇧⌘R)") {
+					treeLbl := a.tr("树形", "Tree")
+					treeTip := a.tr("切换列表 / 按目录与文件分组树形结果视图", "Toggle List / Grouped Tree results")
+					if searchOptChip(c, p, "sd-tree-mode", treeLbl, a.searchTreeMode, treeTip) {
+						a.searchTreeMode = !a.searchTreeMode
+					}
+
+					if searchOptChip(c, p, "sd-rep-tog", a.tr("替换", "Replace"), a.searchReplaceOpen, a.tr("展开/收起全局替换 (⇧⌘R)", "Toggle Global Replace (⇧⌘R)")) {
 						a.searchReplaceOpen = !a.searchReplaceOpen
 					}
-					if wincPillBtn(c, p, "sd-dock", "固定到面板", false) {
+					if wincPillBtn(c, p, "sd-dock", a.tr("固定到面板", "Dock"), false) {
 						a.searchDialogOpen = false
 						a.showSidebar = true
 						a.sidebarTab = 1
-						a.statusMsg = "已将搜索结果固定到左侧搜索面板"
+						a.statusMsg = a.tr("已将搜索结果固定到左侧搜索面板", "Pinned search results to sidebar")
 					}
-					if wincIconBtn(c, p, "sd-close", theme.IconClose, 22, false, false, "关闭 (Esc)") {
+					if wincIconBtn(c, p, "sd-close", theme.IconClose, 22, false, false, a.tr("关闭 (Esc)", "Close (Esc)")) {
 						a.searchDialogOpen = false
 					}
 				})
 
 				if a.searchReplaceOpen {
 					ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
-						ui.Text(c, "替换为").FontSize(11).TextColor(p.TextMuted).Width(42)
-						ui.TextInput(c, &a.searchReplaceText).Grow(1).Placeholder("输入全局替换内容...")
+						ui.Text(c, a.tr("替换为", "Replace")).FontSize(11).TextColor(p.TextMuted).Width(44)
+						ui.TextInput(c, &a.searchReplaceText).Grow(1).Placeholder(a.tr("输入全局替换内容...", "Replacement text..."))
 						if len(a.searchResults) > 0 {
 							selFile := a.searchResults[min(a.searchSelIdx, len(a.searchResults)-1)].AbsPath
-							if wincPillBtn(c, p, "sd-rep-file", "替换此文件", false) {
+							if wincPillBtn(c, p, "sd-rep-file", a.tr("替换此文件", "Replace File"), false) {
 								a.runGlobalReplace(selFile)
 							}
-							if wincPillBtn(c, p, "sd-rep-all", "全部替换", true) {
+							if wincPillBtn(c, p, "sd-rep-all", a.tr("全部替换", "Replace All"), true) {
 								a.runGlobalReplace("")
 							}
 						}
 					})
 				}
 
-				ui.Row(c).AlignItems(ui.Center).FillWidth().Children(func() {
-					status := "输入关键词搜索全工程代码"
+				ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
+					if a.searchRunning {
+						wincSpinner(c, 11, p.Accent)
+					}
+					status := a.tr("输入关键词搜索全工程代码（自动遵循 .gitignore）", "Type to search workspace (.gitignore respected)")
 					if a.searchErr != "" {
 						status = "⚠ " + a.searchErr
 					} else if a.searchRunning {
-						status = "正在搜索..."
+						status = a.tr("正在搜索...", "Searching...")
 					} else if strings.TrimSpace(a.searchQuery) != "" {
 						fileSet := map[string]bool{}
 						for _, h := range a.searchResults {
 							fileSet[h.RelPath] = true
 						}
-						status = fmt.Sprintf("找到 %d 处匹配（跨 %d 个文件）", len(a.searchResults), len(fileSet))
+						status = fmt.Sprintf(a.tr("找到 %d 处匹配（跨 %d 个文件）", "%d matches across %d files"), len(a.searchResults), len(fileSet))
 					}
 					col := p.TextDim
 					if a.searchErr != "" {
 						col = p.Error
 					}
 					ui.Text(c, status).FontSize(11).TextColor(col).Grow(1)
-					ui.Text(c, "↑↓ 预览 · Enter 打开 · Esc 关闭").FontSize(10.5).TextColor(p.TextDim)
+					ui.Text(c, a.tr("↑↓ 预览 · Enter 打开 · Esc 关闭", "↑↓ Preview · Enter Open · Esc Close")).FontSize(10.5).TextColor(p.TextDim)
 				})
 			})
 			if a.searchQuery != prevQ || a.searchMask != prevMask {
@@ -218,21 +317,28 @@ func (a *App) searchDialogModal(c *ui.Context, p theme.Palette) {
 				}
 			}
 
-			// Top half: Match list
-			ui.Scroll(c).Height(225).FillWidth().BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+			// Top half: Match list (flat List or collapsible grouped Tree)
+			ui.Scroll(c).Height(232).FillWidth().BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 				ui.Column(c).Padding(4, 6).Gap(2).FillWidth().Children(func() {
 					if len(a.searchResults) == 0 {
-						msg := "输入关键词立即搜索..."
+						msg := a.tr("输入关键词立即搜索...", "Type keywords to search...")
 						if strings.TrimSpace(a.searchQuery) != "" && !a.searchRunning {
-							msg = "未找到匹配结果"
+							msg = a.tr("未找到匹配结果", "No matches found")
 						}
 						ui.Text(c, msg).FontSize(12).TextColor(p.TextDim).Padding(12)
 						return
 					}
+
+					if a.searchTreeMode {
+						a.renderSearchTreeResults(c, p)
+						return
+					}
+
 					for i, h := range a.searchResults {
 						sel := i == a.searchSelIdx
 						row := ui.Row(c.Key(fmt.Sprintf("sdh:%s:%d:%d", h.RelPath, h.Line, i))).
-							Height(28).Padding(0, 8).Gap(8).AlignItems(ui.Center).Radius(theme.RadiusRow)
+							Height(28).Padding(0, 8).Gap(8).AlignItems(ui.Center).Radius(theme.RadiusRow).
+							Cursor(ui.CursorPointer)
 						if sel {
 							row.Background(p.AccentFill)
 						} else if row.Hovered() {
@@ -246,7 +352,7 @@ func (a *App) searchDialogModal(c *ui.Context, p theme.Palette) {
 							theme.DrawFileIcon(c, filepath.Base(h.RelPath), p)
 							ui.Text(c, filepath.Base(h.RelPath)).FontSize(12).Bold().TextColor(nameCol)
 							ui.Textf(c, ":%d", h.Line).FontSize(11).TextColor(lineCol)
-							ui.Text(c, h.Text).FontSize(11.5).TextColor(codeCol).Grow(1)
+							ui.Text(c, strings.TrimSpace(h.Text)).FontSize(11.5).TextColor(codeCol).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 						})
 						if row.Clicked() {
 							if sel {
@@ -262,18 +368,18 @@ func (a *App) searchDialogModal(c *ui.Context, p theme.Palette) {
 			})
 
 			// Bottom half: Live code preview of selected hit
-			ui.Column(c).Grow(1).FillWidth().Background(p.CardBg).Children(func() {
+			ui.Column(c).Grow(1).FillWidth().Background(p.CardBg.Alpha(0.85)).Children(func() {
 				if len(a.searchResults) == 0 || a.searchSelIdx >= len(a.searchResults) {
 					ui.Column(c).Grow(1).Center().Children(func() {
-						ui.Text(c, "选中任意匹配行以实时预览上下文代码").FontSize(12).TextColor(p.TextDim)
+						ui.Text(c, a.tr("选中任意匹配行以实时预览上下文代码", "Select a match to preview surrounding code")).FontSize(12).TextColor(p.TextDim)
 					})
 					return
 				}
 				hit := a.searchResults[a.searchSelIdx]
-				ui.Row(c).Height(26).Padding(0, 12).AlignItems(ui.Center).Background(p.GroupBg).
+				ui.Row(c).Height(26).Padding(0, 12).AlignItems(ui.Center).Background(p.GroupBg.Alpha(0.75)).
 					BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-					ui.Textf(c, "%s · 第 %d 行", hit.RelPath, hit.Line).FontSize(11).TextColor(p.TextMuted).Grow(1)
-					if wincPillBtn(c, p, "sd-open-hit", "打开并跳转", true) {
+					ui.Textf(c, a.tr("%s · 第 %d 行", "%s · Line %d"), hit.RelPath, hit.Line).FontSize(11).TextColor(p.TextMuted).Grow(1)
+					if wincPillBtn(c, p, "sd-open-hit", a.tr("打开并跳转", "Open & Jump"), true) {
 						a.pushHistory()
 						a.navigateTo(hit.AbsPath, hit.Line, hit.Col)
 						a.searchDialogOpen = false
@@ -309,8 +415,107 @@ func (a *App) searchDialogModal(c *ui.Context, p theme.Palette) {
 	})
 }
 
+func (a *App) renderSearchTreeResults(c *ui.Context, p theme.Palette) {
+	dirGroups := groupSearchMatches(a.searchResults)
+	for _, dg := range dirGroups {
+		dirKey := "dir:" + dg.dir
+		dirCollapsed := dg.dir != "" && isSearchNodeCollapsed(a, dirKey)
+		fileIndent := float32(6)
+
+		if dg.dir != "" {
+			fileIndent = 20
+			dirRow := ui.Row(c.Key("sdd:"+dg.dir)).Height(25).Padding(0, 8, 0, 6).Gap(6).
+				AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer)
+			if dirRow.Hovered() {
+				dirRow.Background(p.Hover)
+			}
+			dirRow.Children(func() {
+				chev := theme.IconChevD
+				if dirCollapsed {
+					chev = theme.IconChevR
+				}
+				theme.DrawIcon(c, chev, 9, p.TextDim)
+				theme.DrawIcon(c, theme.IconFolder, 12.5, p.TextMuted)
+				ui.Text(c, dg.dir).FontSize(11.5).Bold().TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				ui.Row(c).Height(16).Padding(0, 6).Center().Radius(8).Background(p.Hover).Children(func() {
+					ui.Textf(c, "%d", dg.total).FontSize(10).TextColor(p.TextDim)
+				})
+			})
+			if dirRow.Clicked() {
+				toggleSearchNodeCollapsed(a, dirKey)
+			}
+			if dirCollapsed {
+				continue
+			}
+		}
+
+		for _, fg := range dg.files {
+			fileKey := "file:" + fg.relPath
+			fileCollapsed := isSearchNodeCollapsed(a, fileKey)
+			fileRow := ui.Row(c.Key("sdf:"+fg.relPath)).Height(26).Padding(0, 8, 0, fileIndent).Gap(6).
+				AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer)
+			if fileRow.Hovered() {
+				fileRow.Background(p.Hover)
+			}
+			fileRow.Children(func() {
+				chev := theme.IconChevD
+				if fileCollapsed {
+					chev = theme.IconChevR
+				}
+				theme.DrawIcon(c, chev, 9, p.TextDim)
+				theme.DrawFileIcon(c, fg.base, p)
+				ui.Text(c, fg.base).FontSize(12).Bold().TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				ui.Row(c).Height(16).Padding(0, 6).Center().Radius(8).Background(p.Accent.Alpha(0.16)).Children(func() {
+					ui.Textf(c, "%d", len(fg.indices)).FontSize(10).Bold().TextColor(p.Accent)
+				})
+			})
+			if fileRow.Clicked() {
+				toggleSearchNodeCollapsed(a, fileKey)
+			}
+			if fileCollapsed {
+				continue
+			}
+
+			hitIndent := fileIndent + 20
+			for _, hitIdx := range fg.indices {
+				h := a.searchResults[hitIdx]
+				sel := hitIdx == a.searchSelIdx
+				row := ui.Row(c.Key(fmt.Sprintf("sdth:%s:%d:%d", h.RelPath, h.Line, hitIdx))).
+					Height(25).Padding(0, 8, 0, hitIndent).Gap(8).AlignItems(ui.Center).
+					Radius(theme.RadiusRow).Cursor(ui.CursorPointer)
+				if sel {
+					row.Background(p.AccentFill)
+				} else if row.Hovered() {
+					row.Background(p.Hover)
+				}
+				row.Children(func() {
+					lineCol, codeCol := p.TextDim, p.TextMuted
+					if sel {
+						lineCol, codeCol = p.OnAccent.Alpha(0.85), p.OnAccent
+					}
+					ui.Textf(c, ":%d", h.Line).FontSize(10.5).Bold().TextColor(lineCol).Width(36)
+					ui.Text(c, strings.TrimSpace(h.Text)).FontSize(11.5).TextColor(codeCol).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				})
+				if row.Clicked() {
+					if sel {
+						a.pushHistory()
+						a.navigateTo(h.AbsPath, h.Line, h.Col)
+						a.searchDialogOpen = false
+						return
+					}
+					a.searchSelIdx = hitIdx
+				}
+			}
+		}
+	}
+}
+
 func searchOptChip(c *ui.Context, p theme.Palette, key, label string, active bool, tip string) bool {
-	chip := ui.Row(c.Key(key)).Height(22).Padding(0, 6).Center().Radius(4).Label(tip)
+	chip := ui.Row(c.Key(key)).Height(22).Padding(0, 6).Center().Radius(4).
+		Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+	if tip != "" {
+		chip.Label(tip).Tooltip(tip)
+	}
 	fg := p.TextMuted
 	if active {
 		chip.Background(p.Selected).BorderWidth(1).BorderColor(p.Accent)

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
@@ -56,11 +57,40 @@ type navEntry struct {
 	col     int
 }
 
+type diffTabKind int
+
+const (
+	diffTabFile diffTabKind = iota
+	diffTabAllChanges
+	diffTabStash
+	diffTabCompare
+)
+
+type diffTab struct {
+	Key           string
+	Kind          diffTabKind
+	Title         string
+	RelPath       string
+	Staged        bool
+	StashRef      string
+	Result        *git.FileDiffResult
+	MultiFiles    []git.FileDiffData
+	FocusHunk     int
+	FocusFile     int
+	ExpandedGaps  map[string]bool
+	SelectedLines map[string]map[int]bool
+	Loading       bool
+	Err           string
+}
+
 // App drives the Winc-Island MyGo native GUI backed by a live engine.Engine.
 type App struct {
 	eng               *engine.Engine
 	mcpLabel          string
 	onWorkspaceSwitch func(*engine.Engine)
+	onOpenNewWindow   func(string)
+	onWindowClosed    func()
+	onInstallCLI      func() (string, error)
 
 	cfgPath  string
 	cfg      config.Settings
@@ -74,34 +104,49 @@ type App struct {
 	recentFiles    []string // GoLand ⌘E persistent recent files (includes closed files, max 30)
 	activeAbs      string   // active tab's clean absPath
 	provisionalAbs string   // Winc-style preview tab slot (italic; replaced on next single-click)
+	diffTabs       []*diffTab
+	activeDiffKey  string   // non-empty when an independent Diff Tab is active in the Editor Island
 	splitOpen      bool     // Winc side-by-side Split Editor open
 	splitWidth     float32  // left pane width when split is open
 	splitAbs       string   // file shown in right split pane
+	splitOpenOrder []string // right split pane's own multi-tab list
 	splitEditor    *editor.State
 	tabs           map[string]*editorTab
-	expandedDirs  map[string]bool
-	treeFilter    string
+	expandedDirs   map[string]bool
+	treeFilter     string
 	treeFilterOpen bool
-	treeScroll    ui.ScrollState
+	treeScroll     ui.ScrollState
 	treeSelectedDir string
 	pendingTreeReveal string
-	treeEditMode  string // "", "new_file", "new_folder", "rename"
+	treeEditMode   string // "", "new_file", "new_folder", "rename"
 	treeEditTarget string
-	treeEditValue string
-	treeEditErr   string
+	treeEditValue  string
+	treeEditErr    string
+	fileTreeSortByModTime bool
+	tabListMenuOpen       bool
+	minimapDragging       bool
+	lastSyncedTheme       theme.ID
 
 	// Winc Island layout state
-	showSidebar  bool
-	sidebarTab   int // 0=Files, 1=Search, 2=Changes
-	sidebarWidth float32
-	outlineOpen  bool
-	showBottom   bool
-	panelMax     bool
-	bottomHeight float32
-	rightPanelW  float32
-	bottomTab    int
-	page         int // 0 = Editor, 1 = Changes (Diff)
-	diffLayout   int // 0 = Split, 1 = Unified
+	showSidebar     bool
+	sidebarTab      int // 0=Files, 1=Search, 2=Changes
+	sidebarWidth    float32
+	draggingSidebar bool
+	outlineOpen     bool
+	showBottom      bool
+	panelMax        bool
+	bottomHeight    float32
+	draggingBottom  bool
+	rightPanelW     float32
+	draggingRight   bool
+	bottomTab       int
+	showGitLog      bool
+	gitLogHeight    float32
+	draggingGitLog  bool
+	gitLogMax       bool
+	gitLogDetailW   float32
+	page            int // 0 = Editor, 1 = Changes (Diff)
+	diffLayout      int // 0 = Split, 1 = Unified
 
 	// Overlays & modals
 	quickOpen         bool
@@ -173,6 +218,8 @@ type App struct {
 	searchMask        string
 	searchCase        bool
 	searchRegex       bool
+	searchWholeWord   bool
+	searchTreeMode    bool
 	searchResults     []engine.SearchMatch
 	searchSelIdx      int
 	searchRunning     bool
@@ -197,6 +244,16 @@ type App struct {
 	ideaImportErr     string
 	editingActionID   string
 	editingStrokeText string
+	lspCustomLang     string
+	lspCustomCmd      string
+	lspCustomArgs     string
+	lspCustomExts     string
+	lspCustomErr      string
+	themeImportErr    string
+	themeImportNote   string
+	newThemeNameInput string
+	pendingToasts     []ui.Toast
+	fileDragDropHover bool
 
 	// In-app update check & SHA256-verified self-updater state
 	updateChecking      bool
@@ -218,6 +275,10 @@ type App struct {
 	// Multi-session embedded Ghostty terminals & Debug eval input
 	termSessions        []*termSession
 	activeTermID        int
+	termSplitOpen       bool
+	termSplitID         int
+	termSearchOpen      bool
+	termSearchQuery     string
 	nextTermSeq         int
 	evalInput           string
 	evalOutput          string
@@ -252,10 +313,18 @@ type App struct {
 	gitCommits        []git.Commit
 	gitSelectedSHA    string
 	gitSelectedFiles  []git.CommitFile
-	gitBranchFilter   string
-	gitLogQuery       string
-	gitCommitMsg      string
-	gitAmend          bool
+	gitBranchFilter      string
+	gitLogQuery          string
+	gitLogAuthorFilter   string
+	gitLogDateFilter     string
+	gitLogPathFilter     string
+	gitLogAuthors        []string
+	gitNumStatStaged     map[string]git.LineStat
+	gitNumStatUnstaged   map[string]git.LineStat
+	gitWorktreesExpanded bool
+	gitStashesExpanded   bool
+	gitCommitMsg         string
+	gitAmend             bool
 	branchTreeOpen    bool
 	btCollapsed       map[string]bool
 	branchPickerOpen  bool
@@ -289,55 +358,72 @@ type App struct {
 // NewApp constructs a configured App ready for either live execution via Run or
 // headless deterministic UI testing via ui.NewTester.
 func NewApp(eng *engine.Engine, mcpLabel, cfgPath string) *App {
+	return newApp(eng, mcpLabel, cfgPath, false)
+}
+
+func newApp(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit bool) *App {
 	cfg := config.Load(cfgPath)
 	diffLayout := 0
-	if cfg.DiffStyle == "unified" {
+	if cfg.DiffStyle == "unified" || cfg.DiffStyle == "inline" {
 		diffLayout = 1
 	}
+	SetUILocale(cfg.Locale)
 	a := &App{
-		eng:          eng,
-		mcpLabel:     mcpLabel,
-		cfgPath:      cfgPath,
-		cfg:          cfg,
-		bindings:     keymap.Resolve(cfg.KeymapPreset, cfg.KeymapOverrides),
-		tabs:         make(map[string]*editorTab),
-		expandedDirs: make(map[string]bool),
-		showSidebar:  true,
-		sidebarWidth: theme.SidebarDefaultW,
-		splitWidth:   540,
-		outlineOpen:  false,
-		showBottom:   false,
-		bottomHeight: theme.PanelDefaultH,
-		rightPanelW:  theme.PanelRightDockW,
-		bottomTab:    bottomTerminal,
-		diffLayout:   diffLayout,
-		settingsPage: "general",
-		searchMask:   "*.go",
-		gitRepo:      git.NewRepo(eng.RootDir()),
-		gitBranchFilter: "ALL",
-		branchTreeOpen: true,
-		btCollapsed:  make(map[string]bool),
-		gitBlameByFile: make(map[string][]git.BlameLine),
-		gitBlameLoading: make(map[string]bool),
-		expandedVars:    make(map[int]bool),
-		varChildren:     make(map[int][]dap.Variable),
-		testFilter:      "all",
-		profileKind:  "cpu",
-		syncTimers:   make(map[string]*time.Timer),
+		eng:                  eng,
+		mcpLabel:             mcpLabel,
+		cfgPath:              cfgPath,
+		cfg:                  cfg,
+		lastSyncedTheme:      cfg.Theme,
+		bindings:             keymap.Resolve(cfg.KeymapPreset, cfg.KeymapOverrides),
+		tabs:                 make(map[string]*editorTab),
+		expandedDirs:         make(map[string]bool),
+		showSidebar:          true,
+		sidebarWidth:         theme.SidebarDefaultW,
+		splitWidth:           540,
+		outlineOpen:          false,
+		showBottom:           false,
+		bottomHeight:         theme.PanelDefaultH,
+		rightPanelW:          theme.PanelRightDockW,
+		bottomTab:            bottomTerminal,
+		gitLogHeight:         330,
+		gitLogDetailW:        320,
+		diffLayout:           diffLayout,
+		settingsPage:         "general",
+		searchMask:           "",
+		gitRepo:              git.NewRepo(eng.RootDir()),
+		gitBranchFilter:      "ALL",
+		branchTreeOpen:       true,
+		btCollapsed:          make(map[string]bool),
+		gitBlameByFile:       make(map[string][]git.BlameLine),
+		gitBlameLoading:      make(map[string]bool),
+		gitNumStatStaged:     make(map[string]git.LineStat),
+		gitNumStatUnstaged:   make(map[string]git.LineStat),
+		gitWorktreesExpanded: true,
+		gitStashesExpanded:   false,
+		expandedVars:         make(map[int]bool),
+		varChildren:          make(map[int][]dap.Variable),
+		testFilter:           "all",
+		profileKind:          "cpu",
+		syncTimers:           make(map[string]*time.Timer),
 	}
 	eng.SetGUIAttached(true)
 	eng.SetMCPPolicy(cfg.MCPMode, false)
+	eng.ConfigureLSPs(cfg.BuildLSPConfigs())
 	config.RecordRecentWorkspace(&a.cfg, eng.RootDir())
 	_ = config.Save(cfgPath, a.cfg)
-	a.refreshFiles()
-	a.refreshGit()
 	if cfgPath == config.DefaultPath() {
 		a.runConfigs = config.LoadRunConfigs(eng.RootDir())
 	}
-	if !a.restoreSession() {
-		if initial := pickInitialFile(a.files); initial != "" {
-			a.openFileTab(initial)
+	if !asyncInit {
+		a.refreshFiles()
+		a.refreshGit()
+		if !a.restoreSession() {
+			if initial := pickInitialFile(a.files); initial != "" {
+				a.openFileTab(initial)
+			}
 		}
+	} else {
+		a.restoreSession()
 	}
 	return a
 }
@@ -354,15 +440,25 @@ func (a *App) restoreSession() bool {
 	if sess.SidebarWidth >= 180 && sess.SidebarWidth <= 480 {
 		a.sidebarWidth = sess.SidebarWidth
 	}
+	if sess.TerminalHeight >= 140 && sess.TerminalHeight <= 560 {
+		a.bottomHeight = sess.TerminalHeight
+	}
+	if sess.GitLogHeight >= 180 && sess.GitLogHeight <= 620 {
+		a.gitLogHeight = sess.GitLogHeight
+	}
 	if sess.ShowSidebar != nil {
 		a.showSidebar = *sess.ShowSidebar
 	}
 	if sess.ShowBottom != nil {
 		a.showBottom = *sess.ShowBottom
+	} else if sess.TerminalOpen {
+		a.showBottom = true
 	}
+	a.showGitLog = sess.GitLogOpen
 	a.bottomTab = sess.BottomTab
 
 	openedAny := false
+	restoredUnsaved := 0
 	for _, rel := range sess.OpenFiles {
 		abs := filepath.Clean(filepath.Join(a.eng.RootDir(), filepath.FromSlash(rel)))
 		if _, err := os.Stat(abs); err != nil {
@@ -372,6 +468,12 @@ func (a *App) restoreSession() bool {
 			if !slices.Contains(a.openOrder, tab.doc.AbsPath) {
 				a.openOrder = append(a.openOrder, tab.doc.AbsPath)
 			}
+			if a.cfg.HotExit && len(sess.UnsavedBuffers) > 0 {
+				if unsaved, ok := sess.UnsavedBuffers[rel]; ok && unsaved != tab.doc.Buffer.String() {
+					tab.doc.Buffer.Edit(editor.Edit{Start: 0, End: tab.doc.Buffer.Len(), Text: unsaved})
+					restoredUnsaved++
+				}
+			}
 			if cur, ok := sess.Cursors[rel]; ok && (cur.Line > 0 || cur.Col > 0) {
 				tab.editor.GoTo(editor.Pos{Line: cur.Line, Col: cur.Col})
 			}
@@ -380,6 +482,27 @@ func (a *App) restoreSession() bool {
 	}
 	if !openedAny {
 		return false
+	}
+	if len(sess.SplitRightTabs) > 0 {
+		for _, rel := range sess.SplitRightTabs {
+			abs := filepath.Clean(filepath.Join(a.eng.RootDir(), filepath.FromSlash(rel)))
+			if _, err := os.Stat(abs); err == nil {
+				a.openInSplit(abs)
+			}
+		}
+		if sess.ActiveSplitTab != "" {
+			abs := filepath.Clean(filepath.Join(a.eng.RootDir(), filepath.FromSlash(sess.ActiveSplitTab)))
+			if _, err := os.Stat(abs); err == nil {
+				a.openInSplit(abs)
+			}
+		}
+	}
+	if restoredUnsaved > 0 {
+		a.notifyToast(
+			a.tr("已恢复未保存修改 (Hot Exit)", "Restored Unsaved Buffers (Hot Exit)"),
+			fmt.Sprintf(a.tr("已自动恢复 %d 个文件的未保存内容", "Restored %d unsaved file(s)"), restoredUnsaved),
+			"info",
+		)
 	}
 	if sess.ActiveFile != "" {
 		abs := filepath.Clean(filepath.Join(a.eng.RootDir(), filepath.FromSlash(sess.ActiveFile)))
@@ -406,11 +529,19 @@ func (a *App) saveSession() {
 	showSB := a.showSidebar
 	showBot := a.showBottom
 	sess := config.WorkspaceSession{
-		Cursors:      make(map[string]config.CursorPos, len(a.openOrder)),
-		SidebarWidth: a.sidebarWidth,
-		ShowSidebar:  &showSB,
-		ShowBottom:   &showBot,
-		BottomTab:    a.bottomTab,
+		Cursors:             make(map[string]config.CursorPos, len(a.openOrder)),
+		SidebarWidth:        a.sidebarWidth,
+		TerminalHeight:      a.bottomHeight,
+		GitLogHeight:        a.gitLogHeight,
+		GitLogOpen:          a.showGitLog,
+		TerminalOpen:        a.showBottom && a.bottomTab == bottomTerminal,
+		TerminalDockedRight: a.cfg.PanelDockRight,
+		ShowSidebar:         &showSB,
+		ShowBottom:          &showBot,
+		BottomTab:           a.bottomTab,
+	}
+	if a.cfg.HotExit {
+		sess.UnsavedBuffers = make(map[string]string)
 	}
 	for _, abs := range a.openOrder {
 		if tab, ok := a.tabs[abs]; ok && tab.doc != nil && !strings.HasPrefix(tab.doc.RelPath, "..") {
@@ -420,6 +551,20 @@ func (a *App) saveSession() {
 			sess.Cursors[rel] = config.CursorPos{Line: pos.Line, Col: pos.Col}
 			if abs == a.activeAbs {
 				sess.ActiveFile = rel
+			}
+			if a.cfg.HotExit && tab.doc.Buffer.Modified() && !tab.doc.LargeFile && !tab.doc.BinaryFile {
+				sess.UnsavedBuffers[rel] = tab.doc.Buffer.String()
+			}
+		}
+	}
+	if a.splitOpen && len(a.splitOpenOrder) > 0 {
+		for _, abs := range a.splitOpenOrder {
+			if rel, err := filepath.Rel(a.eng.RootDir(), abs); err == nil && !strings.HasPrefix(rel, "..") {
+				relSlash := filepath.ToSlash(rel)
+				sess.SplitRightTabs = append(sess.SplitRightTabs, relSlash)
+				if abs == a.splitAbs {
+					sess.ActiveSplitTab = relSlash
+				}
 			}
 		}
 	}
@@ -476,12 +621,17 @@ func (a *App) bindEngineHooks(eng *engine.Engine) {
 	})
 }
 
-// RunOptions configures optional initial target file/line and workspace switch hook.
+// RunOptions configures optional initial target file/line and workspace lifecycle hooks.
 type RunOptions struct {
 	InitialFile       string
 	InitialLine       int
 	InitialCol        int
+	DiffLeft          string
+	DiffRight         string
 	OnWorkspaceSwitch func(*engine.Engine)
+	OnOpenNewWindow   func(dir string)
+	OnWindowClosed    func()
+	OnInstallCLI      func() (string, error)
 }
 
 // Run launches the MyGo desktop application and blocks until exit.
@@ -496,49 +646,20 @@ func Run(eng *engine.Engine, mcpLabel string, onSwitch ...func(*engine.Engine)) 
 
 // RunWithOptions launches the MyGo desktop application with full startup options.
 func RunWithOptions(eng *engine.Engine, mcpLabel string, opts RunOptions) error {
-	a := NewApp(eng, mcpLabel, config.DefaultPath())
-	a.onWorkspaceSwitch = opts.OnWorkspaceSwitch
-	if opts.InitialFile != "" {
-		a.navigateTo(opts.InitialFile, max(1, opts.InitialLine), max(1, opts.InitialCol))
-	}
-	a.bindEngineHooks(eng)
-	eng.StartWatcher(1200 * time.Millisecond)
-
 	mygo.App.WhenReady(func() {
-		mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
-			{Role: mygo.RoleAppMenu},
-			{Role: mygo.RoleEditMenu},
-			{Role: mygo.RoleWindowMenu},
-		}))
-		title := fmt.Sprintf("Gode — %s", filepath.Base(eng.RootDir()))
-		a.win = mygo.NewWindow(mygo.WindowOptions{
-			Title:          title,
-			Width:          1420,
-			Height:         900,
-			TitleBarStyle:  mygo.TitleBarHiddenInset,
-			TitleBarHeight: int(theme.TopBarHeight + theme.IslandMargin),
-			Content:        ui.View(a.view),
-		})
-		a.win.OnClosed(func() {
-			a.saveSession()
-			a.closeAllTerminals()
-		})
-		time.AfterFunc(2500*time.Millisecond, func() {
-			if a.win != nil {
-				a.win.Update(func() {
-					a.checkForUpdatesAsync(false)
-				})
-			}
-		})
+		installAppMenuBar()
+		OpenWorkspaceWindow(eng, mcpLabel, opts)
 	})
-
 	return mygo.App.Run()
 }
 
 func pickInitialFile(files []engine.FileEntry) string {
-	for _, f := range files {
-		if filepath.Ext(f.RelPath) == ".go" {
-			return f.AbsPath
+	preferredExts := []string{".go", ".java", ".ts", ".tsx", ".py", ".rs", ".kt", ".js", ".jsx", ".md"}
+	for _, ext := range preferredExts {
+		for _, f := range files {
+			if strings.EqualFold(filepath.Ext(f.RelPath), ext) {
+				return f.AbsPath
+			}
 		}
 	}
 	if len(files) > 0 {
@@ -568,6 +689,8 @@ func (a *App) openFileTab(path string) {
 		a.statusMsg = err.Error()
 		return
 	}
+	a.activeDiffKey = ""
+	a.page = 0
 	a.activeAbs = tab.doc.AbsPath
 	if a.provisionalAbs == tab.doc.AbsPath {
 		a.provisionalAbs = ""
@@ -592,6 +715,8 @@ func (a *App) openFilePreview(path string) {
 		return
 	}
 	abs := tab.doc.AbsPath
+	a.activeDiffKey = ""
+	a.page = 0
 	// If already open, activate it (and pin if clicking the current preview tab again).
 	if slices.Contains(a.openOrder, abs) {
 		if a.provisionalAbs == abs && a.activeAbs == abs {
@@ -637,7 +762,11 @@ func (a *App) openInSplit(path string) {
 		a.splitEditor = st
 		a.splitAbs = tab.doc.AbsPath
 	}
+	if !slices.Contains(a.splitOpenOrder, tab.doc.AbsPath) {
+		a.splitOpenOrder = append(a.splitOpenOrder, tab.doc.AbsPath)
+	}
 	a.splitOpen = true
+	a.activeDiffKey = ""
 	a.page = 0
 }
 
@@ -670,16 +799,30 @@ func (a *App) closeTab(absPath string) {
 	if a.provisionalAbs == absPath {
 		a.provisionalAbs = ""
 	}
+	if idx := slices.Index(a.splitOpenOrder, absPath); idx >= 0 {
+		a.splitOpenOrder = slices.Delete(a.splitOpenOrder, idx, idx+1)
+	}
 	if a.splitAbs == absPath {
-		a.splitOpen = false
-		a.splitAbs = ""
-		a.splitEditor = nil
+		if len(a.splitOpenOrder) > 0 {
+			next := a.splitOpenOrder[len(a.splitOpenOrder)-1]
+			a.splitAbs = ""
+			a.splitEditor = nil
+			a.openInSplit(next)
+		} else {
+			a.splitOpen = false
+			a.splitAbs = ""
+			a.splitEditor = nil
+		}
 	}
 	idx := slices.Index(a.openOrder, absPath)
 	if idx < 0 {
 		return
 	}
 	a.openOrder = slices.Delete(a.openOrder, idx, idx+1)
+	delete(a.tabs, absPath)
+	if a.eng != nil {
+		a.eng.CloseDocument(absPath)
+	}
 	if a.activeAbs == absPath {
 		if len(a.openOrder) == 0 {
 			a.activeAbs = ""
@@ -1092,8 +1235,12 @@ func (a *App) scheduleLSPSync(doc *engine.Document) {
 	if t, ok := a.syncTimers[doc.AbsPath]; ok {
 		t.Stop()
 	}
-	a.syncTimers[doc.AbsPath] = time.AfterFunc(180*time.Millisecond, func() {
+	autoSave := a.cfg.AutoSave
+	a.syncTimers[doc.AbsPath] = time.AfterFunc(220*time.Millisecond, func() {
 		a.eng.SyncDocument(doc)
+		if autoSave && doc.Buffer.Modified() && !doc.BinaryFile {
+			_ = a.eng.SaveFile(context.Background(), doc.AbsPath)
+		}
 	})
 }
 
@@ -1114,7 +1261,278 @@ func (a *App) currentTab() *editorTab {
 
 func (a *App) activePalette(c *ui.Context) theme.Palette {
 	sysDark := c.Theme().Dark
-	return theme.Resolve(a.cfg.Theme, sysDark)
+	// Preserve direct programmatic overrides (e.g. unit tests / legacy command palette).
+	if a.cfg.Theme != "" && a.cfg.Theme != a.lastSyncedTheme {
+		return theme.Resolve(a.cfg.Theme, sysDark)
+	}
+	return theme.Resolve(theme.ID(a.cfg.EffectiveTheme(sysDark)), sysDark)
+}
+
+func (a *App) setThemeMode(mode string) {
+	a.cfg.ThemeMode = mode
+	switch mode {
+	case "light":
+		a.cfg.Theme = theme.ID(a.cfg.LightTheme)
+	case "dark":
+		a.cfg.Theme = theme.ID(a.cfg.DarkTheme)
+	default:
+		a.cfg.ThemeMode = "system"
+		a.cfg.Theme = theme.System
+	}
+	a.lastSyncedTheme = a.cfg.Theme
+	a.persistSettings()
+}
+
+func (a *App) selectTheme(id theme.ID, dark bool) {
+	if dark {
+		a.cfg.DarkTheme = string(id)
+		if a.cfg.ThemeMode == "light" {
+			a.cfg.ThemeMode = "dark"
+		}
+	} else {
+		a.cfg.LightTheme = string(id)
+		if a.cfg.ThemeMode == "dark" {
+			a.cfg.ThemeMode = "light"
+		}
+	}
+	if a.cfg.ThemeMode != "system" {
+		a.cfg.Theme = id
+	} else {
+		a.cfg.Theme = theme.System
+	}
+	a.lastSyncedTheme = a.cfg.Theme
+	a.persistSettings()
+}
+
+func (a *App) notifyToast(title, desc, kind string) {
+	a.pendingToasts = append(a.pendingToasts, ui.Toast{
+		Title:       title,
+		Description: desc,
+		Type:        kind,
+		Timeout:     3500 * time.Millisecond,
+	})
+}
+
+func (a *App) openTerminalPanel() {
+	a.showBottom = true
+	a.bottomTab = bottomTerminal
+}
+
+func (a *App) toggleGitLogPanel() {
+	a.showGitLog = !a.showGitLog
+	if a.showGitLog {
+		a.refreshGit()
+	}
+}
+
+func (a *App) openGitLogPanel() {
+	a.showGitLog = true
+	a.refreshGit()
+}
+
+func (a *App) openFileHistory(relPath string) {
+	a.gitLogPathFilter = filepath.ToSlash(relPath)
+	a.showGitLog = true
+	a.refreshGit()
+}
+
+func (a *App) activeDiffTab() *diffTab {
+	if a.activeDiffKey == "" {
+		return nil
+	}
+	for _, dt := range a.diffTabs {
+		if dt.Key == a.activeDiffKey {
+			return dt
+		}
+	}
+	return nil
+}
+
+func (a *App) closeDiffTab(key string) {
+	for i, dt := range a.diffTabs {
+		if dt.Key == key {
+			a.diffTabs = slices.Delete(a.diffTabs, i, i+1)
+			if a.activeDiffKey == key {
+				if len(a.diffTabs) > 0 {
+					next := i
+					if next >= len(a.diffTabs) {
+						next = len(a.diffTabs) - 1
+					}
+					a.activeDiffKey = a.diffTabs[next].Key
+				} else {
+					a.activeDiffKey = ""
+					a.page = 0
+				}
+			}
+			return
+		}
+	}
+}
+
+func (a *App) openDiffTab(relPath string, staged bool) {
+	rel := filepath.ToSlash(relPath)
+	if rel == "" {
+		return
+	}
+	key := "diff:" + rel
+	if staged {
+		key = "diff-staged:" + rel
+	}
+	var target *diffTab
+	for _, dt := range a.diffTabs {
+		if dt.Key == key {
+			target = dt
+			break
+		}
+	}
+	if target == nil {
+		title := filepath.Base(rel) + " · " + a.tr("差异", "Diff")
+		if staged {
+			title = filepath.Base(rel) + " · " + a.tr("已暂存", "Staged")
+		}
+		target = &diffTab{
+			Key:           key,
+			Kind:          diffTabFile,
+			Title:         title,
+			RelPath:       rel,
+			Staged:        staged,
+			ExpandedGaps:  make(map[string]bool),
+			SelectedLines: make(map[string]map[int]bool),
+			Loading:       true,
+		}
+		a.diffTabs = append(a.diffTabs, target)
+	}
+	a.activeDiffKey = target.Key
+	a.gitDiffRelPath = rel
+	a.gitDiffStaged = staged
+	a.page = 1
+	a.loadGitDiffIntoTab(target)
+}
+
+func (a *App) openAllChangesDiffTab(staged bool) {
+	key := "diff:all"
+	title := a.tr("所有更改", "All Changes")
+	if staged {
+		key = "diff:all-staged"
+		title = a.tr("已暂存更改", "Staged Changes")
+	}
+	var target *diffTab
+	for _, dt := range a.diffTabs {
+		if dt.Key == key {
+			target = dt
+			break
+		}
+	}
+	if target == nil {
+		target = &diffTab{
+			Key:           key,
+			Kind:          diffTabAllChanges,
+			Title:         title,
+			Staged:        staged,
+			ExpandedGaps:  make(map[string]bool),
+			SelectedLines: make(map[string]map[int]bool),
+			Loading:       true,
+		}
+		a.diffTabs = append(a.diffTabs, target)
+	}
+	a.activeDiffKey = target.Key
+	a.page = 1
+	a.loadGitDiffIntoTab(target)
+}
+
+func (a *App) openStashDiffTab(stashRef string) {
+	if stashRef == "" {
+		return
+	}
+	key := "diff:stash:" + stashRef
+	var target *diffTab
+	for _, dt := range a.diffTabs {
+		if dt.Key == key {
+			target = dt
+			break
+		}
+	}
+	if target == nil {
+		target = &diffTab{
+			Key:           key,
+			Kind:          diffTabStash,
+			Title:         a.tr("储藏", "Stash") + " · " + stashRef,
+			StashRef:      stashRef,
+			ExpandedGaps:  make(map[string]bool),
+			SelectedLines: make(map[string]map[int]bool),
+			Loading:       true,
+		}
+		a.diffTabs = append(a.diffTabs, target)
+	}
+	a.activeDiffKey = target.Key
+	a.page = 1
+	a.loadGitDiffIntoTab(target)
+}
+
+func (a *App) loadGitDiffIntoTab(dt *diffTab) {
+	if dt == nil || a.gitRepo == nil {
+		return
+	}
+	dt.Loading = true
+	dt.Err = ""
+	ignoreWS := a.cfg.DiffIgnoreWhitespace
+	run := func() (*git.FileDiffResult, []git.FileDiffData, []git.BlameLine, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		switch dt.Kind {
+		case diffTabAllChanges:
+			files, err := a.gitRepo.AllChangesDiff(ctx, dt.Staged, ignoreWS)
+			return nil, files, nil, err
+		case diffTabStash:
+			_, files, err := a.gitRepo.StashDiff(ctx, dt.StashRef)
+			return nil, files, nil, err
+		default:
+			res, err := a.gitRepo.FileDiffWithOptions(ctx, dt.RelPath, dt.Staged, git.DiffOptions{
+				IgnoreWhitespace: ignoreWS,
+			})
+			blames, _ := a.gitRepo.BlameFile(ctx, dt.RelPath)
+			return res, nil, blames, err
+		}
+	}
+	if a.win == nil {
+		res, multi, blames, err := run()
+		dt.Loading = false
+		if err != nil {
+			dt.Err = err.Error()
+			return
+		}
+		dt.Result = res
+		dt.MultiFiles = multi
+		if res != nil {
+			a.gitDiffResult = res
+		}
+		if dt.RelPath != "" && len(blames) > 0 {
+			a.gitBlameByFile[dt.RelPath] = blames
+		}
+		return
+	}
+	go func() {
+		res, multi, blames, err := run()
+		if a.win == nil {
+			return
+		}
+		a.win.Update(func() {
+			dt.Loading = false
+			if err != nil {
+				dt.Err = err.Error()
+				a.statusMsg = a.tr("Diff 加载失败: ", "Diff load failed: ") + err.Error()
+				return
+			}
+			dt.Result = res
+			dt.MultiFiles = multi
+			if res != nil && a.activeDiffKey == dt.Key {
+				a.gitDiffResult = res
+			}
+			if dt.RelPath != "" && len(blames) > 0 {
+				a.gitBlameByFile[dt.RelPath] = blames
+			}
+		})
+	}()
 }
 
 // handleShortcuts dynamically dispatches active user/IDEA/Winc shortcuts.
@@ -1138,8 +1556,15 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 			a.openQuickOpen()
 		}
 	}
+	// Open Folder (⌘O) & Open Folder in New Window (⇧⌘N)
+	if c.Shortcut(ui.Cmd, ui.KeyO) {
+		a.pickFolderAndSwitch()
+	}
+	if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyN) {
+		a.pickFolderAndOpenNewWindow()
+	}
 	// Command Palette: ⇧⌘P (Winc/VSCode) or ⇧⌘A (GoLand/IDEA Find Action)
-	if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyP) || c.Shortcut(ui.Cmd|ui.Shift, ui.KeyA) {
+	if triggered(keymap.ActionCommandPalette) || c.Shortcut(ui.Cmd|ui.Shift, ui.KeyP) || c.Shortcut(ui.Cmd|ui.Shift, ui.KeyA) {
 		if a.cmdPaletteOpen {
 			a.cmdPaletteOpen = false
 		} else {
@@ -1204,8 +1629,13 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	if triggered(keymap.ActionToggleSidebar) {
 		a.showSidebar = !a.showSidebar
 	}
-	if triggered(keymap.ActionToggleBottomPanel) {
-		a.showBottom = !a.showBottom
+	if triggered(keymap.ActionToggleBottomPanel) || triggered(keymap.ActionToggleTerminal) {
+		if a.showBottom && a.bottomTab == bottomTerminal {
+			a.showBottom = false
+		} else {
+			a.showBottom = true
+			a.bottomTab = bottomTerminal
+		}
 	}
 	if triggered(keymap.ActionTabSwitcher) && len(a.openOrder) > 1 {
 		a.tabSwitcherOpen = !a.tabSwitcherOpen
@@ -1220,9 +1650,7 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 		a.openSearchDialog("")
 	}
 	if triggered(keymap.ActionGitLog) {
-		a.showBottom = true
-		a.bottomTab = bottomGitLog
-		a.refreshGit()
+		a.toggleGitLogPanel()
 	}
 	if triggered(keymap.ActionCheckinProject) {
 		a.showSidebar = true
@@ -1245,9 +1673,13 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 		pos := tab.editor.CursorPos()
 		a.gotoLineInput = fmt.Sprintf("%d", pos.Line+1)
 	}
-	if c.Shortcut(ui.Cmd, ui.KeyW) && tab != nil {
-		a.requestCloseTab(tab.doc.AbsPath)
-		tab = a.currentTab()
+	if c.Shortcut(ui.Cmd, ui.KeyW) {
+		if a.activeDiffKey != "" {
+			a.closeDiffTab(a.activeDiffKey)
+		} else if tab != nil {
+			a.requestCloseTab(tab.doc.AbsPath)
+			tab = a.currentTab()
+		}
 	}
 	if tab != nil {
 		if c.Shortcut(ui.Cmd, ui.KeyS) {
@@ -1257,7 +1689,7 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 					saveTab = stTab
 				}
 			}
-			if a.cfg.FmtOnSave && saveTab.doc.LanguageID == "go" && a.win != nil {
+			if a.cfg.FmtOnSave && a.win != nil {
 				go a.formatAndSaveTab(saveTab)
 			} else {
 				if err := a.eng.SaveFile(context.Background(), saveTab.doc.AbsPath); err != nil {
@@ -1272,9 +1704,13 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 			go a.formatTab(tab)
 		}
 		if triggered(keymap.ActionToggleDiff) {
-			a.page = 1 - a.page
-			if a.page == 1 && a.gitStatus.IsRepo {
-				a.loadGitDiff(filepath.ToSlash(tab.doc.RelPath), false)
+			if a.activeDiffKey != "" {
+				a.activeDiffKey = ""
+				a.page = 0
+			} else if a.gitStatus.IsRepo {
+				a.openDiffTab(filepath.ToSlash(tab.doc.RelPath), false)
+			} else {
+				a.page = 1 - a.page
 			}
 		}
 		if triggered(keymap.ActionBack) {
@@ -1426,10 +1862,110 @@ func (a *App) copyTextFallback(text string) {
 	a.statusMsg = "已复制 " + text
 }
 
+func (a *App) handleDroppedFiles(paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	var openedFiles int
+	for _, raw := range paths {
+		p := filepath.Clean(raw)
+		info, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		if info.IsDir() {
+			if len(paths) == 1 {
+				a.switchWorkspace(p)
+				a.notifyToast(a.tr("已切换工作区", "Workspace Switched"), filepath.Base(p), "success")
+				return
+			}
+			a.openWorkspaceInNewWindow(p)
+			continue
+		}
+		a.openFileTab(p)
+		openedFiles++
+	}
+	if openedFiles > 0 {
+		a.notifyToast(
+			a.tr("已打开文件", "Opened Files"),
+			fmt.Sprintf(a.tr("已打开 %d 个文件", "Opened %d file(s)"), openedFiles),
+			"info",
+		)
+	}
+}
+
+func (a *App) triggerInstallCLI() {
+	if a.onInstallCLI == nil {
+		a.notifyToast(a.tr("命令行工具", "CLI Tool"), a.tr("请使用终端运行 gode --install-cli", "Run gode --install-cli from terminal"), "info")
+		return
+	}
+	target, err := a.onInstallCLI()
+	if err != nil {
+		a.statusMsg = a.tr("安装 CLI 失败: ", "Install CLI failed: ") + err.Error()
+		a.notifyToast(a.tr("安装 'gode' 命令行工具失败", "Failed to install 'gode' CLI"), err.Error(), "error")
+		return
+	}
+	a.statusMsg = a.tr("已安装命令行工具: ", "Installed CLI: ") + target
+	a.notifyToast(a.tr("已安装 'gode' 命令行工具", "Installed 'gode' CLI"), target, "success")
+}
+
+func (a *App) openCompareDiffTab(leftPath, rightPath string) {
+	leftBytes, err1 := os.ReadFile(leftPath)
+	rightBytes, err2 := os.ReadFile(rightPath)
+	if err1 != nil || err2 != nil {
+		return
+	}
+	leftRaw := strings.Split(strings.TrimSuffix(string(leftBytes), "\n"), "\n")
+	rightRaw := strings.Split(strings.TrimSuffix(string(rightBytes), "\n"), "\n")
+	leftLines := make([]git.DiffLine, len(leftRaw))
+	for i, s := range leftRaw {
+		leftLines[i] = git.DiffLine{Num: i + 1, Text: s}
+	}
+	rightLines := make([]git.DiffLine, len(rightRaw))
+	for i, s := range rightRaw {
+		rightLines[i] = git.DiffLine{Num: i + 1, Text: s}
+	}
+	hunk := git.DiffHunk{
+		OldStart:   1,
+		OldCount:   len(leftLines),
+		NewStart:   1,
+		NewCount:   len(rightLines),
+		LeftLines:  leftLines,
+		RightLines: rightLines,
+		Kind:       "mod",
+	}
+	res := &git.FileDiffResult{
+		RelPath: filepath.Base(rightPath),
+		OldPath: filepath.Base(leftPath),
+		Added:   len(rightLines),
+		Deleted: len(leftLines),
+		Hunks:   []git.DiffHunk{hunk},
+	}
+	key := "diff:compare:" + leftPath + ":" + rightPath
+	dt := &diffTab{
+		Key:           key,
+		Kind:          diffTabCompare,
+		Title:         filepath.Base(leftPath) + " ↔ " + filepath.Base(rightPath),
+		RelPath:       rightPath,
+		Result:        res,
+		ExpandedGaps:  make(map[string]bool),
+		SelectedLines: make(map[string]map[int]bool),
+	}
+	a.diffTabs = append(a.diffTabs, dt)
+	a.activeDiffKey = key
+	a.page = 1
+}
+
 func (a *App) view(c *ui.Context) {
 	if a.pendingClipboard != "" {
 		c.WriteClipboard(a.pendingClipboard)
 		a.pendingClipboard = ""
+	}
+	if len(a.pendingToasts) > 0 {
+		for _, t := range a.pendingToasts {
+			c.AddToast(t)
+		}
+		a.pendingToasts = a.pendingToasts[:0]
 	}
 	p := a.activePalette(c)
 	c.SetTheme(p.BuildUITheme())
@@ -1440,25 +1976,71 @@ func (a *App) view(c *ui.Context) {
 		tab = a.handleShortcuts(c, tab)
 	}
 
-	// Root window container on recessed Winc FrameBg
-	ui.Box(c).Fill().Background(p.FrameBg).Children(func() {
+	// Root window container on recessed Winc FrameBg with Finder Drag & Drop support
+	root := ui.Box(c.Key("gode-root")).Fill().Background(p.FrameBg)
+	if dropped := root.DroppedFiles(); len(dropped) > 0 {
+		a.handleDroppedFiles(dropped)
+	}
+	a.fileDragDropHover = root.FileDragOver()
+
+	root.Children(func() {
 		ui.Column(c).Fill().Children(func() {
-			// Main Island Stage (6px margin on top/left/right, 0 bottom since statusbar sits directly on FrameBg)
-			ui.Box(c).Grow(1).FillWidth().Padding(theme.IslandMargin, theme.IslandMargin, 0, theme.IslandMargin).Children(func() {
-				if a.showSidebar {
-					ui.Split(c, &a.sidebarWidth, func() {
-						ui.Box(c).Fill().Padding(0, theme.IslandGap/2, 0, 0).Children(func() {
+			showGitLog := a.showGitLog && a.cfg.ModuleEnabled("git")
+			if !(showGitLog && a.gitLogMax) {
+				// Main Island Stage (Sidebar + Workspace/Editor/Terminal Island)
+				ui.Row(c.Key("main-stage")).Grow(1).FillWidth().MinHeight(0).
+					Padding(theme.IslandMargin, theme.IslandMargin, 0, theme.IslandMargin).Children(func() {
+					sbTrans := theme.SidebarTransition()
+					if a.draggingSidebar {
+						sbTrans = theme.NoTransition()
+					}
+					if a.showSidebar {
+						ui.Box(c.Key("sidebar-island")).Width(a.sidebarWidth).Shrink(0).FillHeight().
+							Transition(sbTrans).Children(func() {
 							a.sidebarView(c, p)
 						})
-					}, func() {
-						ui.Box(c).Fill().Padding(0, 0, 0, theme.IslandGap/2).Children(func() {
-							a.workspaceColumn(c, p, tab)
-						})
-					}).Fill()
-				} else {
-					a.workspaceColumn(c, p, tab)
+						a.draggingSidebar = wincVerticalSash(c, p, "sidebar-sash", &a.sidebarWidth,
+							theme.SidebarMinW, theme.SidebarMaxW, theme.SidebarDefaultW, false)
+					} else {
+						a.draggingSidebar = false
+					}
+					ui.Box(c.Key("workspace-col")).Grow(1).MinWidth(0).FillHeight().
+						Transition(sbTrans).Children(func() {
+						a.workspaceColumn(c, p, tab)
+					})
+				})
+			}
+
+			// Independent Full-Width Bottom Git Log Island (coexists with Terminal Island!)
+			if showGitLog {
+				glTrans := theme.PanelTransition()
+				if a.draggingGitLog {
+					glTrans = theme.NoTransition()
 				}
-			})
+				if !a.gitLogMax {
+					a.draggingGitLog = wincHorizontalSash(c, p, "gitlog-sash", &a.gitLogHeight,
+						180, 620, 330, true)
+				} else {
+					a.draggingGitLog = false
+				}
+				glTopPad := float32(0)
+				if a.gitLogMax {
+					glTopPad = theme.IslandMargin
+				}
+				glBox := ui.Box(c.Key("gitlog-island")).FillWidth().
+					Padding(glTopPad, theme.IslandMargin, 0, theme.IslandMargin).
+					Transition(glTrans)
+				if a.gitLogMax {
+					glBox.Grow(1).MinHeight(0)
+				} else {
+					glBox.Height(a.gitLogHeight).Shrink(0)
+				}
+				glBox.Children(func() {
+					a.gitLogIslandView(c, p)
+				})
+			} else {
+				a.draggingGitLog = false
+			}
 
 			// Winc recessed 26px status bar
 			a.statusBarView(c, p, tab)
@@ -1469,8 +2051,69 @@ func (a *App) view(c *ui.Context) {
 		toggleLeft := max(bar.Left, 76) + 6
 		toggleTop := theme.IslandMargin + (theme.TopBarHeight-26)/2
 		ui.Box(c).Absolute().Left(toggleLeft).Top(toggleTop).Children(func() {
-			if wincIconBtn(c, p, "pinned-sb-toggle", theme.IconSidebar, 26, false, false, "展开/收起侧边栏") {
+			if wincIconBtn(c, p, "pinned-sb-toggle", theme.IconSidebar, 26, false, false, a.tr("展开/收起侧边栏", "Toggle Sidebar")) {
 				a.showSidebar = !a.showSidebar
+			}
+		})
+
+		// Finder file/folder drag-over frosted glass drop overlay
+		if a.fileDragDropHover {
+			ui.Box(c.Key("file-drop-overlay")).Absolute().Fill().Center().
+				Material(glass.Blur{Radius: 10}).Background(p.Accent.Alpha(0.08)).Children(func() {
+				ui.Column(c).Padding(24, 36).Gap(8).Center().Radius(theme.RadiusCard).
+					Material(glass.Glass{Tint: p.PopupBg.Alpha(0.9), Clarity: 0.25}).
+					BorderWidth(1.5).BorderColor(p.Accent).Shadow(0, 14, 38, 0, ui.RGBA(0, 0, 0, 0.28)).Children(func() {
+					theme.DrawIcon(c, theme.IconFolder, 28, p.Accent)
+					ui.Text(c, a.tr("松开以在 Gode 中打开文件或文件夹", "Drop files or folder to open in Gode")).
+						FontSize(14).Bold().TextColor(p.Text)
+					ui.Text(c, a.tr("单个文件夹将切换当前工作区；代码文件将直接打开标签页", "A single folder switches workspace; files open as tabs")).
+						FontSize(11.5).TextColor(p.TextMuted)
+				})
+			})
+		}
+
+		// Liquid Glass Toast notifications (bottom-right above status bar)
+		ui.ToastViewportBase(c, func(viewport ui.Element, toasts []ui.Toast) {
+			viewport.Padding(12, 14, 34, 14).AlignItems(ui.End).Gap(8)
+			for _, t := range toasts {
+				tp := ui.ToastBase(c, t)
+				accent := p.Accent
+				switch t.Type {
+				case "success":
+					accent = p.GitAdd
+				case "error":
+					accent = p.Error
+				case "warning":
+					accent = p.Warning
+				}
+				tp.Root.Row().MaxWidth(340).Padding(9, 12).Gap(10).AlignItems(ui.Center).
+					Radius(theme.RadiusBar).
+					Material(glass.Glass{Tint: p.PopupBg.Alpha(0.92), Clarity: 0.3}).
+					BorderWidth(1).BorderColor(p.Border).Shadow(0, 8, 22, 0, ui.RGBA(0, 0, 0, 0.22))
+				tp.Root.Children(func() {
+					ui.Box(c).Width(3).Height(22).Radius(1.5).Background(accent).Shrink(0)
+					ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+						if t.Title != "" {
+							ui.Text(c, t.Title).FontSize(11.5).Bold().TextColor(p.Text).SingleLine().Ellipsis("…")
+						}
+						if t.Description != "" {
+							ui.Text(c, t.Description).FontSize(10.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
+						}
+					})
+					if t.Action != "" {
+						ab := tp.ActionButton().Padding(3, 8).Radius(theme.RadiusRow).Background(p.CurrentFile).Cursor(ui.CursorPointer)
+						ab.Children(func() {
+							ui.Text(c, t.Action).FontSize(10.5).Bold().TextColor(p.Accent)
+						})
+					}
+					cb := tp.CloseButton().Width(18).Height(18).Center().Radius(4).Cursor(ui.CursorPointer)
+					if cb.Hovered() {
+						cb.Background(p.Hover)
+					}
+					cb.Children(func() {
+						theme.DrawIcon(c, theme.IconClose, 9, p.TextDim)
+					})
+				})
 			}
 		})
 	})
@@ -1550,35 +2193,72 @@ func (a *App) view(c *ui.Context) {
 }
 
 func (a *App) workspaceColumn(c *ui.Context, p theme.Palette, tab *editorTab) {
-	if a.showBottom && a.panelMax {
-		a.bottomDrawerView(c, p)
-		return
-	}
-	if !a.showBottom {
-		a.editorIslandCard(c, p, tab)
-		return
-	}
 	if a.cfg.PanelDockRight {
-		ui.Split(c, &a.rightPanelW, func() {
-			ui.Box(c).Fill().Padding(0, theme.IslandGap/2, 0, 0).Children(func() {
+		trans := theme.SidebarTransition()
+		if a.draggingRight {
+			trans = theme.NoTransition()
+		}
+		ui.Row(c.Key("ws-dock-right")).Fill().Children(func() {
+			if !(a.showBottom && a.panelMax) {
+				ui.Box(c.Key("editor-island")).Grow(1).MinWidth(0).FillHeight().
+					Transition(trans).Children(func() {
+					a.editorIslandCard(c, p, tab)
+				})
+			}
+			if a.showBottom {
+				if !a.panelMax {
+					a.draggingRight = wincVerticalSash(c, p, "right-panel-sash", &a.rightPanelW,
+						280, 760, theme.PanelRightDockW, true)
+				} else {
+					a.draggingRight = false
+				}
+				panel := ui.Box(c.Key("panel-island")).FillHeight().Transition(trans)
+				if a.panelMax {
+					panel.Grow(1).MinWidth(0)
+				} else {
+					panel.Width(a.rightPanelW).Shrink(0)
+				}
+				panel.Children(func() {
+					a.bottomDrawerView(c, p)
+				})
+			} else {
+				a.draggingRight = false
+			}
+		})
+		return
+	}
+
+	trans := theme.PanelTransition()
+	if a.draggingBottom {
+		trans = theme.NoTransition()
+	}
+	ui.Column(c.Key("ws-dock-bottom")).Fill().Children(func() {
+		if !(a.showBottom && a.panelMax) {
+			ui.Box(c.Key("editor-island")).Grow(1).MinHeight(0).FillWidth().
+				Transition(trans).Children(func() {
 				a.editorIslandCard(c, p, tab)
 			})
-		}, func() {
-			ui.Box(c).Fill().Padding(0, 0, 0, theme.IslandGap/2).Children(func() {
+		}
+		if a.showBottom {
+			if !a.panelMax {
+				a.draggingBottom = wincHorizontalSash(c, p, "bottom-panel-sash", &a.bottomHeight,
+					140, 560, theme.PanelDefaultH, true)
+			} else {
+				a.draggingBottom = false
+			}
+			panel := ui.Box(c.Key("panel-island")).FillWidth().Transition(trans)
+			if a.panelMax {
+				panel.Grow(1).MinHeight(0)
+			} else {
+				panel.Height(a.bottomHeight).Shrink(0)
+			}
+			panel.Children(func() {
 				a.bottomDrawerView(c, p)
 			})
-		}).Fill()
-		return
-	}
-	ui.SplitVertical(c, &a.bottomHeight, func() {
-		ui.Box(c).Fill().Padding(0, 0, theme.IslandGap/2, 0).Children(func() {
-			a.editorIslandCard(c, p, tab)
-		})
-	}, func() {
-		ui.Box(c).Fill().Padding(theme.IslandGap/2, 0, 0, 0).Children(func() {
-			a.bottomDrawerView(c, p)
-		})
-	}).Fill()
+		} else {
+			a.draggingBottom = false
+		}
+	})
 }
 
 func (a *App) formatTab(tab *editorTab) {

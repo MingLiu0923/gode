@@ -1,0 +1,225 @@
+package ui
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+
+	"gode/internal/config"
+	"gode/internal/engine"
+	"gode/internal/theme"
+)
+
+var (
+	winRegMu    sync.Mutex
+	windowApps  = map[*mygo.Window]*App{}
+	primaryApp  *App
+	menuInstalled bool
+)
+
+func registerWindowApp(win *mygo.Window, app *App) {
+	winRegMu.Lock()
+	windowApps[win] = app
+	if primaryApp == nil {
+		primaryApp = app
+	}
+	winRegMu.Unlock()
+}
+
+func unregisterWindowApp(win *mygo.Window) {
+	winRegMu.Lock()
+	app := windowApps[win]
+	delete(windowApps, win)
+	if primaryApp == app {
+		primaryApp = nil
+		for _, other := range windowApps {
+			primaryApp = other
+			break
+		}
+	}
+	winRegMu.Unlock()
+}
+
+func appForMenuWindow(win *mygo.Window) *App {
+	winRegMu.Lock()
+	defer winRegMu.Unlock()
+	if win != nil {
+		if app, ok := windowApps[win]; ok {
+			return app
+		}
+	}
+	return primaryApp
+}
+
+func installAppMenuBar() {
+	winRegMu.Lock()
+	if menuInstalled {
+		winRegMu.Unlock()
+		return
+	}
+	menuInstalled = true
+	winRegMu.Unlock()
+
+	mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
+		{Role: mygo.RoleAppMenu},
+		{
+			Label: "文件",
+			Submenu: []*mygo.MenuItem{
+				{
+					ID:          "file.open-folder",
+					Label:       "打开文件夹...",
+					Accelerator: "CmdOrCtrl+O",
+					Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+						if app := appForMenuWindow(win); app != nil {
+							app.pickFolderAndSwitch()
+						}
+					},
+				},
+				{
+					ID:          "file.new-window-folder",
+					Label:       "在新窗口中打开文件夹...",
+					Accelerator: "CmdOrCtrl+Shift+N",
+					Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+						if app := appForMenuWindow(win); app != nil {
+							app.pickFolderAndOpenNewWindow()
+						}
+					},
+				},
+				{
+					ID:    "file.switch-project",
+					Label: "切换最近项目...",
+					Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+						if app := appForMenuWindow(win); app != nil && app.win != nil {
+							app.win.Update(func() {
+								app.openProjectPicker()
+							})
+						}
+					},
+				},
+				mygo.Separator(),
+				{
+					ID:          "file.quick-open",
+					Label:       "快速打开文件...",
+					Accelerator: "CmdOrCtrl+P",
+					Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+						if app := appForMenuWindow(win); app != nil && app.win != nil {
+							app.win.Update(func() {
+								app.openQuickOpen()
+							})
+						}
+					},
+				},
+				mygo.Separator(),
+				{
+					ID:    "file.install-cli",
+					Label: "安装 'gode' 命令行工具...",
+					Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+						if app := appForMenuWindow(win); app != nil && app.win != nil {
+							app.win.Update(func() {
+								app.triggerInstallCLI()
+							})
+						}
+					},
+				},
+				{
+					ID:          "file.settings",
+					Label:       "设置与语言服务器...",
+					Accelerator: "CmdOrCtrl+,",
+					Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+						if app := appForMenuWindow(win); app != nil && app.win != nil {
+							app.win.Update(func() {
+								app.openSettings("general")
+							})
+						}
+					},
+				},
+			},
+		},
+		{Role: mygo.RoleEditMenu},
+		{Role: mygo.RoleWindowMenu},
+	}))
+}
+
+// OpenWorkspaceWindow creates and attaches a full independent Gode IDE window
+// inside the running MyGo application, enabling simultaneous multi-project editing.
+func OpenWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) {
+	a := newApp(eng, mcpLabel, config.DefaultPath(), true)
+	a.onWorkspaceSwitch = opts.OnWorkspaceSwitch
+	a.onOpenNewWindow = opts.OnOpenNewWindow
+	a.onWindowClosed = opts.OnWindowClosed
+	a.onInstallCLI = opts.OnInstallCLI
+	if opts.DiffLeft != "" && opts.DiffRight != "" {
+		a.openCompareDiffTab(opts.DiffLeft, opts.DiffRight)
+	} else if opts.InitialFile != "" {
+		a.navigateTo(opts.InitialFile, max(1, opts.InitialLine), max(1, opts.InitialCol))
+	}
+	a.bindEngineHooks(eng)
+	eng.StartWatcher(1200 * time.Millisecond)
+
+	winW, winH := 1420, 900
+	if a.cfg.RememberWindowBounds {
+		if sess := config.LoadSession(eng.RootDir()); sess != nil {
+			if sess.WindowWidth >= 900 && sess.WindowWidth <= 3840 {
+				winW = int(sess.WindowWidth)
+			}
+			if sess.WindowHeight >= 600 && sess.WindowHeight <= 2160 {
+				winH = int(sess.WindowHeight)
+			}
+		}
+	}
+
+	title := fmt.Sprintf("Gode — %s", filepath.Base(eng.RootDir()))
+	win := mygo.NewWindow(mygo.WindowOptions{
+		Title:          title,
+		Width:          winW,
+		Height:         winH,
+		TitleBarStyle:  mygo.TitleBarHiddenInset,
+		TitleBarHeight: int(theme.TopBarHeight + theme.IslandMargin),
+		Content:        ui.View(a.view),
+	})
+	a.win = win
+	registerWindowApp(win, a)
+
+	win.OnClosed(func() {
+		a.saveSession()
+		a.closeAllTerminals()
+		unregisterWindowApp(win)
+		a.win = nil
+		if a.onWindowClosed != nil {
+			a.onWindowClosed()
+		}
+	})
+
+	// Populate file tree and Git state off the UI thread so every window opens immediately.
+	go func() {
+		files, err := a.eng.ListFiles(context.Background(), "")
+		dirs := a.eng.ListWorkspaceDirs()
+		if a.win == nil {
+			return
+		}
+		a.win.Update(func() {
+			if err == nil {
+				a.files = files
+			}
+			a.workspaceDirs = dirs
+			if len(a.openOrder) == 0 {
+				if initial := pickInitialFile(a.files); initial != "" {
+					a.openFileTab(initial)
+				}
+			}
+		})
+	}()
+	a.refreshGit()
+	time.AfterFunc(2500*time.Millisecond, func() {
+		if a.win != nil {
+			a.win.Update(func() {
+				a.checkForUpdatesAsync(false)
+			})
+		}
+	})
+}

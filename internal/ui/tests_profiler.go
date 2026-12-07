@@ -8,8 +8,11 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/egoist/mygo/plugins/loading"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/chart"
 
 	"gode/internal/dap"
 	"gode/internal/gotools"
@@ -57,14 +60,14 @@ func (a *App) testsPanelView(c *ui.Context, p theme.Palette) {
 				total = len(rep.Cases)
 				passed, failed, skipped = rep.Passed, rep.Failed, rep.Skipped
 			}
-			filterChip("all", "全部", total, p.TextMuted)
-			filterChip("pass", "通过", passed, p.Success)
-			filterChip("fail", "失败", failed, p.Error)
-			filterChip("skip", "跳过", skipped, p.TextDim)
+			filterChip("all", a.tr("全部", "All"), total, p.TextMuted)
+			filterChip("pass", a.tr("通过", "Pass"), passed, p.Success)
+			filterChip("fail", a.tr("失败", "Fail"), failed, p.Error)
+			filterChip("skip", a.tr("跳过", "Skip"), skipped, p.TextDim)
 
 			ui.Box(c).Grow(1)
 			if rep != nil && len(rep.Coverage) > 0 {
-				covLabel := fmt.Sprintf("覆盖率 %.1f%%", rep.CoveragePct)
+				covLabel := fmt.Sprintf(a.tr("覆盖率 %.1f%%", "Coverage %.1f%%"), rep.CoveragePct)
 				if wincPillBtn(c, p, "tests-cov-overlay", covLabel, a.testShowCovOverlay) {
 					a.testShowCovOverlay = !a.testShowCovOverlay
 				}
@@ -72,36 +75,44 @@ func (a *App) testsPanelView(c *ui.Context, p theme.Palette) {
 			ui.Checkbox(c, &a.testRace, "-race")
 			ui.Checkbox(c, &a.testCoverage, "-cover")
 			if a.testRunning {
-				if wincDangerBtn(c, p, "tests-cancel", "⏹ 停止") {
+				ui.Row(c.Key("tests-running-pill")).Gap(5).AlignItems(ui.Center).Padding(0, 4).Children(func() {
+					loading.Arc(c, loading.Options{Size: 12, Color: p.Accent}).Label(a.tr("测试运行中", "Running tests"))
+					ui.Text(c, a.tr("运行中", "Running")).FontSize(10.5).TextColor(p.Accent)
+				})
+				if wincDangerBtn(c, p, "tests-cancel", a.tr("⏹ 停止", "⏹ Stop")) {
 					if a.testCancel != nil {
 						a.testCancel()
 					}
 					a.testRunning = false
-					a.statusMsg = "已取消正在运行的 Go 测试"
+					a.statusMsg = a.tr("已取消正在运行的 Go 测试", "Cancelled running Go tests")
 				}
 			} else {
-				if wincPillBtn(c, p, "tests-run-pkg", "▶ 运行当前包", true) {
+				if wincPillBtn(c, p, "tests-run-pkg", a.tr("▶ 运行当前包", "▶ Run Package"), true) {
 					a.runTestsFiltered(a.currentPkgPattern(), "")
 				}
-				if wincPillBtn(c, p, "tests-run-all", "▶ 运行全部 (./...)", false) {
+				if wincPillBtn(c, p, "tests-run-all", a.tr("▶ 运行全部 (./...)", "▶ Run All (./...)"), false) {
 					a.runTestsFiltered("./...", "")
 				}
 			}
 		})
 
-		if a.testRunning && a.testStreamLine != "" {
-			ui.Row(c).Height(22).Padding(0, 12).Gap(8).AlignItems(ui.Center).
+		if a.testRunning {
+			ui.Row(c.Key("tests-stream-bar")).Height(24).Padding(0, 12).Gap(8).AlignItems(ui.Center).
 				Background(p.Accent.Alpha(0.08)).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-				ui.Text(c, "● 正在执行测试").FontSize(10.5).Bold().TextColor(p.Accent)
-				ui.Text(c, a.testStreamLine).FontSize(10.5).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				loading.Arc(c, loading.Options{Size: 12, Color: p.Accent}).Label(a.tr("正在执行测试", "Running tests"))
+				ui.Text(c, a.tr("正在执行测试", "Running tests")).FontSize(10.5).Bold().TextColor(p.Accent)
+				if a.testStreamLine != "" {
+					ui.Text(c, a.testStreamLine).FontSize(10.5).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				}
 			})
 		}
 
 		if rep == nil {
 			ui.Column(c).Grow(1).Center().Gap(8).Children(func() {
 				theme.DrawIcon(c, theme.IconTest, 22, p.TextDim)
-				ui.Text(c, "Go 测试树就绪 (go test -json)").FontSize(13).Bold().TextColor(p.Text)
-				ui.Text(c, "点击上方「运行当前包」或「运行全部」，也可让 AI Agent 通过 go_test_run 触发并实时同步结果。").
+				ui.Text(c, a.tr("Go 测试树就绪 (go test -json)", "Go Test Runner Ready (go test -json)")).FontSize(13).Bold().TextColor(p.Text)
+				ui.Text(c, a.tr("点击上方「运行当前包」或「运行全部」，也可让 AI Agent 通过 go_test_run 触发并实时同步结果。",
+					"Click Run Package or Run All above, or let an AI Agent invoke go_test_run to stream results live.")).
 					FontSize(11.5).TextColor(p.TextMuted)
 			})
 			return
@@ -150,14 +161,14 @@ func (a *App) testsPanelView(c *ui.Context, p theme.Palette) {
 			a.selectedTestKey = cp.Package + "::" + cp.Name
 		}
 
-		// Split Body: Left Tree (380px) | Right Output Log
+		// Split Body: Left Tree (390px) | Right Output Log
 		ui.Row(c).Grow(1).FillWidth().AlignItems(ui.Stretch).Children(func() {
 			// Left: Hierarchical Package -> Test -> Subtest Tree
 			ui.Scroll(c).Width(390).Shrink(0).FillHeight().BorderWidth(0, 1, 0, 0).BorderColor(p.Border).Children(func() {
 				ui.Column(c).Padding(6).Gap(3).FillWidth().Children(func() {
 					if rep.BuildErr != "" {
 						ui.Row(c).Padding(6, 8).Radius(theme.RadiusRow).Background(p.Error.Alpha(0.12)).Children(func() {
-							ui.Text(c, "编译错误 (Build Failed)").FontSize(11.5).Bold().TextColor(p.Error)
+							ui.Text(c, a.tr("编译错误 (Build Failed)", "Build Failed")).FontSize(11.5).Bold().TextColor(p.Error)
 						})
 					}
 					for _, g := range groups {
@@ -217,11 +228,11 @@ func (a *App) testsPanelView(c *ui.Context, p theme.Palette) {
 								ui.Textf(c, "%.2fs", item.Elapsed).FontSize(10).TextColor(p.TextDim)
 
 								if sel || row.Hovered() {
-									if wincColoredIconBtn(c, p, "trun:"+key, theme.IconPlay, 20, p.Success, "重跑此测试") {
+									if wincColoredIconBtn(c, p, "trun:"+key, theme.IconPlay, 20, p.Success, a.tr("重跑此测试", "Rerun Test")) {
 										actionHit = true
 										a.runTestsFiltered(a.pkgImportToLocal(item.Package), "^"+regexp.QuoteMeta(item.Name)+"$")
 									}
-									if wincColoredIconBtn(c, p, "tdbg:"+key, theme.IconDebug, 20, p.AIViolet, "用 Delve 调试此测试") {
+									if wincColoredIconBtn(c, p, "tdbg:"+key, theme.IconDebug, 20, p.AIViolet, a.tr("用 Delve 调试此测试", "Debug Test with Delve")) {
 										actionHit = true
 										a.debugSingleTest(a.pkgImportToLocal(item.Package), item.Name)
 									}
@@ -230,26 +241,26 @@ func (a *App) testsPanelView(c *ui.Context, p theme.Palette) {
 							row.ContextMenu(func(m *ui.Menu) {
 								pkg := a.pkgImportToLocal(item.Package)
 								pat := "^" + regexp.QuoteMeta(item.Name) + "$"
-								if m.Item("运行此测试").Chosen() {
+								if m.Item(a.tr("运行此测试", "Run This Test")).Chosen() {
 									a.runTestsFiltered(pkg, pat)
 								}
-								if m.Item("使用 -race 运行此测试").Chosen() {
+								if m.Item(a.tr("使用 -race 运行此测试", "Run with -race")).Chosen() {
 									prev := a.testRace
 									a.testRace = true
 									a.runTestsFiltered(pkg, pat)
 									a.testRace = prev
 								}
-								if m.Item("用 Delve 调试此测试").Chosen() {
+								if m.Item(a.tr("用 Delve 调试此测试", "Debug with Delve")).Chosen() {
 									a.debugSingleTest(pkg, item.Name)
 								}
 								m.Separator()
-								if m.Item("复制测试名称").Chosen() {
+								if m.Item(a.tr("复制测试名称", "Copy Test Name")).Chosen() {
 									c.WriteClipboard(item.Name)
-									a.statusMsg = "已复制 " + item.Name
+									a.statusMsg = a.tr("已复制 ", "Copied ") + item.Name
 								}
-								if m.Item("复制失败日志").Disabled(strings.TrimSpace(item.Output) == "").Chosen() {
+								if m.Item(a.tr("复制失败日志", "Copy Test Output")).Disabled(strings.TrimSpace(item.Output) == "").Chosen() {
 									c.WriteClipboard(item.Output)
-									a.statusMsg = "已复制测试日志"
+									a.statusMsg = a.tr("已复制测试日志", "Copied test output")
 								}
 							})
 							if row.Clicked() && !actionHit {
@@ -268,10 +279,10 @@ func (a *App) testsPanelView(c *ui.Context, p theme.Palette) {
 						BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 						ui.Text(c, sc.Name).FontSize(11.5).Bold().TextColor(p.Text).Grow(1)
 						ui.Textf(c, "%.3fs", sc.Elapsed).FontSize(10.5).TextColor(p.TextDim)
-						if wincPillBtn(c, p, "sel-test-run", "▶ 重跑", false) {
+						if wincPillBtn(c, p, "sel-test-run", a.tr("▶ 重跑", "▶ Rerun"), false) {
 							a.runTestsFiltered(a.pkgImportToLocal(sc.Package), "^"+regexp.QuoteMeta(sc.Name)+"$")
 						}
-						if wincPillBtn(c, p, "sel-test-dbg", "调试", true) {
+						if wincPillBtn(c, p, "sel-test-dbg", a.tr("调试", "Debug"), true) {
 							a.debugSingleTest(a.pkgImportToLocal(sc.Package), sc.Name)
 						}
 					})
@@ -285,11 +296,13 @@ func (a *App) testsPanelView(c *ui.Context, p theme.Palette) {
 							return
 						}
 						if selectedCase == nil {
-							ui.Text(c, "选择左侧测试用例查看输出。").FontSize(11.5).TextColor(p.TextMuted)
+							ui.Text(c, a.tr("选择左侧测试用例查看输出。", "Select a test case on the left to inspect output.")).
+								FontSize(11.5).TextColor(p.TextMuted)
 							return
 						}
 						if strings.TrimSpace(selectedCase.Output) == "" {
-							ui.Textf(c, "✓ %s 通过 (%.3fs)，无失败日志。", selectedCase.Name, selectedCase.Elapsed).
+							ui.Textf(c, a.tr("✓ %s 通过 (%.3fs)，无失败日志。", "✓ %s passed (%.3fs) with no failure logs."),
+								selectedCase.Name, selectedCase.Elapsed).
 								FontSize(11.5).TextColor(p.Success)
 							return
 						}
@@ -330,8 +343,31 @@ func (a *App) testOutputLine(c *ui.Context, p theme.Palette, key, line string, c
 	ui.Text(c.Key(key), line).FontSize(11).TextColor(col)
 }
 
+func (a *App) isProfilingActive() bool {
+	return strings.HasPrefix(a.statusMsg, "正在采集 ") || strings.HasPrefix(a.statusMsg, "Profiling ")
+}
+
+func (a *App) selectProfileHotspot(prof *gotools.ProfileReport, idx int, jump bool) {
+	if prof == nil || idx < 0 || idx >= len(prof.Top) {
+		return
+	}
+	a.selectedProfIdx = idx
+	if !jump {
+		return
+	}
+	entry := prof.Top[idx]
+	if entry.File != "" {
+		if target := a.resolveWorkspaceFile(entry.File); target != "" {
+			a.pushHistory()
+			a.navigateTo(target, entry.Line, 1)
+			a.statusMsg = fmt.Sprintf(a.tr("跳转到热点源码 %s:%d", "Jumped to hotspot %s:%d"), filepath.Base(target), entry.Line)
+		}
+	}
+}
+
 // profilerPanelView renders the dedicated `Profiler (pprof)` panel with CPU/Heap/Goroutines
-// mode chips, ranked hotspot flame-bars, detail pane, and Copy-Hotspots-for-Agent button.
+// mode chips, an interactive ui/chart Top Functions bar chart, ranked hotspot table, detail pane,
+// and Copy-Hotspots-for-Agent button.
 func (a *App) profilerPanelView(c *ui.Context, p theme.Palette) {
 	prof := a.eng.LastProfileReport()
 	if a.profileKind == "" {
@@ -363,27 +399,40 @@ func (a *App) profilerPanelView(c *ui.Context, p theme.Palette) {
 				}
 			}
 
-			modeChip("cpu", "CPU 采样")
-			modeChip("mem", "Heap 内存")
-			modeChip("goroutine", "Goroutines / Block")
+			modeChip("cpu", a.tr("CPU 采样", "CPU Profile"))
+			modeChip("mem", a.tr("Heap 内存", "Heap Memory"))
+			modeChip("goroutine", a.tr("Goroutines / Block", "Goroutines / Block"))
 
 			ui.Box(c).Grow(1)
+			if a.isProfilingActive() {
+				ui.Row(c.Key("prof-sampling-ind")).Gap(5).AlignItems(ui.Center).Padding(0, 6).Children(func() {
+					loading.Arc(c, loading.Options{Size: 12, Color: p.Accent}).Label(a.tr("采样中", "Profiling"))
+					ui.Text(c, a.tr("采样中...", "Profiling...")).FontSize(10.5).TextColor(p.Accent)
+				})
+			}
 			if prof != nil && len(prof.Top) > 0 {
-				if wincPillBtn(c, p, "prof-copy-agent", "复制热点给 Agent", false) {
+				if wincPillBtn(c, p, "prof-copy-agent", a.tr("复制热点给 Agent", "Copy Hotspots for Agent"), false) {
 					c.WriteClipboard(formatProfileForAgent(prof))
-					a.statusMsg = "已复制 pprof Top 热点 Markdown 到剪贴板"
+					a.statusMsg = a.tr("已复制 pprof Top 热点 Markdown 到剪贴板", "Copied pprof Top hotspots Markdown to clipboard")
 				}
 			}
-			if wincPillBtn(c, p, "prof-capture", "⚡ 开始采样", true) {
+			if wincPillBtn(c, p, "prof-capture", a.tr("⚡ 开始采样", "⚡ Capture Profile"), true) {
 				a.runCurrentPkgProfile(a.profileKind)
 			}
 		})
 
 		if prof == nil || len(prof.Top) == 0 {
 			ui.Column(c).Grow(1).Center().Gap(8).Children(func() {
+				if a.isProfilingActive() {
+					loading.Arc(c, loading.Options{Size: 22, Color: p.Accent}).Label(a.tr("采样中", "Profiling"))
+					ui.Text(c, a.tr("正在运行 Benchmark 并采集 pprof 样本...", "Running benchmarks and capturing pprof samples...")).
+						FontSize(12.5).Bold().TextColor(p.Text)
+					return
+				}
 				theme.DrawIcon(c, theme.IconProfiler, 22, p.TextDim)
-				ui.Text(c, "Go pprof 性能剖析器就绪").FontSize(13).Bold().TextColor(p.Text)
-				ui.Text(c, "点击右上角「⚡ 开始采样」自动运行当前包 Benchmark 并解析 Top-25 热点，或通过 MCP 调用 go_profile。").
+				ui.Text(c, a.tr("Go pprof 性能剖析器就绪", "Go pprof Profiler Ready")).FontSize(13).Bold().TextColor(p.Text)
+				ui.Text(c, a.tr("点击右上角「⚡ 开始采样」自动运行当前包 Benchmark 并解析 Top-25 热点，或通过 MCP 调用 go_profile。",
+					"Click ⚡ Capture Profile to benchmark the active package and parse Top-25 hotspots, or invoke go_profile via MCP.")).
 					FontSize(11.5).TextColor(p.TextMuted)
 			})
 			return
@@ -394,68 +443,60 @@ func (a *App) profilerPanelView(c *ui.Context, p theme.Palette) {
 		}
 
 		ui.Row(c).Grow(1).FillWidth().AlignItems(ui.Stretch).Children(func() {
-			// Left: Ranked Hotspots with proportional heat bars
-			ui.Scroll(c).Grow(1).MinWidth(0).FillHeight().BorderWidth(0, 1, 0, 0).BorderColor(p.Border).Children(func() {
-				ui.Column(c).Padding(6, 10).Gap(3).FillWidth().Children(func() {
-					for i, entry := range prof.Top {
-						idx := i
-						sel := a.selectedProfIdx == idx
-						pct := parsePct(entry.FlatPct)
-						if pct == 0 {
-							pct = parsePct(entry.CumPct)
-						}
-						barCol := p.Accent
-						if pct >= 25 {
-							barCol = p.Error
-						} else if pct >= 10 {
-							barCol = p.Warning
-						}
-						barW := float32(pct * 1.4)
-						if barW < 4 {
-							barW = 4
-						}
-						if barW > 140 {
-							barW = 140
-						}
+			// Left: Interactive Top Functions Chart + Ranked Hotspots Table
+			ui.Column(c).Grow(1).MinWidth(0).FillHeight().BorderWidth(0, 1, 0, 0).BorderColor(p.Border).Children(func() {
+				a.profilerTopChartView(c, p, prof)
 
-						row := ui.Row(c.Key(fmt.Sprintf("pentry-%d", idx))).Height(26).Padding(0, 8).Gap(8).
-							AlignItems(ui.Center).Radius(theme.RadiusRow)
-						if sel {
-							row.Background(p.CurrentFile)
-						} else if row.Hovered() {
-							row.Background(p.Hover)
-						}
-						row.Children(func() {
-							ui.Textf(c, "#%d", idx+1).FontSize(10).TextColor(p.TextDim).Width(22)
-							// Proportional heat bar
-							ui.Box(c).Width(140).Height(8).Radius(4).Background(p.Hover).Children(func() {
-								ui.Box(c).Width(barW).Height(8).Radius(4).Background(barCol)
-							})
-							ui.Text(c, entry.FlatPct).FontSize(11).Bold().TextColor(barCol).Width(52)
-							ui.Text(c, entry.CumPct).FontSize(11).TextColor(p.TextMuted).Width(52)
-							ui.Text(c, entry.Function).FontSize(11.5).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-							if entry.File != "" {
-								ui.Textf(c, "%s:%d", filepath.Base(entry.File), entry.Line).FontSize(10.5).TextColor(p.TextDim)
+				ui.Scroll(c.Key("prof-hotspots-scroll")).Grow(1).FillWidth().Children(func() {
+					ui.Column(c).Padding(6, 10).Gap(3).FillWidth().Children(func() {
+						for i, entry := range prof.Top {
+							idx := i
+							sel := a.selectedProfIdx == idx
+							pct := parsePct(entry.FlatPct)
+							if pct == 0 {
+								pct = parsePct(entry.CumPct)
 							}
-						})
-						if row.Clicked() {
-							a.selectedProfIdx = idx
-							if entry.File != "" {
-								if target := a.resolveWorkspaceFile(entry.File); target != "" {
-									a.pushHistory()
-									a.navigateTo(target, entry.Line, 1)
-									a.statusMsg = fmt.Sprintf("跳转到热点源码 %s:%d", filepath.Base(target), entry.Line)
+							barCol := profileHeatColor(p, pct)
+							barW := float32(pct * 1.4)
+							if barW < 4 {
+								barW = 4
+							}
+							if barW > 140 {
+								barW = 140
+							}
+
+							row := ui.Row(c.Key(fmt.Sprintf("pentry-%d", idx))).Height(26).Padding(0, 8).Gap(8).
+								AlignItems(ui.Center).Radius(theme.RadiusRow)
+							if sel {
+								row.Background(p.CurrentFile)
+							} else if row.Hovered() {
+								row.Background(p.Hover)
+							}
+							row.Children(func() {
+								ui.Textf(c, "#%d", idx+1).FontSize(10).TextColor(p.TextDim).Width(22)
+								// Proportional heat bar
+								ui.Box(c).Width(140).Height(8).Radius(4).Background(p.Hover).Children(func() {
+									ui.Box(c).Width(barW).Height(8).Radius(4).Background(barCol)
+								})
+								ui.Text(c, entry.FlatPct).FontSize(11).Bold().TextColor(barCol).Width(52)
+								ui.Text(c, entry.CumPct).FontSize(11).TextColor(p.TextMuted).Width(52)
+								ui.Text(c, entry.Function).FontSize(11.5).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+								if entry.File != "" {
+									ui.Textf(c, "%s:%d", filepath.Base(entry.File), entry.Line).FontSize(10.5).TextColor(p.TextDim)
 								}
+							})
+							if row.Clicked() {
+								a.selectProfileHotspot(prof, idx, true)
 							}
 						}
-					}
+					})
 				})
 			})
 
 			// Right: Selected Hotspot Detail Card
 			cur := prof.Top[a.selectedProfIdx]
 			ui.Column(c).Width(310).Shrink(0).FillHeight().Background(p.GroupBg).Padding(10, 12).Gap(8).Children(func() {
-				ui.Text(c, "热点函数详情").FontSize(11).Bold().TextColor(p.TextDim)
+				ui.Text(c, a.tr("热点函数详情", "Hotspot Details")).FontSize(11).Bold().TextColor(p.TextDim)
 				ui.Column(c).FillWidth().Padding(8, 10).Gap(6).Background(p.CardBg).
 					Radius(theme.RadiusTab).BorderWidth(1).BorderColor(p.Border).Children(func() {
 					ui.Text(c, cur.Function).FontSize(12).Bold().TextColor(p.Text)
@@ -463,25 +504,171 @@ func (a *App) profilerPanelView(c *ui.Context, p theme.Palette) {
 						ui.Textf(c, "Flat: %s (%s)", cur.Flat, cur.FlatPct).FontSize(11).Bold().TextColor(p.Warning)
 						ui.Textf(c, "Cum: %s (%s)", cur.Cum, cur.CumPct).FontSize(11).TextColor(p.Accent)
 					})
-					ui.Textf(c, "累计占比 (Sum): %s", cur.SumPct).FontSize(10.5).TextColor(p.TextMuted)
+					ui.Textf(c, a.tr("累计占比 (Sum): %s", "Cumulative Sum: %s"), cur.SumPct).FontSize(10.5).TextColor(p.TextMuted)
 					if cur.File != "" {
-						ui.Textf(c, "源码位置: %s:%d", cur.File, cur.Line).FontSize(10.5).TextColor(p.TextDim)
-						if wincPillBtn(c, p, "prof-jump-src", "跳转到热点源码", false) {
+						ui.Textf(c, a.tr("源码位置: %s:%d", "Source: %s:%d"), cur.File, cur.Line).FontSize(10.5).TextColor(p.TextDim)
+						if wincPillBtn(c, p, "prof-jump-src", a.tr("跳转到热点源码", "Jump to Source"), false) {
 							if target := a.resolveWorkspaceFile(cur.File); target != "" {
 								a.pushHistory()
 								a.navigateTo(target, cur.Line, 1)
 							} else {
-								a.statusMsg = "该热点位于标准库或第三方依赖: " + cur.File
+								a.statusMsg = a.tr("该热点位于标准库或第三方依赖: ", "Hotspot is in stdlib or external dependency: ") + cur.File
 							}
 						}
 					}
 				})
 				if prof.Summary != "" {
-					ui.Text(c, "采样摘要").FontSize(11).Bold().TextColor(p.TextDim)
+					ui.Text(c, a.tr("采样摘要", "Profile Summary")).FontSize(11).Bold().TextColor(p.TextDim)
 					ui.Text(c, prof.Summary).FontSize(10.5).TextColor(p.TextMuted)
 				}
 			})
 		})
+	})
+}
+
+func profileHeatColor(p theme.Palette, pct float64) ui.Color {
+	switch {
+	case pct >= 25:
+		return p.Error
+	case pct >= 10:
+		return p.Warning
+	default:
+		return p.Accent
+	}
+}
+
+func shortProfileFuncLabel(rank int, fn string) string {
+	s := strings.TrimSpace(fn)
+	if slash := strings.LastIndexByte(s, '/'); slash >= 0 && slash+1 < len(s) {
+		s = s[slash+1:]
+	}
+	if dot := strings.LastIndexByte(s, '.'); dot >= 0 && dot+1 < len(s) {
+		s = s[dot+1:]
+	}
+	const maxRunes = 10
+	if utf8.RuneCountInString(s) > maxRunes {
+		rs := []rune(s)
+		s = string(rs[:maxRunes-1]) + "…"
+	}
+	if s == "" {
+		return fmt.Sprintf("#%d", rank+1)
+	}
+	return fmt.Sprintf("#%d %s", rank+1, s)
+}
+
+// profilerTopChartView renders an interactive ui/chart bar plot of the top pprof
+// hotspot functions (Flat% solid foreground over Cum% translucent backdrop).
+func (a *App) profilerTopChartView(c *ui.Context, p theme.Palette, prof *gotools.ProfileReport) {
+	if prof == nil || len(prof.Top) == 0 {
+		return
+	}
+
+	topN := min(len(prof.Top), 10)
+	labels := make([]string, topN)
+	flatVals := make([]float64, topN)
+	cumVals := make([]float64, topN)
+	maxVal := 0.0
+
+	for i := 0; i < topN; i++ {
+		e := prof.Top[i]
+		labels[i] = shortProfileFuncLabel(i, e.Function)
+		flatVals[i] = parsePct(e.FlatPct)
+		cumVals[i] = parsePct(e.CumPct)
+		if flatVals[i] > maxVal {
+			maxVal = flatVals[i]
+		}
+		if cumVals[i] > maxVal {
+			maxVal = cumVals[i]
+		}
+	}
+	if maxVal <= 0 {
+		maxVal = 10
+	}
+
+	x := chart.NewBand(labels...).Padding(0.28, 0.10)
+	y := chart.NewLinear(0, maxVal).Nice(4)
+	y.Format = func(v float64) string { return fmt.Sprintf("%.0f%%", v) }
+	ticks := y.Ticks(4)
+
+	ui.Column(c.Key("prof-chart-card")).FillWidth().Padding(8, 12, 6, 12).Gap(6).
+		Background(p.GroupBg.Alpha(0.65)).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+			ui.Text(c, a.tr("Top 热点函数分布", "Top Functions Flame/Bar Chart")).FontSize(11).Bold().TextColor(p.Text)
+			ui.Textf(c, "(%s · Top %d)", strings.ToUpper(prof.Kind), topN).FontSize(10).TextColor(p.TextDim)
+			ui.Box(c).Grow(1)
+			// Legend: Flat% & Cum%
+			ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+				ui.Box(c).Width(8).Height(8).Radius(2).Background(p.Accent)
+				ui.Text(c, "Flat%").FontSize(10).TextColor(p.TextMuted)
+			})
+			ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+				ui.Box(c).Width(8).Height(8).Radius(2).Background(p.Accent.Alpha(0.25)).BorderWidth(1).BorderColor(p.Accent.Alpha(0.6))
+				ui.Text(c, "Cum%").FontSize(10).TextColor(p.TextMuted)
+			})
+		})
+
+		axisLabel := func(side chart.Side, tick chart.Tick) {
+			ui.Text(c, tick.Label).NoWrap().FontSize(9.5).TextColor(p.TextDim)
+		}
+
+		chart.Plot(c.Key("pprof-top-chart"), chart.Axes{
+			Left:   ticks,
+			Bottom: x.Ticks(),
+			Label:  axisLabel,
+		}, func(area ui.Element) {
+			area.Draw(func(painter *ui.Painter, r ui.Rect) {
+				gridCol := p.Border.Alpha(0.55)
+				for _, tick := range ticks {
+					ty := chart.Y(r, tick.At)
+					painter.Line(r.X, ty, r.X+r.W, ty, 1, gridCol)
+				}
+			})
+
+			for i := 0; i < topN; i++ {
+				idx := i
+				entry := prof.Top[idx]
+				flatV := flatVals[idx]
+				cumV := cumVals[idx]
+				primaryV := flatV
+				if primaryV <= 0 {
+					primaryV = cumV
+				}
+				topV := max(flatV, cumV)
+				barCol := profileHeatColor(p, primaryV)
+				sel := a.selectedProfIdx == idx
+				tip := fmt.Sprintf("#%d %s\nFlat: %s (%s) · Cum: %s (%s)",
+					idx+1, entry.Function, entry.Flat, entry.FlatPct, entry.Cum, entry.CumPct)
+
+				if cumV > 0 {
+					cumBar := chart.Rect(c.Key(fmt.Sprintf("pchart-cum-%d", idx)), x.Band(idx), y.Span(0, cumV)).
+						Radius(3).Background(barCol.Alpha(0.22)).Cursor(ui.CursorPointer).Tooltip(tip)
+					if sel {
+						cumBar.BorderWidth(1).BorderColor(barCol)
+					}
+					if cumBar.Clicked() {
+						a.selectProfileHotspot(prof, idx, false)
+					}
+				}
+
+				if primaryV > 0 {
+					flatBar := chart.Rect(c.Key(fmt.Sprintf("pchart-flat-%d", idx)), x.Band(idx), y.Span(0, primaryV)).
+						Radius(3).Background(barCol).Cursor(ui.CursorPointer).Tooltip(tip).
+						Label(fmt.Sprintf("#%d %s %.1f%%", idx+1, entry.Function, primaryV))
+					if sel {
+						flatBar.BorderWidth(1.5).BorderColor(p.Text)
+					}
+					if flatBar.Clicked() {
+						a.selectProfileHotspot(prof, idx, false)
+					}
+				}
+
+				if topV > 0 {
+					chart.Anchor(c.Key(fmt.Sprintf("pchart-val-%d", idx)), x.At(idx), y.At(topV), ui.Center, ui.End, func() {
+						ui.Textf(c, "%.0f%%", primaryV).NoWrap().FontSize(9.5).TextColor(p.TextMuted).Margin(0, 0, 2, 0)
+					})
+				}
+			}
+		}).Height(118).Gap(6).FillWidth().Label(a.tr("pprof 热点分布图", "pprof Top Hotspots Chart"))
 	})
 }
 
@@ -532,7 +719,7 @@ func (a *App) runTestsFiltered(pkg, runRegex string) {
 	a.testStreamLine = fmt.Sprintf("go test %s...", pkg)
 	a.showBottom = true
 	a.bottomTab = bottomTests
-	a.statusMsg = fmt.Sprintf("正在运行 go test %s...", pkg)
+	a.statusMsg = fmt.Sprintf(a.tr("正在运行 go test %s...", "Running go test %s..."), pkg)
 	go func() {
 		defer cancel()
 		rep, err := a.eng.RunTests(ctx, gotools.TestRequest{
@@ -556,14 +743,16 @@ func (a *App) runTestsFiltered(pkg, runRegex string) {
 			a.testRunning = false
 			a.testStreamLine = ""
 			if err != nil {
-				a.statusMsg = "测试运行失败: " + err.Error()
+				a.statusMsg = a.tr("测试运行失败: ", "Tests failed: ") + err.Error()
 			} else {
 				a.selectedTestKey = ""
 				if cov && len(rep.Coverage) > 0 {
 					a.testShowCovOverlay = true
-					a.statusMsg = fmt.Sprintf("Tests %s: %d 通过, %d 失败 · 覆盖率 %.1f%%", pkg, rep.Passed, rep.Failed, rep.CoveragePct)
+					a.statusMsg = fmt.Sprintf(a.tr("Tests %s: %d 通过, %d 失败 · 覆盖率 %.1f%%", "Tests %s: %d passed, %d failed · Coverage %.1f%%"),
+						pkg, rep.Passed, rep.Failed, rep.CoveragePct)
 				} else {
-					a.statusMsg = fmt.Sprintf("Tests %s: %d 通过, %d 失败", pkg, rep.Passed, rep.Failed)
+					a.statusMsg = fmt.Sprintf(a.tr("Tests %s: %d 通过, %d 失败", "Tests %s: %d passed, %d failed"),
+						pkg, rep.Passed, rep.Failed)
 				}
 			}
 		})
@@ -576,7 +765,7 @@ func (a *App) debugSingleTest(pkg, testName string) {
 	}
 	a.showBottom = true
 	a.bottomTab = bottomDebug
-	a.statusMsg = fmt.Sprintf("正在启动 Delve 调试 %s...", testName)
+	a.statusMsg = fmt.Sprintf(a.tr("正在启动 Delve 调试 %s...", "Launching Delve debug for %s..."), testName)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
@@ -590,9 +779,9 @@ func (a *App) debugSingleTest(pkg, testName string) {
 		}
 		a.win.Update(func() {
 			if err != nil {
-				a.statusMsg = "启动测试调试失败: " + err.Error()
+				a.statusMsg = a.tr("启动测试调试失败: ", "Failed to debug test: ") + err.Error()
 			} else {
-				a.statusMsg = "正在调试测试: " + testName
+				a.statusMsg = a.tr("正在调试测试: ", "Debugging test: ") + testName
 			}
 		})
 	}()

@@ -1,40 +1,65 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
+	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"gode/internal/config"
 	"gode/internal/keymap"
+	"gode/internal/lsp"
 	"gode/internal/theme"
 )
 
 type settingsNavItem struct {
-	id    string
-	label string
+	id       string
+	zhLabel  string
+	enLabel  string
+	icon     theme.IconSpec
+	keywords string
 }
 
 var settingsNavItems = []settingsNavItem{
-	{id: "general", label: "通用"},
-	{id: "appearance", label: "外观与主题"},
-	{id: "editor", label: "编辑器与字体"},
-	{id: "golsp", label: "Go & 语言服务器"},
-	{id: "debug", label: "调试与终端"},
-	{id: "git", label: "Git 版本控制"},
-	{id: "mcp", label: "MCP 与安全"},
-	{id: "keymap", label: "快捷键 (IDEA 导入)"},
-	{id: "about", label: "关于 Gode 与更新"},
+	{id: "general", zhLabel: "通用", enLabel: "General", icon: theme.IconSliders, keywords: "general language locale startup autosave hot exit"},
+	{id: "appearance", zhLabel: "外观", enLabel: "Appearance", icon: theme.IconPalette, keywords: "appearance theme light dark vscode custom layout"},
+	{id: "editor", zhLabel: "编辑器", enLabel: "Editor", icon: theme.IconCode, keywords: "editor font size thicken ligatures minimap sticky wrap cursor tab blame inlay error lens codelens"},
+	{id: "terminal", zhLabel: "终端", enLabel: "Terminal", icon: theme.IconTerm, keywords: "terminal shell zsh bash fish venv prompt cursor blink weight debug"},
+	{id: "lsp", zhLabel: "语言服务器", enLabel: "LSP Servers", icon: theme.IconCube, keywords: "lsp gopls vtsls pyright rust jdtls language server format"},
+	{id: "git", zhLabel: "Git", enLabel: "Git", icon: theme.IconGit, keywords: "git diff split unified blame whitespace"},
+	{id: "keymap", zhLabel: "快捷键", enLabel: "Keymap", icon: theme.IconKeyboard, keywords: "keymap shortcut idea goland vscode winc xml"},
+	{id: "modules", zhLabel: "模块", enLabel: "Modules", icon: theme.IconPanel, keywords: "modules git terminal lsp debug dap mcp enable disable"},
+	{id: "mcp", zhLabel: "AI 与 MCP", enLabel: "AI & MCP", icon: theme.IconAI, keywords: "ai mcp passenger permission ask auto deny follow agent"},
+	{id: "about", zhLabel: "关于 Gode", enLabel: "About", icon: theme.IconInfo, keywords: "about version update changelog github"},
+}
+
+func normalizeSettingsPage(page string) string {
+	switch strings.ToLower(strings.TrimSpace(page)) {
+	case "":
+		return "general"
+	case "golsp":
+		return "lsp"
+	case "debug":
+		return "terminal"
+	default:
+		return page
+	}
 }
 
 func (a *App) openSettings(page string) {
 	if page != "" {
-		a.settingsPage = page
+		a.settingsPage = normalizeSettingsPage(page)
 	}
 	if a.settingsPage == "" {
 		a.settingsPage = "general"
+	} else {
+		a.settingsPage = normalizeSettingsPage(a.settingsPage)
 	}
 	a.settingsOpen = true
 	a.editingActionID = ""
@@ -44,6 +69,7 @@ func (a *App) persistSettings() {
 	a.bindings = keymap.Resolve(a.cfg.KeymapPreset, a.cfg.KeymapOverrides)
 	if a.eng != nil {
 		a.eng.SetMCPPolicy(a.cfg.MCPMode, a.eng.MCPSessionAllowed())
+		a.eng.ConfigureLSPs(a.cfg.BuildLSPConfigs())
 	}
 	_ = config.Save(a.cfgPath, a.cfg)
 }
@@ -52,22 +78,52 @@ func (a *App) settingsModal(c *ui.Context, p theme.Palette) {
 	if !a.settingsOpen {
 		return
 	}
-	wincDialog(c, p, &a.settingsOpen, 820, 560, true, func() {
+	a.settingsPage = normalizeSettingsPage(a.settingsPage)
+
+	wincDialog(c, p, &a.settingsOpen, 840, 580, true, func() {
 		ui.Row(c).Fill().Children(func() {
-			// Left Category Navigation Rail
-			ui.Column(c).Width(196).FillHeight().Padding(12, 8).Gap(2).Background(p.GroupBg).
+			// Left Translucent Glass Navigation Sidebar (176px)
+			sidebarBg := p.FrameBg.Alpha(0.46)
+			if !p.Dark {
+				sidebarBg = p.GroupBg.Alpha(0.68)
+			}
+			ui.Column(c).Width(176).Shrink(0).FillHeight().Padding(12, 8).Gap(2).Background(sidebarBg).
 				BorderWidth(0, 1, 0, 0).BorderColor(p.Border).Children(func() {
-				ui.Text(c, "设置 · Settings").FontSize(11).Bold().TextColor(p.TextDim).Padding(4, 10, 8, 10)
+				// Top Search Settings field (matching Winc)
+				ui.Box(c).FillWidth().Padding(0, 2, 8, 2).Children(func() {
+					ui.SearchField(c.Key("set-search"), &a.settingsFilter).FillWidth().
+						Placeholder(a.tr("搜索设置", "Search settings"))
+				})
+
+				q := strings.ToLower(strings.TrimSpace(a.settingsFilter))
 				for _, item := range settingsNavItems {
 					active := a.settingsPage == item.id
-					row := ui.Row(c.Key("setnav:"+item.id)).Height(30).Padding(0, 10).AlignItems(ui.Center).Radius(theme.RadiusRow)
+					lbl := a.tr(item.zhLabel, item.enLabel)
+					if q != "" && !active && a.settingsPage != "keymap" &&
+						!strings.Contains(strings.ToLower(item.zhLabel), q) &&
+						!strings.Contains(strings.ToLower(item.enLabel), q) &&
+						!strings.Contains(item.keywords, q) {
+						continue
+					}
+					row := ui.Row(c.Key("setnav:"+item.id)).Height(30).Padding(0, 10).Gap(8).
+						AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+						Transition(theme.HoverTransition())
 					if active {
-						row.Background(p.Selected)
+						if p.Dark {
+							row.Background(p.CurrentFile)
+						} else {
+							row.Background(p.Selected.Alpha(0.65))
+						}
 					} else if row.Hovered() {
 						row.Background(p.Hover)
 					}
 					row.Children(func() {
-						txt := ui.Text(c, item.label).FontSize(12).Grow(1)
+						icCol := p.TextMuted
+						if active {
+							icCol = p.Text
+						}
+						theme.DrawIcon(c, item.icon, 13, icCol)
+						txt := ui.Text(c, lbl).FontSize(12).Grow(1).SingleLine().Ellipsis("…")
 						if active {
 							txt.Bold().TextColor(p.Text)
 						} else {
@@ -83,34 +139,33 @@ func (a *App) settingsModal(c *ui.Context, p theme.Palette) {
 					}
 				}
 				ui.Box(c).Grow(1)
-				ui.Text(c, "配置已实时保存至").FontSize(10).TextColor(p.TextDim).Padding(0, 8)
-				ui.Text(c, "~/.config/gode/settings.json").FontSize(10).TextColor(p.TextMuted).Padding(0, 8)
+				ui.Text(c, a.tr("配置已实时保存至", "Saved automatically to")).FontSize(9.5).TextColor(p.TextDim).Padding(0, 8)
+				ui.Text(c, "~/.config/gode/settings.json").FontSize(9.5).TextColor(p.TextMuted).Padding(0, 8).SingleLine().Ellipsis("…")
 			})
 
 			// Right Settings Content Column
-			ui.Column(c).Grow(1).FillHeight().Children(func() {
-				// Header
-				pageTitle := "通用"
+			ui.Column(c).Grow(1).MinWidth(0).FillHeight().Children(func() {
+				// Header Breadcrumb: 设置 › 外观
+				pageTitle := a.tr("通用", "General")
 				for _, it := range settingsNavItems {
 					if it.id == a.settingsPage {
-						pageTitle = it.label
+						pageTitle = a.tr(it.zhLabel, it.enLabel)
 						break
 					}
 				}
-				ui.Row(c).Height(46).Padding(0, 16).Gap(8).AlignItems(ui.Center).
-					BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-					ui.Text(c, pageTitle).FontSize(14).Bold().TextColor(p.Text).Grow(1)
-					if a.settingsPage == "keymap" {
-						ui.SearchField(c, &a.settingsFilter).Width(190).Placeholder("搜索快捷键或动作...")
-					}
-					if wincIconBtn(c, p, "set-close", theme.IconClose, 24, false, false, "关闭 (Esc)") {
+				ui.Row(c).Height(44).Padding(0, 18).Gap(6).AlignItems(ui.Center).
+					BorderWidth(0, 0, 1, 0).BorderColor(p.Border.Alpha(0.75)).Children(func() {
+					ui.Text(c, a.tr("设置", "Settings")).FontSize(13).TextColor(p.TextMuted)
+					ui.Text(c, "›").FontSize(13).TextColor(p.TextDim)
+					ui.Text(c, pageTitle).FontSize(13.5).Bold().TextColor(p.Text).Grow(1)
+					if wincIconBtn(c, p, "set-close", theme.IconClose, 24, false, false, a.tr("关闭 (Esc)", "Close (Esc)")) {
 						a.settingsOpen = false
 					}
 				})
 
 				// Scrollable page body
 				ui.Scroll(c).Grow(1).FillWidth().Children(func() {
-					ui.Column(c).Padding(16, 18).Gap(14).FillWidth().Children(func() {
+					ui.Column(c).Padding(16, 20, 22, 20).Gap(16).FillWidth().Children(func() {
 						switch a.settingsPage {
 						case "general":
 							a.settingsGeneralPage(c, p)
@@ -118,16 +173,18 @@ func (a *App) settingsModal(c *ui.Context, p theme.Palette) {
 							a.settingsAppearancePage(c, p)
 						case "editor":
 							a.settingsEditorPage(c, p)
-						case "golsp":
+						case "terminal":
+							a.settingsTerminalPage(c, p)
+						case "lsp":
 							a.settingsGoLSPPage(c, p)
-						case "debug":
-							a.settingsDebugPage(c, p)
 						case "git":
 							a.settingsGitPage(c, p)
-						case "mcp":
-							a.settingsMCPPage(c, p)
 						case "keymap":
 							a.settingsKeymapPage(c, p)
+						case "modules":
+							a.settingsModulesPage(c, p)
+						case "mcp":
+							a.settingsMCPPage(c, p)
 						case "about":
 							a.settingsAboutPage(c, p)
 						}
@@ -140,8 +197,14 @@ func (a *App) settingsModal(c *ui.Context, p theme.Palette) {
 
 func settingsCard(c *ui.Context, p theme.Palette, title string, body func()) {
 	ui.Column(c).Gap(6).FillWidth().Children(func() {
-		ui.Text(c, title).FontSize(11).Bold().TextColor(p.TextDim)
-		ui.Column(c).FillWidth().Background(p.CardBg).Radius(theme.RadiusBar).
+		if title != "" {
+			ui.Text(c, title).FontSize(11).Bold().TextColor(p.TextMuted).Padding(0, 2)
+		}
+		cardBg := p.CardBg.Alpha(0.78)
+		if !p.Dark {
+			cardBg = p.CardBg.Alpha(0.92)
+		}
+		ui.Column(c).FillWidth().Background(cardBg).Radius(theme.RadiusBar).
 			BorderWidth(1).BorderColor(p.Border).Children(body)
 	})
 }
@@ -152,102 +215,467 @@ func (a *App) settingsSwitchRow(c *ui.Context, p theme.Palette, key, title, desc
 		bw = 0
 	}
 	prev := *val
-	ui.Row(c.Key("swrow:"+key)).Padding(10, 12).Gap(12).AlignItems(ui.Center).
+	ui.Row(c.Key("swrow:"+key)).Padding(10, 14).Gap(12).AlignItems(ui.Center).
 		BorderWidth(0, 0, bw, 0).BorderColor(p.Border).Children(func() {
-		ui.Column(c).Grow(1).Gap(2).Children(func() {
+		ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 			ui.Text(c, title).FontSize(12.5).TextColor(p.Text)
-			ui.Text(c, desc).FontSize(11).TextColor(p.TextMuted)
+			if desc != "" {
+				ui.Text(c, desc).FontSize(11).TextColor(p.TextMuted)
+			}
 		})
-		ui.Switch(c, val).Label(title)
+		sw := ui.Switch(c.Key("sw:"+key), val).Label(title)
+		sw.OnClick(func() {
+			a.persistSettings()
+		})
 	})
 	if *val != prev {
 		a.persistSettings()
 	}
 }
 
-func (a *App) settingsGeneralPage(c *ui.Context, p theme.Palette) {
-	settingsCard(c, p, "工作区与启动", func() {
-		ui.Row(c).Padding(10, 12).Gap(12).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Text(c, "当前项目根目录").FontSize(12.5).TextColor(p.Text)
-				ui.Text(c, a.eng.RootDir()).FontSize(11).TextColor(p.TextMuted)
-			})
-			if wincPillBtn(c, p, "gen-refresh", "刷新索引", false) {
-				a.refreshFiles()
-				a.statusMsg = "已刷新工作区文件索引"
+func (a *App) settingsSegRow(c *ui.Context, p theme.Palette, key, title, desc, current string, opts []wincSegOption, last bool, onChange func(string)) {
+	bw := float32(1)
+	if last {
+		bw = 0
+	}
+	ui.Row(c.Key("segrow:"+key)).Padding(10, 14).Gap(12).AlignItems(ui.Center).
+		BorderWidth(0, 0, bw, 0).BorderColor(p.Border).Children(func() {
+		ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+			ui.Text(c, title).FontSize(12.5).TextColor(p.Text)
+			if desc != "" {
+				ui.Text(c, desc).FontSize(11).TextColor(p.TextMuted)
 			}
 		})
-		a.settingsSwitchRow(c, p, "gen-follow", "开启 Passenger「跟随 Agent 视角」", "外部 AI Agent 通过 MCP 打开文件或触发断点时自动同步视图", &a.cfg.FollowAgent, true)
+		wincSegControl(c, p, "seg:"+key, current, opts, onChange)
+	})
+}
+
+func (a *App) settingsGeneralPage(c *ui.Context, p theme.Palette) {
+	settingsCard(c, p, a.tr("语言与界面", "Language"), func() {
+		curLocale := a.cfg.Locale
+		if curLocale != "en" {
+			curLocale = "zh-Hans"
+		}
+		a.settingsSegRow(c, p, "gen-locale",
+			a.tr("界面语言", "Interface Language"),
+			a.tr("实时切换中英文界面并持久化", "Switch UI language live and persist"),
+			curLocale,
+			[]wincSegOption{
+				{Value: "zh-Hans", Label: "简体中文"},
+				{Value: "en", Label: "English"},
+			},
+			true,
+			func(v string) {
+				a.cfg.Locale = v
+				SetUILocale(v)
+				a.persistSettings()
+				a.notifyToast(a.tr("界面语言已切换", "Language Updated"), a.tr("已切换为简体中文", "Switched to English"), "info")
+			},
+		)
 	})
 
-	settingsCard(c, p, "默认偏好快捷入口", func() {
-		ui.Row(c).Padding(10, 12).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Text(c, "快速配置外观与 IDEA 快捷键").FontSize(12.5).TextColor(p.Text)
-				ui.Textf(c, "当前主题：%s · 快捷键方案：%s", string(a.cfg.Theme), keymap.PresetName(a.cfg.KeymapPreset)).FontSize(11).TextColor(p.TextMuted)
+	settingsCard(c, p, a.tr("启动、保存与会话", "Startup, Save & Session"), func() {
+		a.settingsSwitchRow(c, p, "gen-restore",
+			a.tr("恢复上次打开的目录", "Restore Last Workspace"),
+			a.tr("启动 Gode 时自动重新打开上次使用的项目文件夹", "Automatically reopen the previous project folder on launch"),
+			&a.cfg.RestoreLastWorkspace, false)
+		a.settingsSwitchRow(c, p, "gen-bounds",
+			a.tr("记住窗口位置和大小", "Remember Window Bounds"),
+			a.tr("下次启动时恢复上次退出前的窗口尺寸与屏幕坐标", "Restore window geometry across launches"),
+			&a.cfg.RememberWindowBounds, false)
+		a.settingsSwitchRow(c, p, "gen-autosave",
+			a.tr("自动保存", "Auto-Save"),
+			a.tr("编辑后自动将修改写回磁盘，无需频繁手动 ⌘S", "Automatically write dirty buffers to disk"),
+			&a.cfg.AutoSave, false)
+		a.settingsSwitchRow(c, p, "gen-hotexit",
+			a.tr("热退出 · 保留未保存缓冲区", "Hot Exit · Preserve Unsaved Buffers"),
+			a.tr("退出或重启时无损保存未落盘修改，下次启动自动还原编辑状态", "Keep unsaved buffer edits across restarts without prompting"),
+			&a.cfg.HotExit, true)
+	})
+
+	settingsCard(c, p, a.tr("工作区与快捷入口", "Workspace & Quick Access"), func() {
+		ui.Row(c).Padding(10, 14).Gap(12).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+				ui.Text(c, a.tr("当前项目根目录", "Active Workspace Root")).FontSize(12.5).TextColor(p.Text)
+				ui.Text(c, a.eng.RootDir()).FontSize(11).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
 			})
-			if wincPillBtn(c, p, "gen-go-theme", "切换主题", false) {
+			if wincPillBtn(c, p, "gen-refresh", a.tr("刷新索引", "Refresh Index"), false) {
+				a.refreshFiles()
+				a.refreshGit()
+				a.statusMsg = a.tr("已刷新工作区文件索引", "Workspace file index refreshed")
+			}
+		})
+
+		kmSummary := keymap.PresetName(a.cfg.KeymapPreset)
+		if a.cfg.KeymapImportSrc != "" {
+			kmSummary += " · " + filepath.Base(a.cfg.KeymapImportSrc)
+		}
+		ui.Row(c).Padding(10, 14).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+				ui.Text(c, a.tr("快捷配置与软件更新", "Quick Preferences & Updates")).FontSize(12.5).TextColor(p.Text)
+				ui.Textf(c, a.tr("当前快捷键：%s · 主题模式：%s", "Keymap: %s · Theme mode: %s"), kmSummary, a.cfg.ThemeMode).
+					FontSize(11).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
+			})
+			if wincPillBtn(c, p, "gen-go-theme", a.tr("外观主题", "Themes"), false) {
 				a.settingsPage = "appearance"
 			}
-			if wincPillBtn(c, p, "gen-go-keymap", "导入 IDEA 快捷键", true) {
+			if wincPillBtn(c, p, "gen-go-keymap", a.tr("快捷键", "Keymap"), false) {
 				a.settingsPage = "keymap"
+			}
+			if wincPillBtn(c, p, "gen-go-about", a.tr("检查更新", "Updates"), true) {
+				a.settingsPage = "about"
+				a.checkForUpdatesAsync(true)
 			}
 		})
 	})
 }
 
 func (a *App) settingsAppearancePage(c *ui.Context, p theme.Palette) {
-	settingsCard(c, p, "Winc 岛式主题（点击实时切换并持久化）", func() {
-		ui.Column(c).Padding(12).Gap(8).FillWidth().Children(func() {
-			for _, pr := range theme.AllPresets() {
-				selected := a.cfg.Theme == pr.ID
-				card := ui.Row(c.Key("theme:"+string(pr.ID))).Padding(9, 12).Gap(10).AlignItems(ui.Center).
-					Radius(theme.RadiusTab).BorderWidth(1)
-				if selected {
-					card.Background(p.Selected).BorderColor(p.Accent)
-				} else {
-					card.Background(p.GroupBg).BorderColor(p.Border)
-					if card.Hovered() {
-						card.Background(p.Hover)
-					}
+	// 1. Theme Mode Selector Card (matching Winc's exact top bar)
+	settingsCard(c, p, a.tr("主题", "Theme"), func() {
+		ui.Row(c).Padding(10, 14).Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, a.tr("模式", "Mode")).FontSize(12.5).TextColor(p.Text)
+			if a.cfg.ThemeMode != "system" || a.cfg.LightTheme != string(theme.Light) || a.cfg.DarkTheme != string(theme.Dark) {
+				resetLink := ui.Row(c.Key("theme-reset-def")).Height(20).Padding(0, 6).Center().Radius(4).Cursor(ui.CursorPointer)
+				if resetLink.Hovered() {
+					resetLink.Background(p.Hover)
 				}
-				card.Children(func() {
-					// 3-dot Winc palette swatch preview
-					ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-						ui.Box(c).Width(14).Height(14).Radius(4).Background(pr.SwatchA).BorderWidth(1).BorderColor(p.Border)
-						ui.Box(c).Width(14).Height(14).Radius(4).Background(pr.SwatchB).BorderWidth(1).BorderColor(p.Border)
-						ui.Box(c).Width(14).Height(14).Radius(4).Background(pr.SwatchC)
-					})
-					ui.Column(c).Grow(1).Gap(1).Children(func() {
-						ui.Text(c, pr.Name).FontSize(12.5).Bold().TextColor(p.Text)
-						ui.Text(c, pr.Sub).FontSize(11).TextColor(p.TextMuted)
-					})
-					if selected {
-						ui.Text(c, "✓ 当前使用").FontSize(11).Bold().TextColor(p.Accent)
-					}
+				resetLink.Children(func() {
+					ui.Text(c, a.tr("恢复默认", "Reset")).FontSize(11).TextColor(p.TextDim)
 				})
-				if card.Clicked() {
-					a.cfg.Theme = pr.ID
-					a.persistSettings()
-					a.statusMsg = "已切换主题: " + pr.Name
+				if resetLink.Clicked() {
+					a.cfg.LightTheme = string(theme.Light)
+					a.cfg.DarkTheme = string(theme.Dark)
+					a.setThemeMode("system")
+					a.themeImportErr = ""
+					a.themeImportNote = a.tr("已恢复默认配色方案", "Reset to default themes")
 				}
 			}
+			ui.Box(c).Grow(1)
+			mode := a.cfg.ThemeMode
+			if mode == "" {
+				mode = "system"
+			}
+			wincSegControl(c, p, "theme-mode-seg", mode, []wincSegOption{
+				{Value: "system", Label: a.tr("跟随系统", "System")},
+				{Value: "light", Label: a.tr("浅色", "Light")},
+				{Value: "dark", Label: a.tr("深色", "Dark")},
+			}, func(v string) {
+				a.setThemeMode(v)
+			})
 		})
 	})
 
-	settingsCard(c, p, "界面布局", func() {
-		a.settingsSwitchRow(c, p, "app-dock-r", "底部面板停靠到右侧", "参考 Winc，在宽屏显示器上将调试/终端/Git 面板移至右侧浮岛", &a.cfg.PanelDockRight, false)
-		a.settingsSwitchRow(c, p, "app-codelens", "Go 测试函数行间 ▶ Run / Debug 按钮", "在 *_test.go 的每个 Test / Benchmark 函数上方渲染交互式快捷运行块", &a.cfg.TestCodeLens, true)
+	// Import VS Code Theme accent link row (exact Winc placement above Light Themes!)
+	ui.Column(c).Gap(6).FillWidth().Children(func() {
+		ui.Row(c).Gap(12).AlignItems(ui.Center).Children(func() {
+			impBtn := ui.Row(c.Key("theme-import-vscode")).Height(24).Padding(0, 6).Gap(4).
+				AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+				Tooltip(a.tr("从本地选择任意 VS Code 配色主题 JSON / JSONC 文件导入", "Import a VS Code color theme JSON/JSONC file"))
+			if impBtn.Hovered() {
+				impBtn.Background(p.Accent.Alpha(0.12))
+			}
+			impBtn.Children(func() {
+				ui.Text(c, a.tr("+ 导入 VS Code 配色主题…", "+ Import VS Code Theme…")).
+					FontSize(12).Bold().TextColor(p.Accent)
+			})
+			if impBtn.Clicked() {
+				a.pickAndImportVSCodeTheme()
+			}
+
+			reloadBtn := ui.Row(c.Key("theme-reload-custom")).Height(24).Padding(0, 6).Gap(4).
+				AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+				Tooltip(a.tr("重新扫描 ~/.config/gode/themes/*.json", "Rescan ~/.config/gode/themes/*.json"))
+			if reloadBtn.Hovered() {
+				reloadBtn.Background(p.Hover)
+			}
+			reloadBtn.Children(func() {
+				theme.DrawIcon(c, theme.IconRefresh, 11.5, p.TextMuted)
+				ui.Text(c, a.tr("刷新自定义主题", "Reload Custom")).FontSize(11).TextColor(p.TextMuted)
+			})
+			if reloadBtn.Clicked() {
+				loaded := theme.ReloadCustomThemes()
+				a.themeImportErr = ""
+				a.themeImportNote = fmt.Sprintf(a.tr("已刷新自定义主题（共 %d 个）", "Reloaded %d custom themes"), len(loaded))
+			}
+		})
+
+		if a.themeImportNote != "" {
+			ui.Text(c, "✓ "+a.themeImportNote).FontSize(11).TextColor(p.Success).Padding(0, 4)
+		}
+		if a.themeImportErr != "" {
+			ui.Text(c, "⚠ "+a.themeImportErr).FontSize(11).TextColor(p.Error).Padding(0, 4)
+		}
+	})
+
+	// 2. Light Themes — 4-Column Miniature IDE Window Preview Grid
+	settingsCard(c, p, a.tr("浅色主题", "Light Themes"), func() {
+		a.renderThemeMiniGrid(c, p, theme.LightThemes(), false)
+	})
+
+	// "+ 新建主题" row right between Light Themes and Dark Themes (exact Winc rhythm!)
+	ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
+		newBtn := ui.Row(c.Key("theme-create-new")).Height(26).Padding(0, 8).Gap(4).
+			AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+			Tooltip(a.tr("在 ~/.config/gode/themes/ 生成可编辑的主题 JSON 模板并在编辑器中打开", "Create an editable theme JSON template and open it in Gode"))
+		if newBtn.Hovered() {
+			newBtn.Background(p.Accent.Alpha(0.12))
+		}
+		newBtn.Children(func() {
+			ui.Text(c, a.tr("+ 新建主题", "+ New Theme")).FontSize(12).Bold().TextColor(p.Accent)
+		})
+		ui.TextInput(c.Key("theme-new-name"), &a.newThemeNameInput).Width(190).
+			Placeholder(a.tr("新主题名称（留空自动命名）", "Theme name (optional)"))
+		if newBtn.Clicked() {
+			a.createAndEditCustomTheme(p.Dark)
+		}
+	})
+
+	// 3. Dark Themes — 4-Column Miniature IDE Window Preview Grid
+	settingsCard(c, p, a.tr("深色主题", "Dark Themes"), func() {
+		a.renderThemeMiniGrid(c, p, theme.DarkThemes(), true)
+	})
+
+	// 4. Layout preferences
+	settingsCard(c, p, a.tr("界面布局", "Interface Layout"), func() {
+		a.settingsSwitchRow(c, p, "app-dock-r",
+			a.tr("底部面板停靠到右侧", "Dock Bottom Panel to Right"),
+			a.tr("在宽屏显示器上将调试/终端/测试面板移至右侧浮岛", "Move bottom panel island to the right side on wide displays"),
+			&a.cfg.PanelDockRight, false)
+		a.settingsSwitchRow(c, p, "app-codelens",
+			a.tr("Go 测试函数行间 ▶ Run / Debug 按钮", "Go Test CodeLens ▶ Run / Debug"),
+			a.tr("在 *_test.go 的每个 Test / Benchmark 函数上方渲染交互式快捷运行块", "Render inline Run / Debug buttons above Go test functions"),
+			&a.cfg.TestCodeLens, true)
 	})
 }
 
+func (a *App) pickAndImportVSCodeTheme() {
+	a.themeImportErr = ""
+	if a.win == nil {
+		return
+	}
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent:      a.win,
+			Title:       a.tr("导入 VS Code 配色主题 (.json)", "Import VS Code Color Theme (.json)"),
+			ButtonLabel: a.tr("导入", "Import"),
+			Filters: []mygo.FileFilter{
+				{Name: "Color Theme JSON", Extensions: []string{"json", "jsonc"}},
+			},
+		})
+		if err != nil || len(paths) == 0 || strings.TrimSpace(paths[0]) == "" {
+			return
+		}
+		meta, impErr := theme.ImportVSCodeTheme(paths[0])
+		if a.win == nil {
+			return
+		}
+		a.win.Update(func() {
+			if impErr != nil {
+				a.themeImportErr = a.tr("导入失败: ", "Import failed: ") + impErr.Error()
+				a.themeImportNote = ""
+				a.notifyToast(a.tr("主题导入失败", "Theme Import Failed"), impErr.Error(), "error")
+				return
+			}
+			a.selectTheme(theme.ID(meta.ID), meta.Dark)
+			a.themeImportErr = ""
+			a.themeImportNote = fmt.Sprintf(a.tr("已导入并应用主题「%s」", "Imported & applied theme %q"), meta.Name)
+			a.statusMsg = a.themeImportNote
+			a.notifyToast(a.tr("已导入配色主题", "Theme Imported"), meta.Name, "success")
+		})
+	}()
+}
+
+func (a *App) createAndEditCustomTheme(dark bool) {
+	name := strings.TrimSpace(a.newThemeNameInput)
+	meta, filePath, err := theme.CreateCustomThemeTemplate(name, dark)
+	if err != nil {
+		a.themeImportErr = a.tr("创建主题失败: ", "Create theme failed: ") + err.Error()
+		a.themeImportNote = ""
+		return
+	}
+	a.newThemeNameInput = ""
+	a.selectTheme(theme.ID(meta.ID), meta.Dark)
+	a.themeImportErr = ""
+	a.themeImportNote = fmt.Sprintf(a.tr("已创建主题「%s」并打开配置 JSON", "Created theme %q and opened JSON"), meta.Name)
+	a.statusMsg = a.themeImportNote
+	a.notifyToast(a.tr("已新建自定义主题", "Custom Theme Created"), filepath.Base(filePath), "success")
+	a.openFileTab(filePath)
+	a.settingsOpen = false
+}
+
+func (a *App) renderThemeMiniGrid(c *ui.Context, p theme.Palette, themes []theme.ThemeMeta, dark bool) {
+	cols := theme.ThemeGridCols
+	if cols < 1 {
+		cols = 4
+	}
+	selectedID := a.cfg.LightTheme
+	if dark {
+		selectedID = a.cfg.DarkTheme
+	}
+
+	ui.Column(c).Padding(14).Gap(12).FillWidth().Children(func() {
+		for start := 0; start < len(themes); start += cols {
+			end := start + cols
+			if end > len(themes) {
+				end = len(themes)
+			}
+			ui.Row(c).Gap(12).FillWidth().Children(func() {
+				for _, tm := range themes[start:end] {
+					item := tm
+					selected := strings.EqualFold(selectedID, item.ID)
+					a.renderMiniThemeCard(c, p, item, selected, dark)
+				}
+				// Pad partial trailing row so all cards maintain exact 4-column width.
+				for pad := end - start; pad < cols; pad++ {
+					ui.Box(c).Grow(1).MinWidth(0)
+				}
+			})
+		}
+	})
+}
+
+// renderMiniThemeCard renders a pixel-crisp Winc miniature IDE window preview
+// using the theme's real Palette tokens (traffic dots, mini sidebar, mini syntax bars).
+func (a *App) renderMiniThemeCard(c *ui.Context, p theme.Palette, tm theme.ThemeMeta, selected, dark bool) {
+	tp := tm.Palette
+	title := a.tr(tm.Name, tm.EnglishName)
+
+	card := ui.Column(c.Key("themecard:"+tm.ID)).Grow(1).MinWidth(0).Gap(6).
+		AlignItems(ui.Center).Cursor(ui.CursorPointer)
+	hovered := card.Hovered()
+	card.Children(func() {
+		// Miniature IDE Window Frame
+		winFrame := ui.Column(c).FillWidth().Height(theme.ThemeCardHeight - 10).Radius(theme.RadiusCard).
+			Background(tp.FrameBg).Padding(5).Gap(3).Clip().Transition(theme.HoverTransition())
+		if selected {
+			winFrame.BorderWidth(2).BorderColor(p.Accent)
+		} else if hovered {
+			winFrame.BorderWidth(1).BorderColor(p.Accent.Alpha(0.55))
+		} else {
+			winFrame.BorderWidth(1).BorderColor(p.Border)
+		}
+
+		winFrame.Children(func() {
+			// Micro top bar: 3 traffic-light dots + active tab pill
+			ui.Row(c).Height(6).FillWidth().Padding(0, 1).Gap(2.5).AlignItems(ui.Center).Children(func() {
+				dotCol := tp.TextDim.Alpha(0.65)
+				ui.Box(c).Width(3.5).Height(3.5).Radius(1.75).Background(dotCol)
+				ui.Box(c).Width(3.5).Height(3.5).Radius(1.75).Background(dotCol)
+				ui.Box(c).Width(3.5).Height(3.5).Radius(1.75).Background(dotCol)
+				ui.Box(c).Grow(1)
+				ui.Box(c).Width(20).Height(3.5).Radius(1.75).Background(tp.Accent.Alpha(0.55))
+			})
+
+			// Micro island split: Mini Sidebar + Mini Editor
+			ui.Row(c).Grow(1).FillWidth().Gap(3).Children(func() {
+				// Mini Sidebar Island
+				ui.Column(c).Grow(0.32).MinWidth(0).FillHeight().Radius(3.5).Background(tp.CardBg).
+					BorderWidth(0.5).BorderColor(tp.Border).Padding(4, 3).Gap(3).Clip().Children(func() {
+					ui.Box(c).Width(16).Height(2.5).Radius(1.25).Background(tp.TextMuted.Alpha(0.55))
+					// Highlighted active file row inside mini sidebar
+					ui.Row(c).FillWidth().Height(5).Radius(1.5).Padding(0, 2).AlignItems(ui.Center).
+						Background(tp.Selected).Children(func() {
+						ui.Box(c).Width(14).Height(2.2).Radius(1.1).Background(tp.Accent)
+					})
+					ui.Box(c).Width(18).Height(2.5).Radius(1.25).Background(tp.GitAdd.Alpha(0.8))
+					ui.Box(c).Width(12).Height(2.5).Radius(1.25).Background(tp.TextDim.Alpha(0.6))
+				})
+
+				// Mini Editor Island with syntax-colored code bars
+				ui.Column(c).Grow(0.68).MinWidth(0).FillHeight().Radius(3.5).Background(tp.CardBg).
+					BorderWidth(0.5).BorderColor(tp.Border).Padding(5, 5).Gap(3.5).Clip().Children(func() {
+					// Line 1: keyword + func + type
+					ui.Row(c).Gap(2.5).AlignItems(ui.Center).Children(func() {
+						ui.Box(c).Width(13).Height(2.8).Radius(1.4).Background(tp.SynKeyword)
+						ui.Box(c).Width(22).Height(2.8).Radius(1.4).Background(tp.SynFunc)
+						ui.Box(c).Width(12).Height(2.8).Radius(1.4).Background(tp.SynType)
+					})
+					// Line 2 (indented): type + text + string
+					ui.Row(c).Padding(0, 0, 0, 5).Gap(2.5).AlignItems(ui.Center).Children(func() {
+						ui.Box(c).Width(11).Height(2.8).Radius(1.4).Background(tp.SynType)
+						ui.Box(c).Width(16).Height(2.8).Radius(1.4).Background(tp.SynText.Alpha(0.55))
+						ui.Box(c).Width(18).Height(2.8).Radius(1.4).Background(tp.SynString)
+					})
+					// Line 3 (indented): keyword + string + number
+					ui.Row(c).Padding(0, 0, 0, 5).Gap(2.5).AlignItems(ui.Center).Children(func() {
+						ui.Box(c).Width(10).Height(2.8).Radius(1.4).Background(tp.SynKeyword)
+						ui.Box(c).Width(20).Height(2.8).Radius(1.4).Background(tp.SynString)
+						ui.Box(c).Width(9).Height(2.8).Radius(1.4).Background(tp.SynNumber)
+					})
+					// Line 4 (indented): comment line
+					ui.Row(c).Padding(0, 0, 0, 8).Gap(2.5).AlignItems(ui.Center).Children(func() {
+						ui.Box(c).Width(32).Height(2.5).Radius(1.25).Background(tp.SynComment.Alpha(0.8))
+					})
+					// Line 5: func + text + accent
+					ui.Row(c).Gap(2.5).AlignItems(ui.Center).Children(func() {
+						ui.Box(c).Width(16).Height(2.8).Radius(1.4).Background(tp.SynFunc)
+						ui.Box(c).Width(14).Height(2.8).Radius(1.4).Background(tp.SynText.Alpha(0.45))
+						ui.Box(c).Width(10).Height(2.8).Radius(1.4).Background(tp.GitMod)
+					})
+				})
+			})
+
+			// Crisp blue checkmark badge when selected
+			if selected {
+				ui.Row(c).Absolute().Right(4).Bottom(4).Width(15).Height(15).Radius(7.5).Center().
+					Background(p.Accent).Children(func() {
+					theme.DrawIcon(c, theme.IconCheck, 9, p.OnAccent)
+				})
+			}
+		})
+
+		// Theme title underneath
+		lbl := ui.Text(c, title).FontSize(11).SingleLine().Ellipsis("…")
+		if selected {
+			lbl.Bold().TextColor(p.Text)
+		} else {
+			lbl.TextColor(p.TextMuted)
+		}
+	})
+
+	if tm.Custom {
+		card.ContextMenu(func(m *ui.Menu) {
+			if tm.SourcePath != "" {
+				if m.Item(a.tr("编辑主题 JSON", "Edit Theme JSON")).Chosen() {
+					a.openFileTab(tm.SourcePath)
+					a.settingsOpen = false
+				}
+			}
+			if m.Item(a.tr("重新加载主题", "Reload Themes")).Chosen() {
+				theme.ReloadCustomThemes()
+			}
+			m.Separator()
+			if m.Item(a.tr("删除自定义主题", "Delete Custom Theme")).Danger().Chosen() {
+				if err := theme.DeleteCustomTheme(tm.ID); err != nil {
+					a.themeImportErr = err.Error()
+				} else {
+					if strings.EqualFold(a.cfg.LightTheme, tm.ID) {
+						a.cfg.LightTheme = string(theme.Light)
+					}
+					if strings.EqualFold(a.cfg.DarkTheme, tm.ID) {
+						a.cfg.DarkTheme = string(theme.Dark)
+					}
+					a.persistSettings()
+					a.themeImportNote = a.tr("已删除自定义主题 ", "Deleted custom theme ") + tm.Name
+				}
+			}
+		})
+	}
+
+	if card.Clicked() {
+		a.selectTheme(theme.ID(tm.ID), dark)
+		a.statusMsg = a.tr("已切换主题: ", "Switched theme: ") + title
+	}
+}
+
 func (a *App) settingsEditorPage(c *ui.Context, p theme.Palette) {
-	settingsCard(c, p, "字体与排版", func() {
+	settingsCard(c, p, a.tr("字体与排版", "Font & Typography"), func() {
 		// Font family selector
-		ui.Row(c).Padding(10, 12).Gap(8).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Text(c, "代码字体").FontSize(12.5).TextColor(p.Text)
-				ui.Text(c, "等宽编程字体，实时应用于编辑区与 Diff 视图").FontSize(11).TextColor(p.TextMuted)
+		ui.Row(c).Padding(10, 14).Gap(8).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+				ui.Text(c, a.tr("代码字体", "Font Family")).FontSize(12.5).TextColor(p.Text)
+				ui.Text(c, a.tr("等宽编程字体，实时应用于编辑区与 Diff 视图", "Monospace font for editor and diff views")).FontSize(11).TextColor(p.TextMuted)
 			})
 			for _, fam := range []string{"JetBrains Mono", "SF Mono", "Menlo"} {
 				if wincPillBtn(c, p, "ff:"+fam, fam, a.cfg.FontFamily == fam) {
@@ -257,10 +685,10 @@ func (a *App) settingsEditorPage(c *ui.Context, p theme.Palette) {
 			}
 		})
 		// Font size stepper
-		ui.Row(c).Padding(10, 12).Gap(8).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Text(c, "代码字号 (px)").FontSize(12.5).TextColor(p.Text)
-				ui.Text(c, "实时生效并持久化保存").FontSize(11).TextColor(p.TextMuted)
+		ui.Row(c).Padding(10, 14).Gap(8).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+				ui.Text(c, a.tr("代码字号 (px)", "Font Size (px)")).FontSize(12.5).TextColor(p.Text)
+				ui.Text(c, a.tr("实时生效并持久化保存", "Applied live and saved automatically")).FontSize(11).TextColor(p.TextMuted)
 			})
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 				if wincPillBtn(c, p, "fs-dec", "−", false) && a.cfg.FontSize > 10 {
@@ -274,105 +702,687 @@ func (a *App) settingsEditorPage(c *ui.Context, p theme.Palette) {
 				}
 			})
 		})
-		a.settingsSwitchRow(c, p, "ed-sticky", "粘滞滚动 (Sticky Scroll)", "滚动长 Go 函数时顶部吸顶显示外层 func / type 声明", &a.cfg.StickyScroll, false)
-		a.settingsSwitchRow(c, p, "ed-autofollow", "文件树自动跟随当前文件", "跳转定义、切换标签或快速打开文件时自动展开并滚动侧栏定位到目标文件", &a.cfg.AutoFollowTree, false)
-		a.settingsSwitchRow(c, p, "ed-wrap", "自动折行 (Soft Wrap)", "长代码行按窗口宽度自动折行显示", &a.cfg.SoftWrap, true)
+		a.settingsSwitchRow(c, p, "ed-thicken",
+			a.tr("字体加粗微调 (Font Thicken)", "Font Thicken"),
+			a.tr("增强 Retina 屏幕上细体等宽代码的笔画清晰度", "Subtle glyph thickening for crisp Retina rendering"),
+			&a.cfg.FontThicken, false)
+		a.settingsSwitchRow(c, p, "ed-ligatures",
+			a.tr("编程连字 (Ligatures)", "Font Ligatures"),
+			a.tr("渲染 :=、!=、->、<= 等编程连字字形", "Render programming ligatures like :=, !=, ->"),
+			&a.cfg.Ligatures, true)
+	})
+
+	settingsCard(c, p, a.tr("显示、光标与缩进", "Display, Cursor & Indentation"), func() {
+		a.settingsSwitchRow(c, p, "ed-minimap",
+			a.tr("代码缩略图 (Minimap)", "Minimap"),
+			a.tr("在编辑器右侧展示代码全景缩略图并支持拖拽定位", "Show draggable code minimap on the right edge"),
+			&a.cfg.Minimap, false)
+		a.settingsSwitchRow(c, p, "ed-sticky",
+			a.tr("粘性滚动 (Sticky Scroll)", "Sticky Scroll"),
+			a.tr("滚动长函数时顶部吸顶显示外层 func / type 声明", "Pin enclosing symbol headers while scrolling"),
+			&a.cfg.StickyScroll, false)
+		a.settingsSwitchRow(c, p, "ed-wrap",
+			a.tr("自动换行 (Soft Wrap)", "Soft Wrap"),
+			a.tr("长代码行按窗口宽度自动折行显示", "Wrap long lines to fit editor viewport"),
+			&a.cfg.SoftWrap, false)
+
+		lnMode := a.cfg.LineNumbers
+		if lnMode == "" {
+			lnMode = "on"
+		}
+		a.settingsSegRow(c, p, "ed-linenums",
+			a.tr("行号显示", "Line Numbers"),
+			a.tr("控制编辑器左侧装订线的行号模式", "Configure gutter line numbering"),
+			lnMode,
+			[]wincSegOption{
+				{Value: "on", Label: a.tr("开启", "On")},
+				{Value: "relative", Label: a.tr("相对", "Relative")},
+				{Value: "off", Label: a.tr("关闭", "Off")},
+			},
+			false,
+			func(v string) {
+				a.cfg.LineNumbers = v
+				a.persistSettings()
+			},
+		)
+
+		curShape := a.cfg.CursorShape
+		if curShape == "" {
+			curShape = "bar"
+		}
+		a.settingsSegRow(c, p, "ed-cursor",
+			a.tr("光标样式", "Cursor Shape"),
+			a.tr("选择编辑区主光标外观", "Select editor caret style"),
+			curShape,
+			[]wincSegOption{
+				{Value: "bar", Label: a.tr("竖线", "Bar")},
+				{Value: "block", Label: a.tr("方块", "Block")},
+				{Value: "underline", Label: a.tr("下划线", "Underline")},
+			},
+			false,
+			func(v string) {
+				a.cfg.CursorShape = v
+				a.persistSettings()
+			},
+		)
+
+		wsMode := a.cfg.Whitespace
+		if wsMode == "" {
+			wsMode = "none"
+		}
+		a.settingsSegRow(c, p, "ed-ws",
+			a.tr("空白字符", "Whitespace"),
+			a.tr("是否在编辑器中可视化空格与制表符", "Render whitespace indicators"),
+			wsMode,
+			[]wincSegOption{
+				{Value: "none", Label: a.tr("关闭", "Off")},
+				{Value: "selection", Label: a.tr("选中时", "Selection")},
+				{Value: "all", Label: a.tr("全部", "All")},
+			},
+			false,
+			func(v string) {
+				a.cfg.Whitespace = v
+				a.persistSettings()
+			},
+		)
+
+		tabSz := a.cfg.TabSize
+		if tabSz != 2 && tabSz != 4 && tabSz != 8 {
+			tabSz = 4
+		}
+		a.settingsSegRow(c, p, "ed-tabsize",
+			a.tr("制表符宽度", "Tab Size"),
+			a.tr("每个 Tab 对应的显示与缩进列宽", "Number of columns per tab stop"),
+			strconv.Itoa(tabSz),
+			[]wincSegOption{
+				{Value: "2", Label: "2"},
+				{Value: "4", Label: "4"},
+				{Value: "8", Label: "8"},
+			},
+			false,
+			func(v string) {
+				if n, err := strconv.Atoi(v); err == nil {
+					a.cfg.TabSize = n
+					a.persistSettings()
+				}
+			},
+		)
+
+		a.settingsSwitchRow(c, p, "ed-spaces",
+			a.tr("使用空格缩进", "Insert Spaces"),
+			a.tr("按下 Tab 键时插入空格而非制表符（Go 文件默认保留 Tab）", "Insert spaces instead of tab characters when pressing Tab"),
+			&a.cfg.InsertSpaces, false)
+		a.settingsSwitchRow(c, p, "ed-fmt",
+			a.tr("保存时自动格式化", "Format on Save"),
+			a.tr("按 ⌘S 时自动调用语言服务器格式化并整理 imports", "Run LSP formatting and import organization on save"),
+			&a.cfg.FmtOnSave, false)
+		a.settingsSwitchRow(c, p, "ed-autofollow",
+			a.tr("自动跟随文件树", "Auto-Follow File Tree"),
+			a.tr("跳转定义、切换标签或快速打开文件时自动展开并定位侧栏", "Automatically reveal and scroll to the active file in explorer"),
+			&a.cfg.AutoFollowTree, true)
+	})
+
+	settingsCard(c, p, a.tr("智能标注与 Git Blame", "Code Hints & Git Blame"), func() {
+		a.settingsSwitchRow(c, p, "ed-blame",
+			a.tr("行内 Git Blame", "Inline Git Blame"),
+			a.tr("在当前行尾静默展示最近提交作者、相对时间与提交说明", "Show commit author, time and summary at end of active line"),
+			&a.cfg.InlineBlame, false)
+		a.settingsSwitchRow(c, p, "ed-gblame",
+			a.tr("Diff 侧栏 Blame", "Diff Gutter Blame"),
+			a.tr("在 Diff 视图与精简模式下展示行级 Git 归属标注", "Show compact per-line blame annotations"),
+			&a.cfg.GutterBlame, false)
+		a.settingsSwitchRow(c, p, "ed-inlay",
+			a.tr("Inlay Hints", "Inlay Hints"),
+			a.tr("在调用参数与类型推断处显示语言服务器行内提示", "Display LSP parameter names and inferred type hints"),
+			&a.cfg.InlayHints, false)
+		a.settingsSwitchRow(c, p, "ed-errlens",
+			a.tr("Error Lens", "Error Lens"),
+			a.tr("直接在报错行尾渲染编译错误摘要，配合 F2 / ⇧F2 快速跳转", "Render inline diagnostics directly at end of lines"),
+			&a.cfg.ErrorLens, false)
+		a.settingsSwitchRow(c, p, "ed-codelens",
+			a.tr("Test CodeLens", "Test CodeLens"),
+			a.tr("在 Go 测试与 Benchmark 函数上方展示 ▶ Run / Debug 快捷按钮", "Show interactive Run / Debug controls above test functions"),
+			&a.cfg.TestCodeLens, true)
+	})
+}
+
+func (a *App) settingsTerminalPage(c *ui.Context, p theme.Palette) {
+	settingsCard(c, p, "Shell", func() {
+		// Default Shell quick selector + custom path input
+		prevShell := a.cfg.DefaultShell
+		ui.Column(c).Padding(10, 14).Gap(8).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
+				ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+					ui.Text(c, a.tr("默认 Shell", "Default Shell")).FontSize(12.5).TextColor(p.Text)
+					ui.Text(c, a.tr("新终端使用的 Shell，可快捷选择或输入自定义绝对路径", "Shell binary for new terminals")).FontSize(11).TextColor(p.TextMuted)
+				})
+				shellPreset := a.cfg.DefaultShell
+				if shellPreset != "" && shellPreset != "/bin/zsh" && shellPreset != "/bin/bash" && shellPreset != "fish" {
+					shellPreset = "__custom__"
+				}
+				wincSegControl(c, p, "term-shell-seg", shellPreset, []wincSegOption{
+					{Value: "", Label: a.tr("自动检测", "Auto")},
+					{Value: "/bin/zsh", Label: "zsh"},
+					{Value: "/bin/bash", Label: "bash"},
+					{Value: "fish", Label: "fish"},
+				}, func(v string) {
+					a.cfg.DefaultShell = v
+					a.persistSettings()
+				})
+			})
+			ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
+				ui.Text(c, a.tr("自定义路径", "Custom Path")).FontSize(11).TextColor(p.TextDim).Width(70)
+				ui.TextInput(c.Key("term-shell-input"), &a.cfg.DefaultShell).Grow(1).
+					Placeholder(a.tr("留空自动检测系统默认 Shell（如 /opt/homebrew/bin/fish）", "Leave empty to auto-detect default shell"))
+			})
+		})
+		if a.cfg.DefaultShell != prevShell {
+			a.persistSettings()
+		}
+
+		// Custom prompt input
+		prevPrompt := a.cfg.TerminalPrompt
+		ui.Row(c).Padding(10, 14).Gap(12).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+				ui.Text(c, a.tr("自定义提示符", "Custom Prompt")).FontSize(12.5).TextColor(p.Text)
+				ui.Text(c, a.tr("覆盖默认 PS1/PROMPT，留空保持原生 Shell 提示符", "Override default shell prompt (leave empty for native)")).FontSize(11).TextColor(p.TextMuted)
+			})
+			ui.TextInput(c.Key("term-prompt-input"), &a.cfg.TerminalPrompt).Width(210).
+				Placeholder(a.tr("如 %~ ❯ ", "e.g. %~ ❯ "))
+		})
+		if a.cfg.TerminalPrompt != prevPrompt {
+			a.persistSettings()
+		}
+
+		a.settingsSwitchRow(c, p, "term-shell-int",
+			a.tr("Shell 集成 (自动激活 Python .venv)", "Shell Integration (Auto-activate Python .venv)"),
+			a.tr("自动检测工作区虚拟环境、集成命令块提示与工作目录同步", "Automatically activate workspace .venv and enable shell integration"),
+			&a.cfg.TerminalShellIntegration, true)
+	})
+
+	settingsCard(c, p, a.tr("字体", "Typography"), func() {
+		fw := a.cfg.TerminalFontWeight
+		if fw == "" {
+			fw = "normal"
+		}
+		a.settingsSegRow(c, p, "term-weight",
+			a.tr("字重", "Font Weight"),
+			a.tr("调节嵌入式终端文本渲染粗细", "Adjust terminal glyph weight"),
+			fw,
+			[]wincSegOption{
+				{Value: "normal", Label: a.tr("常规", "Normal")},
+				{Value: "medium", Label: a.tr("中等", "Medium")},
+				{Value: "semibold", Label: a.tr("半粗", "Semibold")},
+			},
+			true,
+			func(v string) {
+				a.cfg.TerminalFontWeight = v
+				a.persistSettings()
+			},
+		)
+	})
+
+	settingsCard(c, p, a.tr("光标与调试面板", "Cursor & Panel"), func() {
+		cs := a.cfg.TerminalCursorStyle
+		if cs == "" {
+			cs = "bar"
+		}
+		a.settingsSegRow(c, p, "term-cursor",
+			a.tr("光标样式", "Cursor Style"),
+			a.tr("程序未指定形状时使用的终端光标样式", "Default cursor shape when program does not override"),
+			cs,
+			[]wincSegOption{
+				{Value: "bar", Label: a.tr("竖线", "Bar")},
+				{Value: "block", Label: a.tr("方块", "Block")},
+				{Value: "underline", Label: a.tr("下划线", "Underline")},
+			},
+			false,
+			func(v string) {
+				a.cfg.TerminalCursorStyle = v
+				a.persistSettings()
+			},
+		)
+		a.settingsSwitchRow(c, p, "term-blink",
+			a.tr("光标闪烁", "Cursor Blink"),
+			a.tr("开启终端光标周期性柔和闪烁", "Enable blinking cursor in terminal"),
+			&a.cfg.TerminalCursorBlink, false)
+		a.settingsSwitchRow(c, p, "dbg-inline",
+			a.tr("暂停行尾内联显示调试变量值 (Inline Values)", "Inline Debug Values"),
+			a.tr("如 GoLand 一样在 Delve 断点暂停行尾显示局部变量实时值", "Show live variable values inline when paused in Delve"),
+			&a.cfg.InlineDebugVars, false)
+		a.settingsSwitchRow(c, p, "dbg-dock",
+			a.tr("调试与终端面板停靠在右侧", "Dock Terminal & Debug on Right"),
+			a.tr("关闭时停靠在编辑器下方浮岛", "When disabled, panels dock below the editor"),
+			&a.cfg.PanelDockRight, true)
 	})
 }
 
 func (a *App) settingsGoLSPPage(c *ui.Context, p theme.Palette) {
-	settingsCard(c, p, "Go 一等公民策略（参考 GoLand）", func() {
-		a.settingsSwitchRow(c, p, "go-mod", "vendor 不一致时自动降级 -mod=readonly", "无缝打开带过期 vendor/ 的企业仓库（如 harbor）", &a.cfg.AutoModReadonly, false)
-		a.settingsSwitchRow(c, p, "go-impl", "接口智能直达具体实现", "⌘B / ⌘Click 命中的是 Go interface 时自动跳过接口层直达唯一生产实现", &a.cfg.SmartJumpImpl, false)
-		a.settingsSwitchRow(c, p, "go-inlay", "行内参数名与类型提示 (gopls Inlay Hints)", "在函数实参和短变量声明处显示编译器推断的参数名与类型", &a.cfg.InlayHints, false)
-		a.settingsSwitchRow(c, p, "go-errlens", "行尾内联编译报错提示 (Error Lens)", "直接在报错行尾渲染错误摘要，配合 F2 / ⇧F2 快速跳转", &a.cfg.ErrorLens, false)
-		a.settingsSwitchRow(c, p, "go-fmt", "保存时自动格式化与整理 imports", "等价于 GoLand Save Actions", &a.cfg.FmtOnSave, true)
+	settingsCard(c, p, a.tr("语言服务器通用策略", "Language Server Policy"), func() {
+		a.settingsSwitchRow(c, p, "go-mod", a.tr("Go vendor 不一致时自动降级 -mod=readonly", "Auto fallback -mod=readonly"), a.tr("无缝打开带过期 vendor/ 的 Go 仓库", "Open Go repos with stale vendor/ seamlessly"), &a.cfg.AutoModReadonly, false)
+		a.settingsSwitchRow(c, p, "go-impl", a.tr("Go 接口智能直达具体实现", "Smart Jump to Go Implementation"), a.tr("⌘B / ⌘Click 命中的是 Go interface 时自动跳过接口层直达唯一生产实现", "Jump directly from interface methods to concrete implementation"), &a.cfg.SmartJumpImpl, false)
+		a.settingsSwitchRow(c, p, "go-inlay", a.tr("行内参数名与类型提示 (LSP Inlay Hints)", "LSP Inlay Hints"), a.tr("对 Go / TypeScript / Rust / Python / Java 等支持 Inlay Hints 的 LSP 生效", "Enable inline parameter and type hints across LSPs"), &a.cfg.InlayHints, false)
+		a.settingsSwitchRow(c, p, "go-errlens", a.tr("行尾内联编译报错提示 (Error Lens)", "Inline Error Lens"), a.tr("直接在报错行尾渲染错误摘要，配合 F2 / ⇧F2 快速跳转", "Render diagnostics inline at line ends"), &a.cfg.ErrorLens, false)
+		a.settingsSwitchRow(c, p, "go-fmt", a.tr("保存时自动格式化与整理 imports", "Format & Organize Imports on Save"), a.tr("对所有已就绪的语言服务器生效（⌘S）", "Apply formatting on save for active LSP servers"), &a.cfg.FmtOnSave, true)
 	})
-	settingsCard(c, p, "当前语言服务器状态", func() {
-		ui.Row(c).Padding(10, 12).Gap(10).AlignItems(ui.Center).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Text(c, "gopls").FontSize(12.5).Bold().TextColor(p.Text)
-				ui.Text(c, "Go 官方语言服务器（纯 Go JSON-RPC 2.0）").FontSize(11).TextColor(p.TextMuted)
-			})
-			ui.Text(c, a.eng.LSPStatus()).FontSize(11.5).Bold().TextColor(p.Success)
-		})
-	})
-}
 
-func (a *App) settingsDebugPage(c *ui.Context, p theme.Palette) {
-	settingsCard(c, p, "Delve DAP 调试器与终端", func() {
-		a.settingsSwitchRow(c, p, "dbg-inline", "暂停行尾内联显示变量值 (Inline Values)", "如 GoLand 一样在暂停行尾显示局部变量实时值", &a.cfg.InlineDebugVars, false)
-		a.settingsSwitchRow(c, p, "dbg-dock", "调试与终端面板停靠在右侧", "关闭时停靠在编辑器下方", &a.cfg.PanelDockRight, true)
+	// Multi-language LSP live status & enable/disable dashboard
+	settingsCard(c, p, a.tr("多语言 LSP 路由（内置 Go / TS / Python / Rust / Java + 自定义）", "Multi-Language LSP Routing"), func() {
+		stateByKey := make(map[string]struct {
+			name      string
+			cmd       string
+			args      []string
+			installed bool
+			status    string
+		})
+		for _, st := range a.eng.LSPServerStates() {
+			stateByKey[st.Key] = struct {
+				name      string
+				cmd       string
+				args      []string
+				installed bool
+				status    string
+			}{st.Name, st.Command, st.Args, st.Installed, st.Status}
+		}
+
+		type lspRowItem struct {
+			key      string
+			title    string
+			cmdLine  string
+			enabled  bool
+			isCustom bool
+			starting bool
+			status   string
+			dotCol   ui.Color
+		}
+		var rows []lspRowItem
+		builtinKeys := make(map[string]bool)
+		for _, pr := range lsp.BuiltinPresets() {
+			builtinKeys[pr.LanguageID] = true
+			ov, hasOv := a.cfg.LSPServers[pr.LanguageID]
+			enabled := !hasOv || ov.Enabled == nil || *ov.Enabled
+			cmd := pr.Candidates[0].Command
+			args := pr.Candidates[0].Args
+			status := "disabled"
+			installed := false
+			if st, ok := stateByKey[pr.LanguageID]; ok {
+				cmd = st.cmd
+				args = st.args
+				status = st.status
+				installed = st.installed
+			} else if enabled {
+				installed = lsp.ResolveBinary(cmd) != ""
+				status = "idle"
+			}
+			cmdLine := strings.TrimSpace(cmd + " " + strings.Join(args, " "))
+			if enabled && !installed && status == "idle" {
+				status = a.tr("未检测到 ", "Missing ") + cmd
+			}
+			dotCol := p.TextDim
+			starting := false
+			if !enabled {
+				dotCol = p.TextDim
+			} else if strings.Contains(status, "ready") {
+				dotCol = p.Success
+			} else if strings.Contains(status, "start") || strings.Contains(status, "index") {
+				dotCol = p.Warning
+				starting = true
+			} else if !installed || strings.Contains(status, "unavailable") || strings.Contains(status, "not installed") {
+				dotCol = p.Error
+			}
+			rows = append(rows, lspRowItem{
+				key:      pr.LanguageID,
+				title:    pr.DisplayName,
+				cmdLine:  cmdLine,
+				enabled:  enabled,
+				starting: starting,
+				status:   status,
+				dotCol:   dotCol,
+			})
+		}
+
+		var customKeys []string
+		for k := range a.cfg.LSPServers {
+			if !builtinKeys[k] {
+				customKeys = append(customKeys, k)
+			}
+		}
+		sort.Strings(customKeys)
+		for _, k := range customKeys {
+			ov := a.cfg.LSPServers[k]
+			enabled := ov.Enabled == nil || *ov.Enabled
+			cmd := ov.Command
+			args := ov.Args
+			status := "disabled"
+			installed := lsp.ResolveBinary(cmd) != ""
+			if st, ok := stateByKey[k]; ok {
+				status = st.status
+				installed = st.installed
+			} else if enabled {
+				status = "idle"
+			}
+			dotCol := p.TextDim
+			starting := false
+			if enabled && strings.Contains(status, "ready") {
+				dotCol = p.Success
+			} else if enabled && (strings.Contains(status, "start") || strings.Contains(status, "index")) {
+				dotCol = p.Warning
+				starting = true
+			} else if enabled && !installed {
+				dotCol = p.Error
+			}
+			rows = append(rows, lspRowItem{
+				key:      k,
+				title:    strings.ToUpper(k) + a.tr(" (自定义)", " (Custom)"),
+				cmdLine:  strings.TrimSpace(cmd + " " + strings.Join(args, " ")),
+				enabled:  enabled,
+				isCustom: true,
+				starting: starting,
+				status:   status,
+				dotCol:   dotCol,
+			})
+		}
+
+		for i, item := range rows {
+			it := item
+			row := ui.Row(c.Key("lsprow:"+it.key)).Padding(9, 14).Gap(8).AlignItems(ui.Center)
+			if i < len(rows)-1 {
+				row.BorderWidth(0, 0, 1, 0).BorderColor(p.Border)
+			}
+			row.Children(func() {
+				if it.starting {
+					wincSpinner(c, 10, p.Warning)
+				} else {
+					ui.Box(c).Width(7).Height(7).Radius(3.5).Background(it.dotCol)
+				}
+				ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+					ui.Text(c, it.title).FontSize(12).Bold().TextColor(p.Text)
+					ui.Text(c, it.cmdLine).FontSize(10.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
+				})
+				ui.Text(c, it.status).FontSize(10.5).TextColor(it.dotCol).MaxWidth(140).SingleLine().Ellipsis("…")
+				if it.enabled {
+					if wincPillBtn(c, p, "lsp-start:"+it.key, a.tr("启动", "Start"), false) {
+						key := it.key
+						go func() {
+							ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+							defer cancel()
+							err := a.eng.StartLSPByKey(ctx, key)
+							if a.win != nil {
+								a.win.Update(func() {
+									if err != nil {
+										a.statusMsg = fmt.Sprintf("启动 %s LSP 失败: %v", key, err)
+									} else {
+										a.statusMsg = fmt.Sprintf("已启动 %s LSP", key)
+									}
+								})
+							}
+						}()
+					}
+				}
+				toggleLbl := a.tr("禁用", "Disable")
+				if !it.enabled {
+					toggleLbl = a.tr("启用", "Enable")
+				}
+				if wincPillBtn(c, p, "lsp-tog:"+it.key, toggleLbl, false) {
+					if a.cfg.LSPServers == nil {
+						a.cfg.LSPServers = map[string]config.LSPServerSetting{}
+					}
+					ov := a.cfg.LSPServers[it.key]
+					next := !it.enabled
+					ov.Enabled = &next
+					a.cfg.LSPServers[it.key] = ov
+					a.persistSettings()
+				}
+				if it.isCustom {
+					if wincIconBtn(c, p, "lsp-del:"+it.key, theme.IconClose, 20, false, false, a.tr("删除自定义 LSP", "Delete Custom LSP")) {
+						delete(a.cfg.LSPServers, it.key)
+						a.persistSettings()
+					}
+				}
+			})
+		}
+	})
+
+	// Add or override custom LSP server directly into ~/.config/gode/settings.json
+	settingsCard(c, p, a.tr("添加 / 覆盖自定义 LSP（同步写入 settings.json 的 lsp_servers）", "Add / Override Custom LSP"), func() {
+		ui.Column(c).Padding(10, 14).Gap(8).FillWidth().Children(func() {
+			ui.Row(c).Gap(6).FillWidth().Children(func() {
+				ui.TextInput(c.Key("lsp-add-lang"), &a.lspCustomLang).Width(115).Placeholder(a.tr("语言 (如 java / zig)", "Lang (java / zig)"))
+				ui.TextInput(c.Key("lsp-add-cmd"), &a.lspCustomCmd).Grow(1).Placeholder(a.tr("可执行命令 (如 jdtls / clangd / zls)", "Command (jdtls / clangd / zls)"))
+			})
+			ui.Row(c).Gap(6).FillWidth().Children(func() {
+				ui.TextInput(c.Key("lsp-add-args"), &a.lspCustomArgs).Grow(1).Placeholder(a.tr("参数，空格分隔 (如 --stdio)", "Args (e.g. --stdio)"))
+				ui.TextInput(c.Key("lsp-add-exts"), &a.lspCustomExts).Width(150).Placeholder(a.tr("扩展名 (如 .zig,.zon)", "Exts (.zig,.zon)"))
+				if wincPillBtn(c, p, "lsp-add-save", a.tr("保存配置", "Save"), true) {
+					langKey := strings.ToLower(strings.TrimSpace(a.lspCustomLang))
+					cmdStr := strings.TrimSpace(a.lspCustomCmd)
+					if langKey == "" || cmdStr == "" {
+						a.lspCustomErr = a.tr("请填写语言 ID 和可执行命令", "Language ID and command are required")
+					} else {
+						if a.cfg.LSPServers == nil {
+							a.cfg.LSPServers = map[string]config.LSPServerSetting{}
+						}
+						enabled := true
+						ov := config.LSPServerSetting{
+							Enabled: &enabled,
+							Command: cmdStr,
+						}
+						if fields := strings.Fields(a.lspCustomArgs); len(fields) > 0 {
+							ov.Args = fields
+						}
+						if rawExts := strings.TrimSpace(a.lspCustomExts); rawExts != "" {
+							for _, part := range strings.Split(rawExts, ",") {
+								if ext := strings.TrimSpace(part); ext != "" {
+									ov.Extensions = append(ov.Extensions, ext)
+								}
+							}
+						}
+						a.cfg.LSPServers[langKey] = ov
+						a.lspCustomLang = ""
+						a.lspCustomCmd = ""
+						a.lspCustomArgs = ""
+						a.lspCustomExts = ""
+						a.lspCustomErr = ""
+						a.persistSettings()
+						a.statusMsg = a.tr("已保存并热重载 LSP 配置: ", "Saved & reloaded LSP: ") + langKey
+					}
+				}
+			})
+			if a.lspCustomErr != "" {
+				ui.Text(c, a.lspCustomErr).FontSize(11).TextColor(p.Error)
+			}
+		})
 	})
 }
 
 func (a *App) settingsGitPage(c *ui.Context, p theme.Palette) {
-	settingsCard(c, p, "Git 差异与追溯（参考 Winc / IDEA）", func() {
-		ui.Row(c).Padding(10, 12).Gap(8).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Text(c, "默认 Diff 视图布局").FontSize(12.5).TextColor(p.Text)
-				ui.Text(c, "并排分栏（Winc 贝塞尔丝带）或单栏统一").FontSize(11).TextColor(p.TextMuted)
+	settingsCard(c, p, a.tr("Git 差异与追溯（参考 Winc / IDEA）", "Git Diff & Blame"), func() {
+		diffStyle := a.cfg.DiffStyle
+		if diffStyle == "inline" {
+			diffStyle = "unified"
+		}
+		if diffStyle != "unified" {
+			diffStyle = "split"
+		}
+		a.settingsSegRow(c, p, "git-diff-style",
+			a.tr("默认 Diff 视图布局", "Default Diff Layout"),
+			a.tr("并排分栏（Winc 贝塞尔丝带）或单栏统一", "Side-by-side Bezier ribbon or single-column unified"),
+			diffStyle,
+			[]wincSegOption{
+				{Value: "split", Label: a.tr("并排分栏", "Split")},
+				{Value: "unified", Label: a.tr("单栏统一", "Unified")},
+			},
+			false,
+			func(v string) {
+				a.cfg.DiffStyle = v
+				if v == "unified" {
+					a.diffLayout = 1
+				} else {
+					a.diffLayout = 0
+				}
+				a.persistSettings()
+			},
+		)
+		a.settingsSwitchRow(c, p, "git-ignore-ws",
+			a.tr("Diff 忽略空白变更", "Ignore Whitespace in Diff"),
+			a.tr("对比差异时跳过纯缩进或行尾空格修改", "Ignore indentation and trailing whitespace changes"),
+			&a.cfg.DiffIgnoreWhitespace, false)
+		a.settingsSwitchRow(c, p, "git-ib",
+			a.tr("行内当前行末尾显示完整 Git Blame", "Inline Git Blame"),
+			a.tr("显示作者 · 时间 · 提交说明", "Show author, time and commit summary at line end"),
+			&a.cfg.InlineBlame, false)
+		a.settingsSwitchRow(c, p, "git-gb",
+			a.tr("精简 Git Blame 提示（仅作者与时间）", "Compact Gutter Blame"),
+			a.tr("开启后隐藏提交说明，仅在当前行尾显示作者与相对时间", "Show compact author and relative time only"),
+			&a.cfg.GutterBlame, true)
+	})
+}
+
+func (a *App) settingsModulesPage(c *ui.Context, p theme.Palette) {
+	type modSpec struct {
+		id     string
+		zhName string
+		enName string
+		zhDesc string
+		enDesc string
+	}
+	mods := []modSpec{
+		{
+			id:     "git",
+			zhName: "Git 版本控制",
+			enName: "Git Version Control",
+			zhDesc: "侧栏变更管理、全宽 Git Log、分栏 Diff 审阅、Worktree 与 IDEA 三方合并",
+			enDesc: "Git sidebar, full-width Git Log, Bezier diff, worktrees, and 3-way merge",
+		},
+		{
+			id:     "terminal",
+			zhName: "内置终端",
+			enName: "Embedded Terminal",
+			zhDesc: "多标签 Ghostty 终端、分屏会话、Python .venv 自动激活与 Shell 集成",
+			enDesc: "Multi-session Ghostty terminal, split panes, and shell integration",
+		},
+		{
+			id:     "lsp",
+			zhName: "多语言 LSP",
+			enName: "Multi-Language LSP",
+			zhDesc: "自动驱动 Go / TypeScript / Python / Rust / Java 与自定义语言服务器",
+			enDesc: "Completions, diagnostics, go-to-impl, and refactoring across languages",
+		},
+		{
+			id:     "debug",
+			zhName: "调试器 (DAP)",
+			enName: "Debugger (DAP)",
+			zhDesc: "内置 Delve 断点、调用栈、变量树、实时求值与行尾 Inline Values",
+			enDesc: "Delve breakpoints, call stack, variables, eval, and inline debug values",
+		},
+		{
+			id:     "mcp",
+			zhName: "Passenger MCP",
+			enName: "Passenger MCP",
+			zhDesc: "AI Agent 原生 MCP 网关、调用监控日志与高危写操作审批拦截",
+			enDesc: "AI-native MCP gateway, live tool telemetry, and write approval guard",
+		},
+	}
+
+	settingsCard(c, p, a.tr("功能模块开关（按需启用或停用，实时持久化）", "Feature Modules"), func() {
+		for idx, m := range mods {
+			mod := m
+			last := idx == len(mods)-1
+			bw := float32(1)
+			if last {
+				bw = 0
+			}
+			title := a.tr(mod.zhName, mod.enName)
+			desc := a.tr(mod.zhDesc, mod.enDesc)
+			prev := a.cfg.ModuleEnabled(mod.id)
+			enabled := prev
+			ui.Row(c.Key("modrow:"+mod.id)).Padding(10, 14).Gap(12).AlignItems(ui.Center).
+				BorderWidth(0, 0, bw, 0).BorderColor(p.Border).Children(func() {
+				ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+					ui.Text(c, title).FontSize(12.5).TextColor(p.Text)
+					ui.Text(c, desc).FontSize(11).TextColor(p.TextMuted)
+				})
+				sw := ui.Switch(c.Key("modsw:"+mod.id), &enabled).Label(title)
+				sw.OnClick(func() {
+					a.cfg.SetModuleEnabled(mod.id, enabled)
+					a.persistSettings()
+				})
 			})
-			if wincPillBtn(c, p, "git-split", "并排分栏", a.cfg.DiffStyle == "split") {
-				a.cfg.DiffStyle = "split"
-				a.diffLayout = 0
+			if enabled != prev {
+				a.cfg.SetModuleEnabled(mod.id, enabled)
 				a.persistSettings()
 			}
-			if wincPillBtn(c, p, "git-uni", "单栏统一", a.cfg.DiffStyle == "unified") {
-				a.cfg.DiffStyle = "unified"
-				a.diffLayout = 1
-				a.persistSettings()
-			}
-		})
-		a.settingsSwitchRow(c, p, "git-ib", "行内当前行末尾显示完整 Git Blame", "显示作者 · 时间 · 提交说明", &a.cfg.InlineBlame, false)
-		a.settingsSwitchRow(c, p, "git-gb", "精简 Git Blame 提示（仅作者与时间）", "开启后隐藏提交说明，仅在当前行尾显示作者与相对时间", &a.cfg.GutterBlame, true)
+		}
 	})
 }
 
 func (a *App) settingsMCPPage(c *ui.Context, p theme.Palette) {
-	settingsCard(c, p, "Passenger 风格 AI 原生 MCP 网关", func() {
-		ui.Row(c).Padding(10, 12).Gap(8).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Text(c, "写文件与启动调试权限策略").FontSize(12.5).TextColor(p.Text)
-				ui.Text(c, "只读 LSP / 诊断查询始终静默放行；Ask 模式会弹出审批窗口并支持「本次会话全部允许」").FontSize(11).TextColor(p.TextMuted)
-			})
-			if wincPillBtn(c, p, "mcp-ask", "Ask (推荐)", a.cfg.MCPMode == "Ask") {
-				a.cfg.MCPMode = "Ask"
+	settingsCard(c, p, a.tr("Passenger 风格 AI 原生 MCP 网关", "Passenger AI-Native MCP Gateway"), func() {
+		mode := a.cfg.MCPMode
+		if mode == "" {
+			mode = "Ask"
+		}
+		a.settingsSegRow(c, p, "mcp-mode",
+			a.tr("写文件与启动调试权限策略", "Write & Debug Permission Policy"),
+			a.tr("只读 LSP / 诊断查询始终静默放行；Ask 模式弹出审批弹窗并支持「本次会话全部允许」", "Read-only queries run silently; Ask prompts before mutating files or launching debug"),
+			mode,
+			[]wincSegOption{
+				{Value: "Auto", Label: a.tr("允许 (Auto)", "Allow")},
+				{Value: "Ask", Label: a.tr("询问 (Ask)", "Ask")},
+				{Value: "Deny", Label: a.tr("拒绝 (Deny)", "Deny")},
+			},
+			false,
+			func(v string) {
+				a.cfg.MCPMode = v
 				a.persistSettings()
-			}
-			if wincPillBtn(c, p, "mcp-auto", "Auto 自动放行", a.cfg.MCPMode == "Auto") {
-				a.cfg.MCPMode = "Auto"
-				a.persistSettings()
-			}
-		})
-		a.settingsSwitchRow(c, p, "mcp-follow", "跟随 Agent 视角", "Agent 调用 editor_open / debug_launch 时同步切换当前窗口焦点", &a.cfg.FollowAgent, true)
+			},
+		)
+		a.settingsSwitchRow(c, p, "mcp-follow",
+			a.tr("跟随 Agent 视角", "Follow Agent Focus"),
+			a.tr("Agent 调用 editor_open / debug_launch 时同步切换当前窗口焦点", "Sync editor focus when an AI agent opens files or hits breakpoints"),
+			&a.cfg.FollowAgent, true)
 	})
 }
 
 func (a *App) settingsKeymapPage(c *ui.Context, p theme.Palette) {
 	// 1. JetBrains IDEA / GoLand XML Importer Banner
-	ui.Column(c).FillWidth().Padding(12).Gap(8).Background(p.AccentFill.Alpha(0.11)).Radius(theme.RadiusBar).
+	ui.Column(c).FillWidth().Padding(12, 14).Gap(8).Background(p.AccentFill.Alpha(0.11)).Radius(theme.RadiusBar).
 		BorderWidth(1).BorderColor(p.Accent.Alpha(0.4)).Children(func() {
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Column(c).Grow(1).Gap(2).Children(func() {
-				ui.Text(c, "从 IntelliJ IDEA / GoLand 导入快捷键 (.xml)").FontSize(13).Bold().TextColor(p.Text)
-				ui.Text(c, "自动解析 ~/Library/Application Support/JetBrains/GoLand*/keymaps/*.xml 中的 <action> 绑定").FontSize(11).TextColor(p.TextMuted)
+			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+				ui.Text(c, a.tr("从 IntelliJ IDEA / GoLand 导入快捷键 (.xml)", "Import IntelliJ IDEA / GoLand Keymap (.xml)")).FontSize(13).Bold().TextColor(p.Text)
+				ui.Text(c, a.tr("自动解析 ~/Library/Application Support/JetBrains/GoLand*/keymaps/*.xml 中的 <action> 绑定", "Parse <action> bindings from JetBrains GoLand/IDEA keymaps XML")).FontSize(11).TextColor(p.TextMuted)
 			})
-			if wincPillBtn(c, p, "km-scan-goland", "自动扫描本机 GoLand / IDEA", true) {
+			if wincPillBtn(c, p, "km-scan-goland", a.tr("自动扫描本机 GoLand / IDEA", "Scan GoLand / IDEA"), true) {
 				a.scanAndImportJetBrainsKeymaps()
 			}
 		})
 
+		// Display active imported JetBrains XML source clearly whenever present
+		if strings.TrimSpace(a.cfg.KeymapImportSrc) != "" {
+			ui.Row(c.Key("km-import-src-row")).Padding(6, 10).Gap(8).AlignItems(ui.Center).
+				Radius(theme.RadiusRow).Background(p.CardBg.Alpha(0.75)).BorderWidth(1).BorderColor(p.Accent.Alpha(0.35)).Children(func() {
+				theme.DrawIcon(c, theme.IconCheck, 11.5, p.Success)
+				ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+					ui.Text(c, a.tr("当前已导入 JetBrains XML 来源", "Active Imported JetBrains XML Source")).FontSize(10.5).Bold().TextColor(p.Text)
+					ui.Text(c, a.cfg.KeymapImportSrc).FontSize(10.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
+				})
+				if wincPillBtn(c, p, "km-reimport-src", a.tr("重新导入", "Re-import"), false) {
+					a.importIdeaXMLPath(a.cfg.KeymapImportSrc)
+				}
+			})
+		}
+
 		// Discovered local JetBrains keymap XML files (clickable chips)
 		if len(a.discoveredKeymaps) > 0 {
 			ui.Column(c).Gap(4).Children(func() {
-				ui.Textf(c, "已在本机发现 %d 个 JetBrains 键位文件（点击任意一个导入）：", len(a.discoveredKeymaps)).FontSize(11).TextColor(p.TextMuted)
+				ui.Textf(c, a.tr("已在本机发现 %d 个 JetBrains 键位文件（点击任意一个导入）：", "Found %d local JetBrains keymaps (click to import):"), len(a.discoveredKeymaps)).FontSize(11).TextColor(p.TextMuted)
 				for i, path := range a.discoveredKeymaps {
 					if i >= 4 {
 						break
 					}
 					short := filepath.Base(filepath.Dir(filepath.Dir(path))) + "/" + filepath.Base(path)
-					if wincPillBtn(c, p, "km-disc:"+path, "导入 "+short, false) {
+					if wincPillBtn(c, p, "km-disc:"+path, a.tr("导入 ", "Import ")+short, false) {
 						a.importIdeaXMLPath(path)
 					}
 				}
@@ -381,8 +1391,8 @@ func (a *App) settingsKeymapPage(c *ui.Context, p theme.Palette) {
 
 		// Manual XML path import row
 		ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
-			ui.TextInput(c, &a.ideaXMLPathInput).Grow(1).Placeholder("输入任意 JetBrains keymap .xml 绝对路径...")
-			if wincPillBtn(c, p, "km-import-path", "导入指定 XML", false) && strings.TrimSpace(a.ideaXMLPathInput) != "" {
+			ui.TextInput(c.Key("km-xml-input"), &a.ideaXMLPathInput).Grow(1).Placeholder(a.tr("输入任意 JetBrains keymap .xml 绝对路径...", "Enter absolute path to JetBrains keymap .xml..."))
+			if wincPillBtn(c, p, "km-import-path", a.tr("导入指定 XML", "Import XML"), false) && strings.TrimSpace(a.ideaXMLPathInput) != "" {
 				a.importIdeaXMLPath(strings.TrimSpace(a.ideaXMLPathInput))
 			}
 		})
@@ -397,7 +1407,7 @@ func (a *App) settingsKeymapPage(c *ui.Context, p theme.Palette) {
 
 	// 2. Preset selector & Reset
 	ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
-		ui.Text(c, "内置方案：").FontSize(12).TextColor(p.TextMuted)
+		ui.Text(c, a.tr("内置方案：", "Preset:")).FontSize(12).TextColor(p.TextMuted)
 		for _, pr := range keymap.Presets() {
 			if wincPillBtn(c, p, "kmp:"+pr.ID, pr.Name, a.cfg.KeymapPreset == pr.ID) {
 				a.cfg.KeymapPreset = pr.ID
@@ -406,13 +1416,14 @@ func (a *App) settingsKeymapPage(c *ui.Context, p theme.Palette) {
 				a.ideaImportNote = ""
 				a.ideaImportErr = ""
 				a.persistSettings()
-				a.statusMsg = "已切换快捷键方案: " + pr.Name
+				a.statusMsg = a.tr("已切换快捷键方案: ", "Keymap preset: ") + pr.Name
 			}
 		}
 		ui.Box(c).Grow(1)
 		if len(a.cfg.KeymapOverrides) > 0 {
-			if wincPillBtn(c, p, "km-reset", "清除自定义覆盖", false) {
+			if wincPillBtn(c, p, "km-reset", a.tr("清除自定义覆盖", "Reset Overrides"), false) {
 				a.cfg.KeymapOverrides = map[string]string{}
+				a.cfg.KeymapImportSrc = ""
 				a.ideaImportNote = ""
 				a.persistSettings()
 			}
@@ -422,7 +1433,7 @@ func (a *App) settingsKeymapPage(c *ui.Context, p theme.Palette) {
 	// 3. Keymap bindings table with live conflict detection & inline editing
 	conflicts := keymap.FindConflicts(a.bindings)
 	filter := strings.ToLower(strings.TrimSpace(a.settingsFilter))
-	settingsCard(c, p, fmt.Sprintf("快捷键列表（共 %d 项，点击右侧胶囊可修改）", len(a.bindings)), func() {
+	settingsCard(c, p, fmt.Sprintf(a.tr("快捷键列表（共 %d 项，点击右侧胶囊可修改）", "Keybindings (%d total — click pill to edit)"), len(a.bindings)), func() {
 		for idx, b := range a.bindings {
 			if filter != "" &&
 				!strings.Contains(strings.ToLower(b.Label), filter) &&
@@ -436,22 +1447,22 @@ func (a *App) settingsKeymapPage(c *ui.Context, p theme.Palette) {
 			if idx == len(a.bindings)-1 {
 				bw = 0
 			}
-			ui.Row(c.Key("kmb:"+string(b.ID))).Padding(8, 12).Gap(10).AlignItems(ui.Center).
+			ui.Row(c.Key("kmb:"+string(b.ID))).Padding(8, 14).Gap(10).AlignItems(ui.Center).
 				BorderWidth(0, 0, bw, 0).BorderColor(p.Border).Children(func() {
-				ui.Column(c).Grow(1).Gap(1).Children(func() {
+				ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
 					ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 						ui.Text(c, b.Label).FontSize(12).TextColor(p.Text)
 						ui.Text(c, b.Category).FontSize(10).TextColor(p.TextDim)
 					})
 					ui.Text(c, "IDEA Action ID: "+string(b.ID)).FontSize(10).TextColor(p.TextDim)
 					if isConflict {
-						ui.Text(c, "⚠ 存在键位冲突，请修改为其他组合键").FontSize(10.5).TextColor(p.Error)
+						ui.Text(c, a.tr("⚠ 存在键位冲突，请修改为其他组合键", "⚠ Keybinding conflict detected")).FontSize(10.5).TextColor(p.Error)
 					}
 				})
 
 				if isEditing {
-					ui.TextInput(c, &a.editingStrokeText).Width(100).AutoFocus().Placeholder("如 ⌘B 或 ⇧⌘F")
-					if wincPillBtn(c, p, "km-save:"+string(b.ID), "保存", true) {
+					ui.TextInput(c.Key("km-edit-stroke"), &a.editingStrokeText).Width(100).AutoFocus().Placeholder("如 ⌘B 或 ⇧⌘F")
+					if wincPillBtn(c, p, "km-save:"+string(b.ID), a.tr("保存", "Save"), true) {
 						s := strings.TrimSpace(a.editingStrokeText)
 						if _, _, ok := keymap.ParseStroke(s); ok {
 							if a.cfg.KeymapOverrides == nil {
@@ -462,15 +1473,15 @@ func (a *App) settingsKeymapPage(c *ui.Context, p theme.Palette) {
 							a.editingActionID = ""
 							a.statusMsg = fmt.Sprintf("已更新 %s 快捷键为 %s", b.Label, s)
 						} else {
-							a.ideaImportErr = "无效快捷键格式，请输入如 ⌘B、⇧⌘F、⌥⌘L、F8"
+							a.ideaImportErr = a.tr("无效快捷键格式，请输入如 ⌘B、⇧⌘F、⌥⌘L、F8", "Invalid shortcut format (e.g. ⌘B, ⇧⌘F, F8)")
 						}
 					}
-					if wincPillBtn(c, p, "km-cancel:"+string(b.ID), "取消", false) {
+					if wincPillBtn(c, p, "km-cancel:"+string(b.ID), a.tr("取消", "Cancel"), false) {
 						a.editingActionID = ""
 					}
 				} else {
 					pill := ui.Row(c.Key("km-pill:"+string(b.ID))).Height(24).Padding(0, 10).Center().Radius(theme.RadiusRow).
-						Background(p.GroupBg).BorderWidth(1)
+						Background(p.GroupBg).BorderWidth(1).Cursor(ui.CursorPointer)
 					if isConflict {
 						pill.BorderColor(p.Error)
 					} else {
