@@ -736,7 +736,9 @@ func (a *App) selectTreeRange(flat []flatTreeRow, targetRel string, additive boo
 		lo, hi = hi, lo
 	}
 	for i := lo; i <= hi; i++ {
-		m[flat[i].node.relPath] = true
+		if a.treeRowBulkSelectable(flat[i].node) {
+			m[flat[i].node.relPath] = true
+		}
 	}
 	if flat[targetIdx].node.isDir {
 		a.treeSelectedDir = targetRel
@@ -756,7 +758,9 @@ func (a *App) selectAllVisibleTree(flat []flatTreeRow) {
 	m := a.ensureTreeSelectedMap()
 	clear(m)
 	for _, item := range flat {
-		m[item.node.relPath] = true
+		if a.treeRowBulkSelectable(item.node) {
+			m[item.node.relPath] = true
+		}
 	}
 	if a.treeAnchorRel == "" {
 		a.treeAnchorRel = flat[0].node.relPath
@@ -764,6 +768,37 @@ func (a *App) selectAllVisibleTree(flat []flatTreeRow) {
 	if a.treeFocusedRel == "" {
 		a.treeFocusedRel = flat[len(flat)-1].node.relPath
 	}
+}
+
+// treeRowBulkSelectable reports whether ⌘A / Shift-range selection may include the
+// row. While a filter is active every folder is force-expanded and shown only as a
+// container of matching files; selecting it would make batch delete remove the whole
+// folder, including files hidden by the filter, so folders are skipped then.
+func (a *App) treeRowBulkSelectable(n *treeNode) bool {
+	return n != nil && (!n.isDir || strings.TrimSpace(a.treeFilter) == "")
+}
+
+// unsavedTabsAffectedByDelete counts open tabs with unsaved edits that deleting
+// relPaths (files, or folders with everything inside them) would close and discard.
+func (a *App) unsavedTabsAffectedByDelete(relPaths []string) int {
+	if a.eng == nil || len(relPaths) == 0 {
+		return 0
+	}
+	root := a.eng.RootDir()
+	count := 0
+	for abs, tab := range a.tabs {
+		if tab == nil || tab.doc == nil || !tab.doc.Buffer.Modified() {
+			continue
+		}
+		for _, rel := range relPaths {
+			target := filepath.Clean(filepath.Join(root, filepath.FromSlash(rel)))
+			if abs == target || strings.HasPrefix(abs, target+string(filepath.Separator)) {
+				count++
+				break
+			}
+		}
+	}
+	return count
 }
 
 func findFlatTreeRow(flat []flatTreeRow, rel string) int {
@@ -1017,6 +1052,11 @@ func (a *App) treeDeleteConfirmModal(c *ui.Context, p theme.Palette) {
 			ui.Text(c, title).FontSize(13.5).Bold().TextColor(p.Text)
 			ui.Text(c, a.tr("删除后无法撤回，文件夹将连同其全部子文件一并从磁盘移除。", "This permanently removes the selected files and folders from disk.")).
 				FontSize(11.5).TextColor(p.TextMuted)
+			if unsaved := a.unsavedTabsAffectedByDelete(targets); unsaved > 0 {
+				ui.Text(c, fmt.Sprintf(a.tr("%d 个受影响的已打开文件有未保存的更改，删除后这些更改将被丢弃。",
+					"%d affected open file(s) have unsaved changes that will be discarded."), unsaved)).
+					FontSize(11.5).Bold().TextColor(p.Error)
+			}
 
 			ui.Scroll(c.Key("tree-del-preview")).MaxHeight(180).FillWidth().
 				Radius(theme.RadiusRow).Background(p.GroupBg).BorderWidth(1).BorderColor(p.Border).Children(func() {
