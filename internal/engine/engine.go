@@ -163,6 +163,9 @@ type lspEntry struct {
 	status    string
 	starting  bool
 	idleTimer *time.Timer
+	// gen identifies the current client start; it is bumped whenever a client is
+	// started, replaced or idle-reaped so callbacks from older clients are ignored.
+	gen uint64
 }
 
 // Engine is the core IDE workspace engine. It can run embedded inside the MyGo
@@ -432,6 +435,8 @@ func (e *Engine) StartLSP(ctx context.Context, cfg lsp.ServerConfig) error {
 	ent.cfg = cfg
 	ent.status = "starting"
 	ent.starting = true
+	ent.gen++
+	gen := ent.gen
 	if e.lspPrimaryKey == "" || key == "go" {
 		e.lspPrimaryKey = key
 	}
@@ -442,12 +447,10 @@ func (e *Engine) StartLSP(ctx context.Context, cfg lsp.ServerConfig) error {
 	}
 	e.notifyChange()
 
-	client, err := lsp.Start(ctx, cfg, e.rootDir, e.handleDiagnostics, func(status string) {
-		e.setLSPStatusForKey(key, status)
-	})
+	client, err := lsp.Start(ctx, cfg, e.rootDir, e.handleDiagnostics, e.lspClientStatusHandler(ent, gen))
 	if err != nil {
 		e.lspMu.Lock()
-		if cur := e.lspEntries[key]; cur == ent {
+		if cur := e.lspEntries[key]; cur == ent && cur.gen == gen {
 			cur.starting = false
 			cur.status = "unavailable: " + err.Error()
 		}
@@ -466,12 +469,12 @@ func (e *Engine) StartLSP(ctx context.Context, cfg lsp.ServerConfig) error {
 	})
 
 	e.lspMu.Lock()
-	if cur := e.lspEntries[key]; cur == ent {
+	if cur := e.lspEntries[key]; cur == ent && cur.gen == gen {
 		cur.client = client
 		cur.status = client.ReadyStatus()
 		cur.starting = false
 	} else {
-		// Entry was replaced or closed while starting.
+		// Entry was replaced, closed, or superseded by a newer start while starting.
 		e.lspMu.Unlock()
 		_ = client.Close()
 		return nil
@@ -698,6 +701,27 @@ func (e *Engine) setLSPStatusForKey(key, status string) {
 	}
 	e.lspMu.Unlock()
 	e.notifyChange()
+}
+
+// lspClientStatusHandler returns the status callback for the client started as
+// generation gen of ent. Callbacks from a client that was since replaced,
+// idle-reaped or closed (entry removed or generation bumped) are ignored, so a
+// late "disconnected" from an old client cannot clobber a newer client's state.
+func (e *Engine) lspClientStatusHandler(ent *lspEntry, gen uint64) func(status string) {
+	return func(status string) {
+		e.lspMu.Lock()
+		if e.lspEntries[ent.key] != ent || ent.gen != gen {
+			e.lspMu.Unlock()
+			return
+		}
+		ent.status = status
+		if status == "disconnected" {
+			ent.client = nil
+			ent.starting = false
+		}
+		e.lspMu.Unlock()
+		e.notifyChange()
+	}
 }
 
 // LSPStatus returns the human-readable status of the primary workspace LSP server.
@@ -1121,6 +1145,7 @@ func (e *Engine) reapIdleLSP(key string) {
 	ent.client = nil
 	ent.starting = false
 	ent.status = "idle"
+	ent.gen++ // the reaped client's late "disconnected" must not override "idle"
 	e.lspMu.Unlock()
 
 	_ = client.Close()
