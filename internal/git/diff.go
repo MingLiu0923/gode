@@ -1,6 +1,7 @@
 package git
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -24,66 +25,227 @@ type DiffLine struct {
 }
 
 // DiffHunk is a semantic hunk in Winc's Side-by-Side Bezier Ribbon Diff.
+// For line-level operations (StageLines, UnstageLines, RevertLines), selectable
+// change line indices within a hunk are ordered as:
+//   - [0 .. len(LeftLines)-1]: deleted ("-") lines in LeftLines
+//   - [len(LeftLines) .. len(LeftLines)+len(RightLines)-1]: added ("+") lines in RightLines
 type DiffHunk struct {
-	ID         int
-	Kind       string // "mod" (Blue), "add" (Green), "del" (Gray)
-	OldStart   int
-	OldCount   int
-	NewStart   int
-	NewCount   int
-	Header     string
-	CtxBefore  []DiffLine
-	LeftLines  []DiffLine
-	RightLines []DiffLine
-	CtxAfter   []DiffLine
-	Checked    bool
-	Reverted   bool
+	ID                int
+	Kind              string // "mod" (Blue), "add" (Green), "del" (Gray)
+	OldStart          int
+	OldCount          int
+	NewStart          int
+	NewCount          int
+	Header            string
+	CtxBefore         []DiffLine
+	LeftLines         []DiffLine
+	RightLines        []DiffLine
+	CtxAfter          []DiffLine
+	Checked           bool
+	Reverted          bool
+	LeftNoNewline     bool
+	RightNoNewline    bool
+	CtxAfterNoNewline bool
 }
 
 // FileDiffResult holds parsed hunks and +/- summary for one file.
 type FileDiffResult struct {
 	RelPath string
+	OldPath string // Non-empty for renamed files
+	Status  string // "M", "A", "D", "R", "U"
 	Staged  bool
+	Binary  bool
 	Added   int
 	Deleted int
 	Hunks   []DiffHunk
 }
 
+// FileDiffData is an alias for FileDiffResult used in multi-file diff APIs.
+type FileDiffData = FileDiffResult
+
+// LineStat holds added/deleted line counts for a single changed file.
+type LineStat struct {
+	Added   int
+	Deleted int
+	Binary  bool
+}
+
+// DiffOptions configures diff generation behavior.
+type DiffOptions struct {
+	IgnoreWhitespace bool // Passes -w (--ignore-all-space)
+	ContextLines     int  // Number of unified context lines (default 3)
+}
+
+const (
+	maxUntrackedStatFiles = 200
+	maxUntrackedStatBytes = 1 << 20 // 1 MiB
+	maxUntrackedDiffBytes = 512 << 10
+)
+
+// NumStat returns per-file added/deleted line counts for staged (index vs HEAD)
+// and unstaged (working tree vs index, plus capped untracked text files) changes.
+func (r *Repo) NumStat(ctx context.Context) (staged map[string]LineStat, unstaged map[string]LineStat, err error) {
+	staged = make(map[string]LineStat)
+	unstaged = make(map[string]LineStat)
+
+	if out, sErr := r.run(ctx, "-c", "core.quotepath=false", "diff", "--cached", "--numstat", "-z"); sErr == nil {
+		staged = parseNumStatZ(out)
+	} else {
+		err = sErr
+	}
+
+	if out, uErr := r.run(ctx, "-c", "core.quotepath=false", "diff", "--numstat", "-z"); uErr == nil {
+		unstaged = parseNumStatZ(out)
+	} else if err == nil {
+		err = uErr
+	}
+
+	// Include untracked files in unstaged stats, capped so large/binary files never stall.
+	if lsOut, lErr := r.run(ctx, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z"); lErr == nil && lsOut != "" {
+		count := 0
+		for _, raw := range strings.Split(lsOut, "\x00") {
+			if raw == "" {
+				continue
+			}
+			if count >= maxUntrackedStatFiles {
+				break
+			}
+			count++
+			rel := filepath.ToSlash(raw)
+			if _, exists := unstaged[rel]; exists {
+				continue
+			}
+			stat, ok := countUntrackedFileStat(filepath.Join(r.root, filepath.FromSlash(rel)))
+			if ok {
+				unstaged[rel] = stat
+			}
+		}
+	}
+
+	return staged, unstaged, err
+}
+
+func parseNumStatZ(out string) map[string]LineStat {
+	res := make(map[string]LineStat)
+	if out == "" {
+		return res
+	}
+	tokens := strings.Split(out, "\x00")
+	for i := 0; i < len(tokens); {
+		tok := tokens[i]
+		if tok == "" {
+			i++
+			continue
+		}
+		parts := strings.SplitN(tok, "\t", 3)
+		if len(parts) < 3 {
+			i++
+			continue
+		}
+		var st LineStat
+		if parts[0] == "-" || parts[1] == "-" {
+			st.Binary = true
+		} else {
+			st.Added, _ = strconv.Atoi(parts[0])
+			st.Deleted, _ = strconv.Atoi(parts[1])
+		}
+		if parts[2] == "" {
+			// Rename format with -z: "<add>\t<del>\t\0<old>\0<new>\0"
+			if i+2 < len(tokens) {
+				rel := filepath.ToSlash(tokens[i+2])
+				if rel != "" {
+					res[rel] = st
+				}
+			}
+			i += 3
+			continue
+		}
+		res[filepath.ToSlash(parts[2])] = st
+		i++
+	}
+	return res
+}
+
+func countUntrackedFileStat(absPath string) (LineStat, bool) {
+	info, err := os.Stat(absPath)
+	if err != nil || info.IsDir() {
+		return LineStat{}, false
+	}
+	if info.Size() == 0 {
+		return LineStat{Added: 0}, true
+	}
+	if info.Size() > maxUntrackedStatBytes {
+		return LineStat{Binary: true}, true
+	}
+	data, err := os.ReadFile(absPath)
+	if err != nil {
+		return LineStat{}, false
+	}
+	if isBinaryData(data) {
+		return LineStat{Binary: true}, true
+	}
+	lines := bytes.Count(data, []byte{'\n'})
+	if len(data) > 0 && data[len(data)-1] != '\n' {
+		lines++
+	}
+	return LineStat{Added: lines}, true
+}
+
+func isBinaryData(data []byte) bool {
+	sample := data
+	if len(sample) > 8192 {
+		sample = sample[:8192]
+	}
+	return bytes.IndexByte(sample, 0) >= 0
+}
+
 // FileDiff runs `git diff -U3` (against HEAD/index) and parses structured hunks
 // with inline word-level diff spans for Winc's Bezier Ribbon Diff view.
 func (r *Repo) FileDiff(ctx context.Context, relPath string, staged bool) (*FileDiffResult, error) {
-	args := []string{"diff", "-U3", "--no-color"}
+	return r.FileDiffWithOptions(ctx, relPath, staged, DiffOptions{})
+}
+
+// FileDiffWithOptions runs `git diff` for a single file with configurable options
+// such as whitespace-ignore (`-w`) and custom context line count.
+func (r *Repo) FileDiffWithOptions(ctx context.Context, relPath string, staged bool, opts DiffOptions) (*FileDiffResult, error) {
+	rel := filepath.ToSlash(relPath)
+	ctxLines := opts.ContextLines
+	if ctxLines <= 0 {
+		ctxLines = 3
+	}
+	args := []string{"-c", "core.quotepath=false", "diff", fmt.Sprintf("-U%d", ctxLines), "--no-color"}
+	if opts.IgnoreWhitespace {
+		args = append(args, "-w")
+	}
 	if staged {
 		args = append(args, "--cached")
 	}
-	args = append(args, "--", relPath)
+	args = append(args, "--", rel)
 	out, err := r.run(ctx, args...)
 	if err != nil {
 		return nil, err
 	}
 
-	res := &FileDiffResult{RelPath: relPath, Staged: staged}
 	// If untracked file has no git diff output, synthesize an all-added hunk.
 	if strings.TrimSpace(out) == "" && !staged {
-		abs := filepath.Join(r.root, filepath.FromSlash(relPath))
-		if data, rErr := os.ReadFile(abs); rErr == nil && len(data) > 0 {
-			// Check if file is untracked via ls-files.
-			if ls, _ := r.run(ctx, "ls-files", "--", relPath); strings.TrimSpace(ls) == "" {
-				lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
-				h := DiffHunk{ID: 0, Kind: "add", NewStart: 1, NewCount: len(lines), Checked: true}
-				for i, l := range lines {
-					h.RightLines = append(h.RightLines, DiffLine{
-						Num: i + 1, Text: l, Spans: []WordSpan{{Text: l, Changed: true}}, Checked: true,
-					})
-				}
-				res.Added = len(lines)
-				res.Hunks = []DiffHunk{h}
-				return res, nil
+		if ls, _ := r.run(ctx, "ls-files", "--", rel); strings.TrimSpace(ls) == "" {
+			if synth, ok := r.synthesizeUntrackedDiff(rel); ok {
+				return &synth, nil
 			}
 		}
-		return res, nil
+		return &FileDiffResult{RelPath: rel, Staged: staged}, nil
 	}
 
+	files := parseMultiFileDiff(out, staged)
+	if len(files) > 0 {
+		res := files[0]
+		if res.RelPath == "" {
+			res.RelPath = rel
+		}
+		return &res, nil
+	}
+
+	res := &FileDiffResult{RelPath: rel, Staged: staged}
 	hunks := parseUnifiedDiff(out)
 	for i := range hunks {
 		res.Added += len(hunks[i].RightLines)
@@ -91,6 +253,117 @@ func (r *Repo) FileDiff(ctx context.Context, relPath string, staged bool) (*File
 	}
 	res.Hunks = hunks
 	return res, nil
+}
+
+// AllChangesDiff returns parsed per-file diffs for all staged or unstaged changes
+// (including untracked files when staged == false), suitable for unified multi-file diff tabs.
+func (r *Repo) AllChangesDiff(ctx context.Context, staged bool, ignoreWS bool) ([]FileDiffData, error) {
+	args := []string{"-c", "core.quotepath=false", "diff", "-U3", "--no-color"}
+	if ignoreWS {
+		args = append(args, "-w")
+	}
+	if staged {
+		args = append(args, "--cached")
+	}
+	out, err := r.run(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	files := parseMultiFileDiff(out, staged)
+
+	if !staged {
+		seen := make(map[string]bool, len(files))
+		for _, f := range files {
+			seen[f.RelPath] = true
+		}
+		if lsOut, lErr := r.run(ctx, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z"); lErr == nil && lsOut != "" {
+			count := 0
+			for _, raw := range strings.Split(lsOut, "\x00") {
+				if raw == "" {
+					continue
+				}
+				if count >= maxUntrackedStatFiles {
+					break
+				}
+				count++
+				rel := filepath.ToSlash(raw)
+				if seen[rel] {
+					continue
+				}
+				if synth, ok := r.synthesizeUntrackedDiff(rel); ok {
+					files = append(files, synth)
+				}
+			}
+		}
+	}
+	return files, nil
+}
+
+// StashDiff returns the raw unified diff and parsed per-file diffs for a stash ref
+// (defaults to "stash@{0}" if stashRef is empty), including untracked files in the stash.
+func (r *Repo) StashDiff(ctx context.Context, stashRef string) (string, []FileDiffData, error) {
+	ref := strings.TrimSpace(stashRef)
+	if ref == "" {
+		ref = "stash@{0}"
+	}
+	out, err := r.run(ctx, "-c", "core.quotepath=false", "stash", "show", "-p", "--include-untracked", "--no-color", ref)
+	if err != nil {
+		// Fallback without --include-untracked if git rejects it for a stash without 3rd parent.
+		out2, err2 := r.run(ctx, "-c", "core.quotepath=false", "stash", "show", "-p", "--no-color", ref)
+		if err2 != nil {
+			return "", nil, err
+		}
+		out = out2
+	}
+	return out, parseMultiFileDiff(out, false), nil
+}
+
+func (r *Repo) synthesizeUntrackedDiff(rel string) (FileDiffResult, bool) {
+	abs := filepath.Join(r.root, filepath.FromSlash(rel))
+	info, err := os.Stat(abs)
+	if err != nil || info.IsDir() {
+		return FileDiffResult{}, false
+	}
+	res := FileDiffResult{RelPath: rel, Status: "U", Staged: false}
+	if info.Size() == 0 {
+		return res, true
+	}
+	if info.Size() > maxUntrackedDiffBytes {
+		res.Binary = true
+		return res, true
+	}
+	data, err := os.ReadFile(abs)
+	if err != nil {
+		return FileDiffResult{}, false
+	}
+	if isBinaryData(data) {
+		res.Binary = true
+		return res, true
+	}
+	noNewline := len(data) > 0 && data[len(data)-1] != '\n'
+	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+	h := DiffHunk{
+		ID:             0,
+		Kind:           "add",
+		OldStart:       1,
+		OldCount:       0,
+		NewStart:       1,
+		NewCount:       len(lines),
+		Checked:        true,
+		RightNoNewline: noNewline,
+	}
+	for i, l := range lines {
+		h.RightLines = append(h.RightLines, DiffLine{
+			Num:     i + 1,
+			Text:    l,
+			Spans:   []WordSpan{{Text: l, Changed: true}},
+			Checked: true,
+		})
+	}
+	res.Added = len(lines)
+	res.Hunks = []DiffHunk{h}
+	return res, true
 }
 
 // ShowHEADFile returns the raw content of relPath at Git HEAD (used as persistent
@@ -102,42 +375,520 @@ func (r *Repo) ShowHEADFile(ctx context.Context, relPath string) (string, error)
 
 // RevertHunk restores a single DiffHunk in the working tree by reverse-applying a unified patch.
 func (r *Repo) RevertHunk(ctx context.Context, relPath string, h DiffHunk) error {
-	patch := buildSingleHunkPatch(relPath, h, false)
-	_, err := r.runWithStdin(ctx, patch, "apply", "-R", "--unidiff-zero", "-")
+	sel := allHunkLineIndices(h)
+	patch, err := buildReversePartialPatch(filepath.ToSlash(relPath), h, sel)
+	if err != nil {
+		return err
+	}
+	_, err = r.runWithStdin(ctx, patch, "apply", "-R", "--unidiff-zero", "-")
 	return err
 }
 
 // StageHunk stages the checked lines of a DiffHunk into the Git index.
 func (r *Repo) StageHunk(ctx context.Context, relPath string, h DiffHunk) error {
-	patch := buildSingleHunkPatch(relPath, h, true)
-	_, err := r.runWithStdin(ctx, patch, "apply", "--cached", "--unidiff-zero", "-")
+	var sel []int
+	for i, l := range h.LeftLines {
+		if l.Checked || !hasAnyCheckedInfo(h) {
+			sel = append(sel, i)
+		}
+	}
+	for j, l := range h.RightLines {
+		if l.Checked || !hasAnyCheckedInfo(h) {
+			sel = append(sel, len(h.LeftLines)+j)
+		}
+	}
+	if len(sel) == 0 {
+		return nil
+	}
+	rel := filepath.ToSlash(relPath)
+	isUntracked := false
+	if ls, _ := r.run(ctx, "ls-files", "--", rel); strings.TrimSpace(ls) == "" {
+		isUntracked = true
+	}
+	patch, err := buildForwardPartialPatch(rel, h, sel, isUntracked)
+	if err != nil {
+		return err
+	}
+	_, err = r.runWithStdin(ctx, patch, "apply", "--cached", "--unidiff-zero", "-")
 	return err
 }
 
-func buildSingleHunkPatch(relPath string, h DiffHunk, onlyChecked bool) string {
-	var body strings.Builder
-	oldCount := len(h.LeftLines)
-	newCount := 0
+func hasAnyCheckedInfo(h DiffHunk) bool {
 	for _, l := range h.LeftLines {
-		body.WriteString("-" + l.Text + "\n")
+		if l.Checked {
+			return true
+		}
 	}
 	for _, l := range h.RightLines {
-		if onlyChecked && !l.Checked {
-			continue
+		if l.Checked {
+			return true
 		}
-		body.WriteString("+" + l.Text + "\n")
+	}
+	return false
+}
+
+// StageLines stages only the selected change lines within hunkIdx of relPath into the Git index.
+// Line indices are ordered as [0..len(LeftLines)-1] for "-" lines followed by
+// [len(LeftLines)..len(LeftLines)+len(RightLines)-1] for "+" lines.
+func (r *Repo) StageLines(ctx context.Context, relPath string, hunkIdx int, selectedLineIdxs []int) error {
+	rel := filepath.ToSlash(relPath)
+	diff, err := r.FileDiff(ctx, rel, false)
+	if err != nil {
+		return err
+	}
+	if hunkIdx < 0 || hunkIdx >= len(diff.Hunks) {
+		return fmt.Errorf("hunk index %d out of range (0..%d)", hunkIdx, len(diff.Hunks)-1)
+	}
+	h := diff.Hunks[hunkIdx]
+	selSet := normalizeSelectedIndices(h, selectedLineIdxs)
+	if len(selSet) == 0 {
+		return fmt.Errorf("no valid lines selected in hunk %d", hunkIdx)
+	}
+
+	// If staging the entire deletion of a deleted file, stage the removal directly.
+	if diff.Status == "D" && len(diff.Hunks) == 1 && len(selSet) == len(h.LeftLines) && len(h.RightLines) == 0 {
+		return r.Stage(ctx, rel)
+	}
+
+	patch, err := buildForwardPartialPatchFromSet(rel, h, selSet, diff.Status == "U")
+	if err != nil {
+		return err
+	}
+	_, err = r.runWithStdin(ctx, patch, "apply", "--cached", "--unidiff-zero", "-")
+	return err
+}
+
+// UnstageHunk removes all changes in hunkIdx of relPath from the Git index while
+// keeping the working tree untouched.
+func (r *Repo) UnstageHunk(ctx context.Context, relPath string, hunkIdx int) error {
+	rel := filepath.ToSlash(relPath)
+	diff, err := r.FileDiff(ctx, rel, true)
+	if err != nil {
+		return err
+	}
+	if hunkIdx < 0 || hunkIdx >= len(diff.Hunks) {
+		return fmt.Errorf("hunk index %d out of range (0..%d)", hunkIdx, len(diff.Hunks)-1)
+	}
+	return r.UnstageLines(ctx, rel, hunkIdx, allHunkLineIndices(diff.Hunks[hunkIdx]))
+}
+
+// UnstageLines removes only the selected staged lines in hunkIdx of relPath from the Git index.
+func (r *Repo) UnstageLines(ctx context.Context, relPath string, hunkIdx int, selectedLineIdxs []int) error {
+	rel := filepath.ToSlash(relPath)
+	diff, err := r.FileDiff(ctx, rel, true)
+	if err != nil {
+		return err
+	}
+	if hunkIdx < 0 || hunkIdx >= len(diff.Hunks) {
+		return fmt.Errorf("hunk index %d out of range (0..%d)", hunkIdx, len(diff.Hunks)-1)
+	}
+	h := diff.Hunks[hunkIdx]
+	selSet := normalizeSelectedIndices(h, selectedLineIdxs)
+	if len(selSet) == 0 {
+		return fmt.Errorf("no valid lines selected in hunk %d", hunkIdx)
+	}
+
+	// If unstaging all lines of a newly-added staged file, remove it from the index.
+	if diff.Status == "A" && len(diff.Hunks) == 1 && len(h.LeftLines) == 0 && len(selSet) == len(h.RightLines) {
+		if _, rmErr := r.run(ctx, "rm", "--cached", "--", rel); rmErr == nil {
+			return nil
+		}
+		return r.Unstage(ctx, rel)
+	}
+	// If unstaging all lines of a newly-deleted staged file, restore it in the index from HEAD.
+	if diff.Status == "D" && len(diff.Hunks) == 1 && len(h.RightLines) == 0 && len(selSet) == len(h.LeftLines) {
+		return r.Unstage(ctx, rel)
+	}
+
+	patch, err := buildReversePartialPatchFromSet(rel, h, selSet)
+	if err != nil {
+		return err
+	}
+	_, err = r.runWithStdin(ctx, patch, "apply", "--cached", "-R", "--unidiff-zero", "-")
+	return err
+}
+
+// RevertLines reverts only the selected unstaged lines in hunkIdx of relPath in the working tree.
+func (r *Repo) RevertLines(ctx context.Context, relPath string, hunkIdx int, selectedLineIdxs []int) error {
+	rel := filepath.ToSlash(relPath)
+	diff, err := r.FileDiff(ctx, rel, false)
+	if err != nil {
+		return err
+	}
+	if hunkIdx < 0 || hunkIdx >= len(diff.Hunks) {
+		return fmt.Errorf("hunk index %d out of range (0..%d)", hunkIdx, len(diff.Hunks)-1)
+	}
+	h := diff.Hunks[hunkIdx]
+	selSet := normalizeSelectedIndices(h, selectedLineIdxs)
+	if len(selSet) == 0 {
+		return fmt.Errorf("no valid lines selected in hunk %d", hunkIdx)
+	}
+
+	// Untracked file: if reverting all lines, remove the file completely.
+	if diff.Status == "U" && len(diff.Hunks) == 1 && len(h.LeftLines) == 0 && len(selSet) == len(h.RightLines) {
+		return r.DiscardUntracked(ctx, rel)
+	}
+	// Deleted tracked file: restore all or selected deleted lines to disk.
+	if diff.Status == "D" && len(diff.Hunks) == 1 && len(h.RightLines) == 0 {
+		if len(selSet) == len(h.LeftLines) {
+			return r.Discard(ctx, rel)
+		}
+		var restored []string
+		for i, l := range h.LeftLines {
+			if selSet[i] {
+				restored = append(restored, l.Text)
+			}
+		}
+		abs := filepath.Join(r.root, filepath.FromSlash(rel))
+		content := strings.Join(restored, "\n")
+		if len(restored) > 0 && !h.LeftNoNewline {
+			content += "\n"
+		}
+		return os.WriteFile(abs, []byte(content), 0o644)
+	}
+
+	patch, err := buildReversePartialPatchFromSet(rel, h, selSet)
+	if err != nil {
+		return err
+	}
+	_, err = r.runWithStdin(ctx, patch, "apply", "-R", "--unidiff-zero", "-")
+	return err
+}
+
+func allHunkLineIndices(h DiffHunk) []int {
+	total := len(h.LeftLines) + len(h.RightLines)
+	out := make([]int, total)
+	for i := range out {
+		out[i] = i
+	}
+	return out
+}
+
+func normalizeSelectedIndices(h DiffHunk, idxs []int) map[int]bool {
+	total := len(h.LeftLines) + len(h.RightLines)
+	sel := make(map[int]bool, len(idxs))
+	for _, idx := range idxs {
+		if idx >= 0 && idx < total {
+			sel[idx] = true
+		}
+	}
+	return sel
+}
+
+func buildForwardPartialPatch(relPath string, h DiffHunk, selectedIdxs []int, newFile bool) (string, error) {
+	sel := normalizeSelectedIndices(h, selectedIdxs)
+	return buildForwardPartialPatchFromSet(relPath, h, sel, newFile)
+}
+
+// buildForwardPartialPatchFromSet constructs a unified patch transforming the OLD side
+// into OLD + selected changes (unselected "-" becomes context, unselected "+" is omitted).
+func buildForwardPartialPatchFromSet(relPath string, h DiffHunk, sel map[int]bool, newFile bool) (string, error) {
+	if len(sel) == 0 {
+		return "", fmt.Errorf("no lines selected")
+	}
+	var body strings.Builder
+	oldCount := 0
+	newCount := 0
+
+	anyRightSel := false
+	for j := range h.RightLines {
+		if sel[len(h.LeftLines)+j] {
+			anyRightSel = true
+			break
+		}
+	}
+
+	for _, cl := range h.CtxBefore {
+		body.WriteString(" " + cl.Text + "\n")
+		oldCount++
 		newCount++
 	}
-	oldStart := h.OldStart
-	if oldStart == 0 && oldCount == 0 {
-		oldStart = h.NewStart
+	for i, l := range h.LeftLines {
+		isLastLeft := i == len(h.LeftLines)-1
+		if sel[i] {
+			body.WriteString("-" + l.Text + "\n")
+			oldCount++
+			if h.LeftNoNewline && isLastLeft {
+				body.WriteString("\\ No newline at end of file\n")
+			}
+		} else if h.LeftNoNewline && isLastLeft && anyRightSel {
+			body.WriteString("-" + l.Text + "\n")
+			body.WriteString("\\ No newline at end of file\n")
+			body.WriteString("+" + l.Text + "\n")
+			oldCount++
+			newCount++
+		} else {
+			body.WriteString(" " + l.Text + "\n")
+			oldCount++
+			newCount++
+			if h.LeftNoNewline && isLastLeft {
+				body.WriteString("\\ No newline at end of file\n")
+			}
+		}
 	}
-	newStart := h.NewStart
-	if newStart == 0 && newCount == 0 {
-		newStart = h.OldStart
+	for j, l := range h.RightLines {
+		if sel[len(h.LeftLines)+j] {
+			body.WriteString("+" + l.Text + "\n")
+			newCount++
+			if h.RightNoNewline && j == len(h.RightLines)-1 {
+				body.WriteString("\\ No newline at end of file\n")
+			}
+		}
+	}
+	for i, cl := range h.CtxAfter {
+		body.WriteString(" " + cl.Text + "\n")
+		oldCount++
+		newCount++
+		if h.CtxAfterNoNewline && i == len(h.CtxAfter)-1 {
+			body.WriteString("\\ No newline at end of file\n")
+		}
+	}
+
+	if newFile {
+		return fmt.Sprintf("diff --git a/%s b/%s\nnew file mode 100644\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1,%d @@\n%s",
+			relPath, relPath, relPath, newCount, body.String()), nil
+	}
+
+	baseStart := h.OldStart - len(h.CtxBefore)
+	if baseStart < 1 {
+		baseStart = 1
+	}
+	oldStart := baseStart
+	newStart := baseStart
+	if oldCount == 0 {
+		oldStart = baseStart - 1
+		if oldStart < 0 {
+			oldStart = 0
+		}
+	}
+	if newCount == 0 {
+		newStart = baseStart - 1
+		if newStart < 0 {
+			newStart = 0
+		}
 	}
 	return fmt.Sprintf("--- a/%s\n+++ b/%s\n@@ -%d,%d +%d,%d @@\n%s",
-		relPath, relPath, oldStart, oldCount, newStart, newCount, body.String())
+		relPath, relPath, oldStart, oldCount, newStart, newCount, body.String()), nil
+}
+
+func buildReversePartialPatch(relPath string, h DiffHunk, selectedIdxs []int) (string, error) {
+	sel := normalizeSelectedIndices(h, selectedIdxs)
+	return buildReversePartialPatchFromSet(relPath, h, sel)
+}
+
+// buildReversePartialPatchFromSet constructs a unified patch intended for `git apply -R`
+// against the NEW side (unselected "-" is omitted, selected "-" is emitted as "-",
+// selected "+" is emitted as "+", unselected "+" becomes context " ").
+func buildReversePartialPatchFromSet(relPath string, h DiffHunk, sel map[int]bool) (string, error) {
+	if len(sel) == 0 {
+		return "", fmt.Errorf("no lines selected")
+	}
+	var body strings.Builder
+	oldCount := 0
+	newCount := 0
+
+	for _, cl := range h.CtxBefore {
+		body.WriteString(" " + cl.Text + "\n")
+		oldCount++
+		newCount++
+	}
+	for i, l := range h.LeftLines {
+		if sel[i] {
+			body.WriteString("-" + l.Text + "\n")
+			oldCount++
+			if h.LeftNoNewline && i == len(h.LeftLines)-1 {
+				body.WriteString("\\ No newline at end of file\n")
+			}
+		}
+	}
+	for j, l := range h.RightLines {
+		if sel[len(h.LeftLines)+j] {
+			body.WriteString("+" + l.Text + "\n")
+			newCount++
+		} else {
+			body.WriteString(" " + l.Text + "\n")
+			oldCount++
+			newCount++
+		}
+		if h.RightNoNewline && j == len(h.RightLines)-1 {
+			body.WriteString("\\ No newline at end of file\n")
+		}
+	}
+	for i, cl := range h.CtxAfter {
+		body.WriteString(" " + cl.Text + "\n")
+		oldCount++
+		newCount++
+		if h.CtxAfterNoNewline && i == len(h.CtxAfter)-1 {
+			body.WriteString("\\ No newline at end of file\n")
+		}
+	}
+
+	targetStart := h.NewStart - len(h.CtxBefore)
+	if targetStart < 1 {
+		targetStart = 1
+	}
+	oldStart := targetStart
+	newStart := targetStart
+	if oldCount == 0 {
+		oldStart = targetStart - 1
+		if oldStart < 0 {
+			oldStart = 0
+		}
+	}
+	if newCount == 0 {
+		newStart = targetStart - 1
+		if newStart < 0 {
+			newStart = 0
+		}
+	}
+	return fmt.Sprintf("--- a/%s\n+++ b/%s\n@@ -%d,%d +%d,%d @@\n%s",
+		relPath, relPath, oldStart, oldCount, newStart, newCount, body.String()), nil
+}
+
+func parseMultiFileDiff(diffText string, staged bool) []FileDiffResult {
+	if strings.TrimSpace(diffText) == "" {
+		return nil
+	}
+	lines := strings.Split(diffText, "\n")
+	var sections [][]string
+	var cur []string
+	for _, line := range lines {
+		if strings.HasPrefix(line, "diff --git ") {
+			if len(cur) > 0 {
+				sections = append(sections, cur)
+			}
+			cur = []string{line}
+			continue
+		}
+		if len(cur) > 0 {
+			cur = append(cur, line)
+		}
+	}
+	if len(cur) > 0 {
+		sections = append(sections, cur)
+	}
+
+	results := make([]FileDiffResult, 0, len(sections))
+	for _, sec := range sections {
+		res := parseSingleFileDiffSection(sec, staged)
+		if res.RelPath != "" {
+			results = append(results, res)
+		}
+	}
+	return results
+}
+
+func parseSingleFileDiffSection(sec []string, staged bool) FileDiffResult {
+	res := FileDiffResult{
+		Status: "M",
+		Staged: staged,
+	}
+	var oldPath, newPath string
+	var renameFrom, renameTo string
+	var headerOld, headerNew string
+
+	if len(sec) > 0 && strings.HasPrefix(sec[0], "diff --git ") {
+		headerOld, headerNew = parseDiffGitHeaderPaths(sec[0])
+	}
+
+	for _, line := range sec {
+		switch {
+		case strings.HasPrefix(line, "new file mode "):
+			res.Status = "A"
+		case strings.HasPrefix(line, "deleted file mode "):
+			res.Status = "D"
+		case strings.HasPrefix(line, "rename from "):
+			renameFrom = cleanDiffPath(strings.TrimPrefix(line, "rename from "))
+			res.Status = "R"
+		case strings.HasPrefix(line, "rename to "):
+			renameTo = cleanDiffPath(strings.TrimPrefix(line, "rename to "))
+			res.Status = "R"
+		case strings.HasPrefix(line, "--- "):
+			p := strings.TrimPrefix(line, "--- ")
+			if p != "/dev/null" {
+				oldPath = cleanDiffPath(strings.TrimPrefix(p, "a/"))
+			}
+		case strings.HasPrefix(line, "+++ "):
+			p := strings.TrimPrefix(line, "+++ ")
+			if p != "/dev/null" {
+				newPath = cleanDiffPath(strings.TrimPrefix(p, "b/"))
+			}
+		case strings.HasPrefix(line, "Binary files ") || strings.HasPrefix(line, "GIT binary patch"):
+			res.Binary = true
+		case strings.HasPrefix(line, "@@ "):
+			// Stop scanning file headers once hunks begin.
+			goto parseHunks
+		}
+	}
+
+parseHunks:
+	switch {
+	case renameTo != "":
+		res.RelPath = renameTo
+		res.OldPath = renameFrom
+	case newPath != "":
+		res.RelPath = newPath
+		if oldPath != "" && oldPath != newPath {
+			res.OldPath = oldPath
+		}
+	case oldPath != "":
+		res.RelPath = oldPath
+	case headerNew != "":
+		res.RelPath = headerNew
+		if headerOld != "" && headerOld != headerNew {
+			res.OldPath = headerOld
+		}
+	default:
+		res.RelPath = headerOld
+	}
+
+	if !res.Binary {
+		hunks := parseUnifiedDiff(strings.Join(sec, "\n"))
+		for i := range hunks {
+			res.Added += len(hunks[i].RightLines)
+			res.Deleted += len(hunks[i].LeftLines)
+		}
+		res.Hunks = hunks
+	}
+	return res
+}
+
+func parseDiffGitHeaderPaths(line string) (oldP, newP string) {
+	rest := strings.TrimPrefix(line, "diff --git ")
+	// Handle quoted paths like `"a/foo" "b/foo"` or unquoted `a/foo b/foo`.
+	if strings.HasPrefix(rest, "\"a/") {
+		if idx := strings.Index(rest, "\" \"b/"); idx > 0 {
+			oldP = cleanDiffPath(strings.TrimPrefix(rest[1:idx], "a/"))
+			newP = cleanDiffPath(strings.TrimSuffix(rest[idx+5:], "\""))
+			return oldP, newP
+		}
+	}
+	if strings.HasPrefix(rest, "a/") {
+		body := rest[2:]
+		// Fast path for non-renamed files (including paths with spaces): `<p> b/<p>`.
+		const sep = " b/"
+		if len(body) > len(sep) && (len(body)-len(sep))%2 == 0 {
+			half := (len(body) - len(sep)) / 2
+			if body[half:half+len(sep)] == sep && body[:half] == body[half+len(sep):] {
+				p := cleanDiffPath(body[:half])
+				return p, p
+			}
+		}
+		if idx := strings.Index(body, sep); idx >= 0 {
+			return cleanDiffPath(body[:idx]), cleanDiffPath(body[idx+len(sep):])
+		}
+	}
+	return "", ""
+}
+
+func cleanDiffPath(p string) string {
+	p = strings.TrimSpace(p)
+	if len(p) >= 2 && p[0] == '"' && p[len(p)-1] == '"' {
+		if uq, err := strconv.Unquote(p); err == nil {
+			p = uq
+		}
+	}
+	return filepath.ToSlash(p)
 }
 
 func parseUnifiedDiff(diffText string) []DiffHunk {
@@ -165,6 +916,9 @@ func parseUnifiedDiff(diffText string) []DiffHunk {
 				continue
 			}
 			if strings.HasPrefix(rl, `\ No newline`) {
+				if len(hunks) > 0 && len(hunks[len(hunks)-1].CtxAfter) > 0 {
+					hunks[len(hunks)-1].CtxAfterNoNewline = true
+				}
 				i++
 				continue
 			}
@@ -192,18 +946,35 @@ func parseUnifiedDiff(diffText string) []DiffHunk {
 				}
 				id++
 				pendingCtx = nil
-				for i < len(rawLines) && (strings.HasPrefix(rawLines[i], "-") || strings.HasPrefix(rawLines[i], "+")) {
+				lastSide := byte(0)
+				for i < len(rawLines) {
 					cl := rawLines[i]
 					if strings.HasPrefix(cl, "-") {
 						txt := cl[1:]
 						h.LeftLines = append(h.LeftLines, DiffLine{Num: oldNo, Text: txt, Checked: true})
 						oldNo++
-					} else {
+						lastSide = '-'
+						i++
+						continue
+					}
+					if strings.HasPrefix(cl, "+") {
 						txt := cl[1:]
 						h.RightLines = append(h.RightLines, DiffLine{Num: newNo, Text: txt, Checked: true})
 						newNo++
+						lastSide = '+'
+						i++
+						continue
 					}
-					i++
+					if strings.HasPrefix(cl, `\ No newline`) {
+						if lastSide == '-' {
+							h.LeftNoNewline = true
+						} else if lastSide == '+' {
+							h.RightNoNewline = true
+						}
+						i++
+						continue
+					}
+					break
 				}
 				h.OldCount = len(h.LeftLines)
 				h.NewCount = len(h.RightLines)

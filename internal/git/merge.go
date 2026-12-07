@@ -69,7 +69,11 @@ func (r *Repo) LoadMergeFile(ctx context.Context, relPath string) (*MergeFile, e
 		branch = strings.TrimSpace(b)
 	}
 	theirsLabel := "MERGE_HEAD"
-	if raw, err := os.ReadFile(filepath.Join(r.root, ".git", "MERGE_MSG")); err == nil {
+	gd := filepath.Join(r.root, ".git")
+	if resolved, err := r.gitDir(ctx); err == nil && resolved != "" {
+		gd = resolved
+	}
+	if raw, err := os.ReadFile(filepath.Join(gd, "MERGE_MSG")); err == nil {
 		first := strings.SplitN(string(raw), "\n", 2)[0]
 		if idx := strings.Index(first, "'"); idx >= 0 {
 			rest := first[idx+1:]
@@ -124,10 +128,8 @@ func BuildThreeWayMerge(relPath, oursLabel, theirsLabel, baseText, oursText, the
 	// Merge overlapping base intervals from left and right into unified 3-way regions.
 	type region struct {
 		bStart, bEnd int
-		lChanged     bool
-		rChanged     bool
-		lNew         []string
-		rNew         []string
+		lSpans       []editSpan
+		rSpans       []editSpan
 	}
 	var regions []region
 	li, ri := 0, 0
@@ -135,11 +137,11 @@ func BuildThreeWayMerge(relPath, oursLabel, theirsLabel, baseText, oursText, the
 		var reg region
 		if ri >= len(rSpans) || (li < len(lSpans) && lSpans[li].bStart < rSpans[ri].bStart) {
 			s := lSpans[li]
-			reg = region{bStart: s.bStart, bEnd: s.bEnd, lChanged: true, lNew: append([]string(nil), s.newLines...)}
+			reg = region{bStart: s.bStart, bEnd: s.bEnd, lSpans: []editSpan{s}}
 			li++
 		} else {
 			s := rSpans[ri]
-			reg = region{bStart: s.bStart, bEnd: s.bEnd, rChanged: true, rNew: append([]string(nil), s.newLines...)}
+			reg = region{bStart: s.bStart, bEnd: s.bEnd, rSpans: []editSpan{s}}
 			ri++
 		}
 		// Absorb any overlapping spans from either side.
@@ -147,15 +149,7 @@ func BuildThreeWayMerge(relPath, oursLabel, theirsLabel, baseText, oursText, the
 			absorbed := false
 			if li < len(lSpans) && spansOverlap(reg.bStart, reg.bEnd, lSpans[li].bStart, lSpans[li].bEnd) {
 				s := lSpans[li]
-				if !reg.lChanged {
-					reg.lNew = nil
-				}
-				// Include any gap base lines if extending reg.bEnd.
-				if s.bStart > reg.bEnd {
-					reg.lNew = append(reg.lNew, baseLines[reg.bEnd:s.bStart]...)
-				}
-				reg.lNew = append(reg.lNew, s.newLines...)
-				reg.lChanged = true
+				reg.lSpans = append(reg.lSpans, s)
 				if s.bEnd > reg.bEnd {
 					reg.bEnd = s.bEnd
 				}
@@ -164,14 +158,7 @@ func BuildThreeWayMerge(relPath, oursLabel, theirsLabel, baseText, oursText, the
 			}
 			if ri < len(rSpans) && spansOverlap(reg.bStart, reg.bEnd, rSpans[ri].bStart, rSpans[ri].bEnd) {
 				s := rSpans[ri]
-				if !reg.rChanged {
-					reg.rNew = nil
-				}
-				if s.bStart > reg.bEnd {
-					reg.rNew = append(reg.rNew, baseLines[reg.bEnd:s.bStart]...)
-				}
-				reg.rNew = append(reg.rNew, s.newLines...)
-				reg.rChanged = true
+				reg.rSpans = append(reg.rSpans, s)
 				if s.bEnd > reg.bEnd {
 					reg.bEnd = s.bEnd
 				}
@@ -185,6 +172,22 @@ func BuildThreeWayMerge(relPath, oursLabel, theirsLabel, baseText, oursText, the
 		regions = append(regions, reg)
 	}
 
+	applySpansToRange := func(bStart, bEnd int, spans []editSpan) []string {
+		var out []string
+		pos := bStart
+		for _, s := range spans {
+			if s.bStart > pos {
+				out = append(out, baseLines[pos:s.bStart]...)
+			}
+			out = append(out, s.newLines...)
+			pos = s.bEnd
+		}
+		if pos < bEnd {
+			out = append(out, baseLines[pos:bEnd]...)
+		}
+		return out
+	}
+
 	mf := &MergeFile{
 		RelPath:     relPath,
 		OursLabel:   oursLabel,
@@ -192,32 +195,40 @@ func BuildThreeWayMerge(relPath, oursLabel, theirsLabel, baseText, oursText, the
 	}
 
 	curBase := 0
-	for idx, reg := range regions {
-		var ctxBefore []string
+	var pendingCtx []string
+	for _, reg := range regions {
 		if reg.bStart > curBase {
-			ctxBefore = append([]string(nil), baseLines[curBase:reg.bStart]...)
+			pendingCtx = append(pendingCtx, baseLines[curBase:reg.bStart]...)
 		}
 		baseChunk := append([]string(nil), baseLines[reg.bStart:reg.bEnd]...)
+		lChanged := len(reg.lSpans) > 0
+		rChanged := len(reg.rSpans) > 0
 		lChunk := baseChunk
-		if reg.lChanged {
-			lChunk = reg.lNew
+		if lChanged {
+			lChunk = applySpansToRange(reg.bStart, reg.bEnd, reg.lSpans)
 		}
 		rChunk := baseChunk
-		if reg.rChanged {
-			rChunk = reg.rNew
+		if rChanged {
+			rChunk = applySpansToRange(reg.bStart, reg.bEnd, reg.rSpans)
 		}
 
-		// If both sides made the exact same change, treat as already resolved context!
-		if reg.lChanged && reg.rChanged && slicesEqualStr(lChunk, rChunk) {
-			if len(mf.Hunks) == 0 {
-				// Prepend into next hunk's ctxBefore or trailing ctxAfter.
-			}
+		// If both sides made the exact same change, preserve the identical edit
+		// as already-resolved context (merged into the next hunk's CtxBefore or
+		// trailing CtxAfter if no further hunks follow).
+		if lChanged && rChanged && slicesEqualStr(lChunk, rChunk) {
+			pendingCtx = append(pendingCtx, lChunk...)
 			curBase = reg.bEnd
 			continue
 		}
 
+		var ctxBefore []string
+		if len(pendingCtx) > 0 {
+			ctxBefore = append([]string(nil), pendingCtx...)
+			pendingCtx = nil
+		}
+
 		h := MergeHunk{
-			ID:          idx,
+			ID:          len(mf.Hunks),
 			CtxBefore:   ctxBefore,
 			Base:        baseChunk,
 			Left:        append([]string(nil), lChunk...),
@@ -225,11 +236,11 @@ func BuildThreeWayMerge(relPath, oursLabel, theirsLabel, baseText, oursText, the
 			ResultLines: append([]string(nil), baseChunk...),
 		}
 		switch {
-		case reg.lChanged && reg.rChanged:
+		case lChanged && rChanged:
 			h.Kind = "conflict"
 			h.LeftState = SidePending
 			h.RightState = SidePending
-		case reg.lChanged:
+		case lChanged:
 			if len(baseChunk) == 0 {
 				h.Kind = "left_add"
 			} else {
@@ -253,7 +264,10 @@ func BuildThreeWayMerge(relPath, oursLabel, theirsLabel, baseText, oursText, the
 	}
 
 	if curBase < len(baseLines) {
-		mf.CtxAfter = append([]string(nil), baseLines[curBase:]...)
+		pendingCtx = append(pendingCtx, baseLines[curBase:]...)
+	}
+	if len(pendingCtx) > 0 {
+		mf.CtxAfter = pendingCtx
 	}
 	return mf
 }
@@ -266,6 +280,9 @@ func (mf *MergeFile) RenderResult() string {
 		out = append(out, h.ResultLines...)
 	}
 	out = append(out, mf.CtxAfter...)
+	if len(out) == 0 {
+		return ""
+	}
 	return strings.Join(out, "\n") + "\n"
 }
 
@@ -368,27 +385,110 @@ func parseConflictMarkers(relPath, oursLabel, theirsLabel, text string) *MergeFi
 	return mf
 }
 
+const (
+	maxDiffDPMatrix = 4_000_000
+	maxDiffMyersD   = 1024
+)
+
 type lineOp struct {
 	equal        bool
 	bStart, bEnd int
 	newLines     []string
 }
 
-// diffLineOps computes minimal LCS line edits transforming base -> target.
+// diffLineOps computes line edits transforming base -> target while bounding memory:
+//  1. Trims common prefix and suffix in O(N+M) time and O(1) space.
+//  2. Uses exact flat-array LCS DP when len(midBase)*len(midTarget) <= 4,000,000.
+//  3. For larger diffs, recursively splits on Patience unique-line LIS anchors.
+//  4. If a sub-region still exceeds the DP cap with no unique anchors, falls back
+//     to bounded-D Myers diff, and finally a single replacement block if hugely divergent.
 func diffLineOps(base, target []string) []lineOp {
-	n, m := len(base), len(target)
-	dp := make([][]int, n+1)
-	for i := range dp {
-		dp[i] = make([]int, m+1)
+	ops := diffLineOpsRange(base, target, 0)
+	return coalesceLineOps(ops)
+}
+
+func diffLineOpsRange(a, b []string, bOff int) []lineOp {
+	n, m := len(a), len(b)
+	pref := 0
+	for pref < n && pref < m && a[pref] == b[pref] {
+		pref++
 	}
+	suf := 0
+	for suf < n-pref && suf < m-pref && a[n-1-suf] == b[m-1-suf] {
+		suf++
+	}
+
+	var ops []lineOp
+	if pref > 0 {
+		ops = append(ops, lineOp{equal: true, bStart: bOff, bEnd: bOff + pref})
+	}
+
+	midA := a[pref : n-suf]
+	midB := b[pref : m-suf]
+	midOff := bOff + pref
+
+	switch {
+	case len(midA) == 0 && len(midB) == 0:
+		// Identical slice.
+	case len(midA) == 0 || len(midB) == 0:
+		ops = append(ops, lineOp{
+			equal:    false,
+			bStart:   midOff,
+			bEnd:     midOff + len(midA),
+			newLines: append([]string(nil), midB...),
+		})
+	case int64(len(midA))*int64(len(midB)) <= maxDiffDPMatrix:
+		ops = append(ops, diffLineOpsDP(midA, midB, midOff)...)
+	default:
+		anchors := findPatienceAnchors(midA, midB)
+		if len(anchors) > 0 {
+			prevA, prevB := 0, 0
+			for _, anc := range anchors {
+				if anc.a > prevA || anc.b > prevB {
+					ops = append(ops, diffLineOpsRange(midA[prevA:anc.a], midB[prevB:anc.b], midOff+prevA)...)
+				}
+				ops = append(ops, lineOp{equal: true, bStart: midOff + anc.a, bEnd: midOff + anc.a + 1})
+				prevA = anc.a + 1
+				prevB = anc.b + 1
+			}
+			if prevA < len(midA) || prevB < len(midB) {
+				ops = append(ops, diffLineOpsRange(midA[prevA:], midB[prevB:], midOff+prevA)...)
+			}
+		} else if myersOps, ok := diffLineOpsMyers(midA, midB, midOff, maxDiffMyersD); ok {
+			ops = append(ops, myersOps...)
+		} else {
+			// Extremely large, massively divergent region with no unique anchors:
+			// emit a single replacement block rather than OOMing or stalling.
+			ops = append(ops, lineOp{
+				equal:    false,
+				bStart:   midOff,
+				bEnd:     midOff + len(midA),
+				newLines: append([]string(nil), midB...),
+			})
+		}
+	}
+
+	if suf > 0 {
+		ops = append(ops, lineOp{equal: true, bStart: bOff + n - suf, bEnd: bOff + n})
+	}
+	return ops
+}
+
+// diffLineOpsDP computes exact LCS line edits using a single flat int32 table.
+func diffLineOpsDP(a, b []string, bOff int) []lineOp {
+	n, m := len(a), len(b)
+	stride := m + 1
+	dp := make([]int32, (n+1)*stride)
 	for i := n - 1; i >= 0; i-- {
+		row := i * stride
+		nextRow := (i + 1) * stride
 		for j := m - 1; j >= 0; j-- {
-			if base[i] == target[j] {
-				dp[i][j] = dp[i+1][j+1] + 1
-			} else if dp[i+1][j] >= dp[i][j+1] {
-				dp[i][j] = dp[i+1][j]
+			if a[i] == b[j] {
+				dp[row+j] = dp[nextRow+j+1] + 1
+			} else if dp[nextRow+j] >= dp[row+j+1] {
+				dp[row+j] = dp[nextRow+j]
 			} else {
-				dp[i][j] = dp[i][j+1]
+				dp[row+j] = dp[row+j+1]
 			}
 		}
 	}
@@ -396,28 +496,252 @@ func diffLineOps(base, target []string) []lineOp {
 	var ops []lineOp
 	i, j := 0, 0
 	for i < n || j < m {
-		if i < n && j < m && base[i] == target[j] {
-			ops = append(ops, lineOp{equal: true, bStart: i, bEnd: i + 1})
-			i++
-			j++
+		if i < n && j < m && a[i] == b[j] {
+			eqStart := i
+			for i < n && j < m && a[i] == b[j] {
+				i++
+				j++
+			}
+			ops = append(ops, lineOp{equal: true, bStart: bOff + eqStart, bEnd: bOff + i})
 			continue
 		}
 		bStart := i
 		var added []string
 		for i < n || j < m {
-			if i < n && j < m && base[i] == target[j] {
+			if i < n && j < m && a[i] == b[j] {
 				break
 			}
-			if i < n && (j == m || dp[i+1][j] >= dp[i][j+1]) {
+			if i < n && (j == m || dp[(i+1)*stride+j] >= dp[i*stride+j+1]) {
 				i++
 			} else {
-				added = append(added, target[j])
+				added = append(added, b[j])
 				j++
 			}
 		}
-		ops = append(ops, lineOp{equal: false, bStart: bStart, bEnd: i, newLines: added})
+		ops = append(ops, lineOp{equal: false, bStart: bOff + bStart, bEnd: bOff + i, newLines: added})
 	}
 	return ops
+}
+
+type anchorPair struct {
+	a, b int
+}
+
+// findPatienceAnchors returns the Longest Increasing Subsequence (by target index)
+// of lines that appear exactly once in a and exactly once in b.
+func findPatienceAnchors(a, b []string) []anchorPair {
+	aCount := make(map[string]int, len(a))
+	for _, s := range a {
+		aCount[s]++
+	}
+	bCount := make(map[string]int, len(b))
+	bPos := make(map[string]int, len(b))
+	for j, s := range b {
+		bCount[s]++
+		if bCount[s] == 1 {
+			bPos[s] = j
+		}
+	}
+
+	var matches []anchorPair
+	for i, s := range a {
+		if aCount[s] == 1 && bCount[s] == 1 {
+			matches = append(matches, anchorPair{a: i, b: bPos[s]})
+		}
+	}
+	if len(matches) <= 1 {
+		return matches
+	}
+
+	// O(K log K) Patience LIS on matches[k].b.
+	tails := make([]int, 0, len(matches))
+	prev := make([]int, len(matches))
+	for i := range matches {
+		prev[i] = -1
+		targetB := matches[i].b
+		lo, hi := 0, len(tails)
+		for lo < hi {
+			mid := lo + (hi-lo)/2
+			if matches[tails[mid]].b < targetB {
+				lo = mid + 1
+			} else {
+				hi = mid
+			}
+		}
+		if lo > 0 {
+			prev[i] = tails[lo-1]
+		}
+		if lo == len(tails) {
+			tails = append(tails, i)
+		} else {
+			tails[lo] = i
+		}
+	}
+
+	lisLen := len(tails)
+	out := make([]anchorPair, lisLen)
+	cur := tails[lisLen-1]
+	for k := lisLen - 1; k >= 0; k-- {
+		out[k] = matches[cur]
+		cur = prev[cur]
+	}
+	return out
+}
+
+// diffLineOpsMyers runs Myers O((N+M)D) diff bounded to edit distance <= limitD.
+func diffLineOpsMyers(a, b []string, bOff int, limitD int) ([]lineOp, bool) {
+	n, m := len(a), len(b)
+	maxD := limitD
+	if n+m < maxD {
+		maxD = n + m
+	}
+	off := maxD
+	v := make([]int32, 2*maxD+1)
+	trace := make([][]int32, 0, min(maxD+1, 256))
+
+	foundD := -1
+	for d := 0; d <= maxD; d++ {
+		for k := -d; k <= d; k += 2 {
+			var x int
+			if d == 0 {
+				x = 0
+			} else if k == -d || (k != d && v[k-1+off] < v[k+1+off]) {
+				x = int(v[k+1+off])
+			} else {
+				x = int(v[k-1+off]) + 1
+			}
+			y := x - k
+			for x < n && y < m && a[x] == b[y] {
+				x++
+				y++
+			}
+			v[k+off] = int32(x)
+			if x >= n && y >= m {
+				foundD = d
+			}
+		}
+		band := make([]int32, 2*d+1)
+		copy(band, v[off-d:off+d+1])
+		trace = append(trace, band)
+		if foundD >= 0 {
+			break
+		}
+	}
+	if foundD < 0 {
+		return nil, false
+	}
+
+	const (
+		stepEq  = 0
+		stepDel = 1
+		stepIns = 2
+	)
+	type editStep struct {
+		kind uint8
+		aIdx int
+		bIdx int
+	}
+	var revSteps []editStep
+	x, y := n, m
+	for d := foundD; d > 0; d-- {
+		prev := trace[d-1]
+		prevOff := d - 1
+		k := x - y
+		var prevK int
+		if k == -d || (k != d && prev[(k-1)+prevOff] < prev[(k+1)+prevOff]) {
+			prevK = k + 1
+		} else {
+			prevK = k - 1
+		}
+		prevX := int(prev[prevK+prevOff])
+		prevY := prevX - prevK
+
+		for x > prevX && y > prevY {
+			x--
+			y--
+			revSteps = append(revSteps, editStep{kind: stepEq, aIdx: x, bIdx: y})
+		}
+		if x > prevX {
+			x--
+			revSteps = append(revSteps, editStep{kind: stepDel, aIdx: x})
+		} else if y > prevY {
+			y--
+			revSteps = append(revSteps, editStep{kind: stepIns, bIdx: y})
+		}
+	}
+	for x > 0 && y > 0 {
+		x--
+		y--
+		revSteps = append(revSteps, editStep{kind: stepEq, aIdx: x, bIdx: y})
+	}
+
+	var ops []lineOp
+	for idx := len(revSteps) - 1; idx >= 0; {
+		st := revSteps[idx]
+		if st.kind == stepEq {
+			eqStart := st.aIdx
+			eqEnd := st.aIdx + 1
+			idx--
+			for idx >= 0 && revSteps[idx].kind == stepEq {
+				eqEnd = revSteps[idx].aIdx + 1
+				idx--
+			}
+			ops = append(ops, lineOp{equal: true, bStart: bOff + eqStart, bEnd: bOff + eqEnd})
+			continue
+		}
+		var bStart, bEnd int
+		hasBase := false
+		var added []string
+		for idx >= 0 && revSteps[idx].kind != stepEq {
+			cur := revSteps[idx]
+			if cur.kind == stepDel {
+				if !hasBase {
+					bStart = cur.aIdx
+					hasBase = true
+				}
+				bEnd = cur.aIdx + 1
+			} else {
+				added = append(added, b[cur.bIdx])
+			}
+			idx--
+		}
+		if !hasBase {
+			// Pure insertion: find base offset from previous op or 0.
+			if len(ops) > 0 {
+				bStart = ops[len(ops)-1].bEnd - bOff
+			} else {
+				bStart = 0
+			}
+			bEnd = bStart
+		}
+		ops = append(ops, lineOp{equal: false, bStart: bOff + bStart, bEnd: bOff + bEnd, newLines: added})
+	}
+	return ops, true
+}
+
+func coalesceLineOps(ops []lineOp) []lineOp {
+	if len(ops) <= 1 {
+		return ops
+	}
+	out := make([]lineOp, 0, len(ops))
+	for _, op := range ops {
+		if len(out) == 0 {
+			out = append(out, op)
+			continue
+		}
+		last := &out[len(out)-1]
+		if last.equal && op.equal && last.bEnd == op.bStart {
+			last.bEnd = op.bEnd
+			continue
+		}
+		if !last.equal && !op.equal && last.bEnd == op.bStart {
+			last.bEnd = op.bEnd
+			last.newLines = append(last.newLines, op.newLines...)
+			continue
+		}
+		out = append(out, op)
+	}
+	return out
 }
 
 func spansOverlap(a0, a1, b0, b1 int) bool {

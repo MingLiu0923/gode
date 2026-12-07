@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
@@ -55,6 +56,35 @@ type StashEntry struct {
 	TimeAgo string
 }
 
+// RepoOpKind identifies an in-progress multi-step Git repository operation.
+type RepoOpKind string
+
+const (
+	RepoOpNone       RepoOpKind = ""
+	RepoOpMerge      RepoOpKind = "merge"
+	RepoOpRebase     RepoOpKind = "rebase"
+	RepoOpCherryPick RepoOpKind = "cherry-pick"
+	RepoOpRevert     RepoOpKind = "revert"
+)
+
+// RepoOpState reports whether the repository (or linked worktree) is mid-merge,
+// mid-rebase, mid-cherry-pick, or mid-revert.
+type RepoOpState struct {
+	Kind          RepoOpKind
+	Merging       bool
+	Rebasing      bool
+	CherryPicking bool
+	Reverting     bool
+	CurrentStep   int    // For rebase: current step (1-based) when available
+	TotalSteps    int    // For rebase: total steps when available
+	Onto          string // Best-effort label or short SHA of target ref
+}
+
+// InProgress reports whether any multi-step Git operation is currently active.
+func (s RepoOpState) InProgress() bool {
+	return s.Kind != RepoOpNone
+}
+
 // StatusSnapshot holds the full sidebar Git state.
 type StatusSnapshot struct {
 	IsRepo    bool
@@ -63,6 +93,7 @@ type StatusSnapshot struct {
 	Ahead     int
 	Behind    int
 	Merging   bool
+	OpState   RepoOpState
 	Conflicts []FileStatus
 	Staged    []FileStatus
 	Unstaged  []FileStatus
@@ -71,12 +102,19 @@ type StatusSnapshot struct {
 }
 
 func (r *Repo) run(ctx context.Context, args ...string) (string, error) {
+	return r.runWithEnv(ctx, nil, args...)
+}
+
+func (r *Repo) runWithEnv(ctx context.Context, extraEnv []string, args ...string) (string, error) {
 	if ctx == nil {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 	}
 	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", r.root}, args...)...)
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -111,7 +149,125 @@ func (r *Repo) runWithStdin(ctx context.Context, stdin string, args ...string) (
 	return stdout.String(), nil
 }
 
-// Status collects branch, ahead/behind, staged, unstaged, conflicts, and stashes.
+// gitDir resolves the repository's .git directory (handling linked worktrees accurately).
+func (r *Repo) gitDir(ctx context.Context) (string, error) {
+	out, err := r.run(ctx, "rev-parse", "--git-dir")
+	if err != nil {
+		return "", err
+	}
+	gd := strings.TrimSpace(out)
+	if gd == "" {
+		return "", fmt.Errorf("empty git dir")
+	}
+	if !filepath.IsAbs(gd) {
+		gd = filepath.Join(r.root, gd)
+	}
+	return filepath.Clean(gd), nil
+}
+
+// RepoState inspects the resolved Git dir (supporting both normal repos and linked
+// worktrees) to detect in-progress merge, rebase, cherry-pick, or revert operations.
+func (r *Repo) RepoState(ctx context.Context) RepoOpState {
+	var state RepoOpState
+	gd, err := r.gitDir(ctx)
+	if err != nil {
+		return state
+	}
+
+	exists := func(parts ...string) bool {
+		_, err := os.Stat(filepath.Join(append([]string{gd}, parts...)...))
+		return err == nil
+	}
+	readTrim := func(parts ...string) string {
+		data, err := os.ReadFile(filepath.Join(append([]string{gd}, parts...)...))
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(data))
+	}
+
+	// Rebase: canonical active markers are rebase-merge or rebase-apply directories.
+	// Note: Git may leave REBASE_HEAD behind after rebase finishes (like ORIG_HEAD),
+	// so REBASE_HEAD alone must NOT trigger Rebasing=true.
+	if exists("rebase-merge") || exists("rebase-apply") {
+		state.Rebasing = true
+		state.Kind = RepoOpRebase
+		if exists("rebase-merge") {
+			state.CurrentStep, _ = strconv.Atoi(readTrim("rebase-merge", "msgnum"))
+			state.TotalSteps, _ = strconv.Atoi(readTrim("rebase-merge", "end"))
+			if onto := readTrim("rebase-merge", "onto"); onto != "" {
+				state.Onto = shortSHA(onto)
+			}
+			if headName := readTrim("rebase-merge", "head-name"); headName != "" {
+				headName = strings.TrimPrefix(headName, "refs/heads/")
+				if state.Onto == "" {
+					state.Onto = headName
+				}
+			}
+		} else if exists("rebase-apply") {
+			state.CurrentStep, _ = strconv.Atoi(readTrim("rebase-apply", "next"))
+			state.TotalSteps, _ = strconv.Atoi(readTrim("rebase-apply", "last"))
+			if onto := readTrim("rebase-apply", "onto"); onto != "" {
+				state.Onto = shortSHA(onto)
+			}
+		}
+		if state.Onto == "" {
+			if rh := readTrim("REBASE_HEAD"); rh != "" {
+				state.Onto = shortSHA(rh)
+			}
+		}
+	}
+
+	// Merge: MERGE_HEAD.
+	if exists("MERGE_HEAD") {
+		state.Merging = true
+		if state.Kind == RepoOpNone {
+			state.Kind = RepoOpMerge
+			if msg := readTrim("MERGE_MSG"); msg != "" {
+				first := strings.SplitN(msg, "\n", 2)[0]
+				if idx := strings.Index(first, "'"); idx >= 0 {
+					rest := first[idx+1:]
+					if end := strings.Index(rest, "'"); end > 0 {
+						state.Onto = rest[:end]
+					}
+				}
+			}
+			if state.Onto == "" {
+				state.Onto = shortSHA(readTrim("MERGE_HEAD"))
+			}
+		}
+	}
+
+	// Cherry-pick: CHERRY_PICK_HEAD.
+	if exists("CHERRY_PICK_HEAD") {
+		state.CherryPicking = true
+		if state.Kind == RepoOpNone {
+			state.Kind = RepoOpCherryPick
+			state.Onto = shortSHA(readTrim("CHERRY_PICK_HEAD"))
+		}
+	}
+
+	// Revert: REVERT_HEAD.
+	if exists("REVERT_HEAD") {
+		state.Reverting = true
+		if state.Kind == RepoOpNone {
+			state.Kind = RepoOpRevert
+			state.Onto = shortSHA(readTrim("REVERT_HEAD"))
+		}
+	}
+
+	return state
+}
+
+func shortSHA(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > 7 {
+		return s[:7]
+	}
+	return s
+}
+
+// Status collects branch, ahead/behind, staged, unstaged, conflicts, operation state, and stashes.
 func (r *Repo) Status(ctx context.Context) StatusSnapshot {
 	snap := StatusSnapshot{Ignored: make(map[string]bool)}
 	if !r.IsRepo(ctx) {
@@ -119,7 +275,7 @@ func (r *Repo) Status(ctx context.Context) StatusSnapshot {
 	}
 	snap.IsRepo = true
 
-	out, err := r.run(ctx, "status", "--porcelain=v2", "--branch", "--ignored=matching")
+	out, err := r.run(ctx, "-c", "core.quotepath=false", "status", "--porcelain=v2", "--branch", "--ignored=matching")
 	if err != nil {
 		return snap
 	}
@@ -198,6 +354,10 @@ func (r *Repo) Status(ctx context.Context) StatusSnapshot {
 		}
 	}
 
+	snap.OpState = r.RepoState(ctx)
+	if snap.OpState.Merging {
+		snap.Merging = true
+	}
 	snap.Stashes = r.StashList(ctx)
 	return snap
 }
@@ -224,13 +384,33 @@ func (r *Repo) UnstageAll(ctx context.Context) error {
 	return err
 }
 
-func (r *Repo) Discard(ctx context.Context, relPath string) error {
-	// For tracked files restore from index; for untracked files clean -f.
-	if _, err := r.run(ctx, "checkout", "--", relPath); err != nil {
-		_, err2 := r.run(ctx, "clean", "-f", "--", relPath)
-		return err2
+// DiscardUntracked safely removes an untracked file or directory via `git clean -fd -- <relPath>`.
+func (r *Repo) DiscardUntracked(ctx context.Context, relPath string) error {
+	clean := filepath.ToSlash(filepath.Clean(strings.TrimSpace(relPath)))
+	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || filepath.IsAbs(relPath) {
+		return fmt.Errorf("refusing to clean unsafe path %q", relPath)
 	}
-	return nil
+	_, err := r.run(ctx, "clean", "-fd", "--", clean)
+	return err
+}
+
+// Discard restores a tracked file from the index or cleans an untracked file/directory.
+func (r *Repo) Discard(ctx context.Context, relPath string) error {
+	rel := filepath.ToSlash(strings.TrimSpace(relPath))
+	if rel == "" {
+		return fmt.Errorf("discard path is empty")
+	}
+	// Check whether path is tracked in index; if not, clean safely with -fd.
+	if ls, err := r.run(ctx, "ls-files", "--error-unmatch", "--", rel); err != nil || strings.TrimSpace(ls) == "" {
+		return r.DiscardUntracked(ctx, rel)
+	}
+	_, err := r.run(ctx, "checkout", "--", rel)
+	return err
+}
+
+// DiscardFile is an alias for Discard that safely restores tracked files or cleans untracked paths.
+func (r *Repo) DiscardFile(ctx context.Context, relPath string) error {
+	return r.Discard(ctx, relPath)
 }
 
 func (r *Repo) Commit(ctx context.Context, msg string, amend bool) error {
@@ -244,6 +424,47 @@ func (r *Repo) Commit(ctx context.Context, msg string, amend bool) error {
 	}
 	_, err := r.run(ctx, args...)
 	return err
+}
+
+// CommitAndPush commits staged changes and pushes to the configured upstream,
+// automatically setting `-u <remote> <branch>` when no upstream is configured yet.
+func (r *Repo) CommitAndPush(ctx context.Context, msg string, amend bool) error {
+	if err := r.Commit(ctx, msg, amend); err != nil {
+		return err
+	}
+	// Check if current branch has an upstream configured.
+	if _, err := r.run(ctx, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"); err == nil {
+		if err := r.Push(ctx); err != nil {
+			return fmt.Errorf("committed, but push failed: %w", err)
+		}
+		return nil
+	}
+
+	brOut, err := r.run(ctx, "rev-parse", "--abbrev-ref", "HEAD")
+	branch := strings.TrimSpace(brOut)
+	if err != nil || branch == "" || branch == "HEAD" {
+		return fmt.Errorf("committed, but cannot push detached HEAD without upstream")
+	}
+
+	remote := "origin"
+	if remOut, rErr := r.run(ctx, "remote"); rErr == nil {
+		remotes := strings.Fields(remOut)
+		hasOrigin := false
+		for _, rem := range remotes {
+			if rem == "origin" {
+				hasOrigin = true
+				break
+			}
+		}
+		if !hasOrigin && len(remotes) > 0 {
+			remote = remotes[0]
+		}
+	}
+
+	if _, err := r.run(ctx, "push", "-u", remote, branch); err != nil {
+		return fmt.Errorf("committed, but push failed: %w", err)
+	}
+	return nil
 }
 
 func (r *Repo) StashList(ctx context.Context) []StashEntry {
@@ -320,5 +541,65 @@ func (r *Repo) Push(ctx context.Context) error {
 
 func (r *Repo) CherryPick(ctx context.Context, sha string) error {
 	_, err := r.run(ctx, "cherry-pick", sha)
+	return err
+}
+
+// CherryPickAbort aborts an in-progress cherry-pick operation.
+func (r *Repo) CherryPickAbort(ctx context.Context) error {
+	_, err := r.run(ctx, "cherry-pick", "--abort")
+	return err
+}
+
+// MergeAbort aborts an in-progress merge operation.
+func (r *Repo) MergeAbort(ctx context.Context) error {
+	_, err := r.run(ctx, "merge", "--abort")
+	return err
+}
+
+// Rebase replays commits from the current branch onto the specified ref.
+func (r *Repo) Rebase(ctx context.Context, onto string) error {
+	onto = strings.TrimSpace(onto)
+	if onto == "" {
+		return fmt.Errorf("rebase target is empty")
+	}
+	_, err := r.run(ctx, "rebase", onto)
+	return err
+}
+
+// RebaseAbort aborts an in-progress rebase operation.
+func (r *Repo) RebaseAbort(ctx context.Context) error {
+	_, err := r.run(ctx, "rebase", "--abort")
+	return err
+}
+
+// RebaseContinue continues an in-progress rebase non-interactively after conflicts are resolved.
+func (r *Repo) RebaseContinue(ctx context.Context) error {
+	_, err := r.runWithEnv(ctx, []string{"GIT_EDITOR=true"}, "-c", "core.editor=true", "rebase", "--continue")
+	return err
+}
+
+// Reset resets HEAD to ref using mode ("soft", "mixed", or "hard").
+func (r *Repo) Reset(ctx context.Context, ref string, mode string) error {
+	mode = strings.ToLower(strings.TrimSpace(mode))
+	switch mode {
+	case "soft", "mixed", "hard":
+	default:
+		return fmt.Errorf("invalid reset mode %q (must be soft, mixed, or hard)", mode)
+	}
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		ref = "HEAD"
+	}
+	_, err := r.run(ctx, "reset", "--"+mode, ref)
+	return err
+}
+
+// RevertCommit creates a new commit reverting the changes introduced by hash.
+func (r *Repo) RevertCommit(ctx context.Context, hash string) error {
+	hash = strings.TrimSpace(hash)
+	if hash == "" {
+		return fmt.Errorf("commit hash is empty")
+	}
+	_, err := r.run(ctx, "revert", "--no-edit", hash)
 	return err
 }

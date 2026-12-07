@@ -76,9 +76,9 @@ func (r *Repo) BlameFile(ctx context.Context, relPath string) ([]BlameLine, erro
 			continue
 		}
 
-		// Header line: <40-hex-sha> <origLine> <finalLine> [<numLines>]
+		// Header line: <40-or-64-hex-sha> <origLine> <finalLine> [<numLines>]
 		fields := strings.Fields(line)
-		if len(fields) >= 3 && len(fields[0]) == 40 && isHex(fields[0]) {
+		if len(fields) >= 3 && (len(fields[0]) == 40 || len(fields[0]) == 64) && isHex(fields[0]) {
 			curSHA = fields[0]
 			curLine, _ = strconv.Atoi(fields[2])
 			if _, ok := metaCache[curSHA]; !ok {
