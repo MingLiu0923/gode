@@ -25,8 +25,8 @@ func cleanupTestApp(t *testing.T, app *App) {
 		hadTerms := len(app.termSessions) > 0
 		app.closeAllTerminals()
 		if hadTerms && runtime.GOOS == "windows" {
-			// Allow ConPTY child shell processes to release the TempDir CWD handle on Windows.
-			time.Sleep(150 * time.Millisecond)
+			// Allow ConPTY/conhost child shell processes to exit and release TempDir handles on Windows.
+			time.Sleep(500 * time.Millisecond)
 		}
 	})
 }
@@ -102,6 +102,7 @@ func TestPhase1IslandShellSettingsAndIdeaImport(t *testing.T) {
 	app.showSidebar = false
 	tester.Frame()
 	app.showSidebar = true
+	app.bottomTab = bottomProblems
 	app.showBottom = true
 	app.cfg.PanelDockRight = true
 	tester.Frame()
