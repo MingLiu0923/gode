@@ -48,16 +48,18 @@ func ParseIdeaXML(data []byte, sourcePath string) (*ImportResult, error) {
 
 	// Alias table for JetBrains IDs that vary slightly across versions.
 	aliases := map[string]ActionID{
-		"GotoFile":                      ActionSearchEverywhere,
-		"RecentFiles":                   ActionSearchEverywhere,
-		"ShowUsages":                    ActionFindUsages,
-		"ToggleLineBreakpoint":          ActionToggleBreakpoint,
-		"Vcs.Show.Log":                  ActionGitLog,
-		"Vcs.ShowTabbedFileHistory":     ActionGitLog,
-		"ActivateProjectToolWindow":     ActionToggleSidebar,
-		"ActivateTerminalToolWindow":    ActionToggleBottomPanel,
-		"CompareTwoFiles":               ActionToggleDiff,
-		"ChangesView.Diff":              ActionToggleDiff,
+		"GotoFile":                   ActionSearchEverywhere,
+		"RecentFiles":                ActionSearchEverywhere,
+		"GotoAction":                 ActionCommandPalette,
+		"ShowUsages":                 ActionFindUsages,
+		"ToggleLineBreakpoint":       ActionToggleBreakpoint,
+		"Vcs.Show.Log":               ActionGitLog,
+		"Vcs.ShowTabbedFileHistory":  ActionGitLog,
+		"ActivateProjectToolWindow":  ActionToggleSidebar,
+		"ActivateTerminalToolWindow": ActionToggleBottomPanel,
+		"Terminal.OpenInTerminal":    ActionToggleTerminal,
+		"CompareTwoFiles":            ActionToggleDiff,
+		"ChangesView.Diff":           ActionToggleDiff,
 	}
 
 	res := &ImportResult{
@@ -104,20 +106,40 @@ func ImportIdeaXMLFile(path string) (*ImportResult, error) {
 // DiscoverJetBrainsKeymaps scans macOS / Linux / Windows JetBrains config
 // directories for GoLand and IntelliJ IDEA custom keymap XML files (newest first).
 func DiscoverJetBrainsKeymaps() []string {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return nil
+	home, _ := os.UserHomeDir()
+	return discoverJetBrainsKeymapsIn(home, os.Getenv("APPDATA"), os.Getenv("XDG_CONFIG_HOME"))
+}
+
+func discoverJetBrainsKeymapsIn(home, appData, xdgConfig string) []string {
+	var bases []string
+	if home != "" {
+		bases = append(bases,
+			filepath.Join(home, "Library", "Application Support", "JetBrains"),
+			filepath.Join(home, ".config", "JetBrains"),
+			filepath.Join(home, "AppData", "Roaming", "JetBrains"),
+		)
 	}
-	patterns := []string{
-		filepath.Join(home, "Library", "Application Support", "JetBrains", "GoLand*", "keymaps", "*.xml"),
-		filepath.Join(home, "Library", "Application Support", "JetBrains", "IntelliJIdea*", "keymaps", "*.xml"),
-		filepath.Join(home, ".config", "JetBrains", "GoLand*", "keymaps", "*.xml"),
-		filepath.Join(home, ".config", "JetBrains", "IntelliJIdea*", "keymaps", "*.xml"),
+	if strings.TrimSpace(xdgConfig) != "" {
+		bases = append(bases, filepath.Join(strings.TrimSpace(xdgConfig), "JetBrains"))
 	}
+	if strings.TrimSpace(appData) != "" {
+		bases = append(bases, filepath.Join(strings.TrimSpace(appData), "JetBrains"))
+	}
+
+	seen := map[string]bool{}
 	var found []string
-	for _, pat := range patterns {
-		matches, _ := filepath.Glob(pat)
-		found = append(found, matches...)
+	for _, base := range bases {
+		for _, product := range []string{"GoLand*", "IntelliJIdea*"} {
+			pat := filepath.Join(base, product, "keymaps", "*.xml")
+			matches, _ := filepath.Glob(pat)
+			for _, m := range matches {
+				clean := filepath.Clean(m)
+				if !seen[clean] {
+					seen[clean] = true
+					found = append(found, clean)
+				}
+			}
+		}
 	}
 	// Sort descending so GoLand2025 comes before GoLand2024.
 	sort.Sort(sort.Reverse(sort.StringSlice(found)))

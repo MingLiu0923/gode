@@ -4,46 +4,90 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 
+	"gode/internal/lsp"
 	"gode/internal/theme"
 )
+
+// LSPServerSetting lets users override a built-in language server (go, typescript,
+// python, rust, java) or register a custom language server in ~/.config/gode/settings.json.
+type LSPServerSetting struct {
+	Enabled     *bool          `json:"enabled,omitempty"`
+	Name        string         `json:"name,omitempty"`
+	Command     string         `json:"command,omitempty"`
+	Args        []string       `json:"args,omitempty"`
+	LanguageIDs []string       `json:"language_ids,omitempty"`
+	Extensions  []string       `json:"extensions,omitempty"`
+	RootMarkers []string       `json:"root_markers,omitempty"`
+	InitOptions map[string]any `json:"init_options,omitempty"`
+	Settings    map[string]any `json:"settings,omitempty"`
+}
 
 // Settings holds Gode's persistent user preferences stored at
 // ~/.config/gode/settings.json.
 type Settings struct {
 	// Appearance
 	Theme      theme.ID `json:"theme"`
+	ThemeMode  string   `json:"theme_mode,omitempty"`  // "system", "light", "dark"
+	LightTheme string   `json:"light_theme,omitempty"` // default "light"
+	DarkTheme  string   `json:"dark_theme,omitempty"`  // default "dark"
+	Locale     string   `json:"locale,omitempty"`      // "zh-Hans" or "en"
 	FontFamily string   `json:"font_family"`
 	FontSize   float32  `json:"font_size"`
+	FontThicken bool    `json:"font_thicken"`
 	Minimap    bool     `json:"minimap"`
 
+	// Window & Session Behavior
+	AutoSave             bool `json:"auto_save,omitempty"`
+	HotExit              bool `json:"hot_exit"`
+	RestoreLastWorkspace bool `json:"restore_last_workspace"`
+	RememberWindowBounds bool `json:"remember_window_bounds"`
+
 	// Editor
-	StickyScroll   bool `json:"sticky_scroll"`
-	SoftWrap       bool `json:"soft_wrap"`
-	Ligatures      bool `json:"ligatures"`
-	SmoothCaret    bool `json:"smooth_caret"`
-	AutoFollowTree bool `json:"auto_follow_tree"`
+	StickyScroll   bool   `json:"sticky_scroll"`
+	SoftWrap       bool   `json:"soft_wrap"`
+	Ligatures      bool   `json:"ligatures"`
+	SmoothCaret    bool   `json:"smooth_caret"`
+	AutoFollowTree bool   `json:"auto_follow_tree"`
+	LineNumbers    string `json:"line_numbers,omitempty"` // "on", "relative", "off"
+	CursorShape    string `json:"cursor_shape,omitempty"` // "bar", "block", "underline"
+	Whitespace     string `json:"whitespace,omitempty"`   // "none", "selection", "all"
+	TabSize        int    `json:"tab_size,omitempty"`     // default 4
+	InsertSpaces   bool   `json:"insert_spaces,omitempty"`
 
 	// Go & LSP
-	AutoModReadonly bool `json:"auto_mod_readonly"`
-	SmartJumpImpl   bool `json:"smart_jump_impl"`
-	FmtOnSave       bool `json:"fmt_on_save"`
-	InlayHints      bool `json:"inlay_hints"`
-	TestCodeLens    bool `json:"test_code_lens"`
-	ErrorLens       bool `json:"error_lens"`
+	AutoModReadonly bool                        `json:"auto_mod_readonly"`
+	SmartJumpImpl   bool                        `json:"smart_jump_impl"`
+	FmtOnSave       bool                        `json:"fmt_on_save"`
+	InlayHints      bool                        `json:"inlay_hints"`
+	TestCodeLens    bool                        `json:"test_code_lens"`
+	ErrorLens       bool                        `json:"error_lens"`
+	LSPServers      map[string]LSPServerSetting `json:"lsp_servers,omitempty"`
 
 	// Debug & Terminal
-	InlineDebugVars bool `json:"inline_debug_vars"`
-	PanelDockRight  bool `json:"panel_dock_right"`
+	InlineDebugVars          bool   `json:"inline_debug_vars"`
+	PanelDockRight           bool   `json:"panel_dock_right"`
+	DefaultShell             string `json:"default_shell,omitempty"`
+	TerminalPrompt           string `json:"terminal_prompt,omitempty"`
+	TerminalFontWeight       string `json:"terminal_font_weight,omitempty"`  // "normal", "medium", "semibold"
+	TerminalCursorStyle      string `json:"terminal_cursor_style,omitempty"` // "bar", "block", "underline"
+	TerminalCursorBlink      bool   `json:"terminal_cursor_blink,omitempty"`
+	TerminalShellIntegration bool   `json:"terminal_shell_integration"`
 
 	// Git
-	DiffStyle   string `json:"diff_style"` // "split" or "unified"
-	InlineBlame bool   `json:"inline_blame"`
-	GutterBlame bool   `json:"gutter_blame"`
+	DiffStyle            string `json:"diff_style"` // "split", "inline", or legacy "unified"
+	DiffIgnoreWhitespace bool   `json:"diff_ignore_whitespace,omitempty"`
+	InlineBlame          bool   `json:"inline_blame"`
+	GutterBlame          bool   `json:"gutter_blame"`
 
 	// Passenger MCP
 	MCPMode     string `json:"mcp_mode"` // "Ask" or "Auto"
 	FollowAgent bool   `json:"follow_agent"`
+
+	// Modules (all enabled when key is absent or false)
+	DisabledModules map[string]bool `json:"disabled_modules,omitempty"`
 
 	// Keymap (preset + custom overrides, e.g. imported from GoLand/IDEA XML)
 	KeymapPreset    string            `json:"keymap_preset"` // "idea", "winc", "vscode"
@@ -54,34 +98,122 @@ type Settings struct {
 	RecentWorkspaces []string `json:"recent_workspaces,omitempty"`
 }
 
-// Default returns confirmed Gode defaults (墨蓝 Dark, GoLand/IDEA keymap, Ask MCP guard).
+// Default returns confirmed Gode defaults (夜航 Dark / system-aware light+dark pair,
+// GoLand/IDEA keymap, Hot Exit enabled, Ask MCP guard).
 func Default() Settings {
 	return Settings{
-		Theme:           theme.Dark,
-		FontFamily:      "JetBrains Mono",
-		FontSize:        13,
-		Minimap:         false,
-		StickyScroll:    true,
-		SoftWrap:        false,
-		Ligatures:       true,
-		SmoothCaret:     true,
-		AutoFollowTree:  true,
-		AutoModReadonly: true,
-		SmartJumpImpl:   true,
-		FmtOnSave:       true,
-		InlayHints:      true,
-		TestCodeLens:    true,
-		ErrorLens:       true,
-		InlineDebugVars: true,
-		PanelDockRight:  false,
-		DiffStyle:       "split",
-		InlineBlame:     true,
-		GutterBlame:     false,
-		MCPMode:         "Ask",
-		FollowAgent:     true,
-		KeymapPreset:    "idea",
-		KeymapOverrides: map[string]string{},
+		Theme:                    theme.Dark,
+		ThemeMode:                "system",
+		LightTheme:               string(theme.Light),
+		DarkTheme:                string(theme.Dark),
+		Locale:                   "zh-Hans",
+		FontFamily:               "JetBrains Mono",
+		FontSize:                 13,
+		FontThicken:              true,
+		Minimap:                  false,
+		AutoSave:                 false,
+		HotExit:                  true,
+		RestoreLastWorkspace:     true,
+		RememberWindowBounds:     true,
+		StickyScroll:             true,
+		SoftWrap:                 false,
+		Ligatures:                true,
+		SmoothCaret:              true,
+		AutoFollowTree:           true,
+		LineNumbers:              "on",
+		CursorShape:              "bar",
+		Whitespace:               "none",
+		TabSize:                  4,
+		InsertSpaces:             false,
+		AutoModReadonly:          true,
+		SmartJumpImpl:            true,
+		FmtOnSave:                true,
+		InlayHints:               true,
+		TestCodeLens:             true,
+		ErrorLens:                true,
+		InlineDebugVars:          true,
+		PanelDockRight:           false,
+		DefaultShell:             "",
+		TerminalPrompt:           "",
+		TerminalFontWeight:       "normal",
+		TerminalCursorStyle:      "bar",
+		TerminalCursorBlink:      false,
+		TerminalShellIntegration: true,
+		DiffStyle:                "split",
+		DiffIgnoreWhitespace:     false,
+		InlineBlame:              true,
+		GutterBlame:              false,
+		MCPMode:                  "Ask",
+		FollowAgent:              true,
+		DisabledModules:          map[string]bool{},
+		KeymapPreset:             "idea",
+		KeymapOverrides:          map[string]string{},
+		LSPServers:               map[string]LSPServerSetting{},
 	}
+}
+
+// EffectiveTheme resolves the concrete theme ID to render based on ThemeMode,
+// LightTheme, DarkTheme, legacy Theme, and the OS dark-mode flag.
+func (s Settings) EffectiveTheme(systemDark bool) string {
+	lightID := strings.TrimSpace(s.LightTheme)
+	if lightID == "" {
+		lightID = string(theme.Light)
+	}
+	darkID := strings.TrimSpace(s.DarkTheme)
+	if darkID == "" {
+		darkID = string(theme.Dark)
+	}
+
+	switch strings.ToLower(strings.TrimSpace(s.ThemeMode)) {
+	case "light":
+		return lightID
+	case "dark":
+		return darkID
+	case "system":
+		if systemDark {
+			return darkID
+		}
+		return lightID
+	default:
+		// Legacy struct constructed directly with Theme set and empty ThemeMode.
+		if legacy := strings.TrimSpace(string(s.Theme)); legacy != "" && legacy != string(theme.System) {
+			return legacy
+		}
+		if systemDark {
+			return darkID
+		}
+		return lightID
+	}
+}
+
+// ModuleEnabled reports whether the named optional module (e.g. "git", "terminal",
+// "lsp", "debug", "mcp") is enabled. Missing keys default to enabled (true).
+func (s Settings) ModuleEnabled(name string) bool {
+	key := strings.ToLower(strings.TrimSpace(name))
+	if key == "" || len(s.DisabledModules) == 0 {
+		return true
+	}
+	return !s.DisabledModules[key]
+}
+
+// SetModuleEnabled enables or disables the named module cleanly without leaving
+// redundant false entries in DisabledModules.
+func (s *Settings) SetModuleEnabled(name string, enabled bool) {
+	if s == nil {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(name))
+	if key == "" {
+		return
+	}
+	if enabled {
+		delete(s.DisabledModules, key)
+		return
+	}
+	if s.DisabledModules == nil {
+		s.DisabledModules = map[string]bool{}
+	}
+	s.DisabledModules[key] = true
 }
 
 // DefaultPath returns ~/.config/gode/settings.json.
@@ -93,7 +225,8 @@ func DefaultPath() string {
 	return filepath.Join(home, ".config", "gode", "settings.json")
 }
 
-// Load reads settings from path, filling missing fields from Default().
+// Load reads settings from path, filling missing fields from Default() and
+// seamlessly migrating legacy theme settings into ThemeMode/LightTheme/DarkTheme.
 func Load(path string) Settings {
 	cfg := Default()
 	if path == "" {
@@ -103,12 +236,84 @@ func Load(path string) Settings {
 	if err != nil {
 		return cfg
 	}
+
+	// Clear ThemeMode temporarily before unmarshal so we can distinguish an
+	// explicit "theme_mode" in JSON from a legacy config that only had "theme".
+	cfg.ThemeMode = ""
 	_ = json.Unmarshal(data, &cfg)
+
 	if cfg.Theme == "" {
 		cfg.Theme = theme.Dark
 	}
+	if cfg.ThemeMode == "" {
+		switch cfg.Theme {
+		case theme.System:
+			cfg.ThemeMode = "system"
+		default:
+			if meta, ok := theme.LookupTheme(string(cfg.Theme)); ok {
+				if meta.Dark {
+					cfg.ThemeMode = "dark"
+					if cfg.DarkTheme == string(theme.Dark) {
+						cfg.DarkTheme = meta.ID
+					}
+				} else {
+					cfg.ThemeMode = "light"
+					if cfg.LightTheme == string(theme.Light) {
+						cfg.LightTheme = meta.ID
+					}
+				}
+			} else {
+				cfg.ThemeMode = "system"
+			}
+		}
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.ThemeMode)) {
+	case "system", "light", "dark":
+		cfg.ThemeMode = strings.ToLower(strings.TrimSpace(cfg.ThemeMode))
+	default:
+		cfg.ThemeMode = "system"
+	}
+	if strings.TrimSpace(cfg.LightTheme) == "" {
+		cfg.LightTheme = string(theme.Light)
+	}
+	if strings.TrimSpace(cfg.DarkTheme) == "" {
+		cfg.DarkTheme = string(theme.Dark)
+	}
+	switch cfg.Locale {
+	case "zh-Hans", "en":
+	default:
+		cfg.Locale = "zh-Hans"
+	}
 	if cfg.FontSize < 10 || cfg.FontSize > 24 {
 		cfg.FontSize = 13
+	}
+	switch cfg.LineNumbers {
+	case "on", "relative", "off":
+	default:
+		cfg.LineNumbers = "on"
+	}
+	switch cfg.CursorShape {
+	case "bar", "block", "underline":
+	default:
+		cfg.CursorShape = "bar"
+	}
+	switch cfg.Whitespace {
+	case "none", "selection", "all":
+	default:
+		cfg.Whitespace = "none"
+	}
+	if cfg.TabSize < 1 || cfg.TabSize > 16 {
+		cfg.TabSize = 4
+	}
+	switch cfg.TerminalFontWeight {
+	case "normal", "medium", "semibold":
+	default:
+		cfg.TerminalFontWeight = "normal"
+	}
+	switch cfg.TerminalCursorStyle {
+	case "bar", "block", "underline":
+	default:
+		cfg.TerminalCursorStyle = "bar"
 	}
 	if cfg.KeymapPreset == "" {
 		cfg.KeymapPreset = "idea"
@@ -116,28 +321,98 @@ func Load(path string) Settings {
 	if cfg.MCPMode == "" {
 		cfg.MCPMode = "Ask"
 	}
-	if cfg.DiffStyle == "" {
+	switch cfg.DiffStyle {
+	case "split", "inline", "unified":
+	default:
 		cfg.DiffStyle = "split"
 	}
 	if cfg.KeymapOverrides == nil {
 		cfg.KeymapOverrides = map[string]string{}
 	}
+	if cfg.LSPServers == nil {
+		cfg.LSPServers = map[string]LSPServerSetting{}
+	}
+	if cfg.DisabledModules == nil {
+		cfg.DisabledModules = map[string]bool{}
+	}
+	if len(cfg.RecentWorkspaces) > 0 {
+		filtered := cfg.RecentWorkspaces[:0]
+		for _, item := range cfg.RecentWorkspaces {
+			if !IsUnsafeWorkspaceDir(item) {
+				filtered = append(filtered, filepath.Clean(item))
+			}
+		}
+		cfg.RecentWorkspaces = filtered
+	}
 	return cfg
 }
 
-// Save writes settings atomically to path.
+// IsUnsafeWorkspaceDir reports whether dir is a filesystem root or OS bundle
+// directory that should never be auto-opened or remembered as a workspace.
+func IsUnsafeWorkspaceDir(dir string) bool {
+	if strings.TrimSpace(dir) == "" {
+		return true
+	}
+	clean := filepath.Clean(dir)
+	if filepath.Dir(clean) == clean {
+		return true
+	}
+	slash := filepath.ToSlash(clean)
+	if strings.Contains(slash, ".app/Contents") {
+		return true
+	}
+	switch slash {
+	case "/Applications", "/System", "/Library", "/Volumes", "/private", "/usr", "/bin", "/sbin", "/var", "/etc", "/dev":
+		return true
+	}
+	return false
+}
+
+// writeFileAtomic writes data to a uniquely named temporary file in the same
+// directory, syncs it to disk, closes it, and atomically renames it over path.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	fail := func(err error) error {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		return fail(err)
+	}
+	_ = tmp.Chmod(perm)
+	if err := tmp.Sync(); err != nil {
+		return fail(err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+// Save writes settings atomically to path using temp-file + fsync + rename.
 func Save(path string, cfg Settings) error {
 	if path == "" {
 		path = DefaultPath()
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	return writeFileAtomic(path, append(data, '\n'), 0o644)
 }
 
 // RecordRecentWorkspace moves dir to the front of cfg.RecentWorkspaces (max 10).
@@ -150,6 +425,9 @@ func RecordRecentWorkspace(cfg *Settings, dir string) {
 		dir = abs
 	}
 	dir = filepath.Clean(dir)
+	if IsUnsafeWorkspaceDir(dir) {
+		return
+	}
 	out := make([]string, 0, len(cfg.RecentWorkspaces)+1)
 	out = append(out, dir)
 	for _, item := range cfg.RecentWorkspaces {
@@ -162,4 +440,102 @@ func RecordRecentWorkspace(cfg *Settings, dir string) {
 		}
 	}
 	cfg.RecentWorkspaces = out
+}
+
+// BuildLSPConfigs merges built-in presets (Go, TypeScript/JS, Python, Rust, Java)
+// with custom overrides and extra language definitions from Settings.LSPServers.
+func (s Settings) BuildLSPConfigs() []lsp.ServerConfig {
+	builtins := lsp.BuiltinServerConfigs(s.AutoModReadonly)
+	byKey := make(map[string]lsp.ServerConfig, len(builtins)+len(s.LSPServers))
+	order := make([]string, 0, len(builtins)+len(s.LSPServers))
+	for _, cfg := range builtins {
+		key := cfg.CanonicalKey()
+		byKey[key] = cfg
+		order = append(order, key)
+	}
+
+	disabled := make(map[string]bool)
+	extraKeys := make([]string, 0)
+	for rawKey, ov := range s.LSPServers {
+		key := strings.ToLower(strings.TrimSpace(rawKey))
+		if key == "" {
+			continue
+		}
+		if ov.Enabled != nil && !*ov.Enabled {
+			disabled[key] = true
+			continue
+		}
+		cfg, exists := byKey[key]
+		if !exists {
+			cfg = lsp.ServerConfig{
+				LanguageID:  key,
+				LanguageIDs: []string{key},
+			}
+			extraKeys = append(extraKeys, key)
+		}
+		if strings.TrimSpace(ov.Command) != "" {
+			cfg.Command = strings.TrimSpace(ov.Command)
+			if strings.TrimSpace(ov.Name) == "" && (!exists || cfg.Name == "" || cfg.Name != filepath.Base(cfg.Command)) {
+				cfg.Name = filepath.Base(cfg.Command)
+			}
+			// When overriding Command on a preset without explicit Args, reset preset-specific args
+			// (unless user provided Args explicitly).
+			if ov.Args != nil {
+				cfg.Args = append([]string(nil), ov.Args...)
+			} else if exists {
+				cfg.Args = nil
+			}
+		} else if ov.Args != nil {
+			cfg.Args = append([]string(nil), ov.Args...)
+		}
+		if strings.TrimSpace(ov.Name) != "" {
+			cfg.Name = strings.TrimSpace(ov.Name)
+		}
+		if len(ov.LanguageIDs) > 0 {
+			cfg.LanguageIDs = append([]string(nil), ov.LanguageIDs...)
+		}
+		if len(ov.Extensions) > 0 {
+			exts := make([]string, 0, len(ov.Extensions))
+			for _, ext := range ov.Extensions {
+				ext = strings.ToLower(strings.TrimSpace(ext))
+				if ext == "" {
+					continue
+				}
+				if !strings.HasPrefix(ext, ".") {
+					ext = "." + ext
+				}
+				exts = append(exts, ext)
+			}
+			cfg.Extensions = exts
+		}
+		if len(ov.RootMarkers) > 0 {
+			cfg.RootMarkers = append([]string(nil), ov.RootMarkers...)
+		}
+		if ov.InitOptions != nil {
+			cfg.InitOptions = ov.InitOptions
+		}
+		if ov.Settings != nil {
+			cfg.Settings = ov.Settings
+		}
+		if cfg.Name == "" {
+			cfg.Name = cfg.Command
+		}
+		if cfg.Command != "" {
+			byKey[key] = cfg
+		}
+	}
+
+	sort.Strings(extraKeys)
+	order = append(order, extraKeys...)
+
+	out := make([]lsp.ServerConfig, 0, len(order))
+	for _, key := range order {
+		if disabled[key] {
+			continue
+		}
+		if cfg, ok := byKey[key]; ok && strings.TrimSpace(cfg.Command) != "" {
+			out = append(out, cfg)
+		}
+	}
+	return out
 }

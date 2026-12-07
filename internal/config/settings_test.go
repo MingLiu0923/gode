@@ -1,0 +1,289 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"gode/internal/theme"
+)
+
+func TestBuildLSPConfigsDefaultsIncludeBuiltins(t *testing.T) {
+	cfg := Default()
+	servers := cfg.BuildLSPConfigs()
+
+	keys := make([]string, 0, len(servers))
+	for _, s := range servers {
+		keys = append(keys, s.CanonicalKey())
+	}
+	for _, want := range []string{"go", "typescript", "python", "rust", "java"} {
+		if !slices.Contains(keys, want) {
+			t.Fatalf("expected built-in LSP %q in %v", want, keys)
+		}
+	}
+}
+
+func TestBuildLSPConfigsCustomOverridesDisableAndPersistence(t *testing.T) {
+	disabled := false
+	enabled := true
+
+	cfg := Default()
+	cfg.LSPServers = map[string]LSPServerSetting{
+		"java": {
+			Enabled: &disabled,
+		},
+		"python": {
+			Enabled: &enabled,
+			Name:    "my-py-lsp",
+			Command: "/opt/bin/pyright-langserver",
+			Args:    []string{"--stdio"},
+			Settings: map[string]any{
+				"python": map[string]any{"analysis": map[string]any{"typeCheckingMode": "basic"}},
+			},
+		},
+		"zig": {
+			Enabled:    &enabled,
+			Command:    "zls",
+			Extensions: []string{"zig", ".zon"},
+		},
+	}
+
+	path := filepath.Join(t.TempDir(), "settings.json")
+	if err := Save(path, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded := Load(path)
+	servers := loaded.BuildLSPConfigs()
+
+	byKey := map[string]struct {
+		name string
+		cmd  string
+		args []string
+		exts []string
+	}{}
+	for _, s := range servers {
+		byKey[s.CanonicalKey()] = struct {
+			name string
+			cmd  string
+			args []string
+			exts []string
+		}{s.Name, s.Command, s.Args, s.Extensions}
+	}
+
+	if _, ok := byKey["java"]; ok {
+		t.Fatalf("expected java LSP to be disabled")
+	}
+	py, ok := byKey["python"]
+	if !ok || py.name != "my-py-lsp" || py.cmd != "/opt/bin/pyright-langserver" || !slices.Equal(py.args, []string{"--stdio"}) {
+		t.Fatalf("unexpected python override: %+v", py)
+	}
+	zig, ok := byKey["zig"]
+	if !ok || zig.cmd != "zls" || !slices.Equal(zig.exts, []string{".zig", ".zon"}) {
+		t.Fatalf("unexpected custom zig server: %+v", zig)
+	}
+}
+
+func TestSettingsRoundTripAtomicAndThemeMigration(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+
+	// 1. Legacy JSON without theme_mode should migrate cleanly into dark + ember.
+	if err := os.WriteFile(path, []byte(`{"theme":"ember","font_size":14}`), 0o644); err != nil {
+		t.Fatalf("write legacy settings: %v", err)
+	}
+	legacy := Load(path)
+	if legacy.Theme != theme.Ember {
+		t.Fatalf("legacy.Theme = %q, want ember", legacy.Theme)
+	}
+	if legacy.ThemeMode != "dark" || legacy.DarkTheme != "ember" {
+		t.Fatalf("legacy theme migration got mode=%q dark=%q, want dark/ember", legacy.ThemeMode, legacy.DarkTheme)
+	}
+	if got := legacy.EffectiveTheme(false); got != "ember" {
+		t.Fatalf("EffectiveTheme(false) = %q, want ember", got)
+	}
+	if !legacy.HotExit || !legacy.RestoreLastWorkspace || !legacy.RememberWindowBounds || !legacy.TerminalShellIntegration {
+		t.Fatalf("expected default-true flags to be enabled for legacy JSON")
+	}
+	if !legacy.ModuleEnabled("git") || !legacy.ModuleEnabled("terminal") || !legacy.ModuleEnabled("lsp") {
+		t.Fatalf("expected all modules enabled by default")
+	}
+
+	// 2. Full settings round-trip including turning default-true flags OFF.
+	cfg := Default()
+	cfg.ThemeMode = "system"
+	cfg.LightTheme = "paper"
+	cfg.DarkTheme = "tokyo"
+	cfg.Locale = "en"
+	cfg.AutoSave = true
+	cfg.HotExit = false
+	cfg.RestoreLastWorkspace = false
+	cfg.RememberWindowBounds = false
+	cfg.FontThicken = false
+	cfg.LineNumbers = "relative"
+	cfg.CursorShape = "block"
+	cfg.Whitespace = "selection"
+	cfg.TabSize = 2
+	cfg.InsertSpaces = true
+	cfg.DiffStyle = "inline"
+	cfg.DiffIgnoreWhitespace = true
+	cfg.DefaultShell = "/opt/homebrew/bin/fish"
+	cfg.TerminalPrompt = "❯ "
+	cfg.TerminalFontWeight = "semibold"
+	cfg.TerminalCursorStyle = "underline"
+	cfg.TerminalCursorBlink = true
+	cfg.TerminalShellIntegration = false
+	cfg.SetModuleEnabled("git", false)
+
+	if err := Save(path, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	// Verify atomic save left no temp files behind.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "settings.json" {
+		t.Fatalf("unexpected files in dir after atomic Save: %v", entries)
+	}
+
+	got := Load(path)
+	if got.EffectiveTheme(false) != "paper" || got.EffectiveTheme(true) != "tokyo" {
+		t.Fatalf("EffectiveTheme system pair = (%q, %q), want (paper, tokyo)", got.EffectiveTheme(false), got.EffectiveTheme(true))
+	}
+	if got.Locale != "en" || !got.AutoSave || got.HotExit || got.RestoreLastWorkspace || got.RememberWindowBounds || got.FontThicken {
+		t.Fatalf("unexpected bool/locale fields after reload: %+v", got)
+	}
+	if got.LineNumbers != "relative" || got.CursorShape != "block" || got.Whitespace != "selection" || got.TabSize != 2 || !got.InsertSpaces {
+		t.Fatalf("unexpected editor fields after reload: %+v", got)
+	}
+	if got.DiffStyle != "inline" || !got.DiffIgnoreWhitespace {
+		t.Fatalf("unexpected diff fields after reload: style=%q ignoreWS=%v", got.DiffStyle, got.DiffIgnoreWhitespace)
+	}
+	if got.DefaultShell != "/opt/homebrew/bin/fish" || got.TerminalPrompt != "❯ " || got.TerminalFontWeight != "semibold" || got.TerminalCursorStyle != "underline" || !got.TerminalCursorBlink || got.TerminalShellIntegration {
+		t.Fatalf("unexpected terminal fields after reload: %+v", got)
+	}
+	if got.ModuleEnabled("git") || !got.ModuleEnabled("terminal") {
+		t.Fatalf("unexpected ModuleEnabled state: git=%v terminal=%v", got.ModuleEnabled("git"), got.ModuleEnabled("terminal"))
+	}
+}
+
+func TestSessionHotExitRoundTrip(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	ws := t.TempDir()
+
+	want := WorkspaceSession{
+		OpenFiles:           []string{"main.go", "README.md"},
+		ActiveFile:          "main.go",
+		Cursors:             map[string]CursorPos{"main.go": {Line: 12, Col: 4}},
+		UnsavedBuffers:      map[string]string{"main.go": "package main\n// unsaved hot exit"},
+		WindowWidth:         1440,
+		WindowHeight:        900,
+		SidebarWidth:        260,
+		TerminalHeight:      280,
+		GitLogHeight:        240,
+		GitLogOpen:          true,
+		TerminalOpen:        true,
+		TerminalDockedRight: true,
+		SplitRightTabs:      []string{"README.md"},
+		ActiveSplitTab:      "README.md",
+	}
+	if err := SaveSession(ws, want); err != nil {
+		t.Fatalf("SaveSession: %v", err)
+	}
+	got := LoadSession(ws)
+	if got == nil {
+		t.Fatalf("LoadSession returned nil")
+	}
+	if got.UnsavedBuffers["main.go"] != want.UnsavedBuffers["main.go"] {
+		t.Fatalf("UnsavedBuffers mismatch: %+v", got.UnsavedBuffers)
+	}
+	if got.WindowWidth != 1440 || got.WindowHeight != 900 || got.TerminalHeight != 280 || got.GitLogHeight != 240 {
+		t.Fatalf("unexpected bounds: %+v", got)
+	}
+	if !got.GitLogOpen || !got.TerminalOpen || !got.TerminalDockedRight || got.ActiveSplitTab != "README.md" {
+		t.Fatalf("unexpected layout flags: %+v", got)
+	}
+}
+
+func TestDetectProjectRunConfigsMultiLanguage(t *testing.T) {
+	root := t.TempDir()
+
+	// Go project with cmd/api
+	if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module demo\n\ngo 1.24\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "cmd", "api"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "cmd", "api", "main.go"), []byte("package main\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Node project with pnpm
+	if err := os.WriteFile(filepath.Join(root, "pnpm-lock.yaml"), []byte("lockfileVersion: 9\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "package.json"), []byte(`{"scripts":{"dev":"vite","build":"vite build","test":"vitest"}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Rust project
+	if err := os.WriteFile(filepath.Join(root, "Cargo.toml"), []byte("[package]\nname = \"demo\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Python project with uv
+	if err := os.WriteFile(filepath.Join(root, "uv.lock"), []byte("version = 1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "pyproject.toml"), []byte("[project]\nname = \"demo\"\n[project.scripts]\nserve = \"demo:main\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Makefile
+	if err := os.WriteFile(filepath.Join(root, "Makefile"), []byte(".PHONY: build test\nFOO := bar\nbuild:\n\tgo build ./...\ntest:\n\tgo test ./...\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	detected := DetectProjectRunConfigs(root)
+	cmds := make([]string, 0, len(detected))
+	for _, rc := range detected {
+		if !rc.AutoDetected {
+			t.Errorf("expected AutoDetected=true for %+v", rc)
+		}
+		cmds = append(cmds, rc.ShellCommand())
+	}
+	joined := strings.Join(cmds, "\n")
+	for _, want := range []string{
+		"go run ./cmd/api",
+		"go test -v ./...",
+		"go build ./...",
+		"pnpm run dev",
+		"cargo run",
+		"uv run pytest",
+		"uv run serve",
+		"make build",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expected detected command %q in:\n%s", want, joined)
+		}
+	}
+
+	// Verify generalized RunConfig helpers.
+	custom := RunConfig{
+		Name:        "Custom Tool",
+		Kind:        "command",
+		Command:     "mytool",
+		CommandArgs: []string{"--flag", "hello world"},
+		CommandEnv:  []string{"FOO=bar"},
+		WorkingDir:  "sub",
+	}
+	if custom.EffectiveKind() != "command" || custom.EffectiveWorkDir() != "sub" {
+		t.Fatalf("unexpected effective helpers: %+v", custom)
+	}
+	if got := custom.ShellCommand(); got != `FOO=bar mytool --flag "hello world"` {
+		t.Fatalf("ShellCommand = %q", got)
+	}
+}

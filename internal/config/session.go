@@ -14,17 +14,28 @@ type CursorPos struct {
 	Col  int `json:"col"`
 }
 
-// WorkspaceSession remembers open tabs, active file, cursor positions, and layout
-// per workspace root at ~/.config/gode/sessions/<hash>.json.
+// WorkspaceSession remembers open tabs, active file, cursor positions, layout,
+// split editor tabs, and Hot Exit unsaved buffer snapshots per workspace root
+// at ~/.config/gode/sessions/<hash>.json.
 type WorkspaceSession struct {
-	OpenFiles    []string             `json:"open_files,omitempty"`
-	RecentFiles  []string             `json:"recent_files,omitempty"`
-	ActiveFile   string               `json:"active_file,omitempty"`
-	Cursors      map[string]CursorPos `json:"cursors,omitempty"`
-	SidebarWidth float32              `json:"sidebar_width,omitempty"`
-	ShowSidebar  *bool                `json:"show_sidebar,omitempty"`
-	ShowBottom   *bool                `json:"show_bottom,omitempty"`
-	BottomTab    int                  `json:"bottom_tab,omitempty"`
+	OpenFiles           []string             `json:"open_files,omitempty"`
+	RecentFiles         []string             `json:"recent_files,omitempty"`
+	ActiveFile          string               `json:"active_file,omitempty"`
+	Cursors             map[string]CursorPos `json:"cursors,omitempty"`
+	UnsavedBuffers      map[string]string    `json:"unsaved_buffers,omitempty"`
+	WindowWidth         float32              `json:"window_width,omitempty"`
+	WindowHeight        float32              `json:"window_height,omitempty"`
+	SidebarWidth        float32              `json:"sidebar_width,omitempty"`
+	TerminalHeight      float32              `json:"terminal_height,omitempty"`
+	GitLogHeight        float32              `json:"git_log_height,omitempty"`
+	GitLogOpen          bool                 `json:"git_log_open,omitempty"`
+	TerminalOpen        bool                 `json:"terminal_open,omitempty"`
+	TerminalDockedRight bool                 `json:"terminal_docked_right,omitempty"`
+	SplitRightTabs      []string             `json:"split_right_tabs,omitempty"`
+	ActiveSplitTab      string               `json:"active_split_tab,omitempty"`
+	ShowSidebar         *bool                `json:"show_sidebar,omitempty"`
+	ShowBottom          *bool                `json:"show_bottom,omitempty"`
+	BottomTab           int                  `json:"bottom_tab,omitempty"`
 }
 
 func sessionPath(rootDir string) string {
@@ -50,19 +61,12 @@ func LoadSession(rootDir string) *WorkspaceSession {
 	return &s
 }
 
-// SaveSession atomically persists s for rootDir.
+// SaveSession atomically persists s for rootDir using temp-file + fsync + rename.
 func SaveSession(rootDir string, s WorkspaceSession) error {
 	p := sessionPath(rootDir)
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return err
-	}
 	b, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, append(b, '\n'), 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmp, p)
+	return writeFileAtomic(p, append(b, '\n'), 0o644)
 }

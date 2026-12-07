@@ -17,8 +17,9 @@ const (
 	ActionFindUsages         ActionID = "FindUsages"
 	ActionBack               ActionID = "Back"
 	ActionForward            ActionID = "Forward"
-	ActionSearchEverywhere   ActionID = "SearchEverywhere"
-	ActionFindInPath         ActionID = "FindInPath"
+	ActionSearchEverywhere     ActionID = "SearchEverywhere"
+	ActionCommandPalette       ActionID = "CommandPalette"
+	ActionFindInPath           ActionID = "FindInPath"
 	ActionFind                 ActionID = "Find"
 	ActionReformatCode         ActionID = "ReformatCode"
 	ActionRenameElement        ActionID = "RenameElement"
@@ -33,6 +34,7 @@ const (
 	ActionShowSettings       ActionID = "ShowSettings"
 	ActionToggleSidebar      ActionID = "ToggleSidebar"
 	ActionToggleBottomPanel  ActionID = "ToggleBottomPanel"
+	ActionToggleTerminal     ActionID = "ToggleTerminal"
 	ActionToggleDiff         ActionID = "Diff.ShowDiff"
 	ActionTabSwitcher        ActionID = "Switcher"
 )
@@ -75,38 +77,60 @@ func BaseBindings(preset string) []Binding {
 	switch preset {
 	case "winc":
 		return []Binding{
-			{ID: ActionGotoDeclaration, Label: "智能跳转到实现 / 定义", Category: "导航", Stroke: "F12"},
-			{ID: ActionGotoImplementation, Label: "列出全部接口实现", Category: "导航", Stroke: "⌘F12"},
-			{ID: ActionFindUsages, Label: "查找所有用法 (Find Usages)", Category: "导航", Stroke: "⇧F12"},
-			{ID: ActionBack, Label: "导航后退", Category: "导航", Stroke: "⌃-"},
-			{ID: ActionForward, Label: "导航前进", Category: "导航", Stroke: "⌃⇧-"},
-			{ID: ActionSearchEverywhere, Label: "快速打开文件 / 命令", Category: "导航", Stroke: "⌘P"},
+			{ID: ActionGotoDeclaration, Label: "智能跳转到实现 / 定义", Category: "导航", Stroke: "⌘B"},
+			{ID: ActionGotoImplementation, Label: "列出全部接口实现", Category: "导航", Stroke: "⇧⌘B"},
+			{ID: ActionFindUsages, Label: "查找所有用法 (Find Usages)", Category: "导航", Stroke: "⇧⌘U"},
+			{ID: ActionBack, Label: "导航后退", Category: "导航", Stroke: "⌥⌘←"},
+			{ID: ActionForward, Label: "导航前进", Category: "导航", Stroke: "⌥⌘→"},
+			{ID: ActionSearchEverywhere, Label: "快速打开文件", Category: "导航", Stroke: "⌘P"},
+			{ID: ActionCommandPalette, Label: "命令面板 (Command Palette)", Category: "导航", Stroke: "⌘K"},
 			{ID: ActionFindInPath, Label: "悬浮全局搜索", Category: "搜索", Stroke: "⇧⌘F"},
 			{ID: ActionFind, Label: "文件内查找", Category: "搜索", Stroke: "⌘F"},
-			{ID: ActionReformatCode, Label: "格式化并整理导入 (gopls)", Category: "编辑", Stroke: "⇧⌥F"},
-			{ID: ActionRenameElement, Label: "跨文件重命名符号 (Rename)", Category: "重构", Stroke: "F2"},
+			{ID: ActionReformatCode, Label: "格式化并整理导入", Category: "编辑", Stroke: "⇧⌘I"},
+			{ID: ActionRenameElement, Label: "跨文件重命名符号 (Rename)", Category: "重构", Stroke: "⌃⌘R"},
 			{ID: ActionShowIntentionActions, Label: "快速修复 / 自动导包 (Quick Fix)", Category: "重构", Stroke: "⌘."},
+			{ID: ActionToggleBreakpoint, Label: "打/消断点", Category: "调试", Stroke: "⌘F8"},
+			{ID: ActionResume, Label: "继续运行 (Continue)", Category: "调试", Stroke: "⌘R"},
+			{ID: ActionStepOver, Label: "单步跳过 (Step Over)", Category: "调试", Stroke: "F6"},
+			{ID: ActionStepInto, Label: "步入函数 (Step Into)", Category: "调试", Stroke: "F7"},
+			{ID: ActionSmartStepInto, Label: "智能步入 (Smart Step Into)", Category: "调试", Stroke: "⇧F7"},
+			{ID: ActionCheckinProject, Label: "Git 提交面板", Category: "Git", Stroke: "⇧⌘K"},
+			{ID: ActionGitLog, Label: "打开 Git Log 历史图", Category: "Git", Stroke: "⇧⌘G"},
+			{ID: ActionToggleDiff, Label: "切换代码 / Diff 视图", Category: "Git", Stroke: "⌘D"},
+			{ID: ActionShowSettings, Label: "打开设置", Category: "窗口", Stroke: "⌘,"},
+			{ID: ActionToggleSidebar, Label: "展开/收起侧边栏", Category: "窗口", Stroke: "⌥⌘S"},
+			{ID: ActionToggleBottomPanel, Label: "展开/收起底部面板", Category: "窗口", Stroke: "⇧⌘J"},
+			{ID: ActionToggleTerminal, Label: "展开/收起内置终端", Category: "窗口", Stroke: "⌥⌘T"},
+			{ID: ActionTabSwitcher, Label: "切换最近标签页", Category: "窗口", Stroke: "⌃Tab"},
+		}
+	case "vscode":
+		return []Binding{
+			{ID: ActionGotoDeclaration, Label: "跳转到定义 (Go to Definition)", Category: "导航", Stroke: "F12"},
+			{ID: ActionGotoImplementation, Label: "列出全部接口实现", Category: "导航", Stroke: "⌘F12"},
+			{ID: ActionFindUsages, Label: "查找所有引用 (Find References)", Category: "导航", Stroke: "⇧F12"},
+			{ID: ActionBack, Label: "导航后退", Category: "导航", Stroke: "⌃-"},
+			{ID: ActionForward, Label: "导航前进", Category: "导航", Stroke: "⌃⇧-"},
+			{ID: ActionSearchEverywhere, Label: "快速打开文件 (Quick Open)", Category: "导航", Stroke: "⌘P"},
+			{ID: ActionCommandPalette, Label: "命令面板 (Command Palette)", Category: "导航", Stroke: "⇧⌘P"},
+			{ID: ActionFindInPath, Label: "全局搜索 (Search in Files)", Category: "搜索", Stroke: "⇧⌘F"},
+			{ID: ActionFind, Label: "文件内查找", Category: "搜索", Stroke: "⌘F"},
+			{ID: ActionReformatCode, Label: "格式化文档 (Format Document)", Category: "编辑", Stroke: "⇧⌥F"},
+			{ID: ActionRenameElement, Label: "重命名符号 (Rename Symbol)", Category: "重构", Stroke: "F2"},
+			{ID: ActionShowIntentionActions, Label: "快速修复 (Quick Fix)", Category: "重构", Stroke: "⌘."},
 			{ID: ActionToggleBreakpoint, Label: "打/消断点", Category: "调试", Stroke: "F9"},
 			{ID: ActionResume, Label: "继续运行 (Continue)", Category: "调试", Stroke: "F5"},
 			{ID: ActionStepOver, Label: "单步跳过 (Step Over)", Category: "调试", Stroke: "F10"},
 			{ID: ActionStepInto, Label: "步入函数 (Step Into)", Category: "调试", Stroke: "F11"},
 			{ID: ActionSmartStepInto, Label: "智能步入 (Smart Step Into)", Category: "调试", Stroke: "⇧F11"},
-			{ID: ActionCheckinProject, Label: "Git 提交面板", Category: "Git", Stroke: "⌃⇧G"},
-			{ID: ActionGitLog, Label: "打开 Git Log 历史图", Category: "Git", Stroke: "⌘9"},
-			{ID: ActionToggleDiff, Label: "切换代码 / Diff 视图", Category: "Git", Stroke: "⌘D"},
+			{ID: ActionCheckinProject, Label: "源代码管理 / Git 面板", Category: "Git", Stroke: "⇧⌘G"},
+			{ID: ActionGitLog, Label: "打开 Git Log 历史图", Category: "Git", Stroke: "⌃⇧G"},
+			{ID: ActionToggleDiff, Label: "切换代码 / Diff 视图", Category: "Git", Stroke: "⌥⌘D"},
 			{ID: ActionShowSettings, Label: "打开设置", Category: "窗口", Stroke: "⌘,"},
 			{ID: ActionToggleSidebar, Label: "展开/收起侧边栏", Category: "窗口", Stroke: "⌘B"},
 			{ID: ActionToggleBottomPanel, Label: "展开/收起底部面板", Category: "窗口", Stroke: "⌘J"},
+			{ID: ActionToggleTerminal, Label: "展开/收起内置终端", Category: "窗口", Stroke: "⌃`"},
 			{ID: ActionTabSwitcher, Label: "切换最近标签页", Category: "窗口", Stroke: "⌃Tab"},
 		}
-	case "vscode":
-		b := BaseBindings("winc")
-		for i := range b {
-			if b[i].ID == ActionToggleBottomPanel {
-				b[i].Stroke = "⌘J"
-			}
-		}
-		return b
 	default: // "idea" (GoLand / IntelliJ IDEA macOS)
 		return []Binding{
 			{ID: ActionGotoDeclaration, Label: "智能跳转到实现 / 定义", Category: "导航", Stroke: "⌘B"},
@@ -115,6 +139,7 @@ func BaseBindings(preset string) []Binding {
 			{ID: ActionBack, Label: "导航后退", Category: "导航", Stroke: "⌘["},
 			{ID: ActionForward, Label: "导航前进", Category: "导航", Stroke: "⌘]"},
 			{ID: ActionSearchEverywhere, Label: "快速打开文件 / 命令", Category: "导航", Stroke: "⇧⌘O"},
+			{ID: ActionCommandPalette, Label: "查找操作 (Find Action)", Category: "导航", Stroke: "⇧⌘A"},
 			{ID: ActionFindInPath, Label: "悬浮全局搜索", Category: "搜索", Stroke: "⇧⌘F"},
 			{ID: ActionFind, Label: "文件内查找", Category: "搜索", Stroke: "⌘F"},
 			{ID: ActionReformatCode, Label: "格式化并整理导入 (gopls)", Category: "编辑", Stroke: "⌥⌘L"},
@@ -131,6 +156,7 @@ func BaseBindings(preset string) []Binding {
 			{ID: ActionShowSettings, Label: "打开设置", Category: "窗口", Stroke: "⌘,"},
 			{ID: ActionToggleSidebar, Label: "展开/收起侧边栏", Category: "窗口", Stroke: "⌘1"},
 			{ID: ActionToggleBottomPanel, Label: "展开/收起底部面板", Category: "窗口", Stroke: "⌘J"},
+			{ID: ActionToggleTerminal, Label: "展开/收起内置终端", Category: "窗口", Stroke: "⌥F12"},
 			{ID: ActionTabSwitcher, Label: "切换最近标签页", Category: "窗口", Stroke: "⌃Tab"},
 		}
 	}

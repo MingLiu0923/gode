@@ -24,9 +24,19 @@ const (
 	SidebarMinW      float32 = 180
 	SidebarMaxW      float32 = 440
 	PanelDefaultH    float32 = 244
+	PanelMinH        float32 = 140
+	PanelMaxH        float32 = 560
 	PanelRightDockW  float32 = 420
 	CodeLineHeight   float32 = 22
 	MergeLineHeight  float32 = 23
+
+	// Settings & Theme preview grid metrics
+	ThemeGridCols    int     = 4
+	ThemeCardHeight  float32 = 88
+	RadiusCard       float32 = 8
+	SettingsSidebarW float32 = 188
+	SettingsDialogW  float32 = 780
+	SettingsDialogH  float32 = 560
 )
 
 // Winc animation timings.
@@ -41,16 +51,34 @@ const (
 	DurDiffPulse   = 600 * time.Millisecond
 )
 
-// SidebarTransition returns Winc's smooth 200ms slide/width transition.
+// SidebarTransition returns Winc's smooth 200ms horizontal slide/width collapse transition.
 func SidebarTransition() ui.ElementTransition {
 	return ui.ElementTransition{
 		Duration: DurSidebar,
 		Ease:     ui.EaseOut,
 		Width:    true,
 		Position: true,
-		Enter:    &ui.Motion{Collapse: true},
-		Exit:     &ui.Motion{Collapse: true},
+		Enter:    &ui.Motion{Collapse: true, Opacity: 0},
+		Exit:     &ui.Motion{Collapse: true, Opacity: 0},
 	}
+}
+
+// PanelTransition returns Winc's smooth 200ms vertical slide/height collapse transition
+// for the bottom-docked Island panel (Terminal, Git Log, Debug, etc.).
+func PanelTransition() ui.ElementTransition {
+	return ui.ElementTransition{
+		Duration: DurSidebar,
+		Ease:     ui.EaseOut,
+		Height:   true,
+		Position: true,
+		Enter:    &ui.Motion{Collapse: true, Opacity: 0},
+		Exit:     &ui.Motion{Collapse: true, Opacity: 0},
+	}
+}
+
+// NoTransition disables layout animation while the user is actively dragging a resize sash.
+func NoTransition() ui.ElementTransition {
+	return ui.ElementTransition{Duration: -1}
 }
 
 // SlideTransition returns Winc's crisp 150ms tab/switch/pill transition.
@@ -59,7 +87,61 @@ func SlideTransition() ui.ElementTransition {
 		Duration: DurSlide,
 		Ease:     ui.EaseOut,
 		Position: true,
+		Size:     true,
 		Colors:   true,
+	}
+}
+
+// PillMatchTransition returns a matched-geometry sliding indicator transition
+// for segmented controls, sidebar tabs, and panel tab pills.
+func PillMatchTransition(match any) ui.ElementTransition {
+	return ui.ElementTransition{
+		Animation: &ui.Animation{
+			Duration: 175 * time.Millisecond,
+			Ease:     ui.EaseOut,
+			Oklab:    true,
+		},
+		Position: true,
+		Size:     true,
+		Colors:   true,
+		Match:    match,
+	}
+}
+
+// HoverTransition returns a subtle 115ms color fade for buttons and interactive rows.
+func HoverTransition() ui.ElementTransition {
+	return ui.ElementTransition{
+		Animation: &ui.Animation{
+			Duration:  115 * time.Millisecond,
+			Ease:      ui.EaseOut,
+			Oklab:     true,
+			NonMotion: true,
+		},
+		Colors: true,
+	}
+}
+
+// TreeRevealTransition returns Winc's 160ms collapse transition for expandable sections.
+func TreeRevealTransition() ui.ElementTransition {
+	return ui.ElementTransition{
+		Duration: DurTree,
+		Ease:     ui.EaseOut,
+		Height:   true,
+		Enter:    &ui.Motion{Collapse: true, Opacity: 0},
+		Exit:     &ui.Motion{Collapse: true, Opacity: 0},
+	}
+}
+
+// DetailFadeTransition returns Winc's 120ms crossfade for detail cards and tab bodies.
+func DetailFadeTransition() ui.ElementTransition {
+	return ui.ElementTransition{
+		Animation: &ui.Animation{
+			Duration:  DurDetailsFade,
+			Ease:      ui.EaseOut,
+			NonMotion: true,
+		},
+		Enter: &ui.Motion{Opacity: 0},
+		Exit:  &ui.Motion{Opacity: 0},
 	}
 }
 
