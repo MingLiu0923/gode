@@ -1,7 +1,7 @@
 {
   "name": "gode",
   "identifier": "dev.gode.ide",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "out": "build",
   "copyright": "Copyright (c) 2026 banmashushu (MIT License)",
   "urlSchemes": [
@@ -9,43 +9,91 @@
   ],
   "fileAssociations": [
     {
-      "ext": ["go", "mod", "work"],
+      "ext": [
+        "go",
+        "mod",
+        "work"
+      ],
       "name": "Go Source File",
       "mimeType": "text/x-go",
       "role": "Editor"
     },
     {
-      "ext": ["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"],
+      "ext": [
+        "ts",
+        "tsx",
+        "mts",
+        "cts",
+        "js",
+        "jsx",
+        "mjs",
+        "cjs"
+      ],
       "name": "TypeScript / JavaScript Source File",
       "mimeType": "text/javascript",
       "role": "Editor"
     },
     {
-      "ext": ["py", "pyi"],
+      "ext": [
+        "py",
+        "pyi"
+      ],
       "name": "Python Source File",
       "mimeType": "text/x-python",
       "role": "Editor"
     },
     {
-      "ext": ["rs"],
+      "ext": [
+        "rs"
+      ],
       "name": "Rust Source File",
       "mimeType": "text/x-rustsrc",
       "role": "Editor"
     },
     {
-      "ext": ["java", "kt", "kts"],
+      "ext": [
+        "java",
+        "kt",
+        "kts"
+      ],
       "name": "JVM Source File",
       "mimeType": "text/x-java-source",
       "role": "Editor"
     },
     {
-      "ext": ["c", "h", "cpp", "cc", "cxx", "hpp", "swift", "zig"],
+      "ext": [
+        "c",
+        "h",
+        "cpp",
+        "cc",
+        "cxx",
+        "hpp",
+        "swift",
+        "zig"
+      ],
       "name": "Systems Source File",
       "mimeType": "text/x-c",
       "role": "Editor"
     },
     {
-      "ext": ["json", "yaml", "yml", "toml", "xml", "md", "markdown", "sql", "proto", "sh", "zsh", "bash", "html", "css", "scss", "txt"],
+      "ext": [
+        "json",
+        "yaml",
+        "yml",
+        "toml",
+        "xml",
+        "md",
+        "markdown",
+        "sql",
+        "proto",
+        "sh",
+        "zsh",
+        "bash",
+        "html",
+        "css",
+        "scss",
+        "txt"
+      ],
       "name": "Source & Configuration File",
       "mimeType": "text/plain",
       "role": "Editor"

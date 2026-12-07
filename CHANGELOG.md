@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.4.0 (2026-12-07)
+
+- **Winc Visual Overhaul & Crisp 2x Retina Vector Icons**: Upgraded all UI icons to pixel-snapped 24×24 vector SVGs (`ui.Icon`), refined the Winc-style file tree (borderless colored file monograms, continuous 1px indent guides, circular project avatar), widened the bottom status bar to 36px with generous typography, added auto-scrolling tab strip with overflow buttons, dual bottom panels (Terminal + full-width Git Log), syntax-highlighted Diff view, GPU Minimap, Liquid Glass settings with 16 built-in themes + VS Code theme importer, and native Markdown/SVG/Image previews.
+- **Auto-Save & Dedicated Formatting Settings**: Added configurable Auto-Save modes (`Off`, `After Delay` 0.5s–3s, `On Focus Change` across tab switches & window blur), Format-on-Auto-Save with silent syntax-error guard, and a dedicated **Settings → Formatting** page for per-language formatter selection (`gopls` / `gofmt` / `goimports` / `gofumpt` / `Prettier` / `Biome` / `Ruff` / `Black` / `rustfmt` / `google-java-format` + custom stdin/stdout CLI commands) and `.editorconfig` support.
+- **74-Action JetBrains IDEA / GoLand macOS Keymap**: Complete GoLand/IDEA macOS shortcut parity (`⌥⌘←/→` Back/Forward, `⌘D` Duplicate, `⌘⌫` Delete Line, `⌥↑/↓` Extend/Shrink Selection, `⌥⇧↑/↓` Move Line, `⇧Enter` New Line Below, `⌘/` Comment, `⇧⌘U` Toggle Case, `⌘K` Git Commit, `⌘L` Go to Line, `⌘E` Recent Files, `⌘R` Replace, `⇧⌘T` Switch Test, `⇧⌘⌫` Last Edit, `⌃↑/↓` Method Jump, `⇧⌘F12` Hide Tool Windows) overriding default editor bindings cleanly.
+- **Multi-Language LSP, Shared `gopls` Daemon & macOS GUI Env Hydration**: Added multi-language LSP routing (Go, TypeScript/JS, Python, Rust, Java + custom servers), lazy on-demand LSP startup with 2-minute idle auto-reap, shared `gopls -remote=auto` daemon + `directoryFilters` + runtime memory limits (`GOGC=50`/`GOMEMLIMIT`), wait-for-ready definition navigation, and automatic interactive login-shell environment hydration (`PATH`/`GOROOT`/`GOPATH`/`GOPRIVATE`/`GOPROXY`) when launching `gode.app` from macOS Finder/Dock.
+- **Git Engine & CLI / OS Integration**: Fixed 3-way merge, added multi-lane Git commit graph and line-level diff staging/discard, native filesystem watcher, `.gitignore`-aware search, atomic Hot Exit config, macOS multi-window support, `gode://` URL scheme, `--diff`, `--install-cli`, and file associations.
+
 ## v0.3.0 (2026-12-06)
 
 - Initial public release of **Gode**, a pure-Go AI-native Go IDE built on MyGo.
