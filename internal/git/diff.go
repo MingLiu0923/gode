@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -221,7 +222,7 @@ func (r *Repo) FileDiffWithOptions(ctx context.Context, relPath string, staged b
 	if staged {
 		args = append(args, "--cached")
 	}
-	args = append(args, "--", rel)
+	args = append(args, "--", literalPathspec(rel))
 	out, err := r.run(ctx, args...)
 	if err != nil {
 		return nil, err
@@ -229,7 +230,7 @@ func (r *Repo) FileDiffWithOptions(ctx context.Context, relPath string, staged b
 
 	// If untracked file has no git diff output, synthesize an all-added hunk.
 	if strings.TrimSpace(out) == "" && !staged {
-		if ls, _ := r.run(ctx, "ls-files", "--", rel); strings.TrimSpace(ls) == "" {
+		if ls, _ := r.run(ctx, "ls-files", "--", literalPathspec(rel)); strings.TrimSpace(ls) == "" {
 			if synth, ok := r.synthesizeUntrackedDiff(rel); ok {
 				return &synth, nil
 			}
@@ -367,7 +368,21 @@ func (r *Repo) synthesizeUntrackedDiff(rel string) (FileDiffResult, bool) {
 	return res, true
 }
 
-// ShowHEADFile returns the raw content of relPath at Git HEAD (used as persistent
+// ErrSnapshotUnsupported reports a path CaptureFileState cannot snapshot
+// faithfully (a directory, socket, device, unmerged entry, ...). Callers must
+// not offer undo for operations on such paths.
+var ErrSnapshotUnsupported = errors.New("path cannot be snapshotted for undo")
+
+// literalPathspec makes git match rel exactly, so names such as "a[1].go"
+// never act as glob or magic pathspecs that also hit "a1.go".
+func literalPathspec(rel string) string {
+	return ":(literal)" + rel
+}
+
+func cleanSnapshotRel(relPath string) string {
+	return filepath.ToSlash(strings.TrimPrefix(filepath.Clean(relPath), "./"))
+}
+
 // FileStateSnapshot captures the exact working-tree bytes and Git index blob
 // entry for a single repository-relative file so any Diff hunk/line/file action
 // (revert, stage, unstage) can be undone and redone losslessly.
@@ -376,51 +391,109 @@ type FileStateSnapshot struct {
 	WorkExists bool
 	WorkBytes  []byte
 	WorkMode   os.FileMode
-	InIndex    bool
-	IndexMode  string
-	IndexHash  string
+	// WorkSymlink marks a symbolic link; LinkTarget then holds its target and
+	// WorkBytes/WorkMode are unused.
+	WorkSymlink bool
+	LinkTarget  string
+	InIndex     bool
+	IndexMode   string
+	IndexHash   string
+}
+
+// WorkEqual reports whether both snapshots hold the same working-tree state.
+func (s FileStateSnapshot) WorkEqual(o FileStateSnapshot) bool {
+	if s.RelPath != o.RelPath || s.WorkExists != o.WorkExists {
+		return false
+	}
+	if !s.WorkExists {
+		return true
+	}
+	if s.WorkSymlink || o.WorkSymlink {
+		return s.WorkSymlink == o.WorkSymlink && s.LinkTarget == o.LinkTarget
+	}
+	return s.WorkMode == o.WorkMode && bytes.Equal(s.WorkBytes, o.WorkBytes)
+}
+
+// IndexEqual reports whether both snapshots hold the same stage-0 index entry.
+func (s FileStateSnapshot) IndexEqual(o FileStateSnapshot) bool {
+	if s.RelPath != o.RelPath || s.InIndex != o.InIndex {
+		return false
+	}
+	return !s.InIndex || (s.IndexMode == o.IndexMode && s.IndexHash == o.IndexHash)
+}
+
+// Equal reports whether both snapshots describe the same worktree and index state.
+func (s FileStateSnapshot) Equal(o FileStateSnapshot) bool {
+	return s.WorkEqual(o) && s.IndexEqual(o)
 }
 
 // CaptureFileState snapshots both the working-tree content and the Git index
-// entry for relPath without modifying repository state.
+// entry for relPath without modifying repository state. It returns an error
+// wrapping ErrSnapshotUnsupported for anything it cannot restore faithfully.
 func (r *Repo) CaptureFileState(ctx context.Context, relPath string) (FileStateSnapshot, error) {
-	rel := filepath.ToSlash(strings.TrimPrefix(filepath.Clean(relPath), "./"))
-	snap := FileStateSnapshot{
-		RelPath:  rel,
-		WorkMode: 0o644,
+	rel := cleanSnapshotRel(relPath)
+	if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+		return FileStateSnapshot{}, fmt.Errorf("%w: invalid path %q", ErrSnapshotUnsupported, relPath)
 	}
-	abs := filepath.Join(r.root, filepath.FromSlash(rel))
-	if info, err := os.Stat(abs); err == nil && !info.IsDir() {
-		data, rErr := os.ReadFile(abs)
-		if rErr != nil {
-			return snap, rErr
-		}
-		snap.WorkExists = true
-		snap.WorkBytes = data
-		snap.WorkMode = info.Mode().Perm()
-		if snap.WorkMode == 0 {
-			snap.WorkMode = 0o644
-		}
+	work, err := r.captureWorkTree(rel)
+	if err != nil {
+		return work, err
 	}
+	return r.captureIndexEntry(ctx, work)
+}
 
-	// Capture stage-0 index entry: "<mode> <hash> <stage>\t<path>"
-	if out, err := r.run(ctx, "ls-files", "--stage", "--", rel); err == nil {
-		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-			if line == "" {
-				continue
-			}
-			meta, _, ok := strings.Cut(line, "\t")
-			if !ok {
-				continue
-			}
-			fields := strings.Fields(meta)
-			if len(fields) >= 3 && fields[2] == "0" {
-				snap.InIndex = true
-				snap.IndexMode = fields[0]
-				snap.IndexHash = fields[1]
-				break
-			}
+func (r *Repo) captureWorkTree(rel string) (FileStateSnapshot, error) {
+	snap := FileStateSnapshot{RelPath: rel, WorkMode: 0o644}
+	abs := filepath.Join(r.root, filepath.FromSlash(rel))
+	info, err := os.Lstat(abs)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return snap, nil
+	case err != nil:
+		return snap, err
+	case info.Mode()&os.ModeSymlink != 0:
+		target, lErr := os.Readlink(abs)
+		if lErr != nil {
+			return snap, lErr
 		}
+		snap.WorkExists, snap.WorkSymlink, snap.LinkTarget = true, true, target
+		return snap, nil
+	case !info.Mode().IsRegular():
+		return snap, fmt.Errorf("%w: %s is not a regular file (%v)", ErrSnapshotUnsupported, rel, info.Mode().Type())
+	}
+	data, err := os.ReadFile(abs)
+	if err != nil {
+		return snap, err
+	}
+	snap.WorkExists, snap.WorkBytes = true, data
+	if perm := info.Mode().Perm(); perm != 0 {
+		snap.WorkMode = perm
+	}
+	return snap, nil
+}
+
+// captureIndexEntry records the stage-0 entry of snap.RelPath. Unmerged entries
+// and directories in the index cannot be restored by a single cacheinfo, so
+// they are rejected.
+func (r *Repo) captureIndexEntry(ctx context.Context, snap FileStateSnapshot) (FileStateSnapshot, error) {
+	rel := snap.RelPath
+	out, err := r.run(ctx, "ls-files", "--stage", "-z", "--", literalPathspec(rel))
+	if err != nil {
+		return snap, fmt.Errorf("read index entry for %s: %w", rel, err)
+	}
+	for _, rec := range strings.Split(out, "\x00") {
+		meta, path, ok := strings.Cut(rec, "\t")
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(meta)
+		if path != rel {
+			return snap, fmt.Errorf("%w: %s is a directory in the index", ErrSnapshotUnsupported, rel)
+		}
+		if len(fields) < 3 || fields[2] != "0" {
+			return snap, fmt.Errorf("%w: %s has unmerged index entries", ErrSnapshotUnsupported, rel)
+		}
+		snap.InIndex, snap.IndexMode, snap.IndexHash = true, fields[0], fields[1]
 	}
 	return snap, nil
 }
@@ -428,42 +501,99 @@ func (r *Repo) CaptureFileState(ctx context.Context, relPath string) (FileStateS
 // RestoreFileState restores both the Git index blob and working-tree bytes from
 // a snapshot captured by CaptureFileState.
 func (r *Repo) RestoreFileState(ctx context.Context, snap FileStateSnapshot) error {
-	rel := filepath.ToSlash(strings.TrimPrefix(filepath.Clean(snap.RelPath), "./"))
+	if err := r.RestoreIndexState(ctx, snap); err != nil {
+		return err
+	}
+	return r.restoreWorkTree(snap)
+}
+
+// RestoreIndexState restores only the Git index entry recorded in snap and
+// never touches the working tree (used to undo/redo stage and unstage).
+func (r *Repo) RestoreIndexState(ctx context.Context, snap FileStateSnapshot) error {
+	rel := cleanSnapshotRel(snap.RelPath)
 	if rel == "" || rel == "." {
 		return errors.New("empty relPath in file state snapshot")
 	}
-
-	// 1. Restore Git index entry first.
 	if snap.InIndex && snap.IndexMode != "" && snap.IndexHash != "" {
-		cacheInfo := fmt.Sprintf("%s,%s,%s", snap.IndexMode, snap.IndexHash, rel)
-		if _, err := r.run(ctx, "update-index", "--add", "--cacheinfo", cacheInfo); err != nil {
+		// --cacheinfo takes a plain path, not a pathspec.
+		if _, err := r.run(ctx, "update-index", "--add", "--cacheinfo", snap.IndexMode, snap.IndexHash, rel); err != nil {
 			return fmt.Errorf("restore index for %s: %w", rel, err)
 		}
-	} else {
-		if _, err := r.run(ctx, "rm", "--cached", "--force", "--ignore-unmatch", "--", rel); err != nil {
-			return fmt.Errorf("remove index entry for %s: %w", rel, err)
-		}
+		return nil
 	}
-
-	// 2. Restore working-tree bytes.
-	abs := filepath.Join(r.root, filepath.FromSlash(rel))
-	if snap.WorkExists {
-		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-			return err
-		}
-		mode := snap.WorkMode
-		if mode == 0 {
-			mode = 0o644
-		}
-		if err := os.WriteFile(abs, snap.WorkBytes, mode); err != nil {
-			return err
-		}
-	} else {
-		if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
-			return err
-		}
+	if _, err := r.run(ctx, "rm", "--cached", "--force", "--ignore-unmatch", "--quiet", "--", literalPathspec(rel)); err != nil {
+		return fmt.Errorf("remove index entry for %s: %w", rel, err)
 	}
 	return nil
+}
+
+// restoreWorkTree writes the snapshot's working-tree state back to disk. It
+// never writes through a symlink and never removes a directory.
+func (r *Repo) restoreWorkTree(snap FileStateSnapshot) error {
+	rel := cleanSnapshotRel(snap.RelPath)
+	abs := filepath.Join(r.root, filepath.FromSlash(rel))
+	cur, statErr := os.Lstat(abs)
+	exists := statErr == nil
+	if statErr != nil && !errors.Is(statErr, fs.ErrNotExist) {
+		return statErr
+	}
+	if exists && cur.IsDir() {
+		return fmt.Errorf("cannot restore %s: it is now a directory", rel)
+	}
+	if !snap.WorkExists {
+		if !exists {
+			return nil
+		}
+		return os.Remove(abs)
+	}
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		return err
+	}
+	if exists && (snap.WorkSymlink || cur.Mode()&os.ModeSymlink != 0) {
+		if err := os.Remove(abs); err != nil {
+			return err
+		}
+	}
+	if snap.WorkSymlink {
+		return os.Symlink(snap.LinkTarget, abs)
+	}
+	mode := snap.WorkMode
+	if mode == 0 {
+		mode = 0o644
+	}
+	if err := os.WriteFile(abs, snap.WorkBytes, mode); err != nil {
+		return err
+	}
+	// WriteFile keeps the permissions of an existing file; restore them explicitly.
+	return os.Chmod(abs, mode)
+}
+
+// StageFileExact stages relPath, matching it literally (never as a glob).
+func (r *Repo) StageFileExact(ctx context.Context, relPath string) error {
+	_, err := r.run(ctx, "add", "--", literalPathspec(filepath.ToSlash(relPath)))
+	return err
+}
+
+// UnstageFileExact resets relPath in the index to HEAD, matching it literally.
+func (r *Repo) UnstageFileExact(ctx context.Context, relPath string) error {
+	_, err := r.run(ctx, "reset", "HEAD", "--", literalPathspec(filepath.ToSlash(relPath)))
+	return err
+}
+
+// DiscardFileExact restores a tracked file from the index, or cleans an
+// untracked file/directory, matching relPath literally (never as a glob).
+func (r *Repo) DiscardFileExact(ctx context.Context, relPath string) error {
+	clean := filepath.ToSlash(filepath.Clean(strings.TrimSpace(relPath)))
+	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || filepath.IsAbs(relPath) {
+		return fmt.Errorf("refusing to discard unsafe path %q", relPath)
+	}
+	spec := literalPathspec(clean)
+	if ls, err := r.run(ctx, "ls-files", "--error-unmatch", "--", spec); err != nil || strings.TrimSpace(ls) == "" {
+		_, cErr := r.run(ctx, "clean", "-fd", "--", spec)
+		return cErr
+	}
+	_, err := r.run(ctx, "checkout", "--", spec)
+	return err
 }
 
 // ShowHEADFile reads the file content from HEAD.
@@ -501,7 +631,7 @@ func (r *Repo) StageHunk(ctx context.Context, relPath string, h DiffHunk) error 
 	}
 	rel := filepath.ToSlash(relPath)
 	isUntracked := false
-	if ls, _ := r.run(ctx, "ls-files", "--", rel); strings.TrimSpace(ls) == "" {
+	if ls, _ := r.run(ctx, "ls-files", "--", literalPathspec(rel)); strings.TrimSpace(ls) == "" {
 		isUntracked = true
 	}
 	patch, err := buildForwardPartialPatch(rel, h, sel, isUntracked)
@@ -546,7 +676,7 @@ func (r *Repo) StageLines(ctx context.Context, relPath string, hunkIdx int, sele
 
 	// If staging the entire deletion of a deleted file, stage the removal directly.
 	if diff.Status == "D" && len(diff.Hunks) == 1 && len(selSet) == len(h.LeftLines) && len(h.RightLines) == 0 {
-		return r.Stage(ctx, rel)
+		return r.StageFileExact(ctx, rel)
 	}
 
 	patch, err := buildForwardPartialPatchFromSet(rel, h, selSet, diff.Status == "U")
@@ -589,14 +719,14 @@ func (r *Repo) UnstageLines(ctx context.Context, relPath string, hunkIdx int, se
 
 	// If unstaging all lines of a newly-added staged file, remove it from the index.
 	if diff.Status == "A" && len(diff.Hunks) == 1 && len(h.LeftLines) == 0 && len(selSet) == len(h.RightLines) {
-		if _, rmErr := r.run(ctx, "rm", "--cached", "--", rel); rmErr == nil {
+		if _, rmErr := r.run(ctx, "rm", "--cached", "--quiet", "--", literalPathspec(rel)); rmErr == nil {
 			return nil
 		}
-		return r.Unstage(ctx, rel)
+		return r.UnstageFileExact(ctx, rel)
 	}
 	// If unstaging all lines of a newly-deleted staged file, restore it in the index from HEAD.
 	if diff.Status == "D" && len(diff.Hunks) == 1 && len(h.RightLines) == 0 && len(selSet) == len(h.LeftLines) {
-		return r.Unstage(ctx, rel)
+		return r.UnstageFileExact(ctx, rel)
 	}
 
 	patch, err := buildReversePartialPatchFromSet(rel, h, selSet)
@@ -625,12 +755,12 @@ func (r *Repo) RevertLines(ctx context.Context, relPath string, hunkIdx int, sel
 
 	// Untracked file: if reverting all lines, remove the file completely.
 	if diff.Status == "U" && len(diff.Hunks) == 1 && len(h.LeftLines) == 0 && len(selSet) == len(h.RightLines) {
-		return r.DiscardUntracked(ctx, rel)
+		return r.DiscardFileExact(ctx, rel)
 	}
 	// Deleted tracked file: restore all or selected deleted lines to disk.
 	if diff.Status == "D" && len(diff.Hunks) == 1 && len(h.RightLines) == 0 {
 		if len(selSet) == len(h.LeftLines) {
-			return r.Discard(ctx, rel)
+			return r.DiscardFileExact(ctx, rel)
 		}
 		var restored []string
 		for i, l := range h.LeftLines {
