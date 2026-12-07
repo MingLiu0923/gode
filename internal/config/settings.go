@@ -40,10 +40,13 @@ type Settings struct {
 	Minimap    bool     `json:"minimap"`
 
 	// Window & Session Behavior
-	AutoSave             bool `json:"auto_save,omitempty"`
-	HotExit              bool `json:"hot_exit"`
-	RestoreLastWorkspace bool `json:"restore_last_workspace"`
-	RememberWindowBounds bool `json:"remember_window_bounds"`
+	AutoSave             bool   `json:"auto_save,omitempty"`
+	AutoSaveMode         string `json:"auto_save_mode,omitempty"`     // "off", "afterDelay", "onFocusChange"
+	AutoSaveDelayMs      int    `json:"auto_save_delay_ms,omitempty"` // default 1000 ms
+	FmtOnAutoSave        bool   `json:"fmt_on_auto_save"`             // run formatter during auto-save (silently skips syntax errors)
+	HotExit              bool   `json:"hot_exit"`
+	RestoreLastWorkspace bool   `json:"restore_last_workspace"`
+	RememberWindowBounds bool   `json:"remember_window_bounds"`
 
 	// Editor
 	StickyScroll   bool   `json:"sticky_scroll"`
@@ -57,14 +60,16 @@ type Settings struct {
 	TabSize        int    `json:"tab_size,omitempty"`     // default 4
 	InsertSpaces   bool   `json:"insert_spaces,omitempty"`
 
-	// Go & LSP
-	AutoModReadonly bool                        `json:"auto_mod_readonly"`
-	SmartJumpImpl   bool                        `json:"smart_jump_impl"`
-	FmtOnSave       bool                        `json:"fmt_on_save"`
-	InlayHints      bool                        `json:"inlay_hints"`
-	TestCodeLens    bool                        `json:"test_code_lens"`
-	ErrorLens       bool                        `json:"error_lens"`
-	LSPServers      map[string]LSPServerSetting `json:"lsp_servers,omitempty"`
+	// Go, LSP & Formatting
+	AutoModReadonly       bool                        `json:"auto_mod_readonly"`
+	SmartJumpImpl         bool                        `json:"smart_jump_impl"`
+	FmtOnSave             bool                        `json:"fmt_on_save"`
+	FormatOrganizeImports bool                        `json:"format_organize_imports"`
+	Formatters            map[string]string           `json:"formatters,omitempty"` // language group ("go","web","python","rust","java") -> "auto"|"lsp"|"none"|<tool>|<custom cmd>
+	InlayHints            bool                        `json:"inlay_hints"`
+	TestCodeLens          bool                        `json:"test_code_lens"`
+	ErrorLens             bool                        `json:"error_lens"`
+	LSPServers            map[string]LSPServerSetting `json:"lsp_servers,omitempty"`
 
 	// Debug & Terminal
 	InlineDebugVars          bool   `json:"inline_debug_vars"`
@@ -112,6 +117,9 @@ func Default() Settings {
 		FontThicken:              true,
 		Minimap:                  false,
 		AutoSave:                 false,
+		AutoSaveMode:             "",
+		AutoSaveDelayMs:          1000,
+		FmtOnAutoSave:            true,
 		HotExit:                  true,
 		RestoreLastWorkspace:     true,
 		RememberWindowBounds:     true,
@@ -128,6 +136,8 @@ func Default() Settings {
 		AutoModReadonly:          true,
 		SmartJumpImpl:            true,
 		FmtOnSave:                true,
+		FormatOrganizeImports:    true,
+		Formatters:               map[string]string{},
 		InlayHints:               true,
 		TestCodeLens:             true,
 		ErrorLens:                true,
@@ -237,10 +247,28 @@ func Load(path string) Settings {
 		return cfg
 	}
 
-	// Clear ThemeMode temporarily before unmarshal so we can distinguish an
-	// explicit "theme_mode" in JSON from a legacy config that only had "theme".
+	// Clear ThemeMode & AutoSaveMode temporarily before unmarshal so legacy configs
+	// that only stored `theme` or `auto_save: true` migrate cleanly.
 	cfg.ThemeMode = ""
+	cfg.AutoSaveMode = ""
 	_ = json.Unmarshal(data, &cfg)
+
+	if cfg.AutoSaveMode == "" {
+		if cfg.AutoSave {
+			cfg.AutoSaveMode = "afterDelay"
+		} else {
+			cfg.AutoSaveMode = "off"
+		}
+	}
+	switch cfg.AutoSaveMode {
+	case "off", "afterDelay", "onFocusChange":
+	default:
+		cfg.AutoSaveMode = "off"
+	}
+	cfg.AutoSave = cfg.AutoSaveMode != "off"
+	if cfg.AutoSaveDelayMs < 200 || cfg.AutoSaveDelayMs > 30000 {
+		cfg.AutoSaveDelayMs = 1000
+	}
 
 	if cfg.Theme == "" {
 		cfg.Theme = theme.Dark
@@ -332,6 +360,9 @@ func Load(path string) Settings {
 	if cfg.LSPServers == nil {
 		cfg.LSPServers = map[string]LSPServerSetting{}
 	}
+	if cfg.Formatters == nil {
+		cfg.Formatters = map[string]string{}
+	}
 	if cfg.DisabledModules == nil {
 		cfg.DisabledModules = map[string]bool{}
 	}
@@ -345,6 +376,61 @@ func Load(path string) Settings {
 		cfg.RecentWorkspaces = filtered
 	}
 	return cfg
+}
+
+// EffectiveAutoSaveMode returns the normalized auto-save strategy:
+// "off", "afterDelay", or "onFocusChange".
+func (s Settings) EffectiveAutoSaveMode() string {
+	switch strings.TrimSpace(s.AutoSaveMode) {
+	case "afterDelay", "onFocusChange", "off":
+		return strings.TrimSpace(s.AutoSaveMode)
+	default:
+		if s.AutoSave {
+			return "afterDelay"
+		}
+		return "off"
+	}
+}
+
+// EffectiveAutoSaveDelayMs returns a safe debounce delay in milliseconds.
+func (s Settings) EffectiveAutoSaveDelayMs() int {
+	if s.AutoSaveDelayMs >= 200 && s.AutoSaveDelayMs <= 30000 {
+		return s.AutoSaveDelayMs
+	}
+	return 1000
+}
+
+// FormatterFor returns the configured formatter ID for langGroup ("go", "web",
+// "python", "rust", "java"), defaulting to "auto".
+func (s Settings) FormatterFor(langGroup string) string {
+	if s.Formatters == nil {
+		return "auto"
+	}
+	v := strings.TrimSpace(s.Formatters[strings.ToLower(strings.TrimSpace(langGroup))])
+	if v == "" {
+		return "auto"
+	}
+	return v
+}
+
+// SetFormatter updates the formatter ID for langGroup, removing the key when set to "auto".
+func (s *Settings) SetFormatter(langGroup, tool string) {
+	if s == nil {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(langGroup))
+	if key == "" {
+		return
+	}
+	val := strings.TrimSpace(tool)
+	if val == "" || strings.EqualFold(val, "auto") {
+		delete(s.Formatters, key)
+		return
+	}
+	if s.Formatters == nil {
+		s.Formatters = map[string]string{}
+	}
+	s.Formatters[key] = val
 }
 
 // IsUnsafeWorkspaceDir reports whether dir is a filesystem root or OS bundle
@@ -407,6 +493,15 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 func Save(path string, cfg Settings) error {
 	if path == "" {
 		path = DefaultPath()
+	}
+	if cfg.AutoSaveMode == "" {
+		if cfg.AutoSave {
+			cfg.AutoSaveMode = "afterDelay"
+		} else {
+			cfg.AutoSaveMode = "off"
+		}
+	} else {
+		cfg.AutoSave = cfg.EffectiveAutoSaveMode() != "off"
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {

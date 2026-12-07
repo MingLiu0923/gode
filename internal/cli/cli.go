@@ -13,6 +13,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -92,8 +93,21 @@ func ParseCLIArgs(args []string) (CLIArgs, error) {
 	return out, nil
 }
 
+func configureRuntimeMemory() {
+	// Tighten Go GC for a desktop IDE so idle heap stays comparable to Rust/native IDEs
+	// while still honoring explicit GOGC / GOMEMLIMIT overrides from the user.
+	if os.Getenv("GOGC") == "" {
+		debug.SetGCPercent(50)
+	}
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(160 << 20)
+	}
+}
+
 // Run parses command-line flags and launches Gode in GUI or MCP mode.
 func Run() {
+	configureRuntimeMemory()
+	hydrateLoginShellEnv()
 	parsed, err := ParseCLIArgs(os.Args[1:])
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -525,6 +539,7 @@ func (w *windowRuntime) close() {
 	if eng != nil {
 		_ = eng.Close()
 	}
+	debug.FreeOSMemory()
 }
 
 func (w *windowRuntime) rebindWorkspace(newEng *engine.Engine) {
@@ -557,12 +572,9 @@ func initWindowRuntime(rootDir string) (*windowRuntime, string, error) {
 	}
 	cfg := config.Load(config.DefaultPath())
 	eng.ConfigureLSPs(cfg.BuildLSPConfigs())
+	// Lazy LSP startup: language servers start strictly on demand when a document
+	// of that language is opened, and auto-reap when idle with zero open tabs.
 	eng.SetAutoStartLSP(true)
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-		defer cancel()
-		eng.StartWorkspaceLSPs(ctx)
-	}()
 
 	mcpLabel := "MCP: off"
 	ipcSrv, err := ipc.Listen(rootDir, eng)

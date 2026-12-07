@@ -287,3 +287,47 @@ func TestDetectProjectRunConfigsMultiLanguage(t *testing.T) {
 		t.Fatalf("ShellCommand = %q", got)
 	}
 }
+
+func TestAutoSaveAndFormatterSettingsPersistenceAndMigration(t *testing.T) {
+	dir := t.TempDir()
+
+	// Legacy config with only auto_save: true migrates cleanly to afterDelay.
+	legacyPath := filepath.Join(dir, "legacy.json")
+	if err := os.WriteFile(legacyPath, []byte(`{"auto_save": true}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	migrated := Load(legacyPath)
+	if migrated.EffectiveAutoSaveMode() != "afterDelay" {
+		t.Fatalf("expected legacy auto_save=true to migrate to afterDelay, got %q", migrated.EffectiveAutoSaveMode())
+	}
+	if migrated.EffectiveAutoSaveDelayMs() != 1000 {
+		t.Fatalf("expected default delay 1000ms, got %d", migrated.EffectiveAutoSaveDelayMs())
+	}
+	if !migrated.FmtOnAutoSave || !migrated.FormatOrganizeImports {
+		t.Fatalf("expected FmtOnAutoSave and FormatOrganizeImports defaults to be true")
+	}
+
+	// Explicit AutoSaveMode + Formatters round-trip cleanly.
+	cfgPath := filepath.Join(dir, "settings.json")
+	cfg := Default()
+	cfg.AutoSaveMode = "onFocusChange"
+	cfg.AutoSaveDelayMs = 2000
+	cfg.FmtOnAutoSave = false
+	cfg.SetFormatter("go", "goimports")
+	cfg.SetFormatter("web", "prettier")
+	cfg.SetFormatter("python", "auto") // auto removes map entry
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+
+	got := Load(cfgPath)
+	if got.EffectiveAutoSaveMode() != "onFocusChange" || !got.AutoSave {
+		t.Fatalf("expected onFocusChange + AutoSave=true, got mode=%q auto=%v", got.AutoSaveMode, got.AutoSave)
+	}
+	if got.EffectiveAutoSaveDelayMs() != 2000 || got.FmtOnAutoSave {
+		t.Fatalf("expected delay=2000 and FmtOnAutoSave=false, got delay=%d fmt=%v", got.AutoSaveDelayMs, got.FmtOnAutoSave)
+	}
+	if got.FormatterFor("go") != "goimports" || got.FormatterFor("web") != "prettier" || got.FormatterFor("python") != "auto" {
+		t.Fatalf("unexpected formatters map: %+v", got.Formatters)
+	}
+}

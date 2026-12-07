@@ -459,8 +459,11 @@ func (e *Engine) InlayHintsForRange(ctx context.Context, doc *Document, startLin
 
 // TypeDefinitionAtOffset jumps to the type definition of the expression at offset.
 func (e *Engine) TypeDefinitionAtOffset(ctx context.Context, doc *Document, offset int) ([]LocationInfo, error) {
-	client := e.getLSPForDoc(doc)
-	if client == nil || doc == nil {
+	if doc == nil {
+		return nil, e.lspNotReadyError(doc)
+	}
+	client := e.waitForLSP(ctx, doc)
+	if client == nil {
 		return nil, e.lspNotReadyError(doc)
 	}
 	e.syncDocToLSP(doc)

@@ -157,11 +157,12 @@ type LSPServerState struct {
 }
 
 type lspEntry struct {
-	key      string
-	cfg      lsp.ServerConfig
-	client   *lsp.Client
-	status   string
-	starting bool
+	key       string
+	cfg       lsp.ServerConfig
+	client    *lsp.Client
+	status    string
+	starting  bool
+	idleTimer *time.Timer
 }
 
 // Engine is the core IDE workspace engine. It can run embedded inside the MyGo
@@ -186,17 +187,19 @@ type Engine struct {
 	lspConfigOrd  []string
 	lspLangToKey  map[string]string
 	lspExtToLang  map[string]string
-	lspEntries    map[string]*lspEntry
-	lspPrimaryKey string
-	lspAutoStart  bool
+	lspEntries     map[string]*lspEntry
+	lspPrimaryKey  string
+	lspAutoStart   bool
+	lspIdleTimeout time.Duration
 
 	dapMu     sync.RWMutex
 	dapClient *dap.Client
 	lastDebug dap.Snapshot
 
-	toolsMu     sync.RWMutex
-	lastTests   *gotools.TestReport
-	lastProfile *gotools.ProfileReport
+	toolsMu      sync.RWMutex
+	lastTests    *gotools.TestReport
+	lastProfile  *gotools.ProfileReport
+	formatterCfg FormatterConfig
 
 	mcpMu             sync.Mutex
 	guiAttached       bool
@@ -245,8 +248,13 @@ func New(rootDir string, mode string) (*Engine, error) {
 		lspConfigs:    make(map[string]lsp.ServerConfig),
 		lspLangToKey:  make(map[string]string),
 		lspExtToLang:  make(map[string]string),
-		lspEntries:    make(map[string]*lspEntry),
-		lspPrimaryKey: "go",
+		lspEntries:     make(map[string]*lspEntry),
+		lspPrimaryKey:  "go",
+		lspIdleTimeout: 2 * time.Minute,
+		formatterCfg: FormatterConfig{
+			Formatters:      map[string]string{},
+			OrganizeImports: true,
+		},
 	}
 	eng.ConfigureLSPs(lsp.BuiltinServerConfigs(true))
 	return eng, nil
@@ -406,6 +414,10 @@ func (e *Engine) StartLSP(ctx context.Context, cfg lsp.ServerConfig) error {
 	if ent == nil {
 		ent = &lspEntry{key: key}
 		e.lspEntries[key] = ent
+	}
+	if ent.idleTimer != nil {
+		ent.idleTimer.Stop()
+		ent.idleTimer = nil
 	}
 	prevClient = ent.client
 	ent.client = nil
@@ -589,6 +601,10 @@ func (e *Engine) ensureLSPForLang(langID string) {
 		return
 	}
 	ent := e.lspEntries[key]
+	if ent != nil && ent.idleTimer != nil {
+		ent.idleTimer.Stop()
+		ent.idleTimer = nil
+	}
 	if ent != nil && (ent.client != nil || ent.starting || ent.status != "" && ent.status != "idle") {
 		e.lspMu.Unlock()
 		return
@@ -596,6 +612,9 @@ func (e *Engine) ensureLSPForLang(langID string) {
 	if ent == nil {
 		ent = &lspEntry{key: key, cfg: cfg}
 		e.lspEntries[key] = ent
+	}
+	if e.lspPrimaryKey == "" {
+		e.lspPrimaryKey = key
 	}
 	if lsp.ResolveBinary(cfg.Command) == "" {
 		ent.status = "not installed (" + cfg.Command + ")"
@@ -629,6 +648,10 @@ func (e *Engine) Close() error {
 	e.lspMu.Lock()
 	clients := make([]*lsp.Client, 0, len(e.lspEntries))
 	for _, ent := range e.lspEntries {
+		if ent.idleTimer != nil {
+			ent.idleTimer.Stop()
+			ent.idleTimer = nil
+		}
 		if ent.client != nil {
 			clients = append(clients, ent.client)
 			ent.client = nil
@@ -776,6 +799,54 @@ func (e *Engine) getLSPForDoc(doc *Document) *lsp.Client {
 		return nil
 	}
 	return e.getLSPForLang(doc.LanguageID)
+}
+
+func (e *Engine) isLSPStartingForDoc(doc *Document) bool {
+	if doc == nil {
+		return false
+	}
+	e.lspMu.RLock()
+	defer e.lspMu.RUnlock()
+	key := e.lspLangToKey[strings.ToLower(strings.TrimSpace(doc.LanguageID))]
+	if key == "" {
+		return false
+	}
+	ent := e.lspEntries[key]
+	return ent != nil && ent.starting
+}
+
+// waitForLSP returns the active LSP client for doc, triggering lazy startup and
+// waiting briefly if the server is currently starting up so explicit navigation
+// actions (Cmd+Click, Cmd+B, Implementations) succeed seamlessly right after open.
+func (e *Engine) waitForLSP(ctx context.Context, doc *Document) *lsp.Client {
+	if doc == nil {
+		return nil
+	}
+	if client := e.getLSPForDoc(doc); client != nil {
+		return client
+	}
+	e.EnsureLSPForDoc(doc)
+	if client := e.getLSPForDoc(doc); client != nil {
+		return client
+	}
+	if !e.isLSPStartingForDoc(doc) {
+		return nil
+	}
+	ticker := time.NewTicker(60 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return e.getLSPForDoc(doc)
+		case <-ticker.C:
+			if client := e.getLSPForDoc(doc); client != nil {
+				return client
+			}
+			if !e.isLSPStartingForDoc(doc) {
+				return nil
+			}
+		}
+	}
 }
 
 func (e *Engine) getLSPForPath(absPath string) *lsp.Client {
@@ -966,6 +1037,80 @@ func (e *Engine) CloseDocument(absPath string) {
 	if client != nil && uri != "" {
 		_ = client.DidClose(uri)
 	}
+	e.maybeScheduleIdleLSPReap(doc.LanguageID)
+}
+
+// SetLSPIdleTimeout configures how long an LSP server stays alive after the last
+// open document of its language is closed. Zero disables automatic idle shutdown.
+func (e *Engine) SetLSPIdleTimeout(d time.Duration) {
+	e.lspMu.Lock()
+	e.lspIdleTimeout = d
+	e.lspMu.Unlock()
+}
+
+func (e *Engine) openDocsCountForKey(key string) int {
+	if key == "" {
+		return 0
+	}
+	e.mu.RLock()
+	docs := make([]*Document, 0, len(e.docs))
+	for _, d := range e.docs {
+		docs = append(docs, d)
+	}
+	e.mu.RUnlock()
+
+	count := 0
+	for _, d := range docs {
+		if d != nil && !d.LargeFile && !d.BinaryFile && e.serverKeyForLang(d.LanguageID) == key {
+			count++
+		}
+	}
+	return count
+}
+
+func (e *Engine) maybeScheduleIdleLSPReap(langID string) {
+	key := e.serverKeyForLang(langID)
+	if key == "" || e.openDocsCountForKey(key) > 0 {
+		return
+	}
+	e.lspMu.Lock()
+	timeout := e.lspIdleTimeout
+	ent := e.lspEntries[key]
+	if timeout <= 0 || ent == nil || ent.client == nil {
+		e.lspMu.Unlock()
+		return
+	}
+	if ent.idleTimer != nil {
+		ent.idleTimer.Stop()
+	}
+	ent.idleTimer = time.AfterFunc(timeout, func() {
+		e.reapIdleLSP(key)
+	})
+	e.lspMu.Unlock()
+}
+
+func (e *Engine) reapIdleLSP(key string) {
+	if e.openDocsCountForKey(key) > 0 {
+		return
+	}
+	e.lspMu.Lock()
+	ent := e.lspEntries[key]
+	if ent == nil || ent.client == nil {
+		e.lspMu.Unlock()
+		return
+	}
+	if ent.idleTimer != nil {
+		ent.idleTimer.Stop()
+		ent.idleTimer = nil
+	}
+	client := ent.client
+	ent.client = nil
+	ent.starting = false
+	ent.status = "idle"
+	e.lspMu.Unlock()
+
+	_ = client.Close()
+	e.notifyChange()
 }
 
 // SyncDocument pushes buffer edits to the document's language server if Buffer.Version() changed.
@@ -1702,7 +1847,7 @@ func (e *Engine) queryLocations(ctx context.Context, path string, line, col int,
 	if err != nil {
 		return nil, err
 	}
-	client := e.getLSPForDoc(doc)
+	client := e.waitForLSP(ctx, doc)
 	if client == nil {
 		return nil, e.lspNotReadyError(doc)
 	}
@@ -1762,11 +1907,41 @@ func (e *Engine) EditorConfigFor(absPath string) EditorConfig {
 	return ParseEditorConfig(e.rootDir, absPath)
 }
 
-// FormatDocument formats doc using its active LSP server first (honoring
-// .editorconfig indent settings), falling back to an installed external CLI
-// formatter (gofumpt/goimports/gofmt/go/format, biome/prettier, ruff/black,
-// rustfmt, google-java-format), and finally applying configured .editorconfig
-// EOL/trailing-whitespace/final-newline normalization.
+// SetFormatterConfig updates per-language formatter selection and import organization rules.
+func (e *Engine) SetFormatterConfig(cfg FormatterConfig) {
+	cloned := make(map[string]string, len(cfg.Formatters))
+	for k, v := range cfg.Formatters {
+		k = strings.ToLower(strings.TrimSpace(k))
+		v = strings.TrimSpace(v)
+		if k != "" && v != "" {
+			cloned[k] = v
+		}
+	}
+	e.toolsMu.Lock()
+	e.formatterCfg = FormatterConfig{
+		Formatters:      cloned,
+		OrganizeImports: cfg.OrganizeImports,
+	}
+	e.toolsMu.Unlock()
+}
+
+func (e *Engine) formatterConfigSnapshot() FormatterConfig {
+	e.toolsMu.RLock()
+	defer e.toolsMu.RUnlock()
+	cloned := make(map[string]string, len(e.formatterCfg.Formatters))
+	for k, v := range e.formatterCfg.Formatters {
+		cloned[k] = v
+	}
+	return FormatterConfig{
+		Formatters:      cloned,
+		OrganizeImports: e.formatterCfg.OrganizeImports,
+	}
+}
+
+// FormatDocument formats doc according to the user's configured per-language
+// formatter ("auto", "lsp"/"gopls", "none", explicit CLI tool like gofmt/goimports/
+// gofumpt/prettier/biome/ruff/black/rustfmt/google-java-format, or custom command),
+// optionally organizing imports and applying .editorconfig normalization.
 func (e *Engine) FormatDocument(ctx context.Context, doc *Document) (*EditResult, error) {
 	if doc == nil {
 		return nil, errors.New("document is nil")
@@ -1780,49 +1955,112 @@ func (e *Engine) FormatDocument(ctx context.Context, doc *Document) (*EditResult
 	tabSize = ec.EffectiveTabSize(tabSize)
 	insertSpaces = ec.EffectiveInsertSpaces(insertSpaces)
 
+	fcfg := e.formatterConfigSnapshot()
+	group := FormatterGroupForPath(doc.AbsPath, doc.LanguageID)
+	selected := strings.TrimSpace(fcfg.Formatters[group])
+	if selected == "" {
+		selected = "auto"
+	}
+	selectedLower := strings.ToLower(selected)
+
 	startVer := doc.Buffer.Version()
 	formatted := false
+	usedTool := ""
 
-	if client := e.getLSPForDoc(doc); client != nil && !doc.LargeFile {
+	runLSPFormat := func() bool {
+		client := e.getLSPForDoc(doc)
+		if client == nil || doc.LargeFile {
+			return false
+		}
 		e.syncDocToLSP(doc)
-		// Organize imports first (auto-import & prune unused imports on format/save).
-		_, _ = e.OrganizeImports(ctx, doc)
+		if fcfg.OrganizeImports {
+			_, _ = e.OrganizeImports(ctx, doc)
+		}
 		edits, err := client.Formatting(ctx, doc.URI, tabSize, insertSpaces)
-		if err == nil {
-			if len(edits) > 0 {
-				bufEdits := make([]editor.Edit, 0, len(edits))
-				for _, ed := range edits {
-					bufEdits = append(bufEdits, editor.Edit{
-						Start: lspPosToOffset(doc.Buffer, ed.Range.Start),
-						End:   lspPosToOffset(doc.Buffer, ed.Range.End),
-						Text:  ed.NewText,
-					})
-				}
-				// Apply from bottom to top so earlier offsets remain valid.
-				sort.Slice(bufEdits, func(i, j int) bool { return bufEdits[i].Start > bufEdits[j].Start })
-				doc.Buffer.Transact(func() {
-					for _, be := range bufEdits {
-						doc.Buffer.EditRemote(be)
-					}
+		if err != nil {
+			return false
+		}
+		if len(edits) > 0 {
+			bufEdits := make([]editor.Edit, 0, len(edits))
+			for _, ed := range edits {
+				bufEdits = append(bufEdits, editor.Edit{
+					Start: lspPosToOffset(doc.Buffer, ed.Range.Start),
+					End:   lspPosToOffset(doc.Buffer, ed.Range.End),
+					Text:  ed.NewText,
 				})
 			}
-			formatted = true
+			// Apply from bottom to top so earlier offsets remain valid.
+			sort.Slice(bufEdits, func(i, j int) bool { return bufEdits[i].Start > bufEdits[j].Start })
+			doc.Buffer.Transact(func() {
+				for _, be := range bufEdits {
+					doc.Buffer.EditRemote(be)
+				}
+			})
 		}
+		usedTool = "LSP"
+		if name, _ := e.LSPStatusForLanguage(doc.LanguageID); name != "" {
+			usedTool = name
+		}
+		return true
 	}
 
-	if !formatted {
-		src := doc.Buffer.String()
-		out, _, fErr := FormatWithExternalTool(ctx, e.rootDir, doc.AbsPath, src)
-		if fErr == nil {
-			if out != src {
-				doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: out})
+	switch selectedLower {
+	case "none", "off":
+		formatted = true
+		usedTool = "none"
+	case "auto":
+		formatted = runLSPFormat()
+		if !formatted {
+			src := doc.Buffer.String()
+			out, tool, fErr := FormatWithExternalTool(ctx, e.rootDir, doc.AbsPath, src)
+			if fErr == nil {
+				if out != src {
+					doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: out})
+				}
+				formatted = true
+				usedTool = tool
+			} else if !errors.Is(fErr, ErrNoFormatter) {
+				return nil, fErr
+			} else if !ec.HasNormalization() {
+				return nil, e.lspNotReadyError(doc)
 			}
-			formatted = true
-		} else if !errors.Is(fErr, ErrNoFormatter) {
-			return nil, fErr
-		} else if !ec.HasNormalization() {
-			return nil, e.lspNotReadyError(doc)
 		}
+	case "lsp", "gopls":
+		formatted = runLSPFormat()
+		if !formatted {
+			if group == "go" {
+				src := doc.Buffer.String()
+				out, tool, fErr := FormatWithSelectedTool(ctx, e.rootDir, doc.AbsPath, src, "gofmt")
+				if fErr != nil {
+					return nil, fErr
+				}
+				if out != src {
+					doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: out})
+				}
+				formatted = true
+				usedTool = tool
+			} else if !ec.HasNormalization() {
+				return nil, e.lspNotReadyError(doc)
+			}
+		}
+	default:
+		// Explicit external CLI formatter or custom command chosen by user.
+		if fcfg.OrganizeImports && selectedLower != "goimports" {
+			if client := e.getLSPForDoc(doc); client != nil && !doc.LargeFile {
+				e.syncDocToLSP(doc)
+				_, _ = e.OrganizeImports(ctx, doc)
+			}
+		}
+		src := doc.Buffer.String()
+		out, tool, fErr := FormatWithSelectedTool(ctx, e.rootDir, doc.AbsPath, src, selected)
+		if fErr != nil {
+			return nil, fErr
+		}
+		if out != src {
+			doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: out})
+		}
+		formatted = true
+		usedTool = tool
 	}
 
 	if ec.HasNormalization() {
@@ -1845,10 +2083,12 @@ func (e *Engine) FormatDocument(ctx context.Context, doc *Document) (*EditResult
 	}
 
 	return &EditResult{
-		Path:     doc.AbsPath,
-		RelPath:  doc.RelPath,
-		Modified: doc.Buffer.Modified(),
-		Version:  doc.Buffer.Version(),
+		Path:      doc.AbsPath,
+		RelPath:   doc.RelPath,
+		Modified:  doc.Buffer.Modified(),
+		Saved:     false,
+		Version:   doc.Buffer.Version(),
+		Formatter: usedTool,
 	}, nil
 }
 

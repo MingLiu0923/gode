@@ -123,11 +123,12 @@ type EditRequest struct {
 
 // EditResult summarizes the result of applying an edit.
 type EditResult struct {
-	Path     string `json:"path"`
-	RelPath  string `json:"rel_path"`
-	Modified bool   `json:"modified"`
-	Saved    bool   `json:"saved"`
-	Version  uint64 `json:"version"`
+	Path      string `json:"path"`
+	RelPath   string `json:"rel_path"`
+	Modified  bool   `json:"modified"`
+	Saved     bool   `json:"saved"`
+	Version   uint64 `json:"version"`
+	Formatter string `json:"formatter,omitempty"`
 }
 
 // EvalResult holds the result of evaluating a Go expression in a paused debug frame.

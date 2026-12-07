@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"gode/internal/lsp"
@@ -360,6 +361,234 @@ type formatterCandidate struct {
 	name            string
 	args            []string
 	continueOnError bool // try next formatter if this tool doesn't support the file type
+}
+
+// FormatterConfig configures per-language formatter selection and import organization.
+type FormatterConfig struct {
+	// Formatters maps language group ("go", "web", "python", "rust", "java") to:
+	//   "auto" (default: LSP first, then best detected CLI tool),
+	//   "lsp" / "gopls" (LSP formatting),
+	//   "none" (disable formatter),
+	//   built-in CLI tool name ("gofmt", "goimports", "gofumpt", "prettier", "biome",
+	//   "ruff", "black", "rustfmt", "google-java-format"),
+	//   or a custom CLI command string (e.g. "gofumpt -extra" or "prettier --stdin-filepath {file}").
+	Formatters      map[string]string
+	OrganizeImports bool
+}
+
+// FormatterGroupForPath maps a file path and language ID into a canonical
+// formatter preference group ("go", "web", "python", "rust", "java", or "").
+func FormatterGroupForPath(absPath, langID string) string {
+	switch strings.ToLower(strings.TrimSpace(langID)) {
+	case "go":
+		return "go"
+	case "typescript", "typescriptreact", "javascript", "javascriptreact", "json", "jsonc", "css", "scss", "less", "html", "markdown", "yaml":
+		return "web"
+	case "python":
+		return "python"
+	case "rust":
+		return "rust"
+	case "java":
+		return "java"
+	}
+	switch strings.ToLower(filepath.Ext(absPath)) {
+	case ".go":
+		return "go"
+	case ".ts", ".mts", ".cts", ".tsx", ".js", ".mjs", ".cjs", ".jsx", ".json", ".jsonc", ".css", ".scss", ".less", ".html", ".htm", ".md", ".markdown", ".yaml", ".yml":
+		return "web"
+	case ".py", ".pyi":
+		return "python"
+	case ".rs":
+		return "rust"
+	case ".java":
+		return "java"
+	default:
+		return ""
+	}
+}
+
+type detectFmtCacheEntry struct {
+	path      string
+	installed bool
+	at        time.Time
+}
+
+var (
+	detectFmtMu    sync.RWMutex
+	detectFmtCache = map[string]detectFmtCacheEntry{}
+)
+
+// DetectFormatterTool checks whether a built-in formatter binary is installed on PATH
+// (or workspace node_modules/.bin) and returns (resolvedPath, installed). Results are
+// cached briefly so UI settings rendering never runs repeated filesystem probes per frame.
+func DetectFormatterTool(root, toolID string) (string, bool) {
+	id := strings.ToLower(strings.TrimSpace(toolID))
+	switch id {
+	case "", "auto", "none":
+		return "", true
+	case "lsp":
+		return "LSP", true
+	}
+
+	cacheKey := root + "\x00" + toolID
+	detectFmtMu.RLock()
+	if ent, ok := detectFmtCache[cacheKey]; ok && time.Since(ent.at) < 5*time.Second {
+		detectFmtMu.RUnlock()
+		return ent.path, ent.installed
+	}
+	detectFmtMu.RUnlock()
+
+	var resolved string
+	var installed bool
+	switch id {
+	case "gopls":
+		resolved = resolveFormatterBinary(root, "gopls")
+		installed = resolved != ""
+	case "gofmt":
+		if p := resolveFormatterBinary(root, "gofmt"); p != "" {
+			resolved, installed = p, true
+		} else {
+			resolved, installed = "built-in go/format", true
+		}
+	case "goimports", "gofumpt", "prettier", "biome", "ruff", "black", "rustfmt", "google-java-format":
+		resolved = resolveFormatterBinary(root, id)
+		installed = resolved != ""
+	default:
+		parts := splitCommandLine(toolID)
+		if len(parts) > 0 {
+			resolved = resolveFormatterBinary(root, parts[0])
+			installed = resolved != ""
+		}
+	}
+
+	detectFmtMu.Lock()
+	if len(detectFmtCache) > 128 {
+		clear(detectFmtCache)
+	}
+	detectFmtCache[cacheKey] = detectFmtCacheEntry{path: resolved, installed: installed, at: time.Now()}
+	detectFmtMu.Unlock()
+	return resolved, installed
+}
+
+// FormatWithSelectedTool runs an explicitly chosen external formatter ID or custom
+// CLI command string against src (piped via stdin/stdout).
+func FormatWithSelectedTool(ctx context.Context, root, absPath, src, tool string) (string, string, error) {
+	raw := strings.TrimSpace(tool)
+	id := strings.ToLower(raw)
+	switch id {
+	case "gofmt":
+		if bin := resolveFormatterBinary(root, "gofmt"); bin != "" {
+			out, err := runStdinFormatter(ctx, root, bin, nil, src)
+			return out, "gofmt", err
+		}
+		b, err := goformat.Source([]byte(src))
+		if err != nil {
+			return "", "go/format", fmt.Errorf("go/format: %w", err)
+		}
+		return string(b), "go/format", nil
+	case "goimports":
+		bin := resolveFormatterBinary(root, "goimports")
+		if bin == "" {
+			return "", "goimports", fmt.Errorf("goimports not found in PATH")
+		}
+		out, err := runStdinFormatter(ctx, root, bin, nil, src)
+		return out, "goimports", err
+	case "gofumpt":
+		bin := resolveFormatterBinary(root, "gofumpt")
+		if bin == "" {
+			return "", "gofumpt", fmt.Errorf("gofumpt not found in PATH")
+		}
+		out, err := runStdinFormatter(ctx, root, bin, nil, src)
+		return out, "gofumpt", err
+	case "prettier":
+		bin := resolveFormatterBinary(root, "prettier")
+		if bin == "" {
+			return "", "prettier", fmt.Errorf("prettier not found in PATH or node_modules/.bin")
+		}
+		out, err := runStdinFormatter(ctx, root, bin, []string{"--stdin-filepath", absPath}, src)
+		return out, "prettier", err
+	case "biome":
+		bin := resolveFormatterBinary(root, "biome")
+		if bin == "" {
+			return "", "biome", fmt.Errorf("biome not found in PATH or node_modules/.bin")
+		}
+		out, err := runStdinFormatter(ctx, root, bin, []string{"format", "--stdin-file-path", absPath}, src)
+		return out, "biome", err
+	case "ruff":
+		bin := resolveFormatterBinary(root, "ruff")
+		if bin == "" {
+			return "", "ruff", fmt.Errorf("ruff not found in PATH")
+		}
+		out, err := runStdinFormatter(ctx, root, bin, []string{"format", "--stdin-filename", absPath, "-"}, src)
+		return out, "ruff", err
+	case "black":
+		bin := resolveFormatterBinary(root, "black")
+		if bin == "" {
+			return "", "black", fmt.Errorf("black not found in PATH")
+		}
+		out, err := runStdinFormatter(ctx, root, bin, []string{"-q", "-"}, src)
+		return out, "black", err
+	case "rustfmt":
+		bin := resolveFormatterBinary(root, "rustfmt")
+		if bin == "" {
+			return "", "rustfmt", fmt.Errorf("rustfmt not found in PATH")
+		}
+		out, err := runStdinFormatter(ctx, root, bin, []string{"--emit", "stdout"}, src)
+		return out, "rustfmt", err
+	case "google-java-format":
+		bin := resolveFormatterBinary(root, "google-java-format")
+		if bin == "" {
+			return "", "google-java-format", fmt.Errorf("google-java-format not found in PATH")
+		}
+		out, err := runStdinFormatter(ctx, root, bin, []string{"-"}, src)
+		return out, "google-java-format", err
+	default:
+		parts := splitCommandLine(raw)
+		if len(parts) == 0 {
+			return src, "", ErrNoFormatter
+		}
+		bin := resolveFormatterBinary(root, parts[0])
+		if bin == "" {
+			return "", parts[0], fmt.Errorf("formatter %q not found in PATH", parts[0])
+		}
+		args := make([]string, 0, len(parts)-1)
+		for _, a := range parts[1:] {
+			a = strings.ReplaceAll(a, "{file}", absPath)
+			a = strings.ReplaceAll(a, "$FILE", absPath)
+			args = append(args, a)
+		}
+		out, err := runStdinFormatter(ctx, root, bin, args, src)
+		return out, filepath.Base(parts[0]), err
+	}
+}
+
+func splitCommandLine(cmd string) []string {
+	var out []string
+	var cur strings.Builder
+	var quote rune
+	for _, r := range cmd {
+		switch {
+		case quote != 0:
+			if r == quote {
+				quote = 0
+			} else {
+				cur.WriteRune(r)
+			}
+		case r == '\'' || r == '"':
+			quote = r
+		case r == ' ' || r == '\t':
+			if cur.Len() > 0 {
+				out = append(out, cur.String())
+				cur.Reset()
+			}
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	if cur.Len() > 0 {
+		out = append(out, cur.String())
+	}
+	return out
 }
 
 // FormatWithExternalTool formats src using the best available external CLI

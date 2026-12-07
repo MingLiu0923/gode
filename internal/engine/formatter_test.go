@@ -184,3 +184,51 @@ insert_final_newline = true
 		t.Fatalf("expected EndOfLine=crlf from EditorConfigFor, got %+v", ec)
 	}
 }
+
+func TestEngineFormatterConfigSelection(t *testing.T) {
+	ws := t.TempDir()
+	unformatted := "package demo\n\nfunc  Foo(x   int)int{\nreturn x+1\n}\n"
+	goPath := filepath.Join(ws, "foo.go")
+	if err := os.WriteFile(goPath, []byte(unformatted), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := New(ws, "headless")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	doc, err := eng.GetOrOpenDocument(goPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. "none" skips formatting without altering the buffer.
+	eng.SetFormatterConfig(FormatterConfig{Formatters: map[string]string{"go": "none"}})
+	res, err := eng.FormatDocument(context.Background(), doc)
+	if err != nil {
+		t.Fatalf("FormatDocument(none): %v", err)
+	}
+	if res.Formatter != "none" || doc.Buffer.String() != unformatted {
+		t.Fatalf("expected formatter=none to leave source untouched, got tool=%q src=%q", res.Formatter, doc.Buffer.String())
+	}
+
+	// 2. Explicit "gofmt" formats Go source cleanly.
+	eng.SetFormatterConfig(FormatterConfig{Formatters: map[string]string{"go": "gofmt"}})
+	res, err = eng.FormatDocument(context.Background(), doc)
+	if err != nil {
+		t.Fatalf("FormatDocument(gofmt): %v", err)
+	}
+	if !strings.Contains(doc.Buffer.String(), "func Foo(x int) int {") {
+		t.Fatalf("expected gofmt output, got:\n%s", doc.Buffer.String())
+	}
+	if res.Formatter != "gofmt" && res.Formatter != "go/format" {
+		t.Fatalf("expected formatter=gofmt or go/format, got %q", res.Formatter)
+	}
+
+	// 3. DetectFormatterTool reports gofmt installed.
+	if _, ok := DetectFormatterTool(ws, "gofmt"); !ok {
+		t.Fatalf("expected gofmt to be reported installed")
+	}
+}

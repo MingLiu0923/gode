@@ -420,3 +420,75 @@ func TestApplyCodeActionViaService(t *testing.T) {
 		t.Fatalf("expected ApplyCodeActionViaService to route through EditFile and mark agent edited")
 	}
 }
+
+func TestIdleLSPReapAndLazyRestart(t *testing.T) {
+	ws := t.TempDir()
+	logPath := filepath.Join(ws, "idle-lsp.log")
+	goFile := filepath.Join(ws, "main.go")
+	_ = os.WriteFile(goFile, []byte("package main\nfunc main() {}\n"), 0o644)
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("GODE_LIFECYCLE_LSP_LOG", logPath)
+
+	eng, err := New(ws, "headless")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer eng.Close()
+
+	eng.SetLSPIdleTimeout(120 * time.Millisecond)
+	eng.ConfigureLSPs([]lsp.ServerConfig{{
+		Name:       "fake-go",
+		Command:    exe,
+		Args:       []string{"-test.run=^TestHelperLifecycleFakeLSPServer$"},
+		LanguageID: "go",
+	}})
+	eng.SetAutoStartLSP(true)
+
+	// Opening a Go file lazily starts the configured LSP.
+	if _, err := eng.GetOrOpenDocument(goFile); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if eng.getLSPForLang("go") != nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if eng.getLSPForLang("go") == nil {
+		t.Fatalf("expected lazy LSP start on GetOrOpenDocument")
+	}
+
+	// Closing the last Go file triggers idle reap back to "idle".
+	eng.CloseDocument(goFile)
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		_, status := eng.LSPStatusForLanguage("go")
+		if eng.getLSPForLang("go") == nil && status == "idle" {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, status := eng.LSPStatusForLanguage("go"); eng.getLSPForLang("go") != nil || status != "idle" {
+		t.Fatalf("expected idle LSP to be reaped back to idle, got status=%q active=%v", status, eng.getLSPForLang("go") != nil)
+	}
+
+	// Reopening the Go file automatically restarts the LSP cleanly.
+	if _, err := eng.GetOrOpenDocument(goFile); err != nil {
+		t.Fatal(err)
+	}
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if eng.getLSPForLang("go") != nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if eng.getLSPForLang("go") == nil {
+		t.Fatalf("expected idle-reaped LSP to lazily restart when Go file reopened")
+	}
+}

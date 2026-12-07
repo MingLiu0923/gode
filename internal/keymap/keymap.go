@@ -12,31 +12,92 @@ import (
 type ActionID string
 
 const (
-	ActionGotoDeclaration    ActionID = "GotoDeclaration"
-	ActionGotoImplementation ActionID = "GotoImplementation"
-	ActionFindUsages         ActionID = "FindUsages"
-	ActionBack               ActionID = "Back"
-	ActionForward            ActionID = "Forward"
-	ActionSearchEverywhere     ActionID = "SearchEverywhere"
-	ActionCommandPalette       ActionID = "CommandPalette"
-	ActionFindInPath           ActionID = "FindInPath"
-	ActionFind                 ActionID = "Find"
-	ActionReformatCode         ActionID = "ReformatCode"
+	// Navigation
+	ActionGotoDeclaration     ActionID = "GotoDeclaration"
+	ActionGotoImplementation  ActionID = "GotoImplementation"
+	ActionGotoTypeDeclaration ActionID = "GotoTypeDeclaration"
+	ActionGotoTest            ActionID = "GotoTest"
+	ActionFindUsages          ActionID = "FindUsages"
+	ActionBack                ActionID = "Back"
+	ActionForward             ActionID = "Forward"
+	ActionLastEditLocation    ActionID = "JumpToLastChange"
+	ActionSearchEverywhere    ActionID = "SearchEverywhere"
+	ActionCommandPalette      ActionID = "CommandPalette"
+	ActionFileStructure       ActionID = "FileStructurePopup"
+	ActionGotoSymbol          ActionID = "GotoSymbol"
+	ActionQuickDefinition     ActionID = "QuickImplementations"
+	ActionGotoLine            ActionID = "GotoLine"
+	ActionSelectInTree        ActionID = "SelectInProjectView"
+	ActionPrevMethod          ActionID = "MethodUp"
+	ActionNextMethod          ActionID = "MethodDown"
+	ActionNextError           ActionID = "GotoNextError"
+	ActionPrevError           ActionID = "GotoPreviousError"
+	ActionPrevTab             ActionID = "PreviousTab"
+	ActionNextTab             ActionID = "NextTab"
+	ActionMoveToBracket       ActionID = "EditorMatchBrace"
+
+	// Search & Replace
+	ActionFind          ActionID = "Find"
+	ActionReplace       ActionID = "Replace"
+	ActionFindNext      ActionID = "FindNext"
+	ActionFindPrev      ActionID = "FindPrevious"
+	ActionFindInPath    ActionID = "FindInPath"
+	ActionReplaceInPath ActionID = "ReplaceInPath"
+
+	// Editing & Folding
+	ActionDuplicateLine      ActionID = "EditorDuplicate"
+	ActionDeleteLine         ActionID = "EditorDeleteLine"
+	ActionToggleLineComment  ActionID = "CommentByLineComment"
+	ActionToggleBlockComment ActionID = "CommentByBlockComment"
+	ActionExtendSelection    ActionID = "EditorSelectWord"
+	ActionShrinkSelection    ActionID = "EditorUnselectWord"
+	ActionMoveLineUp         ActionID = "MoveLineUp"
+	ActionMoveLineDown       ActionID = "MoveLineDown"
+	ActionMoveStatementUp    ActionID = "MoveStatementUp"
+	ActionMoveStatementDown  ActionID = "MoveStatementDown"
+	ActionStartNewLine       ActionID = "EditorStartNewLine"
+	ActionStartNewLineBefore ActionID = "EditorStartNewLineBefore"
+	ActionJoinLines          ActionID = "EditorJoinLines"
+	ActionToggleCase         ActionID = "EditorToggleCase"
+	ActionReformatCode       ActionID = "ReformatCode"
+	ActionOptimizeImports    ActionID = "OptimizeImports"
+	ActionCodeCompletion     ActionID = "CodeCompletion"
+	ActionQuickDoc           ActionID = "QuickJavaDoc"
+	ActionCollapseAll        ActionID = "CollapseAllRegions"
+	ActionExpandAll          ActionID = "ExpandAllRegions"
+
+	// Refactoring
 	ActionRenameElement        ActionID = "RenameElement"
 	ActionShowIntentionActions ActionID = "ShowIntentionActions"
-	ActionToggleBreakpoint     ActionID = "ToggleLineBreakpoint"
-	ActionResume             ActionID = "Resume"
-	ActionStepOver           ActionID = "StepOver"
-	ActionStepInto           ActionID = "StepInto"
-	ActionSmartStepInto      ActionID = "SmartStepInto"
-	ActionCheckinProject     ActionID = "CheckinProject"
-	ActionGitLog             ActionID = "ActivateVersionControlToolWindow"
-	ActionShowSettings       ActionID = "ShowSettings"
-	ActionToggleSidebar      ActionID = "ToggleSidebar"
-	ActionToggleBottomPanel  ActionID = "ToggleBottomPanel"
-	ActionToggleTerminal     ActionID = "ToggleTerminal"
-	ActionToggleDiff         ActionID = "Diff.ShowDiff"
-	ActionTabSwitcher        ActionID = "Switcher"
+
+	// Run & Debug
+	ActionRunProject       ActionID = "Run"
+	ActionDebugProject     ActionID = "Debug"
+	ActionToggleBreakpoint ActionID = "ToggleLineBreakpoint"
+	ActionResume           ActionID = "Resume"
+	ActionStepOver         ActionID = "StepOver"
+	ActionStepInto         ActionID = "StepInto"
+	ActionSmartStepInto    ActionID = "SmartStepInto"
+	ActionStepOut          ActionID = "StepOut"
+	ActionStopDebug        ActionID = "Stop"
+
+	// Git / VCS
+	ActionCheckinProject ActionID = "CheckinProject"
+	ActionGitLog         ActionID = "ActivateVersionControlToolWindow"
+	ActionVcsPull        ActionID = "Vcs.UpdateProject"
+	ActionVcsPush        ActionID = "Vcs.Push"
+	ActionToggleDiff     ActionID = "Diff.ShowDiff"
+
+	// Tool Windows
+	ActionShowSettings      ActionID = "ShowSettings"
+	ActionToggleSidebar     ActionID = "ToggleSidebar"
+	ActionToggleDebugWindow ActionID = "ActivateDebugToolWindow"
+	ActionToggleProblems    ActionID = "ActivateProblemsViewToolWindow"
+	ActionToggleOutline     ActionID = "ActivateStructureToolWindow"
+	ActionToggleBottomPanel ActionID = "ToggleBottomPanel"
+	ActionToggleTerminal    ActionID = "ToggleTerminal"
+	ActionHideAllWindows    ActionID = "HideAllWindows"
+	ActionTabSwitcher       ActionID = "Switcher"
 )
 
 // Binding describes a single shortcut entry shown in Settings → Keymap.
@@ -77,87 +138,270 @@ func BaseBindings(preset string) []Binding {
 	switch preset {
 	case "winc":
 		return []Binding{
+			// 导航
 			{ID: ActionGotoDeclaration, Label: "智能跳转到实现 / 定义", Category: "导航", Stroke: "⌘B"},
 			{ID: ActionGotoImplementation, Label: "列出全部接口实现", Category: "导航", Stroke: "⇧⌘B"},
+			{ID: ActionGotoTypeDeclaration, Label: "跳转到类型定义", Category: "导航", Stroke: "⌥⇧⌘B"},
+			{ID: ActionGotoTest, Label: "在源码与测试文件间跳转", Category: "导航", Stroke: "⇧⌘T"},
 			{ID: ActionFindUsages, Label: "查找所有用法 (Find Usages)", Category: "导航", Stroke: "⇧⌘U"},
 			{ID: ActionBack, Label: "导航后退", Category: "导航", Stroke: "⌥⌘←"},
 			{ID: ActionForward, Label: "导航前进", Category: "导航", Stroke: "⌥⌘→"},
+			{ID: ActionLastEditLocation, Label: "跳转到上次编辑位置", Category: "导航", Stroke: "⇧⌘⌫"},
 			{ID: ActionSearchEverywhere, Label: "快速打开文件", Category: "导航", Stroke: "⌘P"},
 			{ID: ActionCommandPalette, Label: "命令面板 (Command Palette)", Category: "导航", Stroke: "⌘K"},
-			{ID: ActionFindInPath, Label: "悬浮全局搜索", Category: "搜索", Stroke: "⇧⌘F"},
+			{ID: ActionFileStructure, Label: "文件内符号结构", Category: "导航", Stroke: "⌘F12"},
+			{ID: ActionGotoSymbol, Label: "全工程符号搜索", Category: "导航", Stroke: "⌥⌘O"},
+			{ID: ActionQuickDefinition, Label: "快速定义预览", Category: "导航", Stroke: "⌥Space"},
+			{ID: ActionGotoLine, Label: "跳转到指定行", Category: "导航", Stroke: "⌘L"},
+			{ID: ActionSelectInTree, Label: "在文件树中定位当前文件", Category: "导航", Stroke: "⌥F1"},
+			{ID: ActionPrevMethod, Label: "上一个函数 / 方法", Category: "导航", Stroke: "⌃↑"},
+			{ID: ActionNextMethod, Label: "下一个函数 / 方法", Category: "导航", Stroke: "⌃↓"},
+			{ID: ActionNextError, Label: "下一个错误 / 警告", Category: "导航", Stroke: "F2"},
+			{ID: ActionPrevError, Label: "上一个错误 / 警告", Category: "导航", Stroke: "⇧F2"},
+			{ID: ActionPrevTab, Label: "切换到左侧标签页", Category: "导航", Stroke: "⌃←"},
+			{ID: ActionNextTab, Label: "切换到右侧标签页", Category: "导航", Stroke: "⌃→"},
+			{ID: ActionMoveToBracket, Label: "跳转到匹配括号", Category: "导航", Stroke: "⌃M"},
+
+			// 搜索
 			{ID: ActionFind, Label: "文件内查找", Category: "搜索", Stroke: "⌘F"},
+			{ID: ActionReplace, Label: "文件内替换", Category: "搜索", Stroke: "⌥⌘F"},
+			{ID: ActionFindNext, Label: "查找下一个", Category: "搜索", Stroke: "⌘G"},
+			{ID: ActionFindPrev, Label: "查找上一个", Category: "搜索", Stroke: "⇧⌘G"},
+			{ID: ActionFindInPath, Label: "悬浮全局搜索", Category: "搜索", Stroke: "⇧⌘F"},
+			{ID: ActionReplaceInPath, Label: "全局替换 (Replace in Files)", Category: "搜索", Stroke: "⇧⌘R"},
+
+			// 编辑
+			{ID: ActionDuplicateLine, Label: "复制当前行 / 选区", Category: "编辑", Stroke: "⇧⌘D"},
+			{ID: ActionDeleteLine, Label: "删除当前行", Category: "编辑", Stroke: "⌃⇧K"},
+			{ID: ActionToggleLineComment, Label: "切换行注释", Category: "编辑", Stroke: "⌘/"},
+			{ID: ActionToggleBlockComment, Label: "切换块注释", Category: "编辑", Stroke: "⌥⌘/"},
+			{ID: ActionExtendSelection, Label: "扩大语法选区", Category: "编辑", Stroke: "⌥↑"},
+			{ID: ActionShrinkSelection, Label: "缩小语法选区", Category: "编辑", Stroke: "⌥↓"},
+			{ID: ActionMoveLineUp, Label: "向上移动当前行", Category: "编辑", Stroke: "⌥⇧↑"},
+			{ID: ActionMoveLineDown, Label: "向下移动当前行", Category: "编辑", Stroke: "⌥⇧↓"},
+			{ID: ActionMoveStatementUp, Label: "向上移动语句块", Category: "编辑", Stroke: "⇧⌘↑"},
+			{ID: ActionMoveStatementDown, Label: "向下移动语句块", Category: "编辑", Stroke: "⇧⌘↓"},
+			{ID: ActionStartNewLine, Label: "在下方开启新行", Category: "编辑", Stroke: "⇧Enter"},
+			{ID: ActionStartNewLineBefore, Label: "在上方开启新行", Category: "编辑", Stroke: "⌥⌘Enter"},
+			{ID: ActionJoinLines, Label: "合并当前行与下一行", Category: "编辑", Stroke: "⌃⇧J"},
+			{ID: ActionToggleCase, Label: "切换大小写", Category: "编辑", Stroke: "⌥⇧U"},
 			{ID: ActionReformatCode, Label: "格式化并整理导入", Category: "编辑", Stroke: "⇧⌘I"},
+			{ID: ActionOptimizeImports, Label: "整理并优化导入", Category: "编辑", Stroke: "⌃⌥O"},
+			{ID: ActionCodeCompletion, Label: "触发代码补全", Category: "编辑", Stroke: "⌃Space"},
+			{ID: ActionQuickDoc, Label: "显示悬浮文档", Category: "编辑", Stroke: "F1"},
+			{ID: ActionCollapseAll, Label: "折叠全部代码块", Category: "编辑", Stroke: "⇧⌘-"},
+			{ID: ActionExpandAll, Label: "展开全部代码块", Category: "编辑", Stroke: "⇧⌘="},
+
+			// 重构
 			{ID: ActionRenameElement, Label: "跨文件重命名符号 (Rename)", Category: "重构", Stroke: "⌃⌘R"},
 			{ID: ActionShowIntentionActions, Label: "快速修复 / 自动导包 (Quick Fix)", Category: "重构", Stroke: "⌘."},
+
+			// 调试
+			{ID: ActionRunProject, Label: "运行当前配置", Category: "调试", Stroke: "⌃R"},
+			{ID: ActionDebugProject, Label: "调试当前配置", Category: "调试", Stroke: "⌃D"},
 			{ID: ActionToggleBreakpoint, Label: "打/消断点", Category: "调试", Stroke: "⌘F8"},
 			{ID: ActionResume, Label: "继续运行 (Continue)", Category: "调试", Stroke: "⌘R"},
 			{ID: ActionStepOver, Label: "单步跳过 (Step Over)", Category: "调试", Stroke: "F6"},
 			{ID: ActionStepInto, Label: "步入函数 (Step Into)", Category: "调试", Stroke: "F7"},
 			{ID: ActionSmartStepInto, Label: "智能步入 (Smart Step Into)", Category: "调试", Stroke: "⇧F7"},
+			{ID: ActionStepOut, Label: "跳出函数 (Step Out)", Category: "调试", Stroke: "⇧F6"},
+			{ID: ActionStopDebug, Label: "停止调试", Category: "调试", Stroke: "⌘F2"},
+
+			// Git
 			{ID: ActionCheckinProject, Label: "Git 提交面板", Category: "Git", Stroke: "⇧⌘K"},
-			{ID: ActionGitLog, Label: "打开 Git Log 历史图", Category: "Git", Stroke: "⇧⌘G"},
+			{ID: ActionGitLog, Label: "打开 Git Log 历史图", Category: "Git", Stroke: "⌥⌘G"},
+			{ID: ActionVcsPull, Label: "拉取远程更新 (Git Pull)", Category: "Git", Stroke: "⌥⌘P"},
+			{ID: ActionVcsPush, Label: "推送提交 (Git Push)", Category: "Git", Stroke: "⌥⇧⌘P"},
 			{ID: ActionToggleDiff, Label: "切换代码 / Diff 视图", Category: "Git", Stroke: "⌘D"},
+
+			// 窗口
 			{ID: ActionShowSettings, Label: "打开设置", Category: "窗口", Stroke: "⌘,"},
 			{ID: ActionToggleSidebar, Label: "展开/收起侧边栏", Category: "窗口", Stroke: "⌥⌘S"},
+			{ID: ActionToggleDebugWindow, Label: "打开调试工具窗口", Category: "窗口", Stroke: "⌘5"},
+			{ID: ActionToggleProblems, Label: "打开问题工具窗口", Category: "窗口", Stroke: "⌘6"},
+			{ID: ActionToggleOutline, Label: "展开/收起大纲结构", Category: "窗口", Stroke: "⌘7"},
 			{ID: ActionToggleBottomPanel, Label: "展开/收起底部面板", Category: "窗口", Stroke: "⇧⌘J"},
 			{ID: ActionToggleTerminal, Label: "展开/收起内置终端", Category: "窗口", Stroke: "⌥⌘T"},
+			{ID: ActionHideAllWindows, Label: "隐藏全部工具窗口 (专注模式)", Category: "窗口", Stroke: "⇧⌘F12"},
 			{ID: ActionTabSwitcher, Label: "切换最近标签页", Category: "窗口", Stroke: "⌃Tab"},
 		}
 	case "vscode":
 		return []Binding{
+			// 导航
 			{ID: ActionGotoDeclaration, Label: "跳转到定义 (Go to Definition)", Category: "导航", Stroke: "F12"},
 			{ID: ActionGotoImplementation, Label: "列出全部接口实现", Category: "导航", Stroke: "⌘F12"},
+			{ID: ActionGotoTypeDeclaration, Label: "跳转到类型定义", Category: "导航", Stroke: "⌥F12"},
+			{ID: ActionGotoTest, Label: "在源码与测试文件间跳转", Category: "导航", Stroke: "⇧⌘T"},
 			{ID: ActionFindUsages, Label: "查找所有引用 (Find References)", Category: "导航", Stroke: "⇧F12"},
 			{ID: ActionBack, Label: "导航后退", Category: "导航", Stroke: "⌃-"},
 			{ID: ActionForward, Label: "导航前进", Category: "导航", Stroke: "⌃⇧-"},
+			{ID: ActionLastEditLocation, Label: "跳转到上次编辑位置", Category: "导航", Stroke: "⇧⌘⌫"},
 			{ID: ActionSearchEverywhere, Label: "快速打开文件 (Quick Open)", Category: "导航", Stroke: "⌘P"},
 			{ID: ActionCommandPalette, Label: "命令面板 (Command Palette)", Category: "导航", Stroke: "⇧⌘P"},
-			{ID: ActionFindInPath, Label: "全局搜索 (Search in Files)", Category: "搜索", Stroke: "⇧⌘F"},
+			{ID: ActionFileStructure, Label: "文件内符号跳转 (Go to Symbol)", Category: "导航", Stroke: "⇧⌘O"},
+			{ID: ActionGotoSymbol, Label: "全工程符号搜索", Category: "导航", Stroke: "⌘T"},
+			{ID: ActionQuickDefinition, Label: "快速定义预览 (Peek Definition)", Category: "导航", Stroke: "⌥F1"},
+			{ID: ActionGotoLine, Label: "跳转到指定行", Category: "导航", Stroke: "⌃G"},
+			{ID: ActionSelectInTree, Label: "在文件树中定位当前文件", Category: "导航", Stroke: "⌥⌘E"},
+			{ID: ActionPrevMethod, Label: "上一个函数 / 方法", Category: "导航", Stroke: "⌃↑"},
+			{ID: ActionNextMethod, Label: "下一个函数 / 方法", Category: "导航", Stroke: "⌃↓"},
+			{ID: ActionNextError, Label: "下一个错误 / 警告", Category: "导航", Stroke: "F8"},
+			{ID: ActionPrevError, Label: "上一个错误 / 警告", Category: "导航", Stroke: "⇧F8"},
+			{ID: ActionPrevTab, Label: "切换到左侧标签页", Category: "导航", Stroke: "⌥⌘←"},
+			{ID: ActionNextTab, Label: "切换到右侧标签页", Category: "导航", Stroke: "⌥⌘→"},
+			{ID: ActionMoveToBracket, Label: "跳转到匹配括号", Category: "导航", Stroke: "⇧⌘\\"},
+
+			// 搜索
 			{ID: ActionFind, Label: "文件内查找", Category: "搜索", Stroke: "⌘F"},
+			{ID: ActionReplace, Label: "文件内替换", Category: "搜索", Stroke: "⌥⌘F"},
+			{ID: ActionFindNext, Label: "查找下一个", Category: "搜索", Stroke: "⌘G"},
+			{ID: ActionFindPrev, Label: "查找上一个", Category: "搜索", Stroke: "⇧F3"},
+			{ID: ActionFindInPath, Label: "全局搜索 (Search in Files)", Category: "搜索", Stroke: "⇧⌘F"},
+			{ID: ActionReplaceInPath, Label: "全局替换 (Replace in Files)", Category: "搜索", Stroke: "⇧⌘H"},
+
+			// 编辑
+			{ID: ActionDuplicateLine, Label: "向下复制当前行", Category: "编辑", Stroke: "⇧⌥↓"},
+			{ID: ActionDeleteLine, Label: "删除当前行", Category: "编辑", Stroke: "⇧⌘K"},
+			{ID: ActionToggleLineComment, Label: "切换行注释", Category: "编辑", Stroke: "⌘/"},
+			{ID: ActionToggleBlockComment, Label: "切换块注释", Category: "编辑", Stroke: "⇧⌥A"},
+			{ID: ActionExtendSelection, Label: "扩大选区 (Expand Selection)", Category: "编辑", Stroke: "⌃⇧→"},
+			{ID: ActionShrinkSelection, Label: "缩小选区 (Shrink Selection)", Category: "编辑", Stroke: "⌃⇧←"},
+			{ID: ActionMoveLineUp, Label: "向上移动当前行", Category: "编辑", Stroke: "⌥↑"},
+			{ID: ActionMoveLineDown, Label: "向下移动当前行", Category: "编辑", Stroke: "⌥↓"},
+			{ID: ActionMoveStatementUp, Label: "向上移动语句块", Category: "编辑", Stroke: "⇧⌥↑"},
+			{ID: ActionMoveStatementDown, Label: "向下移动语句块", Category: "编辑", Stroke: "⇧⌘↓"},
+			{ID: ActionStartNewLine, Label: "在下方插入空行", Category: "编辑", Stroke: "⌘Enter"},
+			{ID: ActionStartNewLineBefore, Label: "在上方插入空行", Category: "编辑", Stroke: "⇧⌘Enter"},
+			{ID: ActionJoinLines, Label: "合并行", Category: "编辑", Stroke: "⌃J"},
+			{ID: ActionToggleCase, Label: "切换大小写", Category: "编辑", Stroke: "⌥⇧U"},
 			{ID: ActionReformatCode, Label: "格式化文档 (Format Document)", Category: "编辑", Stroke: "⇧⌥F"},
+			{ID: ActionOptimizeImports, Label: "整理导入 (Organize Imports)", Category: "编辑", Stroke: "⇧⌥O"},
+			{ID: ActionCodeCompletion, Label: "触发代码补全", Category: "编辑", Stroke: "⌃Space"},
+			{ID: ActionQuickDoc, Label: "显示悬浮文档", Category: "编辑", Stroke: "⌥K"},
+			{ID: ActionCollapseAll, Label: "折叠全部代码块", Category: "编辑", Stroke: "⌥⌘-"},
+			{ID: ActionExpandAll, Label: "展开全部代码块", Category: "编辑", Stroke: "⌥⌘="},
+
+			// 重构
 			{ID: ActionRenameElement, Label: "重命名符号 (Rename Symbol)", Category: "重构", Stroke: "F2"},
 			{ID: ActionShowIntentionActions, Label: "快速修复 (Quick Fix)", Category: "重构", Stroke: "⌘."},
+
+			// 调试
+			{ID: ActionRunProject, Label: "运行当前配置", Category: "调试", Stroke: "⌃F5"},
+			{ID: ActionDebugProject, Label: "调试当前配置", Category: "调试", Stroke: "⌥F5"},
 			{ID: ActionToggleBreakpoint, Label: "打/消断点", Category: "调试", Stroke: "F9"},
 			{ID: ActionResume, Label: "继续运行 (Continue)", Category: "调试", Stroke: "F5"},
 			{ID: ActionStepOver, Label: "单步跳过 (Step Over)", Category: "调试", Stroke: "F10"},
 			{ID: ActionStepInto, Label: "步入函数 (Step Into)", Category: "调试", Stroke: "F11"},
-			{ID: ActionSmartStepInto, Label: "智能步入 (Smart Step Into)", Category: "调试", Stroke: "⇧F11"},
+			{ID: ActionSmartStepInto, Label: "智能步入 (Smart Step Into)", Category: "调试", Stroke: "⌥F11"},
+			{ID: ActionStepOut, Label: "跳出函数 (Step Out)", Category: "调试", Stroke: "⇧F11"},
+			{ID: ActionStopDebug, Label: "停止调试", Category: "调试", Stroke: "⇧F5"},
+
+			// Git
 			{ID: ActionCheckinProject, Label: "源代码管理 / Git 面板", Category: "Git", Stroke: "⇧⌘G"},
 			{ID: ActionGitLog, Label: "打开 Git Log 历史图", Category: "Git", Stroke: "⌃⇧G"},
+			{ID: ActionVcsPull, Label: "拉取远程更新 (Git Pull)", Category: "Git", Stroke: "⌥⌘P"},
+			{ID: ActionVcsPush, Label: "推送提交 (Git Push)", Category: "Git", Stroke: "⌥⇧⌘P"},
 			{ID: ActionToggleDiff, Label: "切换代码 / Diff 视图", Category: "Git", Stroke: "⌥⌘D"},
+
+			// 窗口
 			{ID: ActionShowSettings, Label: "打开设置", Category: "窗口", Stroke: "⌘,"},
 			{ID: ActionToggleSidebar, Label: "展开/收起侧边栏", Category: "窗口", Stroke: "⌘B"},
+			{ID: ActionToggleDebugWindow, Label: "打开调试工具窗口", Category: "窗口", Stroke: "⇧⌘D"},
+			{ID: ActionToggleProblems, Label: "打开问题面板 (Problems)", Category: "窗口", Stroke: "⇧⌘M"},
+			{ID: ActionToggleOutline, Label: "展开/收起大纲结构", Category: "窗口", Stroke: "⌥⌘7"},
 			{ID: ActionToggleBottomPanel, Label: "展开/收起底部面板", Category: "窗口", Stroke: "⌘J"},
 			{ID: ActionToggleTerminal, Label: "展开/收起内置终端", Category: "窗口", Stroke: "⌃`"},
+			{ID: ActionHideAllWindows, Label: "专注模式 (Zen Mode)", Category: "窗口", Stroke: "⌥⌘Z"},
 			{ID: ActionTabSwitcher, Label: "切换最近标签页", Category: "窗口", Stroke: "⌃Tab"},
 		}
 	default: // "idea" (GoLand / IntelliJ IDEA macOS)
 		return []Binding{
+			// 导航
 			{ID: ActionGotoDeclaration, Label: "智能跳转到实现 / 定义", Category: "导航", Stroke: "⌘B"},
 			{ID: ActionGotoImplementation, Label: "列出全部接口实现", Category: "导航", Stroke: "⌥⌘B"},
+			{ID: ActionGotoTypeDeclaration, Label: "跳转到类型定义", Category: "导航", Stroke: "⇧⌘B"},
+			{ID: ActionGotoTest, Label: "在源码与测试文件间跳转", Category: "导航", Stroke: "⇧⌘T"},
 			{ID: ActionFindUsages, Label: "查找所有用法 (Find Usages)", Category: "导航", Stroke: "⌥F7"},
-			{ID: ActionBack, Label: "导航后退", Category: "导航", Stroke: "⌘["},
-			{ID: ActionForward, Label: "导航前进", Category: "导航", Stroke: "⌘]"},
-			{ID: ActionSearchEverywhere, Label: "快速打开文件 / 命令", Category: "导航", Stroke: "⇧⌘O"},
+			{ID: ActionBack, Label: "导航后退 (Back)", Category: "导航", Stroke: "⌥⌘←"},
+			{ID: ActionForward, Label: "导航前进 (Forward)", Category: "导航", Stroke: "⌥⌘→"},
+			{ID: ActionLastEditLocation, Label: "跳转到上次编辑位置", Category: "导航", Stroke: "⇧⌘⌫"},
+			{ID: ActionSearchEverywhere, Label: "快速打开文件 (Go to File)", Category: "导航", Stroke: "⇧⌘O"},
 			{ID: ActionCommandPalette, Label: "查找操作 (Find Action)", Category: "导航", Stroke: "⇧⌘A"},
-			{ID: ActionFindInPath, Label: "悬浮全局搜索", Category: "搜索", Stroke: "⇧⌘F"},
-			{ID: ActionFind, Label: "文件内查找", Category: "搜索", Stroke: "⌘F"},
-			{ID: ActionReformatCode, Label: "格式化并整理导入 (gopls)", Category: "编辑", Stroke: "⌥⌘L"},
+			{ID: ActionFileStructure, Label: "文件结构 / 符号跳转 (File Structure)", Category: "导航", Stroke: "⌘F12"},
+			{ID: ActionGotoSymbol, Label: "全工程符号搜索 (Go to Symbol)", Category: "导航", Stroke: "⌥⌘O"},
+			{ID: ActionQuickDefinition, Label: "快速定义预览 (Quick Definition)", Category: "导航", Stroke: "⌘Y"},
+			{ID: ActionGotoLine, Label: "跳转到指定行 (Go to Line)", Category: "导航", Stroke: "⌘L"},
+			{ID: ActionSelectInTree, Label: "在文件树中定位当前文件 (Select In)", Category: "导航", Stroke: "⌥F1"},
+			{ID: ActionPrevMethod, Label: "上一个函数 / 方法 (Method Up)", Category: "导航", Stroke: "⌃↑"},
+			{ID: ActionNextMethod, Label: "下一个函数 / 方法 (Method Down)", Category: "导航", Stroke: "⌃↓"},
+			{ID: ActionNextError, Label: "下一个错误 / 警告", Category: "导航", Stroke: "F2"},
+			{ID: ActionPrevError, Label: "上一个错误 / 警告", Category: "导航", Stroke: "⇧F2"},
+			{ID: ActionPrevTab, Label: "切换到左侧标签页", Category: "导航", Stroke: "⌃←"},
+			{ID: ActionNextTab, Label: "切换到右侧标签页", Category: "导航", Stroke: "⌃→"},
+			{ID: ActionMoveToBracket, Label: "跳转到匹配括号", Category: "导航", Stroke: "⌃M"},
+
+			// 搜索
+			{ID: ActionFind, Label: "文件内查找 (Find)", Category: "搜索", Stroke: "⌘F"},
+			{ID: ActionReplace, Label: "文件内替换 (Replace)", Category: "搜索", Stroke: "⌘R"},
+			{ID: ActionFindNext, Label: "查找下一个", Category: "搜索", Stroke: "⌘G"},
+			{ID: ActionFindPrev, Label: "查找上一个", Category: "搜索", Stroke: "⇧⌘G"},
+			{ID: ActionFindInPath, Label: "全局搜索 (Find in Files)", Category: "搜索", Stroke: "⇧⌘F"},
+			{ID: ActionReplaceInPath, Label: "全局替换 (Replace in Files)", Category: "搜索", Stroke: "⇧⌘R"},
+
+			// 编辑
+			{ID: ActionDuplicateLine, Label: "复制当前行 / 选区 (Duplicate)", Category: "编辑", Stroke: "⌘D"},
+			{ID: ActionDeleteLine, Label: "删除当前行 (Delete Line)", Category: "编辑", Stroke: "⌘⌫"},
+			{ID: ActionToggleLineComment, Label: "切换行注释 (Line Comment)", Category: "编辑", Stroke: "⌘/"},
+			{ID: ActionToggleBlockComment, Label: "切换块注释 (Block Comment)", Category: "编辑", Stroke: "⌥⌘/"},
+			{ID: ActionExtendSelection, Label: "扩大语法选区 (Extend Selection)", Category: "编辑", Stroke: "⌥↑"},
+			{ID: ActionShrinkSelection, Label: "缩小语法选区 (Shrink Selection)", Category: "编辑", Stroke: "⌥↓"},
+			{ID: ActionMoveLineUp, Label: "向上移动当前行 (Move Line Up)", Category: "编辑", Stroke: "⌥⇧↑"},
+			{ID: ActionMoveLineDown, Label: "向下移动当前行 (Move Line Down)", Category: "编辑", Stroke: "⌥⇧↓"},
+			{ID: ActionMoveStatementUp, Label: "向上移动语句 (Move Statement Up)", Category: "编辑", Stroke: "⇧⌘↑"},
+			{ID: ActionMoveStatementDown, Label: "向下移动语句 (Move Statement Down)", Category: "编辑", Stroke: "⇧⌘↓"},
+			{ID: ActionStartNewLine, Label: "在下方开启新行 (Start New Line)", Category: "编辑", Stroke: "⇧Enter"},
+			{ID: ActionStartNewLineBefore, Label: "在上方开启新行 (Start Line Before)", Category: "编辑", Stroke: "⌥⌘Enter"},
+			{ID: ActionJoinLines, Label: "合并行 (Join Lines)", Category: "编辑", Stroke: "⌃⇧J"},
+			{ID: ActionToggleCase, Label: "切换大小写 (Toggle Case)", Category: "编辑", Stroke: "⇧⌘U"},
+			{ID: ActionReformatCode, Label: "格式化并整理导入 (Reformat Code)", Category: "编辑", Stroke: "⌥⌘L"},
+			{ID: ActionOptimizeImports, Label: "整理并优化导入 (Optimize Imports)", Category: "编辑", Stroke: "⌃⌥O"},
+			{ID: ActionCodeCompletion, Label: "触发代码补全 (Code Completion)", Category: "编辑", Stroke: "⌃Space"},
+			{ID: ActionQuickDoc, Label: "快速文档悬浮窗 (Quick Documentation)", Category: "编辑", Stroke: "F1"},
+			{ID: ActionCollapseAll, Label: "折叠全部代码块 (Collapse All)", Category: "编辑", Stroke: "⇧⌘-"},
+			{ID: ActionExpandAll, Label: "展开全部代码块 (Expand All)", Category: "编辑", Stroke: "⇧⌘="},
+
+			// 重构
 			{ID: ActionRenameElement, Label: "跨文件重命名符号 (Rename)", Category: "重构", Stroke: "⇧F6"},
-			{ID: ActionShowIntentionActions, Label: "快速修复 / 自动导包 (Quick Fix)", Category: "重构", Stroke: "⌥Enter"},
-			{ID: ActionToggleBreakpoint, Label: "打/消断点", Category: "调试", Stroke: "⌘F8"},
-			{ID: ActionResume, Label: "继续运行 (Continue)", Category: "调试", Stroke: "⌥⌘R"},
+			{ID: ActionShowIntentionActions, Label: "快速修复 / 自动导包 (Intention Actions)", Category: "重构", Stroke: "⌥Enter"},
+
+			// 调试
+			{ID: ActionRunProject, Label: "运行当前配置 (Run)", Category: "调试", Stroke: "⌃R"},
+			{ID: ActionDebugProject, Label: "调试当前配置 (Debug)", Category: "调试", Stroke: "⌃D"},
+			{ID: ActionToggleBreakpoint, Label: "打/消断点 (Toggle Breakpoint)", Category: "调试", Stroke: "⌘F8"},
+			{ID: ActionResume, Label: "继续运行 (Resume)", Category: "调试", Stroke: "⌥⌘R"},
 			{ID: ActionStepOver, Label: "单步跳过 (Step Over)", Category: "调试", Stroke: "F8"},
 			{ID: ActionStepInto, Label: "步入函数 (Step Into)", Category: "调试", Stroke: "F7"},
 			{ID: ActionSmartStepInto, Label: "智能步入 (Smart Step Into)", Category: "调试", Stroke: "⇧F7"},
-			{ID: ActionCheckinProject, Label: "Git 提交面板", Category: "Git", Stroke: "⌘K"},
-			{ID: ActionGitLog, Label: "打开 Git Log 历史图", Category: "Git", Stroke: "⌘9"},
-			{ID: ActionToggleDiff, Label: "切换代码 / Diff 视图", Category: "Git", Stroke: "⌘D"},
-			{ID: ActionShowSettings, Label: "打开设置", Category: "窗口", Stroke: "⌘,"},
-			{ID: ActionToggleSidebar, Label: "展开/收起侧边栏", Category: "窗口", Stroke: "⌘1"},
+			{ID: ActionStepOut, Label: "跳出函数 (Step Out)", Category: "调试", Stroke: "⇧F8"},
+			{ID: ActionStopDebug, Label: "停止调试 (Stop)", Category: "调试", Stroke: "⌘F2"},
+
+			// Git
+			{ID: ActionCheckinProject, Label: "Git 提交面板 (Commit)", Category: "Git", Stroke: "⌘K"},
+			{ID: ActionGitLog, Label: "打开 Git Log 历史图 (Git)", Category: "Git", Stroke: "⌘9"},
+			{ID: ActionVcsPull, Label: "拉取远程更新 (Update Project / Pull)", Category: "Git", Stroke: "⌘T"},
+			{ID: ActionVcsPush, Label: "推送提交 (Git Push)", Category: "Git", Stroke: "⇧⌘K"},
+			{ID: ActionToggleDiff, Label: "切换代码 / Diff 视图", Category: "Git", Stroke: "⌥⌘D"},
+
+			// 窗口
+			{ID: ActionShowSettings, Label: "打开设置 (Preferences)", Category: "窗口", Stroke: "⌘,"},
+			{ID: ActionToggleSidebar, Label: "展开/收起项目侧边栏 (Project)", Category: "窗口", Stroke: "⌘1"},
+			{ID: ActionToggleDebugWindow, Label: "打开调试工具窗口 (Debug)", Category: "窗口", Stroke: "⌘5"},
+			{ID: ActionToggleProblems, Label: "打开问题工具窗口 (Problems)", Category: "窗口", Stroke: "⌘6"},
+			{ID: ActionToggleOutline, Label: "展开/收起大纲结构 (Structure)", Category: "窗口", Stroke: "⌘7"},
 			{ID: ActionToggleBottomPanel, Label: "展开/收起底部面板", Category: "窗口", Stroke: "⌘J"},
-			{ID: ActionToggleTerminal, Label: "展开/收起内置终端", Category: "窗口", Stroke: "⌥F12"},
-			{ID: ActionTabSwitcher, Label: "切换最近标签页", Category: "窗口", Stroke: "⌃Tab"},
+			{ID: ActionToggleTerminal, Label: "展开/收起内置终端 (Terminal)", Category: "窗口", Stroke: "⌥F12"},
+			{ID: ActionHideAllWindows, Label: "隐藏全部工具窗口 (Hide All Windows)", Category: "窗口", Stroke: "⇧⌘F12"},
+			{ID: ActionTabSwitcher, Label: "切换最近标签页 (Switcher)", Category: "窗口", Stroke: "⌃Tab"},
 		}
 	}
 }
@@ -312,21 +556,21 @@ func stringToKey(s string) ui.Key {
 		return ui.KeyTab
 	case "SPACE":
 		return ui.KeySpace
-	case "BACKSPACE", "⌫":
+	case "BACKSPACE", "BACK_SPACE", "⌫":
 		return ui.KeyBackspace
 	case "DEL", "DELETE":
 		return ui.KeyDelete
-	case "UP", "↑":
+	case "UP", "KP_UP", "↑":
 		return ui.KeyUp
-	case "DOWN", "↓":
+	case "DOWN", "KP_DOWN", "↓":
 		return ui.KeyDown
-	case "LEFT", "←":
+	case "LEFT", "KP_LEFT", "←":
 		return ui.KeyLeft
-	case "RIGHT", "→":
+	case "RIGHT", "KP_RIGHT", "→":
 		return ui.KeyRight
-	case "-", "MINUS":
+	case "-", "MINUS", "SUBTRACT":
 		return ui.KeyMinus
-	case "=", "EQUALS":
+	case "=", "+", "EQUALS", "PLUS", "ADD":
 		return ui.KeyEqual
 	case ",", "COMMA":
 		return ui.KeyComma

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"os"
@@ -139,11 +140,45 @@ func Start(ctx context.Context, cfg ServerConfig, rootDir string, onDiag func(ur
 		}
 	}
 
+	// Share one background gopls daemon across multiple Go windows via `-remote=auto`
+	// so multi-project editing reuses a single module/type cache instead of multiplying RAM.
+	// Skip under `go test` or when custom -remote/-listen flags are provided.
+	if strings.EqualFold(baseCmd, "gopls") && flag.Lookup("test.v") == nil && os.Getenv("GODE_DISABLE_GOPLS_REMOTE") == "" {
+		hasRemoteOrListen := false
+		for _, a := range args {
+			if strings.HasPrefix(a, "-remote") || strings.HasPrefix(a, "-listen") {
+				hasRemoteOrListen = true
+				break
+			}
+		}
+		if !hasRemoteOrListen {
+			if len(args) == 0 {
+				args = []string{"-remote=auto", "serve", "-remote.listen.timeout=2m"}
+			} else if args[0] == "serve" {
+				args = append([]string{"-remote=auto", "serve", "-remote.listen.timeout=2m"}, args[1:]...)
+			} else {
+				args = append([]string{"-remote=auto"}, args...)
+			}
+		}
+	}
+
 	cmd := exec.Command(binPath, args...)
 	cmd.Dir = absRoot
 	env := os.Environ()
+	env = ensureEnvPathDir(env, filepath.Dir(binPath))
 	var initBuildFlags []string
 	readyStatus := "ready"
+	if strings.EqualFold(baseCmd, "gopls") {
+		if goBin := ResolveBinary("go"); goBin != "" {
+			env = ensureEnvPathDir(env, filepath.Dir(goBin))
+		}
+		if os.Getenv("GOGC") == "" {
+			env = appendOrReplaceEnv(env, "GOGC", "50")
+		}
+		if os.Getenv("GOMEMLIMIT") == "" {
+			env = appendOrReplaceEnv(env, "GOMEMLIMIT", "300MiB")
+		}
+	}
 	if cfg.LanguageID == "go" && !cfg.DisableAutoModReadonly && hasInconsistentVendor(absRoot) {
 		initBuildFlags = []string{"-mod=readonly"}
 		env = appendOrReplaceEnv(env, "GOFLAGS", appendModReadonly(os.Getenv("GOFLAGS")))
@@ -217,13 +252,50 @@ func hasInconsistentVendor(rootDir string) bool {
 	if strings.Contains(os.Getenv("GOFLAGS"), "-mod=") {
 		return false
 	}
-	cmd := exec.Command("go", "list", "-e", ".")
+	goBin := ResolveBinary("go")
+	if goBin == "" {
+		goBin = "go"
+	}
+	cmd := exec.Command(goBin, "list", "-e", ".")
 	cmd.Dir = rootDir
+	if filepath.IsAbs(goBin) {
+		cmd.Env = ensureEnvPathDir(os.Environ(), filepath.Dir(goBin))
+	}
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		return false
 	}
 	return strings.Contains(string(out), "inconsistent vendoring")
+}
+
+func ensureEnvPathDir(env []string, dir string) []string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" || dir == "." {
+		return env
+	}
+	cur := ""
+	idx := -1
+	for i, kv := range env {
+		if strings.HasPrefix(kv, "PATH=") {
+			cur = kv[len("PATH="):]
+			idx = i
+			break
+		}
+	}
+	for _, existing := range filepath.SplitList(cur) {
+		if filepath.Clean(existing) == filepath.Clean(dir) {
+			return env
+		}
+	}
+	next := dir
+	if cur != "" {
+		next = dir + string(filepath.ListSeparator) + cur
+	}
+	if idx >= 0 {
+		env[idx] = "PATH=" + next
+		return env
+	}
+	return append(env, "PATH="+next)
 }
 
 func appendModReadonly(existing string) string {
@@ -251,9 +323,14 @@ func findToolFallback(name string) string {
 		return ""
 	}
 	candidates := []string{
+		filepath.Join(home, ".g", "go", "bin", name),
+		filepath.Join(home, ".g", "bin", name),
 		filepath.Join(home, "go", "bin", name),
 		filepath.Join(home, "go_path", "bin", name),
 		filepath.Join(home, "gopath", "bin", name),
+		filepath.Join(home, "sdk", "go", "bin", name),
+		filepath.Join(home, ".asdf", "shims", name),
+		filepath.Join(home, ".mise", "shims", name),
 		filepath.Join(home, ".cargo", "bin", name),
 		filepath.Join(home, ".local", "bin", name),
 		filepath.Join(home, ".local", "share", "nvim", "mason", "bin", name),
@@ -371,20 +448,7 @@ func (c *Client) initialize(ctx context.Context) error {
 	if len(c.cfg.InitOptions) > 0 {
 		params["initializationOptions"] = c.cfg.InitOptions
 	} else if c.cfg.CanonicalKey() == "go" {
-		initOpts := map[string]any{
-			"hints": map[string]any{
-				"assignVariableTypes":    true,
-				"compositeLiteralFields": true,
-				"constantValues":         true,
-				"functionTypeParameters": true,
-				"parameterNames":         true,
-				"rangeVariableTypes":     true,
-			},
-		}
-		if len(c.buildFlags) > 0 {
-			initOpts["buildFlags"] = c.buildFlags
-		}
-		params["initializationOptions"] = initOpts
+		params["initializationOptions"] = c.defaultGoplsSettings()
 	} else if c.cfg.CanonicalKey() == "typescript" {
 		params["initializationOptions"] = map[string]any{
 			"hostInfo": "gode",
@@ -635,20 +699,7 @@ func (c *Client) handleServerRequest(msg rpcMessage) {
 				continue
 			}
 			if c.cfg.CanonicalKey() == "go" {
-				cfgMap := map[string]any{
-					"hints": map[string]any{
-						"assignVariableTypes":    true,
-						"compositeLiteralFields": true,
-						"constantValues":         true,
-						"functionTypeParameters": true,
-						"parameterNames":         true,
-						"rangeVariableTypes":     true,
-					},
-				}
-				if len(c.buildFlags) > 0 {
-					cfgMap["buildFlags"] = c.buildFlags
-				}
-				res[i] = cfgMap
+				res[i] = c.defaultGoplsSettings()
 				continue
 			}
 			res[i] = map[string]any{}
@@ -681,12 +732,53 @@ func (c *Client) handleServerRequest(msg rpcMessage) {
 	})
 }
 
+func (c *Client) defaultGoplsSettings() map[string]any {
+	opts := map[string]any{
+		"directoryFilters": []string{
+			"-**/node_modules",
+			"-**/.git",
+			"-**/vendor",
+			"-**/.codegraph",
+			"-**/dist",
+			"-**/build",
+			"-**/target",
+			"-**/.next",
+			"-**/.venv",
+			"-**/venv",
+		},
+		"diagnosticsDelay": "400ms",
+		"hints": map[string]any{
+			"assignVariableTypes":    true,
+			"compositeLiteralFields": true,
+			"constantValues":         true,
+			"functionTypeParameters": true,
+			"parameterNames":         true,
+			"rangeVariableTypes":     true,
+		},
+	}
+	if len(c.buildFlags) > 0 {
+		opts["buildFlags"] = c.buildFlags
+	}
+	return opts
+}
+
 func (c *Client) handleNotification(msg rpcMessage) {
 	switch msg.Method {
 	case "textDocument/publishDiagnostics":
 		var p PublishDiagnosticsParams
 		if err := json.Unmarshal(msg.Params, &p); err == nil && c.onDiagnostics != nil {
 			c.onDiagnostics(p.URI, p.Diagnostics)
+		}
+	case "window/showMessage":
+		var p struct {
+			Type    int    `json:"type"`
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal(msg.Params, &p); err == nil && p.Type == 1 && p.Message != "" {
+			_, _ = c.stderr.Write([]byte("lsp error: " + p.Message + "\n"))
+			if strings.Contains(p.Message, "Error loading workspace") && c.onStatus != nil {
+				c.onStatus("error: workspace load failed")
+			}
 		}
 	}
 }
