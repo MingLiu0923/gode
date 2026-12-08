@@ -107,7 +107,6 @@ func configureRuntimeMemory() {
 // Run parses command-line flags and launches Gode in GUI or MCP mode.
 func Run() {
 	configureRuntimeMemory()
-	hydrateLoginShellEnv()
 	parsed, err := ParseCLIArgs(os.Args[1:])
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -134,6 +133,8 @@ func Run() {
 		fmt.Printf("Installed Gode CLI launcher at %s\n", installed)
 		return
 	}
+
+	hydrateLoginShellEnv()
 
 	if parsed.DiffMode {
 		absA, errA := filepath.Abs(parsed.DiffFileA)
