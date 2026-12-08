@@ -1518,7 +1518,7 @@ func (a *App) explorerSidebarBody(c *ui.Context, p theme.Palette) {
 				FontSize(11).Bold().TextColor(p.Accent).Grow(1).MinWidth(0).SingleLine()
 			delBtn := ui.Row(c.Key("tree-multi-del")).Height(20).Padding(0, 7).Gap(4).AlignItems(ui.Center).
 				Radius(4).Background(p.Error.Alpha(0.14)).Cursor(ui.CursorPointer).
-				Tooltip(a.tr("删除所选项目 (⌘⌫ / Delete)", "Delete selected items (⌘⌫ / Delete)"))
+				Tooltip(fmt.Sprintf(a.tr("删除所选项目 (%s / Delete)", "Delete selected items (%s / Delete)"), keymap.DisplayStroke("⌘⌫")))
 			if delBtn.Hovered() {
 				delBtn.Background(p.Error.Alpha(0.24))
 			}
@@ -1700,10 +1700,10 @@ func (a *App) explorerSidebarBody(c *ui.Context, p theme.Palette) {
 				theme.DrawIcon(c, theme.IconFolder, 22, p.TextDim)
 				ui.Text(c, "当前工作区为空").FontSize(12).Bold().TextColor(p.TextMuted)
 				ui.Text(c, "选择一个本地项目文件夹即可开始编码").FontSize(11).TextColor(p.TextDim)
-				if wincPillBtn(c, p, "tree-empty-open", "打开文件夹... (⌘O)", true) {
+				if wincPillBtn(c, p, "tree-empty-open", fmt.Sprintf("打开文件夹... (%s)", keymap.DisplayStroke("⌘O")), true) {
 					a.pickFolderAndSwitch()
 				}
-				if wincPillBtn(c, p, "tree-empty-newwin", "新窗口打开项目 (⇧⌘N)", false) {
+				if wincPillBtn(c, p, "tree-empty-newwin", fmt.Sprintf("新窗口打开项目 (%s)", keymap.DisplayStroke("⇧⌘N")), false) {
 					a.pickFolderAndOpenNewWindow()
 				}
 			})
@@ -1848,7 +1848,7 @@ func (a *App) renderMultiSelectContextMenu(c *ui.Context, m *ui.Menu, targets []
 		a.statusMsg = fmt.Sprintf(a.tr("已复制 %d 个绝对路径", "Copied %d absolute path(s)"), len(targets))
 	}
 	m.Separator()
-	if m.Item(fmt.Sprintf(a.tr("删除选中的 %d 项", "Delete %d Selected Items"), len(deduped))).Danger().Trailing("⌘⌫").Chosen() {
+	if m.Item(fmt.Sprintf(a.tr("删除选中的 %d 项", "Delete %d Selected Items"), len(deduped))).Danger().Trailing(keymap.DisplayStroke("⌘⌫")).Chosen() {
 		a.requestDeleteTreePaths(deduped)
 	}
 	m.Separator()
@@ -1964,7 +1964,7 @@ func (a *App) renderTreeDirRow(c *ui.Context, p theme.Palette, n *treeNode, dept
 		if m.Item("重命名").Chosen() {
 			a.beginTreeRename(n.relPath)
 		}
-		if m.Item("删除目录").Danger().Trailing("⌘⌫").Chosen() {
+		if m.Item("删除目录").Danger().Trailing(keymap.DisplayStroke("⌘⌫")).Chosen() {
 			a.requestDeleteTreePaths([]string{n.relPath})
 		}
 		m.Separator()
@@ -2108,7 +2108,7 @@ func (a *App) renderTreeFileRow(c *ui.Context, p theme.Palette, n *treeNode, dep
 		if m.Item("重命名").Chosen() {
 			a.beginTreeRename(n.relPath)
 		}
-		if m.Item("删除文件").Danger().Trailing("⌘⌫").Chosen() {
+		if m.Item("删除文件").Danger().Trailing(keymap.DisplayStroke("⌘⌫")).Chosen() {
 			a.requestDeleteTreePaths([]string{n.relPath})
 		}
 		m.Separator()

@@ -1100,10 +1100,10 @@ func (a *App) bindEditorCallbacksForState(tab *editorTab, st *editor.State) {
 		if m.Item("智能跳转到实现 / 定义").Trailing(a.shortcutHint(keymap.ActionGotoDeclaration)).Chosen() {
 			a.smartJump(doc, st.Cursor())
 		}
-		if m.Item("快速定义预览 (Quick Definition)").Trailing("⌘Y").Chosen() {
+		if m.Item("快速定义预览 (Quick Definition)").Trailing(a.shortcutHint(keymap.ActionQuickDefinition)).Chosen() {
 			a.openQuickDefinitionPeek(doc, st.Cursor())
 		}
-		if m.Item("跳转到类型定义").Trailing("⇧⌘B").Chosen() {
+		if m.Item("跳转到类型定义").Trailing(a.shortcutHint(keymap.ActionGotoTypeDeclaration)).Chosen() {
 			a.jumpTypeDefinition(doc, st.Cursor())
 		}
 		if m.Item("查看接口 / 声明").Chosen() {
@@ -1123,16 +1123,17 @@ func (a *App) bindEditorCallbacksForState(tab *editorTab, st *editor.State) {
 			a.openFindBar(true)
 		}
 		pos := st.CursorPos()
-		if m.Item("折叠当前代码块").Trailing("⌘-").Chosen() {
+		if m.Item("折叠当前代码块").Trailing(keymap.DisplayStroke("⌘-")).Chosen() {
 			st.Fold(pos.Line)
 		}
-		if m.Item("展开当前代码块").Trailing("⌘=").Chosen() {
+		if m.Item("展开当前代码块").Trailing(keymap.DisplayStroke("⌘=")).Chosen() {
 			st.Unfold(pos.Line)
 		}
-		if m.Item("折叠全部 Import").Trailing("⇧⌘-").Chosen() {
+		if m.Item("折叠全部 Import").Trailing(a.shortcutHint(keymap.ActionCollapseAll)).Chosen() {
 			st.FoldImports()
 		}
-		if m.Item("选中下一个相同词 (多光标)").Trailing("⌃G").Chosen() {
+		nextOcc, _ := keymap.OccurrenceSelectionStrokes()
+		if m.Item("选中下一个相同词 (多光标)").Trailing(keymap.DisplayStroke(nextOcc)).Chosen() {
 			st.Run(editor.SelectNext)
 		}
 		m.Separator()

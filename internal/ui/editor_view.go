@@ -43,19 +43,21 @@ func (a *App) welcomeEmptyView(c *ui.Context, p theme.Palette) {
 			ui.Text(c, "原生多语言 IDE · Go / Java / TypeScript / Python / Rust · Passenger MCP").FontSize(12).TextColor(p.TextMuted)
 		})
 
+		openKey := keymap.DisplayStroke("⌘O")
+		newWinKey := keymap.DisplayStroke("⇧⌘N")
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-			if wincPillBtn(c, p, "empty-open-dir", "打开文件夹... ⌘O", true) {
+			if wincPillBtn(c, p, "empty-open-dir", "打开文件夹... "+openKey, true) {
 				a.pickFolderAndSwitch()
 			}
-			if wincPillBtn(c, p, "empty-new-win", "新窗口打开项目 ⇧⌘N", false) {
+			if wincPillBtn(c, p, "empty-new-win", "新窗口打开项目 "+newWinKey, false) {
 				a.pickFolderAndOpenNewWindow()
 			}
 			if len(a.files) > 0 {
-				if wincPillBtn(c, p, "empty-quick", "快速打开 ⌘P", false) {
+				if wincPillBtn(c, p, "empty-quick", "快速打开 "+keymap.DisplayStroke("⌘P"), false) {
 					a.openQuickOpen()
 				}
 			}
-			if wincPillBtn(c, p, "empty-cmd", "命令面板 ⇧⌘P", false) {
+			if wincPillBtn(c, p, "empty-cmd", "命令面板 "+a.shortcutHint(keymap.ActionCommandPalette), false) {
 				a.openCommandPalette()
 			}
 		})
@@ -98,7 +100,7 @@ func (a *App) welcomeEmptyView(c *ui.Context, p theme.Palette) {
 				})
 			})
 		} else {
-			ui.Text(c, "提示：按 ⌘O 选择任意本地项目目录；按 ⇧⌘N 可开启多个独立窗口同时开发多个项目").
+			ui.Text(c, fmt.Sprintf("提示：按 %s 选择任意本地项目目录；按 %s 可开启多个独立窗口同时开发多个项目", openKey, newWinKey)).
 				FontSize(11).TextColor(p.TextDim)
 		}
 	})
@@ -1062,7 +1064,7 @@ func (a *App) editorMinimapView(c *ui.Context, p theme.Palette, tab *editorTab, 
 
 	// Context menu for quick actions on the Code Navigation Map
 	mm.ContextMenu(func(m *ui.Menu) {
-		if m.Item(a.tr("跳转到符号大纲", "Go to Symbol")).Trailing("⌘F12").Chosen() {
+		if m.Item(a.tr("跳转到符号大纲", "Go to Symbol")).Trailing(a.shortcutHint(keymap.ActionFileStructure)).Chosen() {
 			a.symbolPickerOpen = true
 			a.symbolPickerQuery = ""
 			a.symbolPickerIdx = 0
@@ -1887,7 +1889,7 @@ func (a *App) splitEditorPane(c *ui.Context, p theme.Palette) {
 			if wincIconBtn(c, p, "split-swap", theme.IconLocate, 20, false, false, a.tr("切为主编辑区标签", "Open in primary editor")) {
 				a.openFileTab(splitTab.doc.AbsPath)
 			}
-			if wincIconBtn(c, p, "split-close", theme.IconClose, 20, false, false, a.tr("关闭右侧分屏 (⌘\\)", "Close split pane (⌘\\)")) {
+			if wincIconBtn(c, p, "split-close", theme.IconClose, 20, false, false, fmt.Sprintf(a.tr("关闭右侧分屏 (%s)", "Close split pane (%s)"), keymap.DisplayStroke("⌘\\"))) {
 				a.splitOpen = false
 			}
 		})

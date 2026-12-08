@@ -251,3 +251,20 @@ func TestPCShortcutHintsUsePlatformText(t *testing.T) {
 		}
 	}
 }
+
+// TestPCSettingsKeymapShowsPlatformStrokes verifies Settings -> Keymap shows
+// Ctrl+/Alt+/Shift+ text on Linux/Windows instead of macOS ⌘ glyphs, and lets
+// the filter match that platform text.
+func TestPCSettingsKeymapShowsPlatformStrokes(t *testing.T) {
+	simulatePCKeys(t)
+	app, tt, _, _ := newPresetTestApp(t, "idea")
+	app.openSettings("keymap")
+	app.settingsFilter = "Ctrl+Shift+F"
+	tt.Frame()
+	if !tt.HasText("Ctrl+Shift+F") {
+		t.Fatalf("expected Settings Keymap to render Ctrl+Shift+F on PC")
+	}
+	if tt.HasText("⇧⌘F") {
+		t.Fatalf("Settings Keymap must not display macOS glyph ⇧⌘F on Linux/Windows")
+	}
+}

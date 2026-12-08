@@ -1249,8 +1249,8 @@ func (a *App) terminalHeaderView(c *ui.Context, p theme.Palette, diags []engineD
 
 			wincSep(c, p)
 
-			// Terminal Find toggle (⌘F)
-			if wincIconBtn(c, p, "term-find-btn", theme.IconSearch, 22, a.termSearchOpen, false, a.tr("在终端中查找 (⌘F)", "Find in Terminal (⌘F)")) {
+			// Terminal Find toggle
+			if wincIconBtn(c, p, "term-find-btn", theme.IconSearch, 22, a.termSearchOpen, false, a.withShortcutHint(a.tr("在终端中查找", "Find in Terminal"), keymap.ActionFind)) {
 				if a.termSearchOpen {
 					a.closeTerminalSearch()
 					if searchTarget != nil && searchTarget.term != nil {
@@ -1556,10 +1556,10 @@ func (a *App) terminalSearchStrip(c *ui.Context, p theme.Palette, target *termSe
 		}
 
 		noMatches := target == nil || target.term == nil || st.Total == 0
-		if wincIconBtn(c, p, "term-search-prev", theme.IconPush, 20, false, noMatches, a.tr("上一个匹配 (⇧⌘G)", "Previous Match (⇧⌘G)")) {
+		if wincIconBtn(c, p, "term-search-prev", theme.IconPush, 20, false, noMatches, a.withShortcutHint(a.tr("上一个匹配", "Previous Match"), keymap.ActionFindPrev)) {
 			target.term.SearchPrevious()
 		}
-		if wincIconBtn(c, p, "term-search-next", theme.IconPull, 20, false, noMatches, a.tr("下一个匹配 (⌘G)", "Next Match (⌘G)")) {
+		if wincIconBtn(c, p, "term-search-next", theme.IconPull, 20, false, noMatches, a.withShortcutHint(a.tr("下一个匹配", "Next Match"), keymap.ActionFindNext)) {
 			target.term.SearchNext()
 		}
 		if wincIconBtn(c, p, "term-search-close", theme.IconClose, 20, false, false, a.tr("关闭查找 (Esc)", "Close Find (Esc)")) {
@@ -1967,16 +1967,16 @@ func (a *App) debugToolbarView(c *ui.Context, p theme.Palette, dbg *dap.Snapshot
 				a.controlDebug("stop")
 			}
 		case "paused":
-			if wincColoredIconBtn(c, p, "dbg-tb-cont", theme.IconPlay, 22, p.Success, a.tr("继续 (F9)", "Continue (F9)")) {
+			if wincColoredIconBtn(c, p, "dbg-tb-cont", theme.IconPlay, 22, p.Success, a.withShortcutHint(a.tr("继续", "Continue"), keymap.ActionResume)) {
 				a.controlDebug("continue")
 			}
-			if wincColoredIconBtn(c, p, "dbg-tb-over", theme.IconStepOvr, 22, p.Warning, a.tr("步过 (F8)", "Step Over (F8)")) {
+			if wincColoredIconBtn(c, p, "dbg-tb-over", theme.IconStepOvr, 22, p.Warning, a.withShortcutHint(a.tr("步过", "Step Over"), keymap.ActionStepOver)) {
 				a.controlDebug("step_over")
 			}
-			if wincIconBtn(c, p, "dbg-tb-in", theme.IconStepIn, 22, false, false, a.tr("步入 (F7)", "Step In (F7)")) {
+			if wincIconBtn(c, p, "dbg-tb-in", theme.IconStepIn, 22, false, false, a.withShortcutHint(a.tr("步入", "Step In"), keymap.ActionStepInto)) {
 				a.controlDebug("step_in")
 			}
-			if wincColoredIconBtn(c, p, "dbg-tb-smart", theme.IconSmartStep, 22, p.AIViolet, a.tr("智能步入 (⇧F7)", "Smart Step Into (⇧F7)")) {
+			if wincColoredIconBtn(c, p, "dbg-tb-smart", theme.IconSmartStep, 22, p.AIViolet, a.withShortcutHint(a.tr("智能步入", "Smart Step Into"), keymap.ActionSmartStepInto)) {
 				a.triggerSmartStepInto()
 			}
 			if wincPillBtn(c, p, "dbg-tb-out", a.tr("步出", "Step Out"), false) {
@@ -2541,7 +2541,7 @@ func (a *App) smartStepModal(c *ui.Context, p theme.Palette) {
 	}
 	wincFloatingCard(c, p, &a.smartStepOpen, 400, func() {
 		ui.Column(c).FillWidth().Padding(10, 12).Gap(6).Children(func() {
-			ui.Text(c, "智能步入目标 (Smart Step Into · ⇧F7)").FontSize(12).Bold().TextColor(p.Text)
+			ui.Text(c, fmt.Sprintf("智能步入目标 (Smart Step Into · %s)", a.shortcutHint(keymap.ActionSmartStepInto))).FontSize(12).Bold().TextColor(p.Text)
 			for i, tgt := range a.smartStepTargets {
 				t := tgt
 				row := ui.Row(c.Key(fmt.Sprintf("sst-%d-%d", i, t.ID))).Height(26).Padding(0, 8).Gap(8).

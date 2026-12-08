@@ -373,3 +373,38 @@ func TestDiscoverJetBrainsKeymapsCrossPlatform(t *testing.T) {
 		}
 	}
 }
+
+func TestParseAndDisplayTextStrokes(t *testing.T) {
+	cases := []struct {
+		in       string
+		cmd      ui.Modifiers
+		wantMods ui.Modifiers
+		wantKey  ui.Key
+	}{
+		{"Ctrl+Shift+F", ui.Ctrl, ui.Ctrl | ui.Shift, ui.KeyF},
+		{"ctrl+alt+k", ui.Ctrl, ui.Ctrl | ui.Alt, ui.KeyK},
+		{"Cmd+B", ui.Super, ui.Super, ui.KeyB},
+		{"Cmd+B", ui.Ctrl, ui.Ctrl, ui.KeyB},
+		{"Ctrl++", ui.Ctrl, ui.Ctrl, ui.KeyEqual},
+		{"⌘↵", ui.Ctrl, ui.Ctrl, ui.KeyEnter},
+	}
+	for _, tc := range cases {
+		m, k, ok := parseStroke(tc.in, tc.cmd)
+		if !ok || m != tc.wantMods || k != tc.wantKey {
+			t.Errorf("parseStroke(%q, %v) = (%v, %v, %v), want (%v, %v, true)",
+				tc.in, tc.cmd, m, k, ok, tc.wantMods, tc.wantKey)
+		}
+	}
+	if _, _, ok := parseStroke("Ctrl+", ui.Ctrl); ok {
+		t.Fatalf("expected trailing modifier without key to fail parsing")
+	}
+	if got := displayStroke("⌘↵", true); got != "Ctrl+Enter" {
+		t.Errorf("displayStroke(⌘↵, PC) = %q, want %q", got, "Ctrl+Enter")
+	}
+	if got := displayStroke("⌘↵", false); got != "⌘↵" {
+		t.Errorf("displayStroke(⌘↵, macOS) = %q, want %q", got, "⌘↵")
+	}
+	if got := displayStroke("Ctrl+Shift+F8", true); got != "Ctrl+Shift+F8" {
+		t.Errorf("displayStroke(Ctrl+Shift+F8, PC) = %q, want %q", got, "Ctrl+Shift+F8")
+	}
+}

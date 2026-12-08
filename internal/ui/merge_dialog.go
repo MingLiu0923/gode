@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"gode/internal/git"
+	"gode/internal/keymap"
 	"gode/internal/theme"
 )
 
@@ -607,7 +608,7 @@ func (a *App) renderIdeaMergeBody(c *ui.Context, p theme.Palette, mf *git.MergeF
 									if len(a.ideaMergeUndo) > 40 {
 										a.ideaMergeUndo = a.ideaMergeUndo[1:]
 									}
-									a.statusMsg = "已手工编辑合并结果（⌘Z 可撤销）"
+									a.statusMsg = fmt.Sprintf("已手工编辑合并结果（%s 可撤销）", keymap.DisplayStroke("⌘Z"))
 								}
 							})
 							ln++

@@ -13,6 +13,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"gode/internal/git"
+	"gode/internal/keymap"
 	"gode/internal/theme"
 )
 
@@ -330,7 +331,7 @@ func (a *App) gitLogFilterControls(c *ui.Context, p theme.Palette, uiSt *gitLogU
 		Bind(&uiSt.searchHandle).
 		Width(searchW).Height(24).Shrink(0).
 		Label(a.tr("筛选提交", "Filter Commits")).
-		Placeholder(a.tr("按说明或提交号筛选 (⌘F)", "Filter by message or SHA (⌘F)"))
+		Placeholder(fmt.Sprintf(a.tr("按说明或提交号筛选 (%s)", "Filter by message or SHA (%s)"), keymap.DisplayStroke("⌘F")))
 	if sf.Changed() || sf.Submitted() {
 		a.refreshGit()
 	}
@@ -1406,8 +1407,8 @@ func (a *App) gitLogDetailCol(c *ui.Context, p theme.Palette, uiSt *gitLogUIStat
 				})
 			}
 			keycap("↑/↓", a.tr("选择提交", "Navigate"))
-			keycap("⌘C", a.tr("复制 SHA", "Copy SHA"))
-			keycap("⌘F", a.tr("筛选", "Filter"))
+			keycap(keymap.DisplayStroke("⌘C"), a.tr("复制 SHA", "Copy SHA"))
+			keycap(keymap.DisplayStroke("⌘F"), a.tr("筛选", "Filter"))
 		})
 	})
 }

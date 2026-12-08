@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"slices"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
+	"gode/internal/keymap"
 	"gode/internal/theme"
 )
 
@@ -201,7 +203,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				})
 
 				pill.ContextMenu(func(m *ui.Menu) {
-					if m.Item(a.tr("关闭标签", "Close Tab")).Trailing("⌘W").Chosen() {
+					if m.Item(a.tr("关闭标签", "Close Tab")).Trailing(keymap.DisplayStroke("⌘W")).Chosen() {
 						closed = true
 					}
 					if m.Item(a.tr("关闭其他标签", "Close Other Tabs")).Disabled(len(a.openOrder) <= 1).Chosen() {
@@ -234,13 +236,13 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 							a.page = 1
 						}
 					}
-					if m.Item(a.tr("在右侧分屏打开", "Open in Split Right")).Trailing("⌘\\").Chosen() {
+					if m.Item(a.tr("在右侧分屏打开", "Open in Split Right")).Trailing(keymap.DisplayStroke("⌘\\")).Chosen() {
 						a.openInSplit(abs)
 					}
-					if m.Item(a.tr("向左移动标签", "Move Tab Left")).Trailing("⇧⌘[").Disabled(idx <= 0).Chosen() {
+					if m.Item(a.tr("向左移动标签", "Move Tab Left")).Trailing(keymap.DisplayStroke("⇧⌘[")).Disabled(idx <= 0).Chosen() {
 						a.moveTab(abs, -1)
 					}
-					if m.Item(a.tr("向右移动标签", "Move Tab Right")).Trailing("⇧⌘]").Disabled(idx >= len(a.openOrder)-1).Chosen() {
+					if m.Item(a.tr("向右移动标签", "Move Tab Right")).Trailing(keymap.DisplayStroke("⇧⌘]")).Disabled(idx >= len(a.openOrder)-1).Chosen() {
 						a.moveTab(abs, 1)
 					}
 					m.Separator()
@@ -443,7 +445,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					if wincIconBtn(c, p, "dbg-in", theme.IconStepIn, 24, false, false, a.tr("步入 (Step In)", "Step In")) {
 						a.controlDebug("step_in")
 					}
-					if wincColoredIconBtn(c, p, "dbg-smart-in", theme.IconSmartStep, 24, p.AIViolet, a.tr("智能步入 (⇧F7)", "Smart Step Into (⇧F7)")) {
+					if wincColoredIconBtn(c, p, "dbg-smart-in", theme.IconSmartStep, 24, p.AIViolet, a.withShortcutHint(a.tr("智能步入", "Smart Step Into"), keymap.ActionSmartStepInto)) {
 						a.triggerSmartStepInto()
 					}
 				}
@@ -462,7 +464,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 			}
 
 			// Minimalist Winc + (Quick Open) & ⌄ (Tab List Popover Menu)
-			if wincIconBtn(c, p, "tab-new", theme.IconPlus, 24, false, false, a.tr("快速打开文件 (⌘P)", "Quick Open (⌘P)")) {
+			if wincIconBtn(c, p, "tab-new", theme.IconPlus, 24, false, false, fmt.Sprintf(a.tr("快速打开文件 (%s)", "Quick Open (%s)"), keymap.DisplayStroke("⌘P"))) {
 				a.openQuickOpen()
 			}
 
@@ -663,7 +665,7 @@ func (a *App) renderTabListPopover(c *ui.Context, p theme.Palette, anchor ui.Ele
 			if a.splitOpen {
 				splitLbl = a.tr("关闭右侧分屏", "Close Split Editor")
 			}
-			if actionRow("tpop-split", splitLbl, "⌘\\", len(a.openOrder) == 0 && !a.splitOpen) {
+			if actionRow("tpop-split", splitLbl, keymap.DisplayStroke("⌘\\"), len(a.openOrder) == 0 && !a.splitOpen) {
 				a.tabListMenuOpen = false
 				a.toggleSplitPane()
 			}
@@ -842,7 +844,7 @@ func (a *App) tabSwitcherModal(c *ui.Context, p theme.Palette) {
 	wincFloatingCard(c, p, &a.tabSwitcherOpen, 440, func() {
 		ui.Column(c).FillWidth().Padding(8).Gap(3).Children(func() {
 			ui.Row(c).Padding(2, 8, 6, 8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, a.tr("最近访问标签 (⌃Tab)", "Recent Tabs (⌃Tab)")).FontSize(11).Bold().TextColor(p.TextDim).Grow(1)
+				ui.Text(c, a.withShortcutHint(a.tr("最近访问标签", "Recent Tabs"), keymap.ActionTabSwitcher)).FontSize(11).Bold().TextColor(p.TextDim).Grow(1)
 				ui.Text(c, a.tr("Enter 切换 · Esc 关闭", "Enter to switch · Esc to close")).FontSize(10.5).TextColor(p.TextDim)
 			})
 

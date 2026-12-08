@@ -830,9 +830,10 @@ func (a *App) settingsEditorPage(c *ui.Context, p theme.Palette) {
 			a.tr("使用空格缩进", "Insert Spaces"),
 			a.tr("按下 Tab 键时插入空格而非制表符（Go 文件默认保留 Tab）", "Insert spaces instead of tab characters when pressing Tab"),
 			&a.cfg.InsertSpaces, false)
+		saveKey := keymap.DisplayStroke("⌘S")
 		a.settingsSwitchRow(c, p, "ed-fmt",
 			a.tr("保存时自动格式化", "Format on Save"),
-			a.tr("按 ⌘S 或自动保存时调用已选格式化工具（在「格式化」页可按语言选择 gofmt / goimports / gofumpt / Prettier 等）", "Run selected formatter on save (configure per-language tools in Formatting)"),
+			fmt.Sprintf(a.tr("按 %s 或自动保存时调用已选格式化工具（在「格式化」页可按语言选择 gofmt / goimports / gofumpt / Prettier 等）", "Run selected formatter on save (configure per-language tools in Formatting)"), saveKey),
 			&a.cfg.FmtOnSave, false)
 		a.settingsSwitchRow(c, p, "ed-autofollow",
 			a.tr("自动跟随文件树", "Auto-Follow File Tree"),
@@ -855,7 +856,7 @@ func (a *App) settingsEditorPage(c *ui.Context, p theme.Palette) {
 			&a.cfg.InlayHints, false)
 		a.settingsSwitchRow(c, p, "ed-errlens",
 			a.tr("Error Lens", "Error Lens"),
-			a.tr("直接在报错行尾渲染编译错误摘要，配合 F2 / ⇧F2 快速跳转", "Render inline diagnostics directly at end of lines"),
+			fmt.Sprintf(a.tr("直接在报错行尾渲染编译错误摘要，配合 %s / %s 快速跳转", "Render inline diagnostics directly at end of lines"), a.shortcutHint(keymap.ActionNextError), a.shortcutHint(keymap.ActionPrevError)),
 			&a.cfg.ErrorLens, false)
 		a.settingsSwitchRow(c, p, "ed-codelens",
 			a.tr("Test CodeLens", "Test CodeLens"),
@@ -1042,9 +1043,10 @@ func (a *App) settingsFormattingPage(c *ui.Context, p theme.Palette) {
 				},
 			)
 		}
+		saveKey := keymap.DisplayStroke("⌘S")
 		a.settingsSwitchRow(c, p, "fmt-onsave",
 			a.tr("保存时自动格式化 (Format on Save)", "Format on Save"),
-			a.tr("按 ⌘S 保存文件时自动使用下方所选格式化工具执行格式化", "Format buffer with the configured language formatter on ⌘S"),
+			fmt.Sprintf(a.tr("按 %s 保存文件时自动使用下方所选格式化工具执行格式化", "Format buffer with the configured language formatter on %s"), saveKey),
 			&a.cfg.FmtOnSave, false)
 		a.settingsSwitchRow(c, p, "fmt-onautosave",
 			a.tr("自动保存时同步格式化", "Format on Auto-Save"),
@@ -1239,10 +1241,14 @@ func (a *App) settingsFormattingPage(c *ui.Context, p theme.Palette) {
 func (a *App) settingsGoLSPPage(c *ui.Context, p theme.Palette) {
 	settingsCard(c, p, a.tr("语言服务器通用策略", "Language Server Policy"), func() {
 		a.settingsSwitchRow(c, p, "go-mod", a.tr("Go vendor 不一致时自动降级 -mod=readonly", "Auto fallback -mod=readonly"), a.tr("无缝打开带过期 vendor/ 的 Go 仓库", "Open Go repos with stale vendor/ seamlessly"), &a.cfg.AutoModReadonly, false)
-		a.settingsSwitchRow(c, p, "go-impl", a.tr("Go 接口智能直达具体实现", "Smart Jump to Go Implementation"), a.tr("⌘B / ⌘Click 命中的是 Go interface 时自动跳过接口层直达唯一生产实现", "Jump directly from interface methods to concrete implementation"), &a.cfg.SmartJumpImpl, false)
+		cmdClick := "⌘Click"
+		if ui.Cmd == ui.Ctrl {
+			cmdClick = "Ctrl+Click"
+		}
+		a.settingsSwitchRow(c, p, "go-impl", a.tr("Go 接口智能直达具体实现", "Smart Jump to Go Implementation"), fmt.Sprintf(a.tr("%s / %s 命中的是 Go interface 时自动跳过接口层直达唯一生产实现", "Jump directly from interface methods to concrete implementation"), a.shortcutHint(keymap.ActionGotoDeclaration), cmdClick), &a.cfg.SmartJumpImpl, false)
 		a.settingsSwitchRow(c, p, "go-inlay", a.tr("行内参数名与类型提示 (LSP Inlay Hints)", "LSP Inlay Hints"), a.tr("对 Go / TypeScript / Rust / Python / Java 等支持 Inlay Hints 的 LSP 生效", "Enable inline parameter and type hints across LSPs"), &a.cfg.InlayHints, false)
-		a.settingsSwitchRow(c, p, "go-errlens", a.tr("行尾内联编译报错提示 (Error Lens)", "Inline Error Lens"), a.tr("直接在报错行尾渲染错误摘要，配合 F2 / ⇧F2 快速跳转", "Render diagnostics inline at line ends"), &a.cfg.ErrorLens, false)
-		a.settingsSwitchRow(c, p, "go-fmt", a.tr("保存时自动格式化与整理 imports", "Format & Organize Imports on Save"), a.tr("对所有已就绪的语言服务器生效（⌘S）", "Apply formatting on save for active LSP servers"), &a.cfg.FmtOnSave, true)
+		a.settingsSwitchRow(c, p, "go-errlens", a.tr("行尾内联编译报错提示 (Error Lens)", "Inline Error Lens"), fmt.Sprintf(a.tr("直接在报错行尾渲染错误摘要，配合 %s / %s 快速跳转", "Render diagnostics inline at line ends"), a.shortcutHint(keymap.ActionNextError), a.shortcutHint(keymap.ActionPrevError)), &a.cfg.ErrorLens, false)
+		a.settingsSwitchRow(c, p, "go-fmt", a.tr("保存时自动格式化与整理 imports", "Format & Organize Imports on Save"), fmt.Sprintf(a.tr("对所有已就绪的语言服务器生效（%s）", "Apply formatting on save for active LSP servers"), keymap.DisplayStroke("⌘S")), &a.cfg.FmtOnSave, true)
 	})
 
 	// Multi-language LSP live status & enable/disable dashboard
@@ -1712,12 +1718,17 @@ func (a *App) settingsKeymapPage(c *ui.Context, p theme.Palette) {
 	// 3. Keymap bindings table with live conflict detection & inline editing
 	conflicts := keymap.FindConflicts(a.bindings)
 	filter := strings.ToLower(strings.TrimSpace(a.settingsFilter))
+	ex1 := keymap.DisplayStroke("⌘B")
+	ex2 := keymap.DisplayStroke("⇧⌘F")
+	ex3 := keymap.DisplayStroke("⌥⌘L")
 	settingsCard(c, p, fmt.Sprintf(a.tr("快捷键列表（共 %d 项，点击右侧胶囊可修改）", "Keybindings (%d total — click pill to edit)"), len(a.bindings)), func() {
 		for idx, b := range a.bindings {
+			dispStroke := keymap.DisplayStroke(b.Stroke)
 			if filter != "" &&
 				!strings.Contains(strings.ToLower(b.Label), filter) &&
 				!strings.Contains(strings.ToLower(string(b.ID)), filter) &&
-				!strings.Contains(strings.ToLower(b.Stroke), filter) {
+				!strings.Contains(strings.ToLower(b.Stroke), filter) &&
+				!strings.Contains(strings.ToLower(dispStroke), filter) {
 				continue
 			}
 			isConflict := len(conflicts[b.Stroke]) > 1
@@ -1740,7 +1751,7 @@ func (a *App) settingsKeymapPage(c *ui.Context, p theme.Palette) {
 				})
 
 				if isEditing {
-					ui.TextInput(c.Key("km-edit-stroke"), &a.editingStrokeText).Width(100).AutoFocus().Placeholder("如 ⌘B 或 ⇧⌘F")
+					ui.TextInput(c.Key("km-edit-stroke"), &a.editingStrokeText).Width(116).AutoFocus().Placeholder(fmt.Sprintf(a.tr("如 %s 或 %s", "e.g. %s or %s"), ex1, ex2))
 					if wincPillBtn(c, p, "km-save:"+string(b.ID), a.tr("保存", "Save"), true) {
 						s := strings.TrimSpace(a.editingStrokeText)
 						if _, _, ok := keymap.ParseStroke(s); ok {
@@ -1750,9 +1761,9 @@ func (a *App) settingsKeymapPage(c *ui.Context, p theme.Palette) {
 							a.cfg.KeymapOverrides[string(b.ID)] = s
 							a.persistSettings()
 							a.editingActionID = ""
-							a.statusMsg = fmt.Sprintf("已更新 %s 快捷键为 %s", b.Label, s)
+							a.statusMsg = fmt.Sprintf("已更新 %s 快捷键为 %s", b.Label, keymap.DisplayStroke(s))
 						} else {
-							a.ideaImportErr = a.tr("无效快捷键格式，请输入如 ⌘B、⇧⌘F、⌥⌘L、F8", "Invalid shortcut format (e.g. ⌘B, ⇧⌘F, F8)")
+							a.ideaImportErr = fmt.Sprintf(a.tr("无效快捷键格式，请输入如 %s、%s、%s、F8", "Invalid shortcut format (e.g. %s, %s, %s, F8)"), ex1, ex2, ex3)
 						}
 					}
 					if wincPillBtn(c, p, "km-cancel:"+string(b.ID), a.tr("取消", "Cancel"), false) {
@@ -1774,11 +1785,11 @@ func (a *App) settingsKeymapPage(c *ui.Context, p theme.Palette) {
 						if isConflict {
 							col = p.Error
 						}
-						ui.Text(c, b.Stroke).FontSize(11.5).Bold().TextColor(col)
+						ui.Text(c, dispStroke).FontSize(11.5).Bold().TextColor(col)
 					})
 					if pill.Clicked() {
 						a.editingActionID = string(b.ID)
-						a.editingStrokeText = b.Stroke
+						a.editingStrokeText = dispStroke
 						a.ideaImportErr = ""
 					}
 				}

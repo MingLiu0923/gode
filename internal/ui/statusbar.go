@@ -243,7 +243,7 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 			if errs > 0 || warns > 0 {
 				probBtn := ui.Row(c.Key("sb-prob")).Height(26).Padding(0, 7).Gap(8).AlignItems(ui.Center).
 					Shrink(0).Radius(5).Cursor(ui.CursorPointer).Transition(theme.HoverTransition()).
-					Tooltip(a.tr("查看编译错误与警告 (⌘6)", "View Diagnostics (⌘6)"))
+					Tooltip(a.withShortcutHint(a.tr("查看编译错误与警告", "View Diagnostics"), keymap.ActionToggleProblems))
 				if probBtn.Hovered() {
 					probBtn.Background(p.Hover)
 				}
@@ -271,7 +271,7 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 			if a.cfg.ModuleEnabled("debug") && (len(bps) > 0 || (dbg != nil && (dbg.State == "starting" || dbg.State == "paused" || dbg.State == "running" || dbg.State == "error"))) {
 				bpBtn := ui.Row(c.Key("sb-dbg")).Height(26).Padding(0, 7).Gap(5).AlignItems(ui.Center).
 					Shrink(0).Radius(5).Cursor(ui.CursorPointer).Transition(theme.HoverTransition()).
-					Tooltip(a.tr("打开 Delve 调试器面板 (⌘5)", "Open Delve Debugger Panel (⌘5)"))
+					Tooltip(a.withShortcutHint(a.tr("打开 Delve 调试器面板", "Open Delve Debugger Panel"), keymap.ActionToggleDebugWindow))
 				if bpBtn.Hovered() {
 					bpBtn.Background(p.Hover)
 				}
@@ -307,10 +307,10 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					a.bottomTab = bottomDebug
 				}
 				bpBtn.ContextMenu(func(m *ui.Menu) {
-					if m.Item(a.tr("查看全部断点", "View All Breakpoints")).Trailing("⇧⌘F8").Chosen() {
+					if m.Item(a.tr("查看全部断点", "View All Breakpoints")).Trailing(a.shortcutHint(keymap.ActionViewBreakpoints)).Chosen() {
 						a.openBreakpointsModal()
 					}
-					if m.Item(a.tr("打开调试面板", "Open Debug Panel")).Trailing("⌘5").Chosen() {
+					if m.Item(a.tr("打开调试面板", "Open Debug Panel")).Trailing(a.shortcutHint(keymap.ActionToggleDebugWindow)).Chosen() {
 						a.showBottom = true
 						a.bottomTab = bottomDebug
 					}
@@ -351,7 +351,7 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					ui.Textf(c, "%d:%d", pos.Line+1, pos.Col+1).FontSize(12.5).TextColor(p.TextMuted).FontFeatures("tnum").SingleLine()
 				})
 				lnBtn.ContextMenu(func(m *ui.Menu) {
-					if m.Item(a.tr("跳转到指定行...", "Go to Line...")).Trailing("⌘L").Chosen() {
+					if m.Item(a.tr("跳转到指定行...", "Go to Line...")).Trailing(a.shortcutHint(keymap.ActionGotoLine)).Chosen() {
 						a.gotoLineOpen = true
 						a.gotoLineInput = fmt.Sprintf("%d", pos.Line+1)
 					}

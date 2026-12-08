@@ -17,6 +17,7 @@ import (
 	"github.com/egoist/mygo/ui/editor"
 
 	"gode/internal/git"
+	"gode/internal/keymap"
 	"gode/internal/theme"
 )
 
@@ -998,7 +999,7 @@ func (a *App) finishDiffGitOp(dt *diffTab, relSlash, label, repoRoot string, und
 		a.statusMsg = label + a.tr("完成（无法撤回）", " complete (cannot be undone)")
 		return
 	}
-	a.notifyToast(label+a.tr("完成", " complete"), a.tr("按 ⌘Z 或点击 Diff 栏「撤回」可恢复更改", "Press ⌘Z or click Undo in Diff bar to restore"), "info")
+	a.notifyToast(label+a.tr("完成", " complete"), fmt.Sprintf(a.tr("按 %s 或点击 Diff 栏「撤回」可恢复更改", "Press %s or click Undo in Diff bar to restore"), keymap.DisplayStroke("⌘Z")), "info")
 }
 
 // --- Independent Diff Tab View (Single-File, All Changes, Stash) ---
@@ -1066,7 +1067,7 @@ func (a *App) diffTabView(c *ui.Context, p theme.Palette, dt *diffTab) {
 				FontSize(12).TextColor(p.TextMuted)
 			if lastUndo, ok := a.latestDiffUndoFor(dt.RelPath); ok {
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(4, 0, 0, 0).Children(func() {
-					lbl := fmt.Sprintf(a.tr("↩ 撤回「%s」(⌘Z)", "↩ Undo %q (⌘Z)"), lastUndo.Label)
+					lbl := fmt.Sprintf(a.tr("↩ 撤回「%s」(%s)", "↩ Undo %q (%s)"), lastUndo.Label, keymap.DisplayStroke("⌘Z"))
 					if wincPillBtn(c, p, "dh-empty-undo:"+dt.Key, lbl, true) {
 						a.undoDiffOp(dt)
 					}
@@ -1165,13 +1166,13 @@ func (a *App) renderDiffSubHeader(
 
 			// Undo / Redo diff operations (works even after the last hunk is reverted/staged!)
 			if lastUndo, ok := a.latestDiffUndoFor(rel); ok {
-				tip := fmt.Sprintf(a.tr("撤回「%s」(⌘Z)", "Undo %q (⌘Z)"), lastUndo.Label)
+				tip := fmt.Sprintf(a.tr("撤回「%s」(%s)", "Undo %q (%s)"), lastUndo.Label, keymap.DisplayStroke("⌘Z"))
 				if diffMicroTextBtn(c, p, "dh-undo:"+dt.Key, "↩ "+a.tr("撤回", "Undo"), true, tip) {
 					a.undoDiffOp(dt)
 				}
 			}
 			if _, ok := a.latestDiffHistory(a.diffRedoStack, dt); ok {
-				if diffMicroTextBtn(c, p, "dh-redo:"+dt.Key, "↪ "+a.tr("重做", "Redo"), false, a.tr("重做上次撤回的差异操作 (⇧⌘Z)", "Redo last undone diff action (⇧⌘Z)")) {
+				if diffMicroTextBtn(c, p, "dh-redo:"+dt.Key, "↪ "+a.tr("重做", "Redo"), false, fmt.Sprintf(a.tr("重做上次撤回的差异操作 (%s)", "Redo last undone diff action (%s)"), keymap.DisplayStroke("⇧⌘Z"))) {
 					a.redoDiffOp(dt)
 				}
 			}
@@ -1351,13 +1352,13 @@ func (a *App) renderMultiFileDiffTab(c *ui.Context, p theme.Palette, dt *diffTab
 				a.persistSettings()
 			}
 			if last, ok := a.latestDiffHistory(a.diffUndoStack, dt); ok {
-				tip := fmt.Sprintf(a.tr("撤回「%s」(⌘Z)", "Undo %q (⌘Z)"), last.Label)
+				tip := fmt.Sprintf(a.tr("撤回「%s」(%s)", "Undo %q (%s)"), last.Label, keymap.DisplayStroke("⌘Z"))
 				if diffMicroTextBtn(c, p, "dm-undo:"+dt.Key, "↩ "+a.tr("撤回", "Undo"), true, tip) {
 					a.undoDiffOp(dt)
 				}
 			}
 			if _, ok := a.latestDiffHistory(a.diffRedoStack, dt); ok {
-				if diffMicroTextBtn(c, p, "dm-redo:"+dt.Key, "↪ "+a.tr("重做", "Redo"), false, a.tr("重做 (⇧⌘Z)", "Redo (⇧⌘Z)")) {
+				if diffMicroTextBtn(c, p, "dm-redo:"+dt.Key, "↪ "+a.tr("重做", "Redo"), false, fmt.Sprintf(a.tr("重做 (%s)", "Redo (%s)"), keymap.DisplayStroke("⇧⌘Z"))) {
 					a.redoDiffOp(dt)
 				}
 			}
@@ -1401,7 +1402,7 @@ func (a *App) renderMultiFileDiffTab(c *ui.Context, p theme.Palette, dt *diffTab
 			ui.Text(c, a.tr("修改任意文件后，此处将统一汇总展示所有文件差异。", "Modified files will appear here as a unified diff stream.")).
 				FontSize(12).TextColor(p.TextMuted)
 			if last, ok := a.latestDiffHistory(a.diffUndoStack, dt); ok {
-				lbl := fmt.Sprintf(a.tr("↩ 撤回「%s」(⌘Z)", "↩ Undo %q (⌘Z)"), last.Label)
+				lbl := fmt.Sprintf(a.tr("↩ 撤回「%s」(%s)", "↩ Undo %q (%s)"), last.Label, keymap.DisplayStroke("⌘Z"))
 				if wincPillBtn(c, p, "dm-empty-undo:"+dt.Key, lbl, true) {
 					a.undoDiffOp(dt)
 				}

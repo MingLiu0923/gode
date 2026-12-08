@@ -646,6 +646,11 @@ func parseStroke(stroke string, cmd ui.Modifiers) (ui.Modifiers, ui.Key, bool) {
 			mods |= cmd
 			s = strings.TrimPrefix(s, "⌘")
 		default:
+			if rest, mod, ok := cutModifierPrefix(s, cmd); ok {
+				mods |= mod
+				s = rest
+				continue
+			}
 			key := stringToKey(s)
 			if key == ui.KeyUnknown {
 				return 0, ui.KeyUnknown, false
@@ -654,6 +659,31 @@ func parseStroke(stroke string, cmd ui.Modifiers) (ui.Modifiers, ui.Key, bool) {
 		}
 	}
 	return 0, ui.KeyUnknown, false
+}
+
+// cutModifierPrefix strips one leading "Ctrl+", "Alt+", "Shift+", "Cmd+", or
+// "Super+" token (case-insensitive) so Linux/Windows text strokes parse too.
+func cutModifierPrefix(s string, cmd ui.Modifiers) (rest string, mod ui.Modifiers, ok bool) {
+	idx := strings.IndexByte(s, '+')
+	if idx <= 0 {
+		return "", 0, false
+	}
+	tok := strings.ToUpper(strings.TrimSpace(s[:idx]))
+	switch tok {
+	case "CTRL", "CONTROL":
+		mod = ui.Ctrl
+	case "ALT", "OPT", "OPTION":
+		mod = ui.Alt
+	case "SHIFT":
+		mod = ui.Shift
+	case "CMD", "COMMAND", "META":
+		mod = cmd
+	case "SUPER":
+		mod = ui.Super
+	default:
+		return "", 0, false
+	}
+	return strings.TrimSpace(s[idx+1:]), mod, true
 }
 
 func keyToString(k ui.Key) string {
@@ -722,7 +752,7 @@ func keyToString(k ui.Key) string {
 func stringToKey(s string) ui.Key {
 	u := strings.ToUpper(strings.TrimSpace(s))
 	switch u {
-	case "ENTER", "RETURN":
+	case "ENTER", "RETURN", "↵":
 		return ui.KeyEnter
 	case "ESC", "ESCAPE":
 		return ui.KeyEscape

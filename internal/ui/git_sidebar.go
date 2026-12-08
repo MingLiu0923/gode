@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"gode/internal/git"
+	"gode/internal/keymap"
 	"gode/internal/theme"
 )
 
@@ -1217,7 +1218,7 @@ func (a *App) gitSidebarCommitComposer(c *ui.Context, p theme.Palette, st git.St
 			ui.Box(c).FillWidth().Height(54).Shrink(0).Padding(2, 4, 2, 4).Children(func() {
 				ta := ui.TextArea(c.Key("git-commit-msg"), &a.gitCommitMsg).Fill().
 					Background(ui.Transparent).BorderWidth(0).
-					Placeholder(a.tr("提交信息 (⌘↵ 提交)", "Commit message (⌘↵ to commit)"))
+					Placeholder(fmt.Sprintf(a.tr("提交信息 (%s 提交)", "Commit message (%s to commit)"), keymap.DisplayStroke("⌘↵")))
 				if ta.Focused() && c.Shortcut(ui.Cmd, ui.KeyEnter) {
 					doCommit(false, false)
 				}

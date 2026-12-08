@@ -91,7 +91,8 @@ func (a *App) breakpointsModal(c *ui.Context, p theme.Palette) {
 				ui.Column(c).Grow(1).Center().Gap(8).Padding(24).Children(func() {
 					ui.Box(c).Width(14).Height(14).Radius(7).Background(p.Error.Alpha(0.30))
 					ui.Text(c, a.tr("当前没有设置断点", "No Breakpoints Set")).FontSize(13.5).Bold().TextColor(p.Text)
-					ui.Text(c, a.tr("点击编辑器行号区域，或按 ⌘F8 在当前行添加/取消断点。", "Click the editor gutter or press ⌘F8 to toggle a line breakpoint.")).
+					toggleHint := a.shortcutHint(keymap.ActionToggleBreakpoint)
+					ui.Text(c, fmt.Sprintf(a.tr("点击编辑器行号区域，或按 %s 在当前行添加/取消断点。", "Click the editor gutter or press %s to toggle a line breakpoint."), toggleHint)).
 						FontSize(11.5).TextColor(p.TextMuted)
 				})
 				return

@@ -302,7 +302,7 @@ func (a *App) editorFindBar(c *ui.Context, p theme.Palette, tab *editorTab) {
 			if searchOptChip(c, p, "find-regex", ".*", a.findRegex, "正则表达式") {
 				a.findRegex = !a.findRegex
 			}
-			if wincIconBtn(c, p, "find-prev", theme.IconBack, 20, false, len(matches) == 0, "上一个 (⇧Enter)") {
+			if wincIconBtn(c, p, "find-prev", theme.IconBack, 20, false, len(matches) == 0, fmt.Sprintf("上一个 (%s)", keymap.DisplayStroke("⇧Enter"))) {
 				jumpToMatch(a.findMatchIdx - 1)
 			}
 			if wincIconBtn(c, p, "find-next", theme.IconForward, 20, false, len(matches) == 0, "下一个 (Enter)") {
@@ -360,7 +360,7 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 		},
 		{
 			ID: "goto-symbol", Category: "导航", Title: "跳转到文件内符号 (File Structure)",
-			Shortcut: "⌘F12",
+			Shortcut: a.shortcutHint(keymap.ActionFileStructure),
 			Run:      func() { a.openSymbolPicker() },
 		},
 		{
@@ -485,7 +485,7 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 		},
 		{
 			ID: "recent-files", Category: "导航", Title: "最近访问的文件 (Recent Files)",
-			Shortcut: "⌘E",
+			Shortcut: keymap.DisplayStroke("⌘E"),
 			Run: func() {
 				a.recentFilesOpen = true
 				a.recentFilesQuery = ""
@@ -494,7 +494,7 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 		},
 		{
 			ID: "quick-def-peek", Category: "导航", Title: "快速定义浮窗预览 (Quick Definition Peek)",
-			Shortcut: "⌘Y",
+			Shortcut: a.shortcutHint(keymap.ActionQuickDefinition),
 			Run: func() {
 				if tab != nil {
 					a.openQuickDefinitionPeek(tab.doc, tab.editor.Cursor())
@@ -503,7 +503,7 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 		},
 		{
 			ID: "replace-in-files", Category: "搜索", Title: "全局搜索与替换 (Replace in Files)",
-			Shortcut: "⇧⌘R",
+			Shortcut: a.shortcutHint(keymap.ActionReplaceInPath),
 			Run: func() {
 				a.searchReplaceOpen = true
 				a.openSearchDialog("")
@@ -511,7 +511,7 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 		},
 		{
 			ID: "next-error", Category: "导航", Title: "跳转到下一处编译错误 / 警告",
-			Shortcut: "F2",
+			Shortcut: a.shortcutHint(keymap.ActionNextError),
 			Run: func() {
 				if tab != nil {
 					a.jumpDiagnostic(tab, +1)
@@ -520,17 +520,17 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 		},
 		{
 			ID: "ws-symbols", Category: "导航", Title: "全工程符号搜索 (Workspace Symbols)",
-			Shortcut: "⌘⌥O",
+			Shortcut: a.shortcutHint(keymap.ActionGotoSymbol),
 			Run:      func() { a.openWorkspaceSymbols() },
 		},
 		{
 			ID: "bookmarks", Category: "导航", Title: "打开书签列表 (Bookmarks)",
-			Shortcut: "⌘F3",
+			Shortcut: a.shortcutHint(keymap.ActionShowBookmarks),
 			Run:      func() { a.bookmarksOpen = true },
 		},
 		{
 			ID: "split-editor", Category: "视图", Title: "切换左右分屏编辑器 (Split Editor)",
-			Shortcut: "⌘\\",
+			Shortcut: keymap.DisplayStroke("⌘\\"),
 			Run:      func() { a.toggleSplitPane() },
 		},
 		{
@@ -636,12 +636,12 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 		},
 		{
 			ID: "open-folder", Category: "项目", Title: "打开本地项目文件夹...",
-			Shortcut: "⌘O",
+			Shortcut: keymap.DisplayStroke("⌘O"),
 			Run:      func() { a.pickFolderAndSwitch() },
 		},
 		{
 			ID: "open-folder-new-window", Category: "项目", Title: "在新窗口中打开项目文件夹（多项目并行开发）...",
-			Shortcut: "⇧⌘N",
+			Shortcut: keymap.DisplayStroke("⇧⌘N"),
 			Run:      func() { a.pickFolderAndOpenNewWindow() },
 		},
 		{

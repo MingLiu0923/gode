@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"gode/internal/engine"
+	"gode/internal/keymap"
 	"gode/internal/theme"
 )
 
@@ -242,7 +243,7 @@ func (a *App) searchDialogModal(c *ui.Context, p theme.Palette) {
 						a.searchTreeMode = !a.searchTreeMode
 					}
 
-					if searchOptChip(c, p, "sd-rep-tog", a.tr("替换", "Replace"), a.searchReplaceOpen, a.tr("展开/收起全局替换 (⇧⌘R)", "Toggle Global Replace (⇧⌘R)")) {
+					if searchOptChip(c, p, "sd-rep-tog", a.tr("替换", "Replace"), a.searchReplaceOpen, a.withShortcutHint(a.tr("展开/收起全局替换", "Toggle Global Replace"), keymap.ActionReplaceInPath)) {
 						a.searchReplaceOpen = !a.searchReplaceOpen
 					}
 					if wincPillBtn(c, p, "sd-dock", a.tr("固定到面板", "Dock"), false) {

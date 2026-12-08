@@ -12,6 +12,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"gode/internal/engine"
+	"gode/internal/keymap"
 	"gode/internal/theme"
 )
 
@@ -189,7 +190,7 @@ func (a *App) workspaceSymbolsModal(c *ui.Context, p theme.Palette) {
 		ui.Column(c).FillWidth().Padding(10).Gap(6).Children(func() {
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 				theme.DrawIcon(c, theme.IconCode, 13, p.Accent)
-				inp := ui.SearchField(c, &a.wsSymbolsQuery).Grow(1).AutoFocus().Placeholder("全工程符号搜索 (⌘⌥O · gopls workspace/symbol)...")
+				inp := ui.SearchField(c, &a.wsSymbolsQuery).Grow(1).AutoFocus().Placeholder(fmt.Sprintf("全工程符号搜索 (%s · gopls workspace/symbol)...", a.shortcutHint(keymap.ActionGotoSymbol)))
 				if inp.Submitted() {
 					submitted = true
 				}
@@ -294,7 +295,7 @@ func (a *App) recentFilesModal(c *ui.Context, p theme.Palette) {
 		ui.Column(c).FillWidth().Padding(10).Gap(6).Children(func() {
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 				theme.DrawIcon(c, theme.IconClock, 13, p.Accent)
-				inp := ui.SearchField(c, &a.recentFilesQuery).Grow(1).AutoFocus().Placeholder("最近访问的文件 (⌘E · 含已关闭文件)...")
+				inp := ui.SearchField(c, &a.recentFilesQuery).Grow(1).AutoFocus().Placeholder(fmt.Sprintf("最近访问的文件 (%s · 含已关闭文件)...", keymap.DisplayStroke("⌘E")))
 				if inp.Submitted() {
 					submitted = true
 				}
