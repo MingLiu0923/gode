@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
 
@@ -13,6 +15,39 @@ import (
 	"gode/internal/keymap"
 	"gode/internal/theme"
 )
+
+type ideaMergeUIState struct {
+	vScroll           ui.ScrollState
+	hScrollL          ui.ScrollState
+	hScrollM          ui.ScrollState
+	hScrollR          ui.ScrollState
+	collapseUnchanged bool
+	expandedGaps      map[int]bool
+	editHunk          int
+	editLine          int
+	needsAutoScroll   bool
+}
+
+var (
+	ideaMergeStateMu sync.Mutex
+	ideaMergeStates  = map[*App]*ideaMergeUIState{}
+)
+
+func (a *App) ideaMergeState() *ideaMergeUIState {
+	ideaMergeStateMu.Lock()
+	defer ideaMergeStateMu.Unlock()
+	st, ok := ideaMergeStates[a]
+	if !ok {
+		st = &ideaMergeUIState{
+			collapseUnchanged: true,
+			expandedGaps:      map[int]bool{},
+			editHunk:          -1,
+			editLine:          -1,
+		}
+		ideaMergeStates[a] = st
+	}
+	return st
+}
 
 // openConflictsDialog opens IntelliJ IDEA's multi-file Conflicts dialog.
 func (a *App) openConflictsDialog() {
@@ -33,6 +68,15 @@ func (a *App) openIdeaMergeModal(relPath string) {
 	a.ideaMergeUndo = nil
 	a.ideaMergeErr = ""
 	a.ideaMergeFocusIdx = 0
+
+	st := a.ideaMergeState()
+	st.expandedGaps = map[int]bool{}
+	st.editHunk = -1
+	st.editLine = -1
+	st.needsAutoScroll = true
+	st.hScrollL.ScrollTo(0, 0, ui.Animation{})
+	st.hScrollM.ScrollTo(0, 0, ui.Animation{})
+	st.hScrollR.ScrollTo(0, 0, ui.Animation{})
 
 	load := func() (*git.MergeFile, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
@@ -90,19 +134,25 @@ func (a *App) ideaMergeUndoStep() {
 	if a.ideaMergeFile == nil || len(a.ideaMergeUndo) == 0 {
 		return
 	}
+	st := a.ideaMergeState()
+	st.editHunk = -1
+	st.editLine = -1
 	last := a.ideaMergeUndo[len(a.ideaMergeUndo)-1]
 	a.ideaMergeUndo = a.ideaMergeUndo[:len(a.ideaMergeUndo)-1]
 	a.ideaMergeFile.Hunks = last
-	a.statusMsg = "↩ 已撤销上一步合并操作"
+	a.statusMsg = a.tr("↩ 已撤销上一步合并操作", "↩ Undid last merge action")
 }
 
 func (a *App) ideaMergeResetAll() {
 	if a.ideaMergeFile == nil || len(a.ideaMergeInitial) == 0 {
 		return
 	}
+	st := a.ideaMergeState()
+	st.editHunk = -1
+	st.editLine = -1
 	a.pushIdeaMergeUndo()
 	a.ideaMergeFile.Hunks = cloneMergeHunks(a.ideaMergeInitial)
-	a.statusMsg = "↺ 已重置中间合并结果回初始 Base 状态"
+	a.statusMsg = a.tr("↺ 已重置中间合并结果回初始 Base 状态", "↺ Reset merge result to Base")
 }
 
 // ideaMergeApplySide implements IntelliJ IDEA's sequential combine model:
@@ -113,6 +163,9 @@ func (a *App) ideaMergeApplySide(hunkIdx int, side, op string) {
 	if a.ideaMergeFile == nil || hunkIdx < 0 || hunkIdx >= len(a.ideaMergeFile.Hunks) {
 		return
 	}
+	st := a.ideaMergeState()
+	st.editHunk = -1
+	st.editLine = -1
 	a.pushIdeaMergeUndo()
 	h := &a.ideaMergeFile.Hunks[hunkIdx]
 	if op == "ignore" {
@@ -153,9 +206,12 @@ func (a *App) ideaResolveSimpleConflicts() {
 		}
 	}
 	if count == 0 {
-		a.statusMsg = "当前没有可自动解决的简单单侧变更"
+		a.statusMsg = a.tr("当前没有可自动解决的简单单侧变更", "No simple non-conflicting changes to resolve")
 		return
 	}
+	st := a.ideaMergeState()
+	st.editHunk = -1
+	st.editLine = -1
 	a.pushIdeaMergeUndo()
 	for i := range a.ideaMergeFile.Hunks {
 		h := &a.ideaMergeFile.Hunks[i]
@@ -180,13 +236,16 @@ func (a *App) ideaResolveSimpleConflicts() {
 			h.AppliedOrder = append(h.AppliedOrder, "right")
 		}
 	}
-	a.statusMsg = fmt.Sprintf("✨ 魔棒已自动解决 %d 处无冲突变更，仅剩红色冲突待决策", count)
+	a.statusMsg = fmt.Sprintf(a.tr("✨ 魔棒已自动解决 %d 处无冲突变更，仅剩红色冲突待决策", "✨ Auto-resolved %d non-conflicting change(s)"), count)
 }
 
 func (a *App) ideaAcceptAll(side string) {
 	if a.ideaMergeFile == nil {
 		return
 	}
+	st := a.ideaMergeState()
+	st.editHunk = -1
+	st.editLine = -1
 	a.pushIdeaMergeUndo()
 	for i := range a.ideaMergeFile.Hunks {
 		h := &a.ideaMergeFile.Hunks[i]
@@ -220,29 +279,30 @@ func (a *App) conflictsDialogModal(c *ui.Context, p theme.Palette) {
 	if !a.conflictsModalOpen {
 		return
 	}
-	wincDialog(c, p, &a.conflictsModalOpen, 640, 0, true, func() {
+	wincDialog(c, p, &a.conflictsModalOpen, 660, 0, true, func() {
 		ui.Column(c).FillWidth().Children(func() {
-			ui.Row(c).Height(42).Padding(0, 14).AlignItems(ui.Center).Background(p.GroupBg).
+			ui.Row(c).Height(42).Padding(0, 14).Gap(8).AlignItems(ui.Center).Background(p.GroupBg).
 				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-				ui.Text(c, "合并冲突 — Conflicts (IDEA)").FontSize(13.5).Bold().TextColor(p.Text).Grow(1)
-				ui.Textf(c, "%d 个冲突文件", len(a.gitStatus.Conflicts)).FontSize(11).TextColor(p.TextMuted)
-				if wincIconBtn(c, p, "cfd-close", theme.IconClose, 22, false, false, "关闭") {
+				theme.DrawIcon(c, theme.IconAlert, 14, p.Error)
+				ui.Text(c, a.tr("合并冲突 — Conflicts", "Merge Conflicts")).FontSize(13.5).Bold().TextColor(p.Text).Grow(1).SingleLine()
+				ui.Textf(c, a.tr("%d 个冲突文件", "%d conflicted file(s)"), len(a.gitStatus.Conflicts)).FontSize(11).TextColor(p.TextMuted).Shrink(0).SingleLine()
+				if wincIconBtn(c, p, "cfd-close", theme.IconClose, 22, false, false, a.tr("关闭", "Close")) {
 					a.conflictsModalOpen = false
 				}
 			})
 
 			ui.Row(c).Padding(14, 16).Gap(14).AlignItems(ui.Start).FillWidth().Children(func() {
 				// Left: Conflicted files table
-				ui.Column(c).Grow(1).Background(p.CardBg).Radius(theme.RadiusBar).
+				ui.Column(c).Grow(1).MinWidth(0).Background(p.CardBg).Radius(theme.RadiusBar).
 					BorderWidth(1).BorderColor(p.Border).Children(func() {
 					if len(a.gitStatus.Conflicts) == 0 {
-						ui.Text(c, "✓ 所有冲突文件均已解决！").FontSize(12.5).Bold().TextColor(p.GitAdd).Padding(20)
+						ui.Text(c, a.tr("✓ 所有冲突文件均已解决！", "✓ All conflicts resolved!")).FontSize(12.5).Bold().TextColor(p.GitAdd).Padding(20)
 						return
 					}
 					for _, f := range a.gitStatus.Conflicts {
 						cf := f
 						sel := a.cfSelectedRel == cf.RelPath
-						row := ui.Row(c.Key("cfd:"+cf.RelPath)).Height(36).Padding(0, 10).Gap(8).AlignItems(ui.Center)
+						row := ui.Row(c.Key("cfd:"+cf.RelPath)).Height(38).Padding(0, 10).Gap(8).AlignItems(ui.Center).Clip().Cursor(ui.CursorPointer)
 						if sel {
 							row.Background(p.Selected)
 						} else if row.Hovered() {
@@ -250,11 +310,11 @@ func (a *App) conflictsDialogModal(c *ui.Context, p theme.Palette) {
 						}
 						row.Children(func() {
 							theme.DrawFileIcon(c, filepath.Base(cf.RelPath), p)
-							ui.Column(c).Grow(1).Gap(1).Children(func() {
-								ui.Text(c, filepath.Base(cf.RelPath)).FontSize(12).Bold().TextColor(p.Text)
-								ui.Text(c, filepath.ToSlash(filepath.Dir(cf.RelPath))).FontSize(10.5).TextColor(p.TextDim)
+							ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+								ui.Text(c, filepath.Base(cf.RelPath)).FontSize(12).Bold().TextColor(p.Text).MinWidth(0).SingleLine().Ellipsis("…")
+								ui.Text(c, filepath.ToSlash(filepath.Dir(cf.RelPath))).FontSize(10.5).TextColor(p.TextDim).MinWidth(0).SingleLine().Ellipsis("…")
 							})
-							ui.Text(c, "双方均已修改").FontSize(10.5).Bold().TextColor(p.Error)
+							ui.Text(c, a.tr("双方均已修改", "Both modified")).FontSize(10.5).Bold().TextColor(p.Error).Shrink(0).SingleLine()
 						})
 						if row.Clicked() {
 							if sel {
@@ -267,33 +327,33 @@ func (a *App) conflictsDialogModal(c *ui.Context, p theme.Palette) {
 				})
 
 				// Right: IDEA 3-button action stack
-				ui.Column(c).Width(148).Shrink(0).Gap(8).Children(func() {
+				ui.Column(c).Width(156).Shrink(0).Gap(8).Children(func() {
 					selRel := a.cfSelectedRel
 					if selRel == "" && len(a.gitStatus.Conflicts) > 0 {
 						selRel = a.gitStatus.Conflicts[0].RelPath
 					}
-					if wincPillBtn(c, p, "cfd-ours", "采用己方 (Yours)", false) && selRel != "" {
+					if wincPillBtn(c, p, "cfd-ours", a.tr("采用己方 (Yours)", "Accept Yours"), false) && selRel != "" {
 						rel := selRel
-						a.runGitOp("采用己方 "+filepath.Base(rel), func(ctx context.Context) error {
+						a.runGitOp(a.tr("采用己方 ", "Accept Yours ")+filepath.Base(rel), func(ctx context.Context) error {
 							return a.gitRepo.ResolveSideQuickly(ctx, rel, "ours")
 						})
 					}
-					if wincPillBtn(c, p, "cfd-theirs", "采用对方 (Theirs)", false) && selRel != "" {
+					if wincPillBtn(c, p, "cfd-theirs", a.tr("采用对方 (Theirs)", "Accept Theirs"), false) && selRel != "" {
 						rel := selRel
-						a.runGitOp("采用对方 "+filepath.Base(rel), func(ctx context.Context) error {
+						a.runGitOp(a.tr("采用对方 ", "Accept Theirs ")+filepath.Base(rel), func(ctx context.Context) error {
 							return a.gitRepo.ResolveSideQuickly(ctx, rel, "theirs")
 						})
 					}
-					if wincPillBtn(c, p, "cfd-merge", "合并... (Merge)", true) && selRel != "" {
+					if wincPillBtn(c, p, "cfd-merge", a.tr("合并... (Merge)", "Merge..."), true) && selRel != "" {
 						a.openIdeaMergeModal(selRel)
 					}
-					ui.Text(c, "点击文件后点「合并...」打开 IDEA 三栏合并窗口。").FontSize(10.5).TextColor(p.TextDim)
+					ui.Text(c, a.tr("点击文件后点「合并...」打开 IDEA 三栏合并窗口。", "Select a file and click Merge... to open the 3-way merge window.")).FontSize(10.5).TextColor(p.TextDim)
 				})
 			})
 
 			ui.Row(c).Height(40).Padding(0, 14).Justify(ui.End).AlignItems(ui.Center).Background(p.GroupBg).
 				BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
-				if wincPillBtn(c, p, "cfd-done", "关闭", false) {
+				if wincPillBtn(c, p, "cfd-done", a.tr("关闭", "Close"), false) {
 					a.conflictsModalOpen = false
 				}
 			})
@@ -301,85 +361,315 @@ func (a *App) conflictsDialogModal(c *ui.Context, p theme.Palette) {
 	})
 }
 
+type mergeCtxSegment struct {
+	head     []string // shown before fold bar
+	folded   []string // hidden lines (non-empty when collapsed)
+	tail     []string // shown after fold bar
+	gapID    int
+	headBase int // 1-based starting line offset within this ctx slice
+	tailBase int
+}
+
+const (
+	mergeCtxKeep      = 3
+	mergeFoldMinLines = 8 // only collapse when at least 8 unchanged lines can be folded
+)
+
+func planMergeCtxSegment(lines []string, gapID int, collapse bool, expanded bool, hasBefore, hasAfter bool) mergeCtxSegment {
+	if !collapse || expanded || len(lines) < mergeFoldMinLines {
+		return mergeCtxSegment{head: lines, gapID: gapID}
+	}
+	keepHead := mergeCtxKeep
+	keepTail := mergeCtxKeep
+	if !hasBefore {
+		keepHead = 0
+	}
+	if !hasAfter {
+		keepTail = 0
+	}
+	if keepHead+keepTail+2 >= len(lines) {
+		return mergeCtxSegment{head: lines, gapID: gapID}
+	}
+	return mergeCtxSegment{
+		head:     lines[:keepHead],
+		folded:   lines[keepHead : len(lines)-keepTail],
+		tail:     lines[len(lines)-keepTail:],
+		gapID:    gapID,
+		headBase: 0,
+		tailBase: len(lines) - keepTail,
+	}
+}
+
+type mergeBandPlan struct {
+	hunkIdx int
+	l0, l1  float32
+	m0, m1  float32
+	r0, r1  float32
+}
+
+type mergeLayoutPlan struct {
+	ctxBefore []mergeCtxSegment
+	ctxAfter  mergeCtxSegment
+	bands     []mergeBandPlan
+	totalH    float32
+	lMinW     float32
+	mMinW     float32
+	rMinW     float32
+}
+
+func estimateCodeWidth(lines []string, charW float32) float32 {
+	maxCols := 0
+	for _, s := range lines {
+		cols := 0
+		for _, r := range s {
+			if r == '\t' {
+				cols += 4
+			} else if utf8.RuneLen(r) > 1 {
+				cols += 2
+			} else {
+				cols++
+			}
+		}
+		if cols > maxCols {
+			maxCols = cols
+		}
+	}
+	w := float32(maxCols)*charW + 32
+	if w < 320 {
+		w = 320
+	}
+	return w
+}
+
+func buildMergeLayoutPlan(mf *git.MergeFile, st *ideaMergeUIState, lh, charW float32) mergeLayoutPlan {
+	plan := mergeLayoutPlan{
+		ctxBefore: make([]mergeCtxSegment, len(mf.Hunks)),
+		bands:     make([]mergeBandPlan, 0, len(mf.Hunks)),
+		lMinW:     320,
+		mMinW:     340,
+		rMinW:     320,
+	}
+	updateMax := func(dst *float32, lines []string) {
+		if w := estimateCodeWidth(lines, charW); w > *dst {
+			*dst = w
+		}
+	}
+
+	var lY, mY, rY float32
+	for hi, h := range mf.Hunks {
+		seg := planMergeCtxSegment(h.CtxBefore, hi, st.collapseUnchanged, st.expandedGaps[hi], hi > 0, true)
+		plan.ctxBefore[hi] = seg
+		ctxRows := len(seg.head) + len(seg.tail)
+		if len(seg.folded) > 0 {
+			ctxRows++
+		}
+		ctxH := float32(ctxRows) * lh
+		lY += ctxH
+		mY += ctxH
+		rY += ctxH
+		updateMax(&plan.lMinW, seg.head)
+		updateMax(&plan.lMinW, seg.tail)
+		updateMax(&plan.mMinW, seg.head)
+		updateMax(&plan.mMinW, seg.tail)
+		updateMax(&plan.rMinW, seg.head)
+		updateMax(&plan.rMinW, seg.tail)
+
+		l0, m0, r0 := lY, mY, rY
+		if len(h.Left) > 0 {
+			lY += float32(len(h.Left)) * lh
+			updateMax(&plan.lMinW, h.Left)
+		} else {
+			lY += 4
+		}
+		if len(h.ResultLines) > 0 {
+			mY += float32(len(h.ResultLines)) * lh
+			updateMax(&plan.mMinW, h.ResultLines)
+		} else {
+			mY += lh
+		}
+		if len(h.Right) > 0 {
+			rY += float32(len(h.Right)) * lh
+			updateMax(&plan.rMinW, h.Right)
+		} else {
+			rY += 4
+		}
+		plan.bands = append(plan.bands, mergeBandPlan{hunkIdx: hi, l0: l0, l1: lY, m0: m0, m1: mY, r0: r0, r1: rY})
+	}
+	afterGapID := len(mf.Hunks)
+	afterSeg := planMergeCtxSegment(mf.CtxAfter, afterGapID, st.collapseUnchanged, st.expandedGaps[afterGapID], len(mf.Hunks) > 0, false)
+	plan.ctxAfter = afterSeg
+	afterRows := len(afterSeg.head) + len(afterSeg.tail)
+	if len(afterSeg.folded) > 0 {
+		afterRows++
+	}
+	afterH := float32(afterRows) * lh
+	lY += afterH
+	mY += afterH
+	rY += afterH
+	updateMax(&plan.lMinW, afterSeg.head)
+	updateMax(&plan.lMinW, afterSeg.tail)
+	updateMax(&plan.mMinW, afterSeg.head)
+	updateMax(&plan.mMinW, afterSeg.tail)
+	updateMax(&plan.rMinW, afterSeg.head)
+	updateMax(&plan.rMinW, afterSeg.tail)
+
+	plan.totalH = max(lY, max(mY, rY)) + 36
+	return plan
+}
+
 // ideaMergeModal renders IntelliJ IDEA's iconic 3-Way Merge Revisions modal:
-// Local (Yours) | GPU Left Bezier Ribbon (» ×) | Result (Base -> Editable + Undo/Reset in header) | GPU Right Bezier Ribbon (× «) | Remote (Theirs)
+// Local (Yours) | GPU Left Bezier Ribbon (» ×) | Result (Syntax-highlighted + Click-to-Edit) | GPU Right Bezier Ribbon (× «) | Remote (Theirs)
 func (a *App) ideaMergeModal(c *ui.Context, p theme.Palette) {
 	if !a.ideaMergeOpen {
 		return
 	}
-	if c.Shortcut(ui.Cmd, ui.KeyZ) {
+	st := a.ideaMergeState()
+	if st.editHunk < 0 && c.Shortcut(ui.Cmd, ui.KeyZ) {
 		a.ideaMergeUndoStep()
 	}
 
 	mf := a.ideaMergeFile
 	conflictsCnt, simpleCnt := 0, 0
+	var navHunks []int // conflict hunks first; falls back to all hunks if 0 conflicts
 	if mf != nil {
-		for _, h := range mf.Hunks {
+		for hi, h := range mf.Hunks {
 			if h.IsConflict() {
 				conflictsCnt++
+				navHunks = append(navHunks, hi)
 			} else if h.IsSimplePending() {
 				simpleCnt++
 			}
 		}
+		if len(navHunks) == 0 {
+			for hi := range mf.Hunks {
+				navHunks = append(navHunks, hi)
+			}
+		}
 	}
 
-	wincDialog(c, p, &a.ideaMergeOpen, 1240, 760, true, func() {
+	font := a.diffCodeFont()
+	charW := font.Size * 0.62
+	if charW < 6.5 {
+		charW = 7.4
+	}
+	var plan mergeLayoutPlan
+	if mf != nil {
+		plan = buildMergeLayoutPlan(mf, st, theme.MergeLineHeight, charW)
+		if len(navHunks) > 0 {
+			if a.ideaMergeFocusIdx < 0 || a.ideaMergeFocusIdx >= len(navHunks) {
+				a.ideaMergeFocusIdx = 0
+			}
+		}
+	}
+
+	scrollToHunk := func(hunkIdx int, smooth bool) {
+		for _, b := range plan.bands {
+			if b.hunkIdx == hunkIdx {
+				targetY := b.m0 - 96
+				if targetY < 0 {
+					targetY = 0
+				}
+				if smooth {
+					st.vScroll.ScrollTo(0, targetY, ui.Smooth)
+				} else {
+					st.vScroll.ScrollTo(0, targetY, ui.Animation{})
+				}
+				return
+			}
+		}
+	}
+
+	if mf != nil && st.needsAutoScroll && len(navHunks) > 0 {
+		st.needsAutoScroll = false
+		a.ideaMergeFocusIdx = 0
+		scrollToHunk(navHunks[0], false)
+	}
+
+	wincDialog(c, p, &a.ideaMergeOpen, 1340, 800, true, func() {
 		ui.Column(c).Fill().Background(p.CardBg).Children(func() {
-			// Titlebar
-			ui.Row(c).Height(38).Padding(0, 14).Gap(8).AlignItems(ui.Center).Background(p.GroupBg).
+			// 1. Titlebar
+			ui.Row(c).Height(40).Padding(0, 14).Gap(8).AlignItems(ui.Center).Background(p.GroupBg).
 				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-				ui.Text(c, "⚡").FontSize(13).TextColor(p.Error)
-				ui.Textf(c, "Merge Revisions for %s", a.ideaMergeRelPath).FontSize(13).Bold().TextColor(p.Text)
-				badgeTxt := fmt.Sprintf("%d 处冲突 · %d 处非冲突变更", conflictsCnt, simpleCnt)
+				theme.DrawIcon(c, theme.IconDiff, 14, p.Error)
+				ui.Textf(c, "Merge Revisions · %s", a.ideaMergeRelPath).FontSize(13).Bold().TextColor(p.Text).
+					MinWidth(0).SingleLine().Ellipsis("…").Tooltip(a.ideaMergeRelPath)
+				badgeTxt := fmt.Sprintf(a.tr("%d 处冲突 · %d 处非冲突变更", "%d conflict(s) · %d non-conflicting"), conflictsCnt, simpleCnt)
 				badgeCol := p.Error
 				if conflictsCnt == 0 && simpleCnt == 0 {
-					badgeTxt = "✓ 全部已处理"
+					badgeTxt = a.tr("✓ 全部已处理", "✓ All resolved")
 					badgeCol = p.GitAdd
 				} else if conflictsCnt == 0 {
 					badgeCol = p.Accent
 				}
-				ui.Row(c).Height(20).Padding(0, 8).Center().Radius(99).Background(p.CardBg).BorderWidth(1).BorderColor(p.Border).Children(func() {
-					ui.Text(c, badgeTxt).FontSize(11).Bold().TextColor(badgeCol)
+				ui.Row(c).Height(20).Padding(0, 8).Center().Radius(99).Shrink(0).
+					Background(p.CardBg).BorderWidth(1).BorderColor(p.Border).Children(func() {
+					ui.Text(c, badgeTxt).FontSize(11).Bold().TextColor(badgeCol).SingleLine()
 				})
 				ui.Box(c).Grow(1)
-				if wincPillBtn(c, p, "im-list-btn", "冲突文件列表...", false) {
+				if wincPillBtn(c, p, "im-list-btn", a.tr("冲突文件列表...", "Conflicts..."), false) {
 					a.ideaMergeOpen = false
 					a.openConflictsDialog()
 				}
-				if wincIconBtn(c, p, "im-close", theme.IconClose, 22, false, false, "关闭 (Esc)") {
+				if wincIconBtn(c, p, "im-close", theme.IconClose, 22, false, false, a.tr("关闭 (Esc)", "Close (Esc)")) {
 					a.ideaMergeOpen = false
 				}
 			})
 
-			// IDEA Top Merge Toolbar
+			// 2. IDEA Top Merge Toolbar (single clean Undo/Reset, conflict jump ↑/↓, collapse unchanged)
 			ui.Row(c).Height(36).Padding(0, 12).Gap(6).AlignItems(ui.Center).Background(p.CardBg).
 				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-				if wincPillBtn(c, p, "im-wand", "✨ 自动解决简单变更", simpleCnt > 0) {
+				if wincPillBtn(c, p, "im-wand", a.tr("✨ 自动解决简单变更", "✨ Resolve Simple"), simpleCnt > 0) {
 					a.ideaResolveSimpleConflicts()
 				}
 				wincSep(c, p)
-				if wincPillBtn(c, p, "im-all-l", "全部采用左侧", false) {
+				if mf != nil && len(navHunks) > 0 {
+					navLabel := fmt.Sprintf(a.tr("冲突 %d/%d", "Conflict %d/%d"), a.ideaMergeFocusIdx+1, len(navHunks))
+					if conflictsCnt == 0 {
+						navLabel = fmt.Sprintf(a.tr("变更 %d/%d", "Change %d/%d"), a.ideaMergeFocusIdx+1, len(navHunks))
+					}
+					if wincIconBtn(c, p, "im-prev", theme.IconPush, 22, false, len(navHunks) == 0, a.tr("上一处冲突/变更", "Previous Conflict/Change")) {
+						a.ideaMergeFocusIdx = (a.ideaMergeFocusIdx - 1 + len(navHunks)) % len(navHunks)
+						scrollToHunk(navHunks[a.ideaMergeFocusIdx], true)
+					}
+					ui.Text(c, navLabel).FontSize(11).Bold().TextColor(p.TextMuted).FontFeatures("tnum").SingleLine()
+					if wincIconBtn(c, p, "im-next", theme.IconPull, 22, false, len(navHunks) == 0, a.tr("下一处冲突/变更", "Next Conflict/Change")) {
+						a.ideaMergeFocusIdx = (a.ideaMergeFocusIdx + 1) % len(navHunks)
+						scrollToHunk(navHunks[a.ideaMergeFocusIdx], true)
+					}
+					wincSep(c, p)
+				}
+				foldLbl := a.tr("折叠未变更", "Collapse Unchanged")
+				if wincPillBtn(c, p, "im-fold-ctx", foldLbl, st.collapseUnchanged) {
+					st.collapseUnchanged = !st.collapseUnchanged
+					st.expandedGaps = map[int]bool{}
+					if mf != nil && len(navHunks) > 0 {
+						st.needsAutoScroll = true
+					}
+				}
+				wincSep(c, p)
+				if wincPillBtn(c, p, "im-all-l", a.tr("全部采用左侧", "Accept All Left"), false) {
 					a.ideaAcceptAll("left")
 				}
-				if wincPillBtn(c, p, "im-all-r", "全部采用右侧", false) {
+				if wincPillBtn(c, p, "im-all-r", a.tr("全部采用右侧", "Accept All Right"), false) {
 					a.ideaAcceptAll("right")
 				}
 				wincSep(c, p)
-				undoLbl := "↩ 撤销"
+				undoLbl := a.tr("↩ 撤销", "↩ Undo")
 				if len(a.ideaMergeUndo) > 0 {
-					undoLbl = fmt.Sprintf("↩ 撤销 (%d)", len(a.ideaMergeUndo))
+					undoLbl = fmt.Sprintf(a.tr("↩ 撤销 (%d)", "↩ Undo (%d)"), len(a.ideaMergeUndo))
 				}
 				if wincPillBtn(c, p, "im-undo-top", undoLbl, false) {
 					a.ideaMergeUndoStep()
 				}
-				if wincPillBtn(c, p, "im-reset-top", "↺ 重置", false) {
+				if wincPillBtn(c, p, "im-reset-top", a.tr("↺ 重置", "↺ Reset"), false) {
 					a.ideaMergeResetAll()
 				}
 				ui.Box(c).Grow(1)
-				ui.Text(c, "■ 冲突").FontSize(10.5).Bold().TextColor(p.Error)
-				ui.Text(c, "■ 修改").FontSize(10.5).Bold().TextColor(p.Accent)
-				ui.Text(c, "■ 新增").FontSize(10.5).Bold().TextColor(p.GitAdd)
-				ui.Text(c, "· 中间结果区可直接编辑").FontSize(10.5).TextColor(p.TextMuted)
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+					ui.Text(c, a.tr("■ 冲突", "■ Conflict")).FontSize(10.5).Bold().TextColor(p.Error).SingleLine()
+					ui.Text(c, a.tr("■ 修改", "■ Modified")).FontSize(10.5).Bold().TextColor(p.Accent).SingleLine()
+					ui.Text(c, a.tr("■ 新增", "■ Added")).FontSize(10.5).Bold().TextColor(p.GitAdd).SingleLine()
+				})
 			})
 
 			if a.ideaMergeErr != "" {
@@ -389,66 +679,67 @@ func (a *App) ideaMergeModal(c *ui.Context, p theme.Palette) {
 				return
 			}
 			if mf == nil {
-				ui.Column(c).Grow(1).Center().Children(func() {
-					ui.Text(c, "正在加载 Base / Local / Remote 三方版本...").FontSize(12.5).TextColor(p.TextMuted)
+				ui.Column(c).Grow(1).Center().Gap(8).Children(func() {
+					wincSpinner(c, 18, p.Accent)
+					ui.Text(c, a.tr("正在加载 Base / Local / Remote 三方版本...", "Loading Base / Local / Remote revisions...")).FontSize(12.5).TextColor(p.TextMuted)
 				})
 				return
 			}
 
-			// 3-Column Headers (with Undo + Reset buttons right inside Middle Result Header!)
-			ui.Row(c).Height(30).Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).AlignItems(ui.Center).Children(func() {
-				ui.Row(c).Grow(1).MinWidth(0).Padding(0, 10).AlignItems(ui.Center).Children(func() {
-					ui.Textf(c, "你的版本 · Local (%s)", mf.OursLabel).FontSize(11.5).Bold().TextColor(p.Text)
+			// 3. Strictly Single-Line 3-Column Headers (zero wrapping on long branch names!)
+			leftTitle := fmt.Sprintf(a.tr("你的版本 · Local (%s)", "Your Version · Local (%s)"), mf.OursLabel)
+			midTitle := fmt.Sprintf(a.tr("合并结果 · Result (%s)", "Merge Result (%s)"), filepath.Base(mf.RelPath))
+			rightTitle := fmt.Sprintf(a.tr("对方版本 · Remote (%s)", "Remote Version (%s)"), mf.TheirsLabel)
+			ui.Row(c).Height(30).Shrink(0).Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).AlignItems(ui.Center).Children(func() {
+				ui.Row(c).Grow(1).MinWidth(0).Padding(0, 10).AlignItems(ui.Center).Clip().Tooltip(leftTitle).Children(func() {
+					ui.Text(c, leftTitle).FontSize(11.5).Bold().TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 				})
-				ui.Row(c).Width(44).Height(30).Center().BorderWidth(0, 1, 0, 1).BorderColor(p.Border).Children(func() {
-					ui.Text(c, "» ×").FontSize(10.5).TextColor(p.TextMuted)
+				ui.Row(c).Width(46).Height(30).Shrink(0).Center().BorderWidth(0, 1, 0, 1).BorderColor(p.Border).Children(func() {
+					ui.Text(c, "» ×").FontSize(10.5).TextColor(p.TextMuted).SingleLine()
 				})
-				ui.Row(c).Grow(1.1).MinWidth(0).Padding(0, 10).Gap(6).AlignItems(ui.Center).Children(func() {
-					ui.Textf(c, "合并结果 · Result (%s)", filepath.Base(mf.RelPath)).FontSize(11.5).Bold().TextColor(p.Text).Grow(1)
-					midUndo := "↩ 撤销"
-					if len(a.ideaMergeUndo) > 0 {
-						midUndo = fmt.Sprintf("↩ 撤销 (%d)", len(a.ideaMergeUndo))
-					}
-					if wincPillBtn(c, p, "im-mid-undo", midUndo, false) {
-						a.ideaMergeUndoStep()
-					}
-					if wincPillBtn(c, p, "im-mid-reset", "↺ 重置", false) {
-						a.ideaMergeResetAll()
-					}
+				ui.Row(c).Grow(1.15).MinWidth(0).Padding(0, 10).Gap(6).AlignItems(ui.Center).Clip().Tooltip(midTitle).Children(func() {
+					ui.Text(c, midTitle).FontSize(11.5).Bold().TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+					ui.Text(c, a.tr("点击结果行可编辑", "Click result line to edit")).FontSize(10).TextColor(p.TextDim).Shrink(0).SingleLine()
 				})
-				ui.Row(c).Width(44).Height(30).Center().BorderWidth(0, 1, 0, 1).BorderColor(p.Border).Children(func() {
-					ui.Text(c, "× «").FontSize(10.5).TextColor(p.TextMuted)
+				ui.Row(c).Width(46).Height(30).Shrink(0).Center().BorderWidth(0, 1, 0, 1).BorderColor(p.Border).Children(func() {
+					ui.Text(c, "× «").FontSize(10.5).TextColor(p.TextMuted).SingleLine()
 				})
-				ui.Row(c).Grow(1).MinWidth(0).Padding(0, 10).AlignItems(ui.Center).Children(func() {
-					ui.Textf(c, "对方版本 · Remote (%s)", mf.TheirsLabel).FontSize(11.5).Bold().TextColor(p.Text)
+				ui.Row(c).Grow(1).MinWidth(0).Padding(0, 10).AlignItems(ui.Center).Clip().Tooltip(rightTitle).Children(func() {
+					ui.Text(c, rightTitle).FontSize(11.5).Bold().TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 				})
+				// Spacer matching 10px overview bar
+				ui.Box(c).Width(10).Shrink(0)
 			})
 
-			// Synchronized 3-Pane Body with GPU Bezier Ribbons + Inline Word-Level Highlights!
-			a.renderIdeaMergeBody(c, p, mf)
+			// 4. Synchronized 3-Pane Body + Right-Edge Overview Bar
+			focusedHunk := -1
+			if len(navHunks) > 0 && a.ideaMergeFocusIdx >= 0 && a.ideaMergeFocusIdx < len(navHunks) {
+				focusedHunk = navHunks[a.ideaMergeFocusIdx]
+			}
+			a.renderIdeaMergeBody(c, p, mf, st, plan, font, focusedHunk)
 
-			// Footer Bar
-			ui.Row(c).Height(44).Padding(0, 14).Gap(10).AlignItems(ui.Center).Background(p.GroupBg).
+			// 5. Footer Bar
+			ui.Row(c).Height(44).Shrink(0).Padding(0, 14).Gap(10).AlignItems(ui.Center).Background(p.GroupBg).
 				BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
 				if conflictsCnt > 0 {
-					ui.Textf(c, "● 剩余 %d 处红色冲突（点左 » 后右侧仍可点 « 追加保留两侧，或点 × 忽略）", conflictsCnt).
-						FontSize(11.5).Bold().TextColor(p.Error).Grow(1)
+					ui.Textf(c, a.tr("● 剩余 %d 处红色冲突（点左 » 后右侧仍可点 « 追加保留两侧，或点 × 忽略）", "● %d conflict(s) remaining (click » / « sequentially to keep both, or × to ignore)"), conflictsCnt).
+						FontSize(11.5).Bold().TextColor(p.Error).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 				} else {
-					ui.Text(c, "✓ 0 处冲突，点击右侧「应用并标记为已解决」写入文件并 git add").
-						FontSize(11.5).Bold().TextColor(p.GitAdd).Grow(1)
+					ui.Text(c, a.tr("✓ 0 处冲突，点击右侧「应用并标记为已解决」写入文件并 git add", "✓ 0 conflicts — click Apply to write file and mark resolved")).
+						FontSize(11.5).Bold().TextColor(p.GitAdd).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 				}
-				if wincPillBtn(c, p, "im-cancel", "取消", false) {
+				if wincPillBtn(c, p, "im-cancel", a.tr("取消", "Cancel"), false) {
 					a.ideaMergeOpen = false
 				}
-				if wincPillBtn(c, p, "im-apply", "应用并标记为已解决 (Apply)", conflictsCnt == 0) {
+				if wincPillBtn(c, p, "im-apply", a.tr("应用并标记为已解决 (Apply)", "Apply & Mark Resolved"), conflictsCnt == 0) {
 					if conflictsCnt > 0 {
-						a.statusMsg = fmt.Sprintf("还有 %d 处红色冲突未处理，请先采纳或忽略", conflictsCnt)
+						a.statusMsg = fmt.Sprintf(a.tr("还有 %d 处红色冲突未处理，请先采纳或忽略", "%d conflict(s) still unresolved"), conflictsCnt)
 						return
 					}
 					rel := mf.RelPath
 					content := mf.RenderResult()
 					a.ideaMergeOpen = false
-					a.runGitOp("标记已解决 "+filepath.Base(rel), func(ctx context.Context) error {
+					a.runGitOp(a.tr("标记已解决 ", "Resolve ")+filepath.Base(rel), func(ctx context.Context) error {
 						return a.gitRepo.SaveResolved(ctx, rel, content)
 					})
 				}
@@ -457,298 +748,433 @@ func (a *App) ideaMergeModal(c *ui.Context, p theme.Palette) {
 	})
 }
 
-func (a *App) renderIdeaMergeBody(c *ui.Context, p theme.Palette, mf *git.MergeFile) {
+func (a *App) renderIdeaMergeBody(
+	c *ui.Context,
+	p theme.Palette,
+	mf *git.MergeFile,
+	st *ideaMergeUIState,
+	plan mergeLayoutPlan,
+	font ui.Font,
+	focusedHunk int,
+) {
 	const lh = theme.MergeLineHeight
+	langName, tok := tokenizerForPath(mf.RelPath)
 
-	type mBand struct {
-		hunkIdx int
-		l0, l1  float32
-		m0, m1  float32
-		r0, r1  float32
+	renderFoldBar := func(key string, seg mergeCtxSegment, minW float32) {
+		bar := ui.Row(c.Key(key)).Height(lh).MinWidth(minW).FillWidth().Padding(0, 10).Gap(6).
+			AlignItems(ui.Center).Background(p.GroupBg).
+			BorderWidth(1, 0, 1, 0).BorderColor(p.Border).Cursor(ui.CursorPointer).Clip()
+		if bar.Hovered() {
+			bar.Background(p.Hover)
+		}
+		bar.Children(func() {
+			ui.Textf(c, a.tr("↕ 展开 %d 行未变更代码", "↕ Expand %d unchanged lines"), len(seg.folded)).
+				FontSize(10.5).TextColor(p.TextMuted).SingleLine()
+		})
+		if bar.Clicked() {
+			st.expandedGaps[seg.gapID] = true
+		}
 	}
-	var bands []mBand
-	var lY, mY, rY float32
-	for hi, h := range mf.Hunks {
-		ctxH := float32(len(h.CtxBefore)) * lh
-		lY += ctxH
-		mY += ctxH
-		rY += ctxH
 
-		l0, m0, r0 := lY, mY, rY
-		if len(h.Left) > 0 {
-			lY += float32(len(h.Left)) * lh
-		} else {
-			lY += 2
-		}
-		if len(h.ResultLines) > 0 {
-			mY += float32(len(h.ResultLines)) * lh
-		} else {
-			mY += lh
-		}
-		if len(h.Right) > 0 {
-			rY += float32(len(h.Right)) * lh
-		} else {
-			rY += 2
-		}
-		bands = append(bands, mBand{hunkIdx: hi, l0: l0, l1: lY, m0: m0, m1: mY, r0: r0, r1: rY})
+	renderFoldGutter := func(key string) {
+		ui.Row(c.Key(key)).Height(lh).FillWidth().Center().Background(p.GroupBg).
+			BorderWidth(1, 0, 1, 0).BorderColor(p.Border).Children(func() {
+			ui.Text(c, "⋯").FontSize(10).TextColor(p.TextDim).SingleLine()
+		})
 	}
-	afterH := float32(len(mf.CtxAfter)) * lh
-	lY += afterH
-	mY += afterH
-	rY += afterH
-	totalH := max(lY, max(mY, rY)) + 36
 
-	ui.Scroll(c).Grow(1).FillWidth().Children(func() {
-		ui.Row(c).FillWidth().AlignItems(ui.Start).Children(func() {
-			// LEFT PANE (Local / Yours)
-			ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-				ln := 1
-				for hi, h := range mf.Hunks {
-					for ci, s := range h.CtxBefore {
-						a.mergePlainRow(c, p, fmt.Sprintf("mlc-%d-%d", hi, ci), ln, s, true)
-						ln++
-					}
-					bg, wbg := mergeSideColors(h, "left", p)
-					if len(h.Left) == 0 {
-						ui.Box(c).Height(2).FillWidth().Background(p.DiffAddEdge)
-					} else {
-						for li, s := range h.Left {
-							var spans []git.WordSpan
-							if li < len(h.LeftSpans) {
-								spans = h.LeftSpans[li]
-							}
-							a.mergeSpanRow(c, p, fmt.Sprintf("ml-%d-%d", hi, li), ln, s, spans, bg, wbg, true, h.LeftState == git.SideIgnored)
-							ln++
-						}
-					}
+	renderGutterNum := func(key string, ln int, bg ui.Color, active bool) {
+		row := ui.Row(c.Key(key)).Height(lh).FillWidth().Padding(0, 6).Justify(ui.End).AlignItems(ui.Center).Clip()
+		if bg != ui.Transparent {
+			row.Background(bg)
+		}
+		row.Children(func() {
+			if ln > 0 {
+				col := p.Gutter
+				if active {
+					col = p.GutterCur
 				}
-				for ci, s := range mf.CtxAfter {
-					a.mergePlainRow(c, p, fmt.Sprintf("mla-%d", ci), ln, s, true)
-					ln++
-				}
-			})
+				ui.Textf(c, "%d", ln).FontSize(10.5).TextColor(col).FontFeatures("tnum").SingleLine()
+			}
+		})
+	}
 
-			// LEFT GPU BEZIER RIBBON (44px) + » / × buttons
-			ui.Box(c).Width(44).Height(totalH).Shrink(0).Background(p.CardBg).
-				BorderWidth(0, 1, 0, 1).BorderColor(p.Border).Children(func() {
-				canvas := ui.Box(c).Fill()
-				canvas.Draw(func(pt *ui.Painter, r ui.Rect) {
-					for _, b := range bands {
-						h := mf.Hunks[b.hunkIdx]
-						if h.LeftState == git.SideNone {
-							continue
-						}
-						fill, edge := mergeRibbonColors(h, "left", p)
-						drawBezierBand(pt, r, b.l0, b.l1, b.m0, b.m1, fill, edge, h.LeftState == git.SidePending)
-					}
-				})
-				for _, b := range bands {
-					h := mf.Hunks[b.hunkIdx]
-					if h.LeftState != git.SidePending {
-						continue
-					}
-					idx := b.hunkIdx
-					cy := (b.l0+b.l1+b.m0+b.m1)/4 - 9
-					if cy < 2 {
-						cy = 2
-					}
-					ui.Row(c.Key(fmt.Sprintf("mlact-%d", idx))).Absolute().Left(3).Top(cy).Gap(2).Children(func() {
-						if mergeMicroBtn(c, p, fmt.Sprintf("mla-%d", idx), "»", p.Accent, "采用左侧改动") {
-							a.ideaMergeApplySide(idx, "left", "accept")
-						}
-						if mergeMicroBtn(c, p, fmt.Sprintf("mlr-%d", idx), "×", p.Error, "忽略左侧改动") {
-							a.ideaMergeApplySide(idx, "left", "ignore")
-						}
-					})
-				}
-			})
+	renderCodeLine := func(key string, text string, spans []git.WordSpan, bg, wordBg ui.Color, minW float32, dimmed bool) {
+		row := ui.Row(c.Key(key)).Height(lh).MinWidth(minW).FillWidth().Padding(0, 8).AlignItems(ui.Center).Clip().Tooltip(text)
+		if bg != ui.Transparent {
+			row.Background(bg)
+		}
+		row.Children(func() {
+			if dimmed {
+				ui.Text(c, strings.ReplaceAll(text, "\t", "    ")).Font(font.Family).FontSize(font.Size).TextColor(p.TextDim).SingleLine()
+				return
+			}
+			renderSyntaxDiffLineNamed(c, p, langName, tok, text, spans, wordBg, font)
+		})
+	}
 
-			// CENTER RESULT PANE (Starts as Base · Directly Editable!)
-			ui.Column(c).Grow(1.1).MinWidth(0).Children(func() {
-				ln := 1
-				for hi := range mf.Hunks {
-					h := &mf.Hunks[hi]
-					for ci, s := range h.CtxBefore {
-						a.mergePlainRow(c, p, fmt.Sprintf("mmc-%d-%d", hi, ci), ln, s, false)
-						ln++
-					}
-					bg := ui.Transparent
-					if h.IsConflict() {
-						bg = p.ConflictBg
-					} else if h.IsSimplePending() {
-						if strings.HasSuffix(h.Kind, "_add") {
-							bg = p.DiffAddBg
-						} else {
-							bg = p.DiffModBg
-						}
-					}
-					if len(h.ResultLines) == 0 {
-						ui.Row(c.Key(fmt.Sprintf("mmempty-%d", hi))).Height(lh).Padding(0, 10).AlignItems(ui.Center).
-							BorderWidth(1, 0, 1, 0).BorderColor(p.DiffAddEdge).Children(func() {
-							ui.Text(c, "（Base 无此行 — 点击左侧 » 或 ✨ 魔棒插入）").FontSize(10.5).TextColor(p.TextDim)
-						})
-					} else {
-						for mi := range h.ResultLines {
-							row := ui.Row(c.Key(fmt.Sprintf("mm-%d-%d", hi, mi))).Height(lh).FillWidth().AlignItems(ui.Center)
-							if bg != ui.Transparent {
-								row.Background(bg)
-							}
-							row.Children(func() {
-								ui.Row(c).Width(32).Padding(0, 6).Justify(ui.End).Children(func() {
-									ui.Textf(c, "%d", ln).FontSize(10.5).TextColor(p.Gutter)
-								})
-								// Directly editable result line!
-								prev := h.ResultLines[mi]
-								ui.TextInput(c, &h.ResultLines[mi]).Grow(1).Label("编辑合并结果")
-								if h.ResultLines[mi] != prev {
-									// Save prior state into undo stack on first edit of this line.
-									snap := cloneMergeHunks(mf.Hunks)
-									snap[hi].ResultLines[mi] = prev
-									a.ideaMergeUndo = append(a.ideaMergeUndo, snap)
-									if len(a.ideaMergeUndo) > 40 {
-										a.ideaMergeUndo = a.ideaMergeUndo[1:]
+	renderCtxGutter := func(prefix string, seg mergeCtxSegment, startLn int) int {
+		ln := startLn
+		for i := range seg.head {
+			renderGutterNum(fmt.Sprintf("%s-h-%d", prefix, i), ln, ui.Transparent, false)
+			ln++
+		}
+		if len(seg.folded) > 0 {
+			renderFoldGutter(prefix + "-fg")
+			ln += len(seg.folded)
+		}
+		for i := range seg.tail {
+			renderGutterNum(fmt.Sprintf("%s-t-%d", prefix, i), ln, ui.Transparent, false)
+			ln++
+		}
+		return ln
+	}
+
+	renderCtxCode := func(prefix string, seg mergeCtxSegment, minW float32) {
+		for i, s := range seg.head {
+			renderCodeLine(fmt.Sprintf("%s-hc-%d", prefix, i), s, nil, ui.Transparent, ui.Transparent, minW, false)
+		}
+		if len(seg.folded) > 0 {
+			renderFoldBar(prefix+"-fc", seg, minW)
+		}
+		for i, s := range seg.tail {
+			renderCodeLine(fmt.Sprintf("%s-tc-%d", prefix, i), s, nil, ui.Transparent, ui.Transparent, minW, false)
+		}
+	}
+
+	ui.Row(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
+		ui.Scroll(c.Key("im-vscroll")).TrackScroll(&st.vScroll).Grow(1).MinWidth(0).FillHeight().Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Start).Children(func() {
+				// 1. LEFT PANE (Local / Yours): Horizontal-scroll Code + Right-pinned Gutter
+				ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Start).Children(func() {
+					ui.ScrollHorizontal(c.Key("im-hx-l")).TrackScroll(&st.hScrollL).Grow(1).MinWidth(0).Children(func() {
+						ui.Column(c).MinWidth(plan.lMinW).Children(func() {
+							for hi, h := range mf.Hunks {
+								renderCtxCode(fmt.Sprintf("mlc-%d", hi), plan.ctxBefore[hi], plan.lMinW)
+								bg, wbg := mergeSideColors(h, "left", p)
+								if len(h.Left) == 0 {
+									ui.Box(c).Height(4).MinWidth(plan.lMinW).FillWidth().Background(p.DiffAddEdge.Alpha(0.55))
+								} else {
+									for li, s := range h.Left {
+										var spans []git.WordSpan
+										if li < len(h.LeftSpans) {
+											spans = h.LeftSpans[li]
+										}
+										renderCodeLine(fmt.Sprintf("ml-%d-%d", hi, li), s, spans, bg, wbg, plan.lMinW, h.LeftState == git.SideIgnored)
 									}
-									a.statusMsg = fmt.Sprintf("已手工编辑合并结果（%s 可撤销）", keymap.DisplayStroke("⌘Z"))
 								}
-							})
-							ln++
+							}
+							renderCtxCode("mla", plan.ctxAfter, plan.lMinW)
+						})
+					})
+					ui.Column(c).Width(38).Shrink(0).BorderWidth(0, 0, 0, 1).BorderColor(p.Border.Alpha(0.5)).Children(func() {
+						ln := 1
+						for hi, h := range mf.Hunks {
+							ln = renderCtxGutter(fmt.Sprintf("mlg-%d", hi), plan.ctxBefore[hi], ln)
+							bg, _ := mergeSideColors(h, "left", p)
+							if len(h.Left) == 0 {
+								ui.Box(c).Height(4).FillWidth().Background(p.DiffAddEdge.Alpha(0.55))
+							} else {
+								for li := range h.Left {
+									renderGutterNum(fmt.Sprintf("mlgn-%d-%d", hi, li), ln, bg, h.LeftState == git.SidePending)
+									ln++
+								}
+							}
 						}
-					}
-				}
-				for ci, s := range mf.CtxAfter {
-					a.mergePlainRow(c, p, fmt.Sprintf("mma-%d", ci), ln, s, false)
-					ln++
-				}
-			})
-
-			// RIGHT GPU BEZIER RIBBON (44px) + × / « buttons
-			ui.Box(c).Width(44).Height(totalH).Shrink(0).Background(p.CardBg).
-				BorderWidth(0, 1, 0, 1).BorderColor(p.Border).Children(func() {
-				canvas := ui.Box(c).Fill()
-				canvas.Draw(func(pt *ui.Painter, r ui.Rect) {
-					for _, b := range bands {
-						h := mf.Hunks[b.hunkIdx]
-						if h.RightState == git.SideNone {
-							continue
-						}
-						fill, edge := mergeRibbonColors(h, "right", p)
-						drawBezierBand(pt, r, b.m0, b.m1, b.r0, b.r1, fill, edge, h.RightState == git.SidePending)
-					}
+						renderCtxGutter("mlga", plan.ctxAfter, ln)
+					})
 				})
-				for _, b := range bands {
-					h := mf.Hunks[b.hunkIdx]
-					if h.RightState != git.SidePending {
-						continue
-					}
-					idx := b.hunkIdx
-					cy := (b.m0+b.m1+b.r0+b.r1)/4 - 9
-					if cy < 2 {
-						cy = 2
-					}
-					ui.Row(c.Key(fmt.Sprintf("mract-%d", idx))).Absolute().Left(3).Top(cy).Gap(2).Children(func() {
-						if mergeMicroBtn(c, p, fmt.Sprintf("mrr-%d", idx), "×", p.Error, "忽略右侧改动") {
-							a.ideaMergeApplySide(idx, "right", "ignore")
-						}
-						if mergeMicroBtn(c, p, fmt.Sprintf("mra-%d", idx), "«", p.GitAdd, "采用右侧改动") {
-							a.ideaMergeApplySide(idx, "right", "accept")
+
+				// 2. LEFT GPU BEZIER RIBBON (46px) + » / × buttons
+				ui.Box(c).Width(46).Height(plan.totalH).Shrink(0).Background(p.CardBg).
+					BorderWidth(0, 1, 0, 1).BorderColor(p.Border).Children(func() {
+					canvas := ui.Box(c).Fill()
+					canvas.Draw(func(pt *ui.Painter, r ui.Rect) {
+						for _, b := range plan.bands {
+							h := mf.Hunks[b.hunkIdx]
+							if h.LeftState == git.SideNone {
+								continue
+							}
+							fill, edge := mergeRibbonColors(h, "left", p)
+							drawBezierBand(pt, r, b.l0, b.l1, b.m0, b.m1, fill, edge, h.LeftState == git.SidePending)
 						}
 					})
-				}
-			})
-
-			// RIGHT PANE (Remote / Theirs)
-			ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-				ln := 1
-				for hi, h := range mf.Hunks {
-					for ci, s := range h.CtxBefore {
-						a.mergePlainRow(c, p, fmt.Sprintf("mrc-%d-%d", hi, ci), ln, s, false)
-						ln++
-					}
-					bg, wbg := mergeSideColors(h, "right", p)
-					if len(h.Right) == 0 {
-						ui.Box(c).Height(2).FillWidth().Background(p.DiffAddEdge.Alpha(0.5))
-					} else {
-						for ri, s := range h.Right {
-							var spans []git.WordSpan
-							if ri < len(h.RightSpans) {
-								spans = h.RightSpans[ri]
-							}
-							a.mergeSpanRow(c, p, fmt.Sprintf("mr-%d-%d", hi, ri), ln, s, spans, bg, wbg, false, h.RightState == git.SideIgnored)
-							ln++
+					for _, b := range plan.bands {
+						h := mf.Hunks[b.hunkIdx]
+						if h.LeftState != git.SidePending {
+							continue
 						}
+						idx := b.hunkIdx
+						cy := (b.l0+b.l1+b.m0+b.m1)/4 - 9
+						if cy < 2 {
+							cy = 2
+						}
+						ui.Row(c.Key(fmt.Sprintf("mlact-%d", idx))).Absolute().Left(4).Top(cy).Gap(2).Children(func() {
+							if mergeMicroBtn(c, p, fmt.Sprintf("mla-%d", idx), "»", p.Accent, a.tr("采用左侧改动", "Accept Left")) {
+								a.ideaMergeApplySide(idx, "left", "accept")
+							}
+							if mergeMicroBtn(c, p, fmt.Sprintf("mlr-%d", idx), "×", p.Error, a.tr("忽略左侧改动", "Ignore Left")) {
+								a.ideaMergeApplySide(idx, "left", "ignore")
+							}
+						})
 					}
-				}
-				for ci, s := range mf.CtxAfter {
-					a.mergePlainRow(c, p, fmt.Sprintf("mra-%d", ci), ln, s, false)
-					ln++
-				}
+				})
+
+				// 3. CENTER RESULT PANE (Left-pinned Gutter + Horizontal-scroll Syntax-highlighted / Click-to-Edit Code)
+				ui.Row(c).Grow(1.15).MinWidth(0).AlignItems(ui.Start).Children(func() {
+					ui.Column(c).Width(38).Shrink(0).BorderWidth(0, 1, 0, 0).BorderColor(p.Border.Alpha(0.5)).Children(func() {
+						ln := 1
+						for hi := range mf.Hunks {
+							h := &mf.Hunks[hi]
+							ln = renderCtxGutter(fmt.Sprintf("mmg-%d", hi), plan.ctxBefore[hi], ln)
+							bg := mergeCenterBg(*h, p)
+							if len(h.ResultLines) == 0 {
+								renderGutterNum(fmt.Sprintf("mmge-%d", hi), 0, bg, false)
+							} else {
+								for mi := range h.ResultLines {
+									renderGutterNum(fmt.Sprintf("mmgn-%d-%d", hi, mi), ln, bg, h.IsConflict() || h.IsSimplePending())
+									ln++
+								}
+							}
+						}
+						renderCtxGutter("mmga", plan.ctxAfter, ln)
+					})
+					ui.ScrollHorizontal(c.Key("im-hx-m")).TrackScroll(&st.hScrollM).Grow(1).MinWidth(0).Children(func() {
+						ui.Column(c).MinWidth(plan.mMinW).Children(func() {
+							for hi := range mf.Hunks {
+								h := &mf.Hunks[hi]
+								renderCtxCode(fmt.Sprintf("mmc-%d", hi), plan.ctxBefore[hi], plan.mMinW)
+								bg := mergeCenterBg(*h, p)
+								isFocused := hi == focusedHunk
+								focusCol := ui.Transparent
+								if isFocused {
+									focusCol = p.Accent
+									if h.IsConflict() {
+										focusCol = p.Error
+									}
+								}
+								if len(h.ResultLines) == 0 {
+									hint := mergeEmptyResultHint(a, *h)
+									emptyRow := ui.Row(c.Key(fmt.Sprintf("mmempty-%d", hi))).Height(lh).MinWidth(plan.mMinW).FillWidth().
+										Padding(0, 10).Gap(8).AlignItems(ui.Center).Clip().Cursor(ui.CursorPointer).
+										BorderWidth(1, 0, 1, 0).BorderColor(p.Border)
+									if bg != ui.Transparent {
+										emptyRow.Background(bg)
+									}
+									if isFocused {
+										emptyRow.BorderWidth(1, 0, 1, 2).BorderColor(focusCol)
+									}
+									emptyRow.Children(func() {
+										ui.Text(c, hint).FontSize(11).TextColor(p.TextMuted).SingleLine()
+									})
+									if emptyRow.Clicked() {
+										a.pushIdeaMergeUndo()
+										h.ResultLines = []string{""}
+										st.editHunk = hi
+										st.editLine = 0
+									}
+								} else {
+									for mi := range h.ResultLines {
+										hunkI, lineI := hi, mi
+										editing := st.editHunk == hunkI && st.editLine == lineI
+										row := ui.Row(c.Key(fmt.Sprintf("mm-%d-%d", hunkI, lineI))).
+											Height(lh).MinWidth(plan.mMinW).FillWidth().Padding(0, 8).AlignItems(ui.Center).Clip()
+										if bg != ui.Transparent {
+											row.Background(bg)
+										}
+										if isFocused {
+											row.BorderWidth(0, 0, 0, 2).BorderColor(focusCol)
+										}
+										if editing {
+											row.Background(p.CurrentLine)
+											row.Children(func() {
+												prev := h.ResultLines[lineI]
+												inp := ui.TextInput(c.Key(fmt.Sprintf("mminp-%d-%d", hunkI, lineI)), &h.ResultLines[lineI]).
+													Grow(1).MinWidth(0).AutoFocus().
+													Font(font.Family).FontSize(font.Size).
+													Background(ui.Transparent).BorderWidth(0).
+													Label(a.tr("编辑合并结果", "Edit merge result"))
+												if h.ResultLines[lineI] != prev {
+													snap := cloneMergeHunks(mf.Hunks)
+													snap[hunkI].ResultLines[lineI] = prev
+													a.ideaMergeUndo = append(a.ideaMergeUndo, snap)
+													if len(a.ideaMergeUndo) > 40 {
+														a.ideaMergeUndo = a.ideaMergeUndo[1:]
+													}
+													a.statusMsg = fmt.Sprintf(a.tr("已手工编辑合并结果（%s 可撤销）", "Edited merge result (%s to undo)"), keymap.DisplayStroke("⌘Z"))
+												}
+												if inp.Submitted() || c.Shortcut(0, ui.KeyEscape) {
+													st.editHunk = -1
+													st.editLine = -1
+												}
+											})
+										} else {
+											row.Cursor(ui.CursorPointer).Tooltip(a.tr("点击编辑此行：", "Click to edit: ") + h.ResultLines[lineI])
+											if row.Hovered() {
+												row.Background(p.Hover)
+											}
+											row.Children(func() {
+												renderSyntaxDiffLineNamed(c, p, langName, tok, h.ResultLines[lineI], nil, ui.Transparent, font)
+											})
+											if row.Clicked() {
+												st.editHunk = hunkI
+												st.editLine = lineI
+											}
+										}
+									}
+								}
+							}
+							renderCtxCode("mma", plan.ctxAfter, plan.mMinW)
+						})
+					})
+				})
+
+				// 4. RIGHT GPU BEZIER RIBBON (46px) + × / « buttons
+				ui.Box(c).Width(46).Height(plan.totalH).Shrink(0).Background(p.CardBg).
+					BorderWidth(0, 1, 0, 1).BorderColor(p.Border).Children(func() {
+					canvas := ui.Box(c).Fill()
+					canvas.Draw(func(pt *ui.Painter, r ui.Rect) {
+						for _, b := range plan.bands {
+							h := mf.Hunks[b.hunkIdx]
+							if h.RightState == git.SideNone {
+								continue
+							}
+							fill, edge := mergeRibbonColors(h, "right", p)
+							drawBezierBand(pt, r, b.m0, b.m1, b.r0, b.r1, fill, edge, h.RightState == git.SidePending)
+						}
+					})
+					for _, b := range plan.bands {
+						h := mf.Hunks[b.hunkIdx]
+						if h.RightState != git.SidePending {
+							continue
+						}
+						idx := b.hunkIdx
+						cy := (b.m0+b.m1+b.r0+b.r1)/4 - 9
+						if cy < 2 {
+							cy = 2
+						}
+						ui.Row(c.Key(fmt.Sprintf("mract-%d", idx))).Absolute().Left(4).Top(cy).Gap(2).Children(func() {
+							if mergeMicroBtn(c, p, fmt.Sprintf("mrr-%d", idx), "×", p.Error, a.tr("忽略右侧改动", "Ignore Right")) {
+								a.ideaMergeApplySide(idx, "right", "ignore")
+							}
+							if mergeMicroBtn(c, p, fmt.Sprintf("mra-%d", idx), "«", p.GitAdd, a.tr("采用右侧改动", "Accept Right")) {
+								a.ideaMergeApplySide(idx, "right", "accept")
+							}
+						})
+					}
+				})
+
+				// 5. RIGHT PANE (Remote / Theirs): Left-pinned Gutter + Horizontal-scroll Code
+				ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Start).Children(func() {
+					ui.Column(c).Width(38).Shrink(0).BorderWidth(0, 1, 0, 0).BorderColor(p.Border.Alpha(0.5)).Children(func() {
+						ln := 1
+						for hi, h := range mf.Hunks {
+							ln = renderCtxGutter(fmt.Sprintf("mrg-%d", hi), plan.ctxBefore[hi], ln)
+							bg, _ := mergeSideColors(h, "right", p)
+							if len(h.Right) == 0 {
+								ui.Box(c).Height(4).FillWidth().Background(p.DiffAddEdge.Alpha(0.55))
+							} else {
+								for ri := range h.Right {
+									renderGutterNum(fmt.Sprintf("mrgn-%d-%d", hi, ri), ln, bg, h.RightState == git.SidePending)
+									ln++
+								}
+							}
+						}
+						renderCtxGutter("mrga", plan.ctxAfter, ln)
+					})
+					ui.ScrollHorizontal(c.Key("im-hx-r")).TrackScroll(&st.hScrollR).Grow(1).MinWidth(0).Children(func() {
+						ui.Column(c).MinWidth(plan.rMinW).Children(func() {
+							for hi, h := range mf.Hunks {
+								renderCtxCode(fmt.Sprintf("mrc-%d", hi), plan.ctxBefore[hi], plan.rMinW)
+								bg, wbg := mergeSideColors(h, "right", p)
+								if len(h.Right) == 0 {
+									ui.Box(c).Height(4).MinWidth(plan.rMinW).FillWidth().Background(p.DiffAddEdge.Alpha(0.55))
+								} else {
+									for ri, s := range h.Right {
+										var spans []git.WordSpan
+										if ri < len(h.RightSpans) {
+											spans = h.RightSpans[ri]
+										}
+										renderCodeLine(fmt.Sprintf("mr-%d-%d", hi, ri), s, spans, bg, wbg, plan.rMinW, h.RightState == git.SideIgnored)
+									}
+								}
+							}
+							renderCtxCode("mra", plan.ctxAfter, plan.rMinW)
+						})
+					})
+				})
 			})
 		})
+
+		// Right-edge 10px Conflict & Change Overview Map (click to jump!)
+		ov := ui.Box(c.Key("im-overview")).Width(10).Shrink(0).FillHeight().Background(p.GroupBg).
+			BorderWidth(0, 0, 0, 1).BorderColor(p.Border).Cursor(ui.CursorPointer)
+		ov.Draw(func(pt *ui.Painter, r ui.Rect) {
+			if plan.totalH <= 0 || r.H <= 0 {
+				return
+			}
+			for _, b := range plan.bands {
+				h := mf.Hunks[b.hunkIdx]
+				col := p.Accent.Alpha(0.70)
+				if h.IsConflict() {
+					col = p.Error
+				} else if !h.IsSimplePending() {
+					col = p.TextDim.Alpha(0.35)
+				} else if strings.HasSuffix(h.Kind, "_add") {
+					col = p.GitAdd
+				}
+				y0 := r.Y + (b.m0/plan.totalH)*r.H
+				bh := ((b.m1 - b.m0) / plan.totalH) * r.H
+				if bh < 4 {
+					bh = 4
+				}
+				pt.Fill(ui.Rect{X: r.X + 2, Y: y0, W: r.W - 3, H: bh}, col, 1.5)
+			}
+		})
+		if ov.Clicked() && plan.totalH > 0 {
+			bounds := ov.Bounds()
+			if _, py, ok := ov.PointerPosition(); ok && bounds.H > 0 {
+				ratio := py / bounds.H
+				if ratio < 0 {
+					ratio = 0
+				}
+				if ratio > 1 {
+					ratio = 1
+				}
+				targetY := ratio*plan.totalH - 120
+				if targetY < 0 {
+					targetY = 0
+				}
+				st.vScroll.ScrollTo(0, targetY, ui.Smooth)
+			}
+		}
 	})
 }
 
-func (a *App) mergePlainRow(c *ui.Context, p theme.Palette, key string, ln int, text string, numRight bool) {
-	ui.Row(c.Key(key)).Height(theme.MergeLineHeight).FillWidth().AlignItems(ui.Center).Children(func() {
-		num := func() {
-			ui.Row(c).Width(32).Padding(0, 6).Justify(ui.End).Children(func() {
-				ui.Textf(c, "%d", ln).FontSize(10.5).TextColor(p.Gutter)
-			})
-		}
-		code := func() {
-			ui.Row(c).Grow(1).MinWidth(0).Padding(0, 8).Clip().Children(func() {
-				ui.Text(c, text).FontSize(a.cfg.FontSize - 0.5).TextColor(p.SynText)
-			})
-		}
-		if numRight {
-			code()
-			num()
-		} else {
-			num()
-			code()
-		}
-	})
-}
-
-func (a *App) mergeSpanRow(c *ui.Context, p theme.Palette, key string, ln int, fallback string, spans []git.WordSpan, bg, wordBg ui.Color, numRight, dimmed bool) {
-	row := ui.Row(c.Key(key)).Height(theme.MergeLineHeight).FillWidth().AlignItems(ui.Center)
-	if bg != ui.Transparent {
-		row.Background(bg)
+func mergeCenterBg(h git.MergeHunk, p theme.Palette) ui.Color {
+	if h.IsConflict() {
+		return p.ConflictBg
 	}
-	row.Children(func() {
-		num := func() {
-			ui.Row(c).Width(32).Padding(0, 6).Justify(ui.End).Children(func() {
-				ui.Textf(c, "%d", ln).FontSize(10.5).TextColor(p.Gutter)
-			})
+	if h.IsSimplePending() {
+		if strings.HasSuffix(h.Kind, "_add") {
+			return p.DiffAddBg
 		}
-		code := func() {
-			ui.Row(c).Grow(1).MinWidth(0).Padding(0, 8).AlignItems(ui.Center).Clip().Children(func() {
-				txtCol := p.SynText
-				if dimmed {
-					txtCol = p.TextDim
-				}
-				if len(spans) == 0 {
-					ui.Text(c, fallback).FontSize(a.cfg.FontSize - 0.5).TextColor(txtCol)
-					return
-				}
-				for si, sp := range spans {
-					if sp.Text == "" {
-						continue
-					}
-					t := ui.Text(c.Key(si), sp.Text).FontSize(a.cfg.FontSize - 0.5).TextColor(txtCol)
-					if sp.Changed && !dimmed && wordBg != ui.Transparent {
-						t.Background(wordBg).Radius(2)
-					}
-				}
-			})
-		}
-		if numRight {
-			code()
-			num()
-		} else {
-			num()
-			code()
-		}
-	})
+		return p.DiffModBg
+	}
+	return ui.Transparent
+}
+
+func mergeEmptyResultHint(a *App, h git.MergeHunk) string {
+	switch {
+	case h.IsConflict():
+		return a.tr("（双方在此新增 — 点左 » / 右 « 采纳，可先后追加保留两侧，或点击此处手动编辑）", "(Both added here — accept » / « sequentially, or click to type)")
+	case h.LeftState == git.SidePending:
+		return a.tr("（Base 无此行 — 点左侧 » 采纳，点 × 忽略，或点击此处手动编辑）", "(Added on Left — click » to accept, × to ignore, or click to edit)")
+	case h.RightState == git.SidePending:
+		return a.tr("（Base 无此行 — 点右侧 « 采纳，点 × 忽略，或点击此处手动编辑）", "(Added on Right — click « to accept, × to ignore, or click to edit)")
+	default:
+		return a.tr("（已忽略 — 合并结果不保留此块，点击此处可手动插入）", "(Ignored — empty result; click to insert a line)")
+	}
 }
 
 func mergeSideColors(h git.MergeHunk, side string, p theme.Palette) (bg, wordBg ui.Color) {
@@ -782,8 +1208,8 @@ func mergeRibbonColors(h git.MergeHunk, side string, p theme.Palette) (fill, edg
 }
 
 func drawBezierBand(pt *ui.Painter, r ui.Rect, ay0, ay1, by0, by1 float32, fill, edge ui.Color, pending bool) {
-	a1 := max(ay1, ay0+3)
-	b1 := max(by1, by0+3)
+	a1 := max(ay1, ay0+4)
+	b1 := max(by1, by0+4)
 	if !pending {
 		fill = fill.Alpha(0.28)
 		edge = edge.Alpha(0.28)
@@ -800,14 +1226,15 @@ func drawBezierBand(pt *ui.Painter, r ui.Rect, ay0, ay1, by0, by1 float32, fill,
 
 func mergeMicroBtn(c *ui.Context, p theme.Palette, key, label string, hoverTint ui.Color, tip string) bool {
 	btn := ui.Row(c.Key(key)).Width(18).Height(18).Center().Radius(4).
-		Background(p.PopupBg).BorderWidth(1).BorderColor(p.PopupBorder).Label(tip)
+		Background(p.PopupBg).BorderWidth(1).BorderColor(p.PopupBorder).
+		Cursor(ui.CursorPointer).Tooltip(tip)
 	fg := p.Text
 	if btn.Hovered() {
 		btn.BorderColor(hoverTint).Background(hoverTint.Alpha(0.2))
 		fg = hoverTint
 	}
 	btn.Children(func() {
-		ui.Text(c, label).FontSize(11).Bold().TextColor(fg)
+		ui.Text(c, label).FontSize(11).Bold().TextColor(fg).SingleLine()
 	})
 	return btn.Clicked()
 }

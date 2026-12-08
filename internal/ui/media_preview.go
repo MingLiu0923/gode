@@ -1243,8 +1243,12 @@ func (a *App) resolveMarkdownTarget(baseDir, targetPath string) string {
 		if baseDir != "" {
 			candidates = append(candidates, filepath.Clean(filepath.Join(baseDir, filepath.FromSlash(targetPath))))
 		}
-		if a.eng != nil && a.eng.RootDir() != "" {
-			candidates = append(candidates, filepath.Clean(filepath.Join(a.eng.RootDir(), filepath.FromSlash(targetPath))))
+		if a.eng != nil {
+			for _, r := range a.eng.WorkspaceRoots() {
+				if r.Dir != "" {
+					candidates = append(candidates, filepath.Clean(filepath.Join(r.Dir, filepath.FromSlash(targetPath))))
+				}
+			}
 		}
 	}
 	for _, cand := range candidates {

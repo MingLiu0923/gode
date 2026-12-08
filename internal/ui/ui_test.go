@@ -81,8 +81,9 @@ func TestPhase1IslandShellSettingsAndIdeaImport(t *testing.T) {
 	if app.ideaImportErr != "" {
 		t.Fatalf("unexpected import error: %s", app.ideaImportErr)
 	}
-	if app.shortcutHint(keymap.ActionSearchEverywhere) != "⌘E" {
-		t.Fatalf("expected SearchEverywhere shortcut ⌘E after XML import, got %q", app.shortcutHint(keymap.ActionSearchEverywhere))
+	wantSE := keymap.DisplayStroke("⌘E")
+	if app.shortcutHint(keymap.ActionSearchEverywhere) != wantSE {
+		t.Fatalf("expected SearchEverywhere shortcut %q after XML import, got %q", wantSE, app.shortcutHint(keymap.ActionSearchEverywhere))
 	}
 
 	// Verify persistence on disk.

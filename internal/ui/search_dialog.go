@@ -219,8 +219,7 @@ func (a *App) searchDialogModal(c *ui.Context, p theme.Palette) {
 			ui.Column(c).Padding(10, 12).Gap(7).Background(headerBg).
 				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 				ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
-					theme.DrawIcon(c, theme.IconSearch, 13.5, p.TextMuted)
-					ui.SearchField(c, &a.searchQuery).Grow(1).AutoFocus().Placeholder(a.tr("在项目中全局搜索...", "Search across workspace..."))
+					ui.SearchField(c, &a.searchQuery).Grow(1).MinWidth(0).AutoFocus().Placeholder(a.tr("在项目中全局搜索...", "Search across workspace..."))
 
 					if searchOptChip(c, p, "sd-case", "Aa", a.searchCase, a.tr("区分大小写", "Match Case")) {
 						a.searchCase = !a.searchCase
@@ -339,7 +338,7 @@ func (a *App) searchDialogModal(c *ui.Context, p theme.Palette) {
 						sel := i == a.searchSelIdx
 						row := ui.Row(c.Key(fmt.Sprintf("sdh:%s:%d:%d", h.RelPath, h.Line, i))).
 							Height(28).Padding(0, 8).Gap(8).AlignItems(ui.Center).Radius(theme.RadiusRow).
-							Cursor(ui.CursorPointer)
+							Clip().Cursor(ui.CursorPointer)
 						if sel {
 							row.Background(p.AccentFill)
 						} else if row.Hovered() {
@@ -351,9 +350,9 @@ func (a *App) searchDialogModal(c *ui.Context, p theme.Palette) {
 								nameCol, lineCol, codeCol = p.OnAccent, p.OnAccent.Alpha(0.82), p.OnAccent.Alpha(0.92)
 							}
 							theme.DrawFileIcon(c, filepath.Base(h.RelPath), p)
-							ui.Text(c, filepath.Base(h.RelPath)).FontSize(12).Bold().TextColor(nameCol)
-							ui.Textf(c, ":%d", h.Line).FontSize(11).TextColor(lineCol)
-							ui.Text(c, strings.TrimSpace(h.Text)).FontSize(11.5).TextColor(codeCol).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+							ui.Text(c, filepath.Base(h.RelPath)).FontSize(12).Bold().TextColor(nameCol).Shrink(0).SingleLine()
+							ui.Textf(c, ":%d", h.Line).FontSize(11).TextColor(lineCol).Shrink(0).SingleLine().FontFeatures("tnum")
+							ui.Text(c, normalizeSingleLineSnippet(h.Text)).FontSize(11.5).TextColor(codeCol).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 						})
 						if row.Clicked() {
 							if sel {
@@ -389,7 +388,7 @@ func (a *App) searchDialogModal(c *ui.Context, p theme.Palette) {
 				ui.Scroll(c).Grow(1).FillWidth().Children(func() {
 					ui.Column(c).Padding(6, 0).FillWidth().Children(func() {
 						for _, pl := range hit.Preview {
-							lrow := ui.Row(c.Key(fmt.Sprintf("sdp:%d", pl.Line))).Height(22).Padding(0, 12, 0, 0).AlignItems(ui.Center)
+							lrow := ui.Row(c.Key(fmt.Sprintf("sdp:%d", pl.Line))).Height(22).Padding(0, 12, 0, 0).AlignItems(ui.Center).Clip()
 							if pl.IsHit {
 								lrow.Background(p.CurrentLine).BorderWidth(0, 0, 0, 2).BorderColor(p.Accent)
 							}
@@ -400,10 +399,10 @@ func (a *App) searchDialogModal(c *ui.Context, p theme.Palette) {
 									numCol = p.Accent
 									txtCol = p.Text
 								}
-								ui.Row(c).Width(42).Padding(0, 8, 0, 0).Justify(ui.End).Children(func() {
-									ui.Textf(c, "%d", pl.Line).FontSize(11).TextColor(numCol)
+								ui.Row(c).Width(42).Shrink(0).Padding(0, 8, 0, 0).Justify(ui.End).Children(func() {
+									ui.Textf(c, "%d", pl.Line).FontSize(11).TextColor(numCol).SingleLine().FontFeatures("tnum")
 								})
-								txt := ui.Text(c, pl.Text).FontSize(a.cfg.FontSize - 0.5).TextColor(txtCol).Grow(1)
+								txt := ui.Text(c, pl.Text).FontSize(a.cfg.FontSize - 0.5).TextColor(txtCol).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 								if pl.IsHit {
 									txt.Bold()
 								}

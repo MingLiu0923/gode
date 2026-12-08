@@ -219,8 +219,14 @@ func (a *App) openTerminalLink(link, baseDir string) bool {
 	if !filepath.IsAbs(abs) {
 		if baseDir != "" {
 			abs = filepath.Join(baseDir, pathPart)
+		} else if resolved := a.resolveTreeAbsPath(pathPart); resolved != "" {
+			if _, err := os.Stat(resolved); err == nil {
+				abs = resolved
+			} else {
+				abs = filepath.Join(a.activeProjectRoot(), pathPart)
+			}
 		} else {
-			abs = filepath.Join(a.eng.RootDir(), pathPart)
+			abs = filepath.Join(a.activeProjectRoot(), pathPart)
 		}
 	}
 	abs = filepath.Clean(abs)
@@ -408,7 +414,7 @@ func (a *App) defaultShellBaseName() string {
 }
 
 func (a *App) spawnTerminalSession(name string) *termSession {
-	return a.spawnTerminalSessionInDir(name, a.eng.RootDir())
+	return a.spawnTerminalSessionInDir(name, a.activeProjectRoot())
 }
 
 func (a *App) spawnTerminalSessionInDir(name, dir string) *termSession {
@@ -424,7 +430,7 @@ func (a *App) spawnTerminalSessionOpts(name, dir, shellPath string, forceVenv bo
 	id := a.nextTermSeq
 	rootDir := ""
 	if a.eng != nil {
-		rootDir = a.eng.RootDir()
+		rootDir = a.activeProjectRoot()
 	}
 	if dir == "" {
 		dir = rootDir
@@ -705,7 +711,7 @@ func (a *App) runCommandInTerminal(title, cmdLine, workDir string) *termSession 
 	a.showBottom = true
 	a.bottomTab = bottomTerminal
 	if workDir == "" && a.eng != nil {
-		workDir = a.eng.RootDir()
+		workDir = a.activeProjectRoot()
 	}
 	if strings.TrimSpace(title) == "" {
 		title = "run"
@@ -1049,6 +1055,7 @@ func (a *App) terminalHeaderView(c *ui.Context, p theme.Palette, diags []engineD
 				} else if resolved, _ := resolveShellCommand(os.Getenv("SHELL")); resolved != "" {
 					defPath = resolved
 				}
+				projRoot := a.activeProjectRoot()
 				for _, sh := range shells {
 					prof := sh
 					it := m.Item(prof.Name).Subtitle(prof.Path)
@@ -1056,16 +1063,16 @@ func (a *App) terminalHeaderView(c *ui.Context, p theme.Palette, diags []engineD
 						it.Trailing(a.tr("默认", "Default"))
 					}
 					if it.Chosen() {
-						a.spawnTerminalSessionWithShell(prof.Name, a.eng.RootDir(), prof.Path)
+						a.spawnTerminalSessionWithShell(prof.Name, projRoot, prof.Path)
 					}
 				}
-				if venvDir, _, venvLabel := detectProjectVenv(a.eng.RootDir()); venvDir != "" {
+				if venvDir, _, venvLabel := detectProjectVenv(projRoot); venvDir != "" {
 					m.Separator()
 					if m.Item(fmt.Sprintf("Python (%s)", venvLabel)).
 						Subtitle(venvDir).
 						Trailing(a.tr("虚拟环境", "venv")).
 						Chosen() {
-						a.spawnTerminalSessionOpts("", a.eng.RootDir(), "", true)
+						a.spawnTerminalSessionOpts("", projRoot, "", true)
 					}
 				}
 				m.Separator()
@@ -2367,23 +2374,25 @@ func (a *App) runMainInTerminal(pkg string) {
 	if pkg == "" {
 		pkg = "."
 	}
+	projRoot := a.activeProjectRoot()
 	label := "run · " + filepath.Base(pkg)
 	if pkg == "." {
-		label = "run · " + filepath.Base(a.eng.RootDir())
+		label = "run · " + filepath.Base(projRoot)
 	}
 	cmd := "go run "
 	if a.eng != nil && a.eng.UsesModReadonly() {
 		cmd += "-mod=readonly "
 	}
 	cmd += pkg
-	a.runCommandInTerminal(label, cmd, a.eng.RootDir())
+	a.runCommandInTerminal(label, cmd, projRoot)
 }
 
 func (a *App) launchDebugCurrentPkg(mode string) {
 	if mode == "debug" {
 		if tab := a.currentTab(); tab != nil && isPackageMainFile(tab) {
 			pkg := "."
-			if dir := filepath.ToSlash(filepath.Dir(filepath.ToSlash(tab.doc.RelPath))); dir != "." && dir != "" {
+			_, localRel := a.gitRepoPathFor(tab.doc.AbsPath)
+			if dir := filepath.ToSlash(filepath.Dir(filepath.ToSlash(localRel))); dir != "." && dir != "" {
 				pkg = "./" + dir
 			}
 			if rc := a.findMatchingRunConfig(pkg, "debug"); rc != nil {

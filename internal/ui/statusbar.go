@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/egoist/mygo/plugins/loading"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
@@ -119,7 +120,12 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 
 	ui.Row(c).Height(theme.StatusBarHeight).Padding(0, 14).Gap(10).AlignItems(ui.Center).Background(p.FrameBg).Children(func() {
 		// Left: Crisp, roomy clickable file breadcrumb (root › dir › file.go)
+		wsRoots := a.eng.WorkspaceRoots()
+		multiRoot := len(wsRoots) > 1
 		rootName := filepath.Base(a.eng.RootDir())
+		if multiRoot {
+			rootName = fmt.Sprintf("%s +%d", rootName, len(wsRoots)-1)
+		}
 		if tab != nil && tab.doc.RelPath != "" {
 			rawSegs := strings.Split(filepath.ToSlash(tab.doc.RelPath), "/")
 			type crumbItem struct {
@@ -128,7 +134,9 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				isFile bool
 			}
 			crumbs := make([]crumbItem, 0, len(rawSegs)+1)
-			crumbs = append(crumbs, crumbItem{label: rootName, target: ""})
+			if !multiRoot {
+				crumbs = append(crumbs, crumbItem{label: rootName, target: ""})
+			}
 			accum := ""
 			allItems := make([]crumbItem, 0, len(rawSegs))
 			for i, seg := range rawSegs {
@@ -215,6 +223,21 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 
 		// Right-side single-line cluster (Shrink(0) on every item guarantees zero wrapping!)
 		ui.Row(c.Key("sb-right")).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+			// Live Git Background Operation Progress Pill (spinner + task name)
+			if ops := a.activeGitOps(); len(ops) > 0 {
+				latest := ops[len(ops)-1]
+				lbl := latest.label + "..."
+				if len(ops) > 1 {
+					lbl = fmt.Sprintf("%s... (+%d)", latest.label, len(ops)-1)
+				}
+				ui.Row(c.Key("sb-git-op")).Height(24).Padding(0, 8).Gap(6).AlignItems(ui.Center).
+					Radius(5).Shrink(0).Background(p.Accent.Alpha(0.14)).
+					BorderWidth(1).BorderColor(p.Accent.Alpha(0.32)).Tooltip(lbl).Children(func() {
+					wincSpinner(c, 11.5, p.Accent)
+					ui.Text(c, lbl).FontSize(11.5).Bold().TextColor(p.Accent).MaxWidth(180).SingleLine().Ellipsis("…")
+				})
+			}
+
 			// Available Update Pill (only when a newer GitHub Release exists)
 			if a.updateNeedsRelaunch || a.updateResult.HasUpdate {
 				updBtn := ui.Row(c.Key("sb-update")).Height(26).Padding(0, 8).Gap(4).AlignItems(ui.Center).Radius(5).
@@ -391,7 +414,7 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				lspName := ""
 				lspStat := ""
 				if tab != nil && tab.doc != nil {
-					lspName, lspStat = a.eng.LSPStatusForLanguage(tab.doc.LanguageID)
+					lspName, lspStat = a.eng.LSPStatusForDoc(tab.doc)
 				} else {
 					lspName, lspStat = a.eng.LSPStatusForLanguage("go")
 				}
@@ -442,7 +465,7 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 
 			// Worktree chip (matching Winc `📁 主工作树 ⌄`, shown when repo has >1 worktree)
 			if a.cfg.ModuleEnabled("git") && a.gitStatus.IsRepo && len(a.gitWorktrees) > 1 {
-				curRoot := filepath.Clean(a.eng.RootDir())
+				curRoot := filepath.Clean(a.activeGitRootDir())
 				wtLabel := a.tr("主工作树", "Main Worktree")
 				for _, wt := range a.gitWorktrees {
 					if filepath.Clean(wt.Path) == curRoot {
@@ -496,9 +519,13 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 
 			// Git Branch chip (matching Winc `🌿 branch ⌄`, roomy single-line)
 			if a.cfg.ModuleEnabled("git") && a.gitStatus.IsRepo && a.gitStatus.Branch != "" {
+				brTip := a.tr("切换 Git 分支 / 拉取 / 推送", "Switch Git Branch / Pull / Push")
+				if multiRoot {
+					brTip = fmt.Sprintf("%s · %s", filepath.Base(a.activeGitRootDir()), brTip)
+				}
 				brBtn := ui.Row(c.Key("sb-branch")).Height(26).Padding(0, 7).Gap(5).AlignItems(ui.Center).
 					Shrink(0).Radius(5).Cursor(ui.CursorPointer).Transition(theme.HoverTransition()).
-					Tooltip(a.tr("切换 Git 分支 / 拉取 / 推送", "Switch Git Branch / Pull / Push"))
+					Tooltip(brTip)
 				if brBtn.Hovered() {
 					brBtn.Background(p.Hover)
 				}
@@ -548,8 +575,48 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 
 			ui.Box(c).Width(1).Height(16).Shrink(0).Background(p.Border)
 
-			// Winc Rightmost Quick Panel Icon Cluster: Git Log (🕒) / Terminal (>_) / Settings (⚙)
+			// Winc Rightmost Quick Panel Icon Cluster: AI Agent (✨) / Git Log (🕒) / Terminal (>_) / Settings (⚙)
 			ui.Row(c.Key("sb-quick-cluster")).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+				aiRunning := a.ai.mgr != nil && a.ai.mgr.AnyRunning()
+				aiPending := a.ai.mgr != nil && a.ai.mgr.AnyPendingApproval() != nil
+				aiBtn := ui.Row(c.Key("sb-btn-ai")).Height(24).Padding(0, 7).Gap(4).AlignItems(ui.Center).
+					Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+					Tooltip(a.withShortcutHint(a.tr("展开/收起内置 AI Agent 侧栏", "Toggle Built-in AI Agent Sidebar"), keymap.ActionToggleAI))
+				if a.ai.show {
+					aiBtn.Background(p.AIViolet.Alpha(0.18))
+				} else if aiPending {
+					aiBtn.Background(p.Warning.Alpha(0.18))
+				} else if aiBtn.Hovered() {
+					aiBtn.Background(p.Hover)
+				}
+				aiBtn.Children(func() {
+					if aiRunning {
+						loading.Arc(c, loading.Options{Size: 11, Color: p.AIViolet})
+					} else {
+						icCol := p.TextMuted
+						if a.ai.show || aiPending {
+							icCol = p.AIViolet
+						}
+						if aiPending {
+							icCol = p.Warning
+						}
+						theme.DrawIcon(c, theme.IconAI, 11.5, icCol)
+					}
+					lblCol := p.TextMuted
+					if a.ai.show {
+						lblCol = p.AIViolet
+					} else if aiPending {
+						lblCol = p.Warning
+					}
+					ui.Text(c, "AI").FontSize(11).Bold().TextColor(lblCol).SingleLine()
+					if aiPending {
+						ui.Box(c).Width(6).Height(6).Radius(3).Background(p.Warning).Shrink(0)
+					}
+				})
+				if aiBtn.Clicked() {
+					a.toggleAISidebar(c)
+				}
+
 				if a.cfg.ModuleEnabled("git") {
 					if wincIconBtn(c, p, "sb-btn-gitlog", theme.IconHistory, 28, a.showGitLog, false, a.withShortcutHint(a.tr("切换全宽 Git 提交历史", "Toggle Full-Width Git Log"), keymap.ActionGitLog)) {
 						a.toggleGitLogPanel()

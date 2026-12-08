@@ -12,6 +12,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"gode/internal/ai"
 	"gode/internal/config"
 	"gode/internal/engine"
 	"gode/internal/keymap"
@@ -37,7 +38,7 @@ var settingsNavItems = []settingsNavItem{
 	{id: "terminal", zhLabel: "终端", enLabel: "Terminal", icon: theme.IconTerm, keywords: "terminal shell zsh bash fish venv prompt cursor blink weight debug"},
 	{id: "keymap", zhLabel: "快捷键", enLabel: "Keymap", icon: theme.IconKeyboard, keywords: "keymap shortcut idea goland vscode winc xml"},
 	{id: "modules", zhLabel: "模块", enLabel: "Modules", icon: theme.IconPanel, keywords: "modules git terminal lsp debug dap mcp enable disable"},
-	{id: "mcp", zhLabel: "AI 与 MCP", enLabel: "AI & MCP", icon: theme.IconAI, keywords: "ai mcp passenger permission ask auto deny follow agent"},
+	{id: "mcp", zhLabel: "AI 与 MCP", enLabel: "AI & MCP", icon: theme.IconAI, keywords: "ai mcp agent claude cli openai ollama deepseek gemini keychain preset passenger permission ask auto deny follow"},
 	{id: "about", zhLabel: "关于 Gode", enLabel: "About", icon: theme.IconInfo, keywords: "about version update changelog github"},
 }
 
@@ -1481,6 +1482,40 @@ func (a *App) settingsGoLSPPage(c *ui.Context, p theme.Palette) {
 }
 
 func (a *App) settingsGitPage(c *ui.Context, p theme.Palette) {
+	settingsCard(c, p, a.tr("远程自动同步 (Auto Fetch)", "Automatic Remote Fetch"), func() {
+		prevAutoFetch := a.cfg.GitAutoFetch
+		a.settingsSwitchRow(c, p, "git-autofetch",
+			a.tr("后台定时自动 Fetch", "Background Auto-Fetch"),
+			a.tr("定时静默执行 git fetch --all --prune，仅刷新远程分支与落后角标（不弹 Toast 打扰）", "Periodically run silent git fetch --all --prune in background to refresh remote branches & behind counts without toasts"),
+			&a.cfg.GitAutoFetch, !a.cfg.GitAutoFetch)
+		if a.cfg.GitAutoFetch != prevAutoFetch {
+			a.scheduleGitAutoFetch()
+		}
+		if a.cfg.GitAutoFetch {
+			curSec := strconv.Itoa(a.cfg.EffectiveGitAutoFetchIntervalSec())
+			a.settingsSegRow(c, p, "git-autofetch-interval",
+				a.tr("自动 Fetch 间隔", "Auto-Fetch Interval"),
+				a.tr("默认每 3 分钟静默检查一次远端更新（遇冲突或正在执行 Git 操作时自动跳过）", "Default every 3 minutes; automatically skipped while another Git operation or conflict is active"),
+				curSec,
+				[]wincSegOption{
+					{Value: "60", Label: a.tr("1 分钟", "1 min")},
+					{Value: "180", Label: a.tr("3 分钟", "3 min")},
+					{Value: "300", Label: a.tr("5 分钟", "5 min")},
+					{Value: "600", Label: a.tr("10 分钟", "10 min")},
+					{Value: "900", Label: a.tr("15 分钟", "15 min")},
+				},
+				true,
+				func(v string) {
+					if sec, err := strconv.Atoi(v); err == nil && sec > 0 {
+						a.cfg.GitAutoFetchIntervalSec = sec
+						a.persistSettings()
+						a.scheduleGitAutoFetch()
+					}
+				},
+			)
+		}
+	})
+
 	settingsCard(c, p, a.tr("Git 差异与追溯（参考 Winc / IDEA）", "Git Diff & Blame"), func() {
 		diffStyle := a.cfg.DiffStyle
 		if diffStyle == "inline" {
@@ -1591,25 +1626,471 @@ func (a *App) settingsModulesPage(c *ui.Context, p theme.Palette) {
 				sw.OnClick(func() {
 					a.cfg.SetModuleEnabled(mod.id, enabled)
 					a.persistSettings()
+					if mod.id == "git" {
+						a.scheduleGitAutoFetch()
+					}
 				})
 			})
 			if enabled != prev {
 				a.cfg.SetModuleEnabled(mod.id, enabled)
 				a.persistSettings()
+				if mod.id == "git" {
+					a.scheduleGitAutoFetch()
+				}
 			}
 		}
 	})
 }
 
 func (a *App) settingsMCPPage(c *ui.Context, p theme.Palette) {
-	settingsCard(c, p, a.tr("Passenger 风格 AI 原生 MCP 网关", "Passenger AI-Native MCP Gateway"), func() {
+	a.probeLocalCLIsAsync(false)
+
+	// 1. Unified Auto-Discovered Local Coding CLIs (Claude Code native + ACP CLIs: Antigravity, Codex, Cursor, OpenCode, Gemini, *-acp)
+	settingsCard(c, p, a.tr("本机 Coding CLI（自动发现）", "Local Coding CLIs (Auto-Discovered)"), func() {
+		ui.Column(c).FillWidth().Padding(10, 14).Gap(8).Children(func() {
+			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, a.tr(
+					"自动发现本机 Claude Code、Antigravity (agy)、Codex (codex-acp)、Cursor、OpenCode、Gemini 及 *-acp，自动挂载 Gode MCP 与审阅保护。",
+					"Auto-discovers local Claude Code, Antigravity (agy), Codex (codex-acp), Cursor, OpenCode, Gemini & *-acp with Gode MCP.",
+				)).FontSize(11).TextColor(p.TextMuted).Grow(1).Wrap()
+				scanLbl := a.tr("重新扫描", "Rescan")
+				if a.ai.claudeChecking || a.ai.acpChecking {
+					scanLbl = a.tr("扫描中…", "Scanning…")
+				}
+				if wincPillBtn(c, p, "ai-set-scan-cli", scanLbl, false) {
+					a.probeLocalCLIsAsync(true)
+				}
+				if wincPillBtn(c, p, "ai-set-add-acp", a.tr("+ 自定义", "+ Custom"), false) {
+					a.ai.acpCustomOpen = !a.ai.acpCustomOpen
+					a.ai.acpCustomErr = ""
+				}
+			})
+
+			// Inline Custom ACP CLI Form
+			if a.ai.acpCustomOpen {
+				ui.Column(c.Key("ai-set-custom-acp-form")).FillWidth().Padding(8, 10).Gap(6).
+					Radius(theme.RadiusRow).Background(p.GroupBg).BorderWidth(1).BorderColor(p.Border).Children(func() {
+					ui.Row(c).FillWidth().Gap(6).Children(func() {
+						ui.TextInput(c.Key("ai-acp-cname"), &a.ai.acpCustomName).Width(150).
+							Placeholder(a.tr("显示名称 (如 MyAgent)", "Display Name"))
+						ui.TextInput(c.Key("ai-acp-ccmd"), &a.ai.acpCustomCmd).Grow(1).
+							Placeholder(a.tr("可执行文件或路径 (如 my-agent)", "Binary or path"))
+					})
+					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.TextInput(c.Key("ai-acp-cargs"), &a.ai.acpCustomArgs).Grow(1).
+							Placeholder(a.tr("ACP 启动参数，空格分隔 (如 acp --stdio)", "ACP args (e.g. acp --stdio)"))
+						if wincPillBtn(c, p, "ai-acp-csave", a.tr("添加", "Add"), true) {
+							cmdStr := strings.TrimSpace(a.ai.acpCustomCmd)
+							if cmdStr == "" {
+								a.ai.acpCustomErr = a.tr("请填写可执行命令或路径", "Command is required")
+							} else {
+								name := strings.TrimSpace(a.ai.acpCustomName)
+								if name == "" {
+									name = filepath.Base(cmdStr)
+								}
+								id := fmt.Sprintf("acp:custom:%d", time.Now().UnixNano())
+								a.cfg.AI.CustomACPs = append(a.cfg.AI.CustomACPs, config.CustomACPConfig{
+									ID:      id,
+									Name:    name,
+									Command: cmdStr,
+									Args:    strings.Fields(a.ai.acpCustomArgs),
+								})
+								a.ai.acpCustomName = ""
+								a.ai.acpCustomCmd = ""
+								a.ai.acpCustomArgs = ""
+								a.ai.acpCustomErr = ""
+								a.ai.acpCustomOpen = false
+								a.persistSettings()
+								a.syncAIBackends()
+								a.probeACPCLIsAsync(true)
+							}
+						}
+					})
+					if a.ai.acpCustomErr != "" {
+						ui.Text(c, a.ai.acpCustomErr).FontSize(10.5).TextColor(p.Error)
+					}
+				})
+			}
+
+			showClaudeRow := !a.ai.claudeChecked || a.ai.claudeStatus.Installed
+			var acpList []ai.DiscoveredACP
+			if a.ai.mgr != nil {
+				acpList = a.ai.mgr.DiscoveredACP()
+			}
+
+			if !showClaudeRow && len(acpList) == 0 {
+				ui.Text(c, a.tr("未检测到本机 Coding CLI（安装 claude / agy / codex-acp / cursor-agent 等后点击「重新扫描」自动接入）。",
+					"No local coding CLIs found yet. Install claude, agy, codex-acp, or cursor-agent and click Rescan.")).
+					FontSize(10.5).TextColor(p.TextDim).Wrap()
+			} else {
+				// 1a. Auto-discovered Claude Code (native driver preferred for live buffer MCP + checkpoints)
+				if showClaudeRow {
+					claudeEnabled := !a.cfg.AI.DisabledCLIs["claude_cli"]
+					isDefault := a.cfg.AI.EffectiveBackend() == "claude_cli"
+					row := ui.Row(c.Key("ai-cli-row-claude")).FillWidth().Padding(6, 9).Gap(8).
+						AlignItems(ui.Center).Radius(theme.RadiusRow).Background(p.GroupBg).BorderWidth(1).BorderColor(p.Border)
+					if isDefault && claudeEnabled {
+						row.BorderColor(p.AIViolet.Alpha(0.45))
+					}
+					row.Children(func() {
+						ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+							ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+								t := ui.Text(c, "Claude Code").FontSize(11.5).Bold()
+								if claudeEnabled {
+									t.TextColor(p.Text)
+								} else {
+									t.TextColor(p.TextDim)
+								}
+								ui.Row(c).Height(15).Padding(0, 5).Center().Radius(3).Background(p.AIViolet.Alpha(0.14)).Children(func() {
+									ui.Text(c, a.tr("原生 · MCP", "Native · MCP")).FontSize(9).Bold().TextColor(p.AIViolet).SingleLine()
+								})
+								if claudeEnabled {
+									badgeTxt := a.tr("未检测", "Unchecked")
+									badgeCol := p.TextDim
+									if a.ai.claudeChecking {
+										badgeTxt = a.tr("检测中…", "Checking…")
+										badgeCol = p.Accent
+									} else if a.ai.claudeStatus.Installed {
+										badgeTxt = a.tr("已安装", "Installed")
+										if a.ai.claudeStatus.Version != "" {
+											badgeTxt += " · " + a.ai.claudeStatus.Version
+										}
+										badgeCol = p.Success
+									} else if a.ai.claudeChecked {
+										badgeTxt = a.tr("未检测到", "Not Found")
+										badgeCol = p.Warning
+									}
+									ui.Row(c).Height(15).Padding(0, 5).Center().Radius(3).Background(badgeCol.Alpha(0.15)).Children(func() {
+										ui.Text(c, badgeTxt).FontSize(9).Bold().TextColor(badgeCol).SingleLine()
+									})
+								}
+								if isDefault && claudeEnabled {
+									ui.Row(c).Height(15).Padding(0, 5).Center().Radius(3).Background(p.AIViolet.Alpha(0.16)).Children(func() {
+										ui.Text(c, a.tr("默认", "Default")).FontSize(9).Bold().TextColor(p.AIViolet).SingleLine()
+									})
+								}
+							})
+							sub := a.tr("自动挂载 Gode 多根目录 MCP，文件改动路由至编辑缓冲区并建快照", "Mounts Gode MCP tools; routes edits to live editor buffers with checkpoints")
+							if a.ai.claudeStatus.Path != "" {
+								sub = a.ai.claudeStatus.Path + " · " + a.tr("原生驱动（支持缓冲区逐块审阅）", "Native driver")
+							}
+							ui.Text(c, sub).FontSize(10).TextColor(p.TextDim).SingleLine().Ellipsis("…")
+						})
+
+						if claudeEnabled {
+							testLbl := a.tr("测试连接", "Test")
+							if a.ai.claudeChecking {
+								testLbl = "…"
+							}
+							if wincPillBtn(c, p, "ai-cli-probe-claude", testLbl, false) {
+								a.probeClaudeCLIAsync(true)
+							}
+							if !isDefault {
+								if wincPillBtn(c, p, "ai-cli-def-claude", a.tr("设为默认", "Set Default"), false) {
+									a.cfg.AI.DefaultBackend = "claude_cli"
+									a.persistSettings()
+								}
+							}
+						}
+						togLbl := a.tr("禁用", "Disable")
+						if !claudeEnabled {
+							togLbl = a.tr("启用", "Enable")
+						}
+						if wincPillBtn(c, p, "ai-cli-tog-claude", togLbl, false) {
+							if a.cfg.AI.DisabledCLIs == nil {
+								a.cfg.AI.DisabledCLIs = make(map[string]bool)
+							}
+							if claudeEnabled {
+								a.cfg.AI.DisabledCLIs["claude_cli"] = true
+							} else {
+								delete(a.cfg.AI.DisabledCLIs, "claude_cli")
+							}
+							a.persistSettings()
+							a.syncAIBackends()
+						}
+					})
+				}
+
+				// 1b. Auto-discovered & Custom ACP CLIs (Antigravity, Codex ACP, Cursor Agent, OpenCode, Gemini, *-acp)
+				for idx, item := range acpList {
+					acp := item
+					isDefault := a.cfg.AI.DefaultBackend == acp.ID
+					row := ui.Row(c.Key(fmt.Sprintf("ai-acp-row-%d-%s", idx, acp.ID))).FillWidth().Padding(6, 9).Gap(8).
+						AlignItems(ui.Center).Radius(theme.RadiusRow).Background(p.GroupBg).BorderWidth(1).BorderColor(p.Border)
+					if isDefault {
+						row.BorderColor(p.AIViolet.Alpha(0.45))
+					}
+					var probeSt ai.ACPProbeStatus
+					if ab, ok := a.ai.mgr.Backend(acp.ID).(*ai.ACPBackend); ok && ab != nil {
+						probeSt = ab.ProbeStatus()
+					}
+					probingNow := a.ai.acpProbing[acp.ID]
+
+					row.Children(func() {
+						ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+							ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+								t := ui.Text(c, acp.Name).FontSize(11.5).Bold()
+								if acp.Enabled {
+									t.TextColor(p.Text)
+								} else {
+									t.TextColor(p.TextDim)
+								}
+								srcTag := a.tr("自动发现", "Auto")
+								if acp.Source == "wildcard" {
+									srcTag = "*-acp"
+								} else if acp.Source == "custom" {
+									srcTag = a.tr("自定义", "Custom")
+								}
+								ui.Row(c).Height(15).Padding(0, 5).Center().Radius(3).Background(p.Accent.Alpha(0.14)).Children(func() {
+									ui.Text(c, "ACP · "+srcTag).FontSize(9).Bold().TextColor(p.Accent).SingleLine()
+								})
+								if acp.Enabled {
+									if probingNow {
+										ui.Row(c).Height(15).Padding(0, 5).Center().Radius(3).Background(p.Accent.Alpha(0.12)).Children(func() {
+											ui.Text(c, a.tr("连接中…", "Connecting…")).FontSize(9).TextColor(p.Accent).SingleLine()
+										})
+									} else if probeSt.Probed && probeSt.Connected {
+										lbl := a.tr("已连接", "Connected")
+										if probeSt.ModelCount > 0 {
+											lbl = fmt.Sprintf(a.tr("已连接 · %d 模型", "Connected · %d models"), probeSt.ModelCount)
+										}
+										ui.Row(c).Height(15).Padding(0, 5).Center().Radius(3).Background(p.Success.Alpha(0.15)).Children(func() {
+											ui.Text(c, lbl).FontSize(9).Bold().TextColor(p.Success).SingleLine()
+										})
+									} else if probeSt.Probed && !probeSt.Connected {
+										ui.Row(c).Height(15).Padding(0, 5).Center().Radius(3).Background(p.Error.Alpha(0.15)).Children(func() {
+											ui.Text(c, a.tr("连接失败", "Failed")).FontSize(9).Bold().TextColor(p.Error).SingleLine()
+										})
+									}
+								}
+								if isDefault {
+									ui.Row(c).Height(15).Padding(0, 5).Center().Radius(3).Background(p.AIViolet.Alpha(0.16)).Children(func() {
+										ui.Text(c, a.tr("默认", "Default")).FontSize(9).Bold().TextColor(p.AIViolet).SingleLine()
+									})
+								}
+							})
+							cmdLine := acp.Path
+							if len(acp.Args) > 0 {
+								cmdLine += " " + strings.Join(acp.Args, " ")
+							}
+							if probeSt.Probed && probeSt.Connected && probeSt.AgentVersion != "" {
+								cmdLine = fmt.Sprintf("v%s · %s", strings.TrimPrefix(probeSt.AgentVersion, "v"), cmdLine)
+							} else if probeSt.Probed && !probeSt.Connected && probeSt.Error != "" {
+								cmdLine = "⚠ " + probeSt.Error
+							}
+							subCol := p.TextDim
+							if probeSt.Probed && !probeSt.Connected {
+								subCol = p.Warning
+							}
+							ui.Text(c, cmdLine).FontSize(10).TextColor(subCol).SingleLine().Ellipsis("…")
+						})
+
+						if acp.Enabled {
+							testLbl := a.tr("测试连接", "Test")
+							if probingNow {
+								testLbl = "…"
+							}
+							if wincPillBtn(c, p, fmt.Sprintf("ai-acp-probe-%d", idx), testLbl, false) {
+								a.probeACPBackendModelsAsync(acp.ID, true)
+							}
+						}
+						if acp.Enabled && !isDefault {
+							if wincPillBtn(c, p, fmt.Sprintf("ai-acp-def-%d", idx), a.tr("设为默认", "Set Default"), false) {
+								a.cfg.AI.DefaultBackend = acp.ID
+								a.persistSettings()
+							}
+						}
+						togLbl := a.tr("禁用", "Disable")
+						if !acp.Enabled {
+							togLbl = a.tr("启用", "Enable")
+						}
+						if wincPillBtn(c, p, fmt.Sprintf("ai-acp-tog-%d", idx), togLbl, false) {
+							if a.cfg.AI.DisabledCLIs == nil {
+								a.cfg.AI.DisabledCLIs = make(map[string]bool)
+							}
+							if acp.Enabled {
+								a.cfg.AI.DisabledCLIs[acp.ID] = true
+							} else {
+								delete(a.cfg.AI.DisabledCLIs, acp.ID)
+							}
+							a.persistSettings()
+							a.syncAIBackends()
+						}
+						if acp.Source == "custom" {
+							if wincIconBtn(c, p, fmt.Sprintf("ai-acp-del-%d", idx), theme.IconClose, 20, false, false, a.tr("删除自定义 ACP", "Remove Custom ACP")) {
+								next := make([]config.CustomACPConfig, 0, len(a.cfg.AI.CustomACPs))
+								for _, cc := range a.cfg.AI.CustomACPs {
+									if cc.ID != acp.ID {
+										next = append(next, cc)
+									}
+								}
+								a.cfg.AI.CustomACPs = next
+								delete(a.cfg.AI.DisabledCLIs, acp.ID)
+								a.persistSettings()
+								a.syncAIBackends()
+								a.probeACPCLIsAsync(true)
+							}
+						}
+					})
+				}
+			}
+		})
+	})
+
+	// 2. Direct LLM API Presets Card (OpenAI-compatible + macOS Keychain / $ENV_VAR)
+	settingsCard(c, p, a.tr("直连 LLM API 预设（OpenAI 兼容 · 零延迟直连引擎）", "Direct LLM API Presets (OpenAI-Compatible)"), func() {
+		ui.Column(c).FillWidth().Padding(10, 14).Gap(8).Children(func() {
+			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, a.tr("兼容 OpenAI、DeepSeek、Gemini OpenAI 端点、本地 Ollama 与 OneAPI；API Key 仅存于 macOS 钥匙串或 $ENV_VAR。",
+					"Works with OpenAI, DeepSeek, Gemini OpenAI endpoint, local Ollama, and OneAPI. Keys live in macOS Keychain or $ENV_VAR.")).
+					FontSize(11).TextColor(p.TextMuted).Grow(1).Wrap()
+				if wincPillBtn(c, p, "ai-preset-add", a.tr("+ 新增预设", "+ Add Preset"), true) {
+					a.startNewAIPresetDraft("custom", "自定义 OpenAI 兼容", "https://api.openai.com/v1", "gpt-5", "")
+				}
+			})
+
+			// Quick template add chips
+			ui.Row(c).FillWidth().Wrap().Gap(5).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, a.tr("快捷模板：", "Templates:")).FontSize(10.5).TextColor(p.TextDim)
+				tplBtn := func(id, label, baseURL, model, keyRef string) {
+					b := ui.Row(c.Key("ai-tpl-"+id)).Height(20).Padding(0, 7).Center().
+						Radius(4).Background(p.GroupBg).BorderWidth(1).BorderColor(p.Border).Cursor(ui.CursorPointer)
+					if b.Hovered() {
+						b.Background(p.Hover)
+					}
+					b.Children(func() {
+						ui.Text(c, "+ "+label).FontSize(10.5).TextColor(p.TextMuted).SingleLine()
+					})
+					if b.Clicked() {
+						a.startNewAIPresetDraft(id, label, baseURL, model, keyRef)
+					}
+				}
+				tplBtn("deepseek", "DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat", "$DEEPSEEK_API_KEY")
+				tplBtn("gemini-openai", "Gemini (OpenAI)", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-pro", "$GEMINI_API_KEY")
+				tplBtn("ollama-local", "Ollama 本地", "http://127.0.0.1:11434/v1", "qwen2.5-coder:14b", "")
+			})
+
+			// Inline Preset Editor Drawer (opens immediately below trigger buttons so it is always visible!)
+			if a.ai.editingPresetIdx >= 0 {
+				a.settingsAIPresetEditor(c, p)
+			}
+
+			// Existing presets list
+			for idx, pr := range a.cfg.AI.Presets {
+				i := idx
+				preset := pr
+				isDefault := a.cfg.AI.DefaultBackend == preset.ID
+				row := ui.Row(c.Key(fmt.Sprintf("ai-pr-row-%d-%s", i, preset.ID))).FillWidth().Padding(8, 10).Gap(8).
+					AlignItems(ui.Center).Radius(theme.RadiusRow).Background(p.GroupBg).BorderWidth(1).BorderColor(p.Border)
+				if isDefault {
+					row.BorderColor(p.AIViolet.Alpha(0.45))
+				}
+				row.Children(func() {
+					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, preset.Name).FontSize(12).Bold().TextColor(p.Text)
+							if preset.Model != "" {
+								ui.Text(c, preset.Model).FontSize(11).TextColor(p.AIViolet)
+							}
+							if isDefault {
+								ui.Row(c).Height(16).Padding(0, 5).Center().Radius(3).Background(p.AIViolet.Alpha(0.16)).Children(func() {
+									ui.Text(c, a.tr("默认", "Default")).FontSize(9.5).Bold().TextColor(p.AIViolet)
+								})
+							}
+						})
+						keyHint := a.tr("无 Key（免密）", "Keyless")
+						if strings.HasPrefix(preset.KeyRef, "keychain:") {
+							keyHint = a.tr("🔐 macOS 钥匙串", "🔐 macOS Keychain")
+						} else if strings.HasPrefix(preset.KeyRef, "$") {
+							keyHint = "ENV " + preset.KeyRef
+						}
+						ui.Textf(c, "%s · %s", preset.BaseURL, keyHint).FontSize(10.5).TextColor(p.TextDim).SingleLine().Ellipsis("…")
+					})
+
+					if !isDefault {
+						if wincPillBtn(c, p, fmt.Sprintf("ai-pr-def-%d", i), a.tr("设为默认", "Set Default"), false) {
+							a.cfg.AI.DefaultBackend = preset.ID
+							a.persistSettings()
+						}
+					}
+					if wincPillBtn(c, p, fmt.Sprintf("ai-pr-edit-%d", i), a.tr("编辑", "Edit"), false) {
+						a.ai.editingPresetIdx = i
+						a.ai.presetDraft = preset
+						a.ai.presetKeyInput = ""
+						if strings.HasPrefix(preset.KeyRef, "$") {
+							a.ai.presetKeyInput = preset.KeyRef
+						}
+						a.ai.presetTestMsg = ""
+						a.ai.presetTestErr = ""
+						a.ai.ollamaModels = nil
+					}
+					if wincDangerBtn(c, p, fmt.Sprintf("ai-pr-del-%d", i), a.tr("删除", "Delete")) {
+						if strings.HasPrefix(preset.KeyRef, "keychain:") {
+							_ = ai.DeleteAPIKey(preset.KeyRef)
+						}
+						a.cfg.AI.Presets = append(a.cfg.AI.Presets[:i], a.cfg.AI.Presets[i+1:]...)
+						if a.cfg.AI.DefaultBackend == preset.ID {
+							a.cfg.AI.DefaultBackend = "claude_cli"
+						}
+						if a.ai.editingPresetIdx == i {
+							a.ai.editingPresetIdx = -1
+						}
+						a.persistSettings()
+						a.syncAIBackends()
+					}
+				})
+			}
+		})
+	})
+
+	// 3. Built-in AI Agent Sidebar Policy & Layout (Strictly Independent from Passenger MCP!)
+	settingsCard(c, p, a.tr("内置 AI 侧栏策略与布局", "Built-in AI Sidebar Policy & Layout"), func() {
+		appr := a.cfg.AI.DefaultApproval
+		if appr == "" {
+			appr = "review"
+		}
+		a.settingsSegRow(c, p, "ai-default-approval",
+			a.tr("内置 Agent 默认审批策略", "Built-in Agent Default Approval"),
+			a.tr("与外部 Passenger MCP 独立；缓冲审阅允许代码改动进入缓冲区并建快照，仅在执行测试/调试/越界写盘时弹窗确认。",
+				"Independent from external Passenger MCP. Buffer Review edits live buffers with checkpoints and prompts on commands/debug/out-of-scope writes."),
+			appr,
+			[]wincSegOption{
+				{Value: "review", Label: a.tr("缓冲审阅", "Review")},
+				{Value: "auto", Label: a.tr("自动放行", "Auto")},
+				{Value: "bypass", Label: a.tr("跳过确认", "Bypass")},
+				{Value: "dontAsk", Label: a.tr("不询问", "Don't Ask")},
+			},
+			false,
+			func(v string) {
+				a.cfg.AI.DefaultApproval = v
+				a.persistSettings()
+			},
+		)
+
+		autoCol := a.cfg.AI.AutoCollapseTreeOnSmall == nil || *a.cfg.AI.AutoCollapseTreeOnSmall
+		prevAutoCol := autoCol
+		a.settingsSwitchRow(c, p, "ai-auto-collapse-tree",
+			a.tr("小屏自动收起左侧文件树", "Auto-Collapse File Tree on Narrow Windows"),
+			a.tr("窗口宽度小于 1360px 且打开右侧 AI 侧栏时，自动收起文件树为代码区留出空间",
+				"Automatically collapse left file tree when opening AI sidebar on windows narrower than 1360px"),
+			&autoCol, true)
+		if autoCol != prevAutoCol {
+			v := autoCol
+			a.cfg.AI.AutoCollapseTreeOnSmall = &v
+			a.persistSettings()
+		}
+	})
+
+	// 4. External Passenger MCP Gateway (Kept 100% Independent!)
+	settingsCard(c, p, a.tr("外部 Passenger MCP 网关（独立于内置 AI 侧栏）", "External Passenger MCP Gateway (Independent)"), func() {
 		mode := a.cfg.MCPMode
 		if mode == "" {
 			mode = "Ask"
 		}
 		a.settingsSegRow(c, p, "mcp-mode",
-			a.tr("写文件与启动调试权限策略", "Write & Debug Permission Policy"),
-			a.tr("只读 LSP / 诊断查询始终静默放行；Ask 模式弹出审批弹窗并支持「本次会话全部允许」", "Read-only queries run silently; Ask prompts before mutating files or launching debug"),
+			a.tr("外部 MCP 客户端写文件与调试权限", "External MCP Write & Debug Policy"),
+			a.tr("仅作用于外部 Claude/Codex/Cursor 通过 Unix Socket 连接的 MCP 工具调用",
+				"Applies only to external MCP clients connected over Gode's Unix socket IPC"),
 			mode,
 			[]wincSegOption{
 				{Value: "Auto", Label: a.tr("允许 (Auto)", "Allow")},
@@ -1627,6 +2108,235 @@ func (a *App) settingsMCPPage(c *ui.Context, p theme.Palette) {
 			a.tr("Agent 调用 editor_open / debug_launch 时同步切换当前窗口焦点", "Sync editor focus when an AI agent opens files or hits breakpoints"),
 			&a.cfg.FollowAgent, true)
 	})
+}
+
+func (a *App) startNewAIPresetDraft(baseID, name, baseURL, model, keyRef string) {
+	id := baseID
+	for suffix := 2; ; suffix++ {
+		dup := false
+		for _, pr := range a.cfg.AI.Presets {
+			if pr.ID == id {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			break
+		}
+		id = fmt.Sprintf("%s-%d", baseID, suffix)
+	}
+	a.ai.editingPresetIdx = len(a.cfg.AI.Presets)
+	a.ai.presetDraft = config.AIProviderPreset{
+		ID:       id,
+		Name:     name,
+		Protocol: "openai",
+		BaseURL:  baseURL,
+		Model:    model,
+		KeyRef:   keyRef,
+	}
+	a.ai.presetKeyInput = ""
+	if strings.HasPrefix(keyRef, "$") {
+		a.ai.presetKeyInput = keyRef
+	}
+	a.ai.presetTestMsg = ""
+	a.ai.presetTestErr = ""
+	a.ai.ollamaModels = nil
+}
+
+func (a *App) settingsAIPresetEditor(c *ui.Context, p theme.Palette) {
+	ui.Column(c.Key("ai-preset-editor")).FillWidth().Padding(10, 12).Gap(7).Radius(theme.RadiusBar).
+		Background(p.CardBg).BorderWidth(1.5).BorderColor(p.AIViolet.Alpha(0.45)).Children(func() {
+		title := a.tr("编辑 API 预设", "Edit API Preset")
+		if a.ai.editingPresetIdx >= len(a.cfg.AI.Presets) {
+			title = a.tr("新增 OpenAI 兼容 API 预设", "New OpenAI-Compatible API Preset")
+		}
+		ui.Text(c, title).FontSize(12).Bold().TextColor(p.AIViolet)
+
+		field := func(key, label, placeholder string, val *string) {
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, label).FontSize(11).TextColor(p.TextMuted).Width(72)
+				ui.TextInput(c.Key(key), val).Grow(1).Placeholder(placeholder)
+			})
+		}
+		field("ai-ed-name", a.tr("名称", "Name"), "e.g. DeepSeek / OpenAI / Ollama", &a.ai.presetDraft.Name)
+		field("ai-ed-url", "Base URL", "https://api.openai.com/v1", &a.ai.presetDraft.BaseURL)
+
+		// Model row + Ollama model fetch helper
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, a.tr("模型名称", "Model")).FontSize(11).TextColor(p.TextMuted).Width(72)
+			ui.TextInput(c.Key("ai-ed-model"), &a.ai.presetDraft.Model).Grow(1).Placeholder("gpt-5 / deepseek-chat / qwen2.5-coder:14b")
+			isOllama := strings.Contains(strings.ToLower(a.ai.presetDraft.BaseURL), "11434") ||
+				strings.Contains(strings.ToLower(a.ai.presetDraft.ID), "ollama") ||
+				strings.Contains(strings.ToLower(a.ai.presetDraft.Name), "ollama")
+			if isOllama {
+				lbl := a.tr("拉取本地模型", "Fetch Ollama")
+				if a.ai.ollamaLoading {
+					lbl = a.tr("拉取中…", "Fetching…")
+				}
+				if wincPillBtn(c, p, "ai-ed-ollama-fetch", lbl, false) && !a.ai.ollamaLoading {
+					a.ai.ollamaLoading = true
+					base := a.ai.presetDraft.BaseURL
+					go func() {
+						ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+						defer cancel()
+						models, err := ai.FetchOllamaModels(ctx, base)
+						if a.win != nil {
+							a.win.Update(func() {
+								a.ai.ollamaLoading = false
+								if err != nil {
+									a.ai.presetTestErr = err.Error()
+									return
+								}
+								a.ai.ollamaModels = models
+								if len(models) > 0 && strings.TrimSpace(a.ai.presetDraft.Model) == "" {
+									a.ai.presetDraft.Model = models[0]
+								}
+							})
+						}
+					}()
+				}
+			}
+		})
+
+		if len(a.ai.ollamaModels) > 0 {
+			ui.Row(c).FillWidth().Wrap().Gap(4).Padding(0, 0, 0, 80).Children(func() {
+				for _, m := range a.ai.ollamaModels {
+					modelName := m
+					chip := ui.Row(c.Key("ai-ol-m-"+modelName)).Height(19).Padding(0, 6).Center().
+						Radius(4).Background(p.GroupBg).BorderWidth(1).BorderColor(p.Border).Cursor(ui.CursorPointer)
+					if a.ai.presetDraft.Model == modelName {
+						chip.Background(p.AIViolet.Alpha(0.16)).BorderColor(p.AIViolet)
+					}
+					chip.Children(func() {
+						ui.Text(c, modelName).FontSize(10).TextColor(p.Text).SingleLine()
+					})
+					if chip.Clicked() {
+						a.ai.presetDraft.Model = modelName
+					}
+				}
+			})
+		}
+
+		// API Key (Keychain or $ENV_VAR, never plaintext JSON!)
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, "API Key").FontSize(11).TextColor(p.TextMuted).Width(72)
+			keyPH := a.tr("留空保留现有 Key；输入密钥自动存入 macOS 钥匙串，或填 $ENV_VAR", "Paste key (saved in macOS Keychain) or $ENV_VAR")
+			if strings.HasPrefix(a.ai.presetDraft.KeyRef, "keychain:") {
+				keyPH = a.tr("🔐 已保存在 macOS 钥匙串（留空保持不变，或输入新密钥覆盖）", "🔐 Stored in macOS Keychain (leave blank to keep)")
+			}
+			ui.TextInput(c.Key("ai-ed-key"), &a.ai.presetKeyInput).Grow(1).Placeholder(keyPH)
+		})
+
+		if a.ai.presetTestMsg != "" {
+			ui.Text(c, "✓ "+a.ai.presetTestMsg).FontSize(11).TextColor(p.Success)
+		}
+		if a.ai.presetTestErr != "" {
+			ui.Text(c, "✕ "+a.ai.presetTestErr).FontSize(11).TextColor(p.Error).Wrap()
+		}
+
+		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+			testLbl := a.tr("测试连接", "Test Connection")
+			if a.ai.presetTestRunning {
+				testLbl = a.tr("测试中…", "Testing…")
+			}
+			if wincPillBtn(c, p, "ai-ed-test", testLbl, false) && !a.ai.presetTestRunning {
+				a.testAIPresetDraft()
+			}
+			ui.Box(c).Grow(1)
+			if wincPillBtn(c, p, "ai-ed-cancel", a.tr("取消", "Cancel"), false) {
+				a.ai.editingPresetIdx = -1
+			}
+			if wincPillBtn(c, p, "ai-ed-save", a.tr("保存预设", "Save Preset"), true) {
+				a.saveAIPresetDraft()
+			}
+		})
+	})
+}
+
+func (a *App) buildEffectiveDraftPreset() (config.AIProviderPreset, error) {
+	draft := a.ai.presetDraft
+	draft.Name = strings.TrimSpace(draft.Name)
+	draft.BaseURL = strings.TrimSpace(draft.BaseURL)
+	draft.Model = strings.TrimSpace(draft.Model)
+	if draft.Protocol == "" {
+		draft.Protocol = "openai"
+	}
+	if draft.Name == "" {
+		return draft, fmt.Errorf("%s", a.tr("预设名称不能为空", "Preset name cannot be empty"))
+	}
+	if draft.BaseURL == "" {
+		return draft, fmt.Errorf("%s", a.tr("Base URL 不能为空", "Base URL cannot be empty"))
+	}
+	keyInput := strings.TrimSpace(a.ai.presetKeyInput)
+	if keyInput != "" {
+		if strings.HasPrefix(keyInput, "$") {
+			draft.KeyRef = keyInput
+		} else {
+			ref, err := ai.SaveAPIKey(draft.ID, keyInput)
+			if err != nil {
+				return draft, err
+			}
+			draft.KeyRef = ref
+		}
+	}
+	return draft, nil
+}
+
+func (a *App) saveAIPresetDraft() {
+	draft, err := a.buildEffectiveDraftPreset()
+	if err != nil {
+		a.ai.presetTestErr = err.Error()
+		return
+	}
+	if a.ai.editingPresetIdx >= 0 && a.ai.editingPresetIdx < len(a.cfg.AI.Presets) {
+		a.cfg.AI.Presets[a.ai.editingPresetIdx] = draft
+	} else {
+		a.cfg.AI.Presets = append(a.cfg.AI.Presets, draft)
+	}
+	a.ai.editingPresetIdx = -1
+	a.ai.presetKeyInput = ""
+	a.ai.presetTestMsg = ""
+	a.ai.presetTestErr = ""
+	a.persistSettings()
+	a.syncAIBackends()
+	a.notifyToast(a.tr("已保存 API 预设", "API Preset Saved"), draft.Name, "success")
+}
+
+func (a *App) testAIPresetDraft() {
+	draft, err := a.buildEffectiveDraftPreset()
+	if err != nil {
+		a.ai.presetTestErr = err.Error()
+		return
+	}
+	a.ai.presetDraft = draft
+	a.ai.presetTestRunning = true
+	a.ai.presetTestMsg = ""
+	a.ai.presetTestErr = ""
+	if a.win == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		msg, tErr := ai.TestOpenAIPreset(ctx, draft)
+		a.ai.presetTestRunning = false
+		if tErr != nil {
+			a.ai.presetTestErr = tErr.Error()
+		} else {
+			a.ai.presetTestMsg = msg
+		}
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		msg, tErr := ai.TestOpenAIPreset(ctx, draft)
+		a.win.Update(func() {
+			a.ai.presetTestRunning = false
+			if tErr != nil {
+				a.ai.presetTestErr = tErr.Error()
+			} else {
+				a.ai.presetTestMsg = msg
+			}
+		})
+	}()
 }
 
 func (a *App) settingsKeymapPage(c *ui.Context, p theme.Palette) {

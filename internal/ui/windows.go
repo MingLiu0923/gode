@@ -81,6 +81,15 @@ func installAppMenuBar() {
 					},
 				},
 				{
+					ID:    "file.add-folder-workspace",
+					Label: "添加文件夹到工作区...",
+					Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+						if app := appForMenuWindow(win); app != nil {
+							app.pickFolderAndAddToWorkspace()
+						}
+					},
+				},
+				{
 					ID:          "file.new-window-folder",
 					Label:       "在新窗口中打开文件夹...",
 					Accelerator: "CmdOrCtrl+Shift+N",
@@ -193,6 +202,9 @@ func OpenWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) {
 		a.stopAllTimers()
 		a.saveSession()
 		a.closeAllTerminals()
+		if a.ai.mgr != nil {
+			a.ai.mgr.Close()
+		}
 		unregisterWindowApp(win)
 		a.win = nil
 		if a.onWindowClosed != nil {
@@ -220,6 +232,7 @@ func OpenWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) {
 		})
 	}()
 	a.refreshGit()
+	a.scheduleGitAutoFetch()
 	time.AfterFunc(2500*time.Millisecond, func() {
 		if a.win != nil {
 			a.win.Update(func() {

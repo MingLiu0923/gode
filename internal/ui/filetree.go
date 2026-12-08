@@ -15,6 +15,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
+	"gode/internal/ai"
 	"gode/internal/engine"
 	"gode/internal/git"
 	"gode/internal/keymap"
@@ -54,6 +55,7 @@ var (
 
 type fileTreeMemoKey struct {
 	rootDir        string
+	rootsSig       uint64
 	filesLen       int
 	firstFile      string
 	lastFile       string
@@ -67,6 +69,23 @@ type fileTreeMemoKey struct {
 	sortByModTime  bool
 	compactFolders bool
 	modGen         uint64
+}
+
+func computeRootsSig(roots []engine.WorkspaceRoot) uint64 {
+	var h uint64 = 14695981039346656037
+	for _, r := range roots {
+		for i := 0; i < len(r.Name); i++ {
+			h ^= uint64(r.Name[i])
+			h *= 1099511628211
+		}
+		h ^= 0xff
+		h *= 1099511628211
+		for i := 0; i < len(r.Dir); i++ {
+			h ^= uint64(r.Dir[i])
+			h *= 1099511628211
+		}
+	}
+	return h ^ (uint64(len(roots)) * 1099511628211)
 }
 
 type fileTreeMemo struct {
@@ -105,17 +124,20 @@ func (a *App) cachedVisibleFileTree() ([]*treeNode, []flatTreeRow, bool) {
 	gen := treeModCacheGen
 	treeModMu.RUnlock()
 
+	roots := a.eng.WorkspaceRoots()
+	mergedGit := a.mergedTreeGitStatus()
 	key := fileTreeMemoKey{
 		rootDir:        a.eng.RootDir(),
+		rootsSig:       computeRootsSig(roots),
 		filesLen:       len(a.files),
 		firstFile:      firstF,
 		lastFile:       lastF,
 		dirsLen:        len(a.workspaceDirs),
-		gitBranch:      a.gitStatus.Branch,
-		gitConflicts:   len(a.gitStatus.Conflicts),
-		gitStaged:      len(a.gitStatus.Staged),
-		gitUnstaged:    len(a.gitStatus.Unstaged),
-		gitIgnored:     len(a.gitStatus.Ignored),
+		gitBranch:      mergedGit.Branch,
+		gitConflicts:   len(mergedGit.Conflicts),
+		gitStaged:      len(mergedGit.Staged),
+		gitUnstaged:    len(mergedGit.Unstaged),
+		gitIgnored:     len(mergedGit.Ignored),
 		filter:         a.treeFilter,
 		sortByModTime:  a.fileTreeSortByModTime,
 		compactFolders: a.fileTreeCompactFolders,
@@ -135,7 +157,7 @@ func (a *App) cachedVisibleFileTree() ([]*treeNode, []flatTreeRow, bool) {
 	}
 	treeRebuilt := false
 	if memo.nodes == nil || memo.key != key {
-		memo.nodes = buildFileTreeOrdered(a.files, a.workspaceDirs, a.gitStatus, a.treeFilter, a.eng.RootDir(), a.fileTreeSortByModTime, a.fileTreeCompactFolders)
+		memo.nodes = buildFileTreeWithRoots(a.files, a.workspaceDirs, mergedGit, a.treeFilter, roots, a.fileTreeSortByModTime, a.fileTreeCompactFolders)
 		memo.key = key
 		treeRebuilt = true
 	}
@@ -182,17 +204,20 @@ func invalidateTreeModTimeCache() {
 }
 
 type treeNode struct {
-	name     string
-	segments []string // >1 when middle directories are compacted (e.g. "consumer / handler")
-	relPath  string   // full slash-separated path of the leaf dir or file
-	isDir    bool
-	entry    *engine.FileEntry
-	children []*treeNode
-	errors   int
-	modified bool   // unsaved in-memory buffer edit
-	gitCode  string // "C" conflict, "M" modified/renamed, "A" added/untracked
-	ignored  bool   // matched by .gitignore
-	modTime  int64  // unix nano modtime (populated when sorting by modification time)
+	name             string
+	segments         []string // >1 when middle directories are compacted (e.g. "consumer / handler")
+	relPath          string   // full slash-separated path of the leaf dir or file
+	isDir            bool
+	isWorkspaceRoot  bool   // top-level project root folder in multi-root workspace mode
+	isPrimaryRoot    bool   // roots[0] in multi-root workspace mode
+	workspaceRootDir string // clean abs path on disk when isWorkspaceRoot
+	entry            *engine.FileEntry
+	children         []*treeNode
+	errors           int
+	modified         bool   // unsaved in-memory buffer edit
+	gitCode          string // "C" conflict, "M" modified/renamed, "A" added/untracked
+	ignored          bool   // matched by .gitignore
+	modTime          int64  // unix nano modtime (populated when sorting by modification time)
 }
 
 type flatTreeRow struct {
@@ -410,6 +435,10 @@ func buildFileTreeOrdered(files []engine.FileEntry, dirs []string, gs git.Status
 					continue
 				}
 				n.children = compact(n.children)
+				if n.isWorkspaceRoot {
+					list[i] = n
+					continue
+				}
 				for !n.ignored && len(n.segments) < 3 && len(n.children) == 1 && n.children[0].isDir && !n.children[0].ignored && len(n.segments)+len(n.children[0].segments) <= 3 {
 					child := n.children[0]
 					n.segments = append(n.segments, child.segments...)
@@ -430,6 +459,73 @@ func buildFileTreeOrdered(files []engine.FileEntry, dirs []string, gs git.Status
 	}
 
 	return root.children
+}
+
+// buildFileTreeWithRoots wraps buildFileTreeOrdered with multi-root project
+// headers: top-level attached roots keep attachment order, show project root
+// styling, and are never compacted into their single child directory.
+func buildFileTreeWithRoots(files []engine.FileEntry, dirs []string, gs git.StatusSnapshot, filter string, roots []engine.WorkspaceRoot, sortByModTime, compactFolders bool) []*treeNode {
+	primaryDir := ""
+	if len(roots) > 0 {
+		primaryDir = roots[0].Dir
+	}
+	if len(roots) <= 1 {
+		return buildFileTreeOrdered(files, dirs, gs, filter, primaryDir, sortByModTime, compactFolders)
+	}
+	// Never compact top-level root nodes into their children; run buildFileTreeOrdered
+	// with compactFolders=false and apply compaction only inside each root's children.
+	nodes := buildFileTreeOrdered(files, dirs, gs, filter, primaryDir, sortByModTime, false)
+	byName := make(map[string]*treeNode, len(nodes))
+	for _, n := range nodes {
+		byName[n.relPath] = n
+	}
+	ordered := make([]*treeNode, 0, len(roots))
+	filterTrim := strings.TrimSpace(filter)
+	for i, r := range roots {
+		n, ok := byName[r.Name]
+		if !ok {
+			if filterTrim != "" {
+				continue
+			}
+			n = &treeNode{
+				name:     r.Name,
+				segments: []string{r.Name},
+				relPath:  r.Name,
+				isDir:    true,
+			}
+		}
+		n.isWorkspaceRoot = true
+		n.isPrimaryRoot = i == 0
+		n.workspaceRootDir = r.Dir
+		if compactFolders && filterTrim == "" {
+			var compact func(list []*treeNode) []*treeNode
+			compact = func(list []*treeNode) []*treeNode {
+				for idx, ch := range list {
+					if !ch.isDir {
+						continue
+					}
+					ch.children = compact(ch.children)
+					for !ch.ignored && len(ch.segments) < 3 && len(ch.children) == 1 && ch.children[0].isDir && !ch.children[0].ignored && len(ch.segments)+len(ch.children[0].segments) <= 3 {
+						sub := ch.children[0]
+						ch.segments = append(ch.segments, sub.segments...)
+						ch.name = strings.Join(ch.segments, " / ")
+						ch.relPath = sub.relPath
+						ch.children = sub.children
+						ch.errors = sub.errors
+						ch.modified = sub.modified
+						if treeGitPriority(sub.gitCode) > treeGitPriority(ch.gitCode) {
+							ch.gitCode = sub.gitCode
+						}
+					}
+					list[idx] = ch
+				}
+				return list
+			}
+			n.children = compact(n.children)
+		}
+		ordered = append(ordered, n)
+	}
+	return ordered
 }
 
 // flattenVisibleTree produces the exact ordered visible rows so Auto-Follow can
@@ -506,6 +602,11 @@ func (a *App) treeTargetDir() string {
 			return dir
 		}
 	}
+	if a.eng != nil && a.eng.IsMultiRoot() {
+		if roots := a.eng.WorkspaceRoots(); len(roots) > 0 {
+			return roots[0].Name
+		}
+	}
 	return ""
 }
 
@@ -579,7 +680,7 @@ func (a *App) commitTreeEdit() {
 		if parent != "." && parent != "" {
 			newRel = parent + "/" + name
 		}
-		oldAbs := filepath.Clean(filepath.Join(a.eng.RootDir(), filepath.FromSlash(oldRel)))
+		oldAbs := a.resolveTreeAbsPath(oldRel)
 		newAbs, err := a.eng.RenamePath(oldRel, newRel)
 		if err != nil {
 			a.treeEditErr = err.Error()
@@ -775,7 +876,10 @@ func (a *App) selectAllVisibleTree(flat []flatTreeRow) {
 // container of matching files; selecting it would make batch delete remove the whole
 // folder, including files hidden by the filter, so folders are skipped then.
 func (a *App) treeRowBulkSelectable(n *treeNode) bool {
-	return n != nil && (!n.isDir || strings.TrimSpace(a.treeFilter) == "")
+	if n == nil || n.isWorkspaceRoot {
+		return false
+	}
+	return !n.isDir || strings.TrimSpace(a.treeFilter) == ""
 }
 
 // unsavedTabsAffectedByDelete counts open tabs with unsaved edits that deleting
@@ -784,14 +888,13 @@ func (a *App) unsavedTabsAffectedByDelete(relPaths []string) int {
 	if a.eng == nil || len(relPaths) == 0 {
 		return 0
 	}
-	root := a.eng.RootDir()
 	count := 0
 	for abs, tab := range a.tabs {
 		if tab == nil || tab.doc == nil || !tab.doc.Buffer.Modified() {
 			continue
 		}
 		for _, rel := range relPaths {
-			target := filepath.Clean(filepath.Join(root, filepath.FromSlash(rel)))
+			target := a.resolveTreeAbsPath(rel)
 			if abs == target || strings.HasPrefix(abs, target+string(filepath.Separator)) {
 				count++
 				break
@@ -891,7 +994,7 @@ func (a *App) isTreeRelDir(rel string, flat []flatTreeRow) bool {
 		return flat[idx].node.isDir
 	}
 	if a.eng != nil {
-		if info, err := os.Stat(filepath.Join(a.eng.RootDir(), filepath.FromSlash(rel))); err == nil {
+		if info, err := os.Stat(a.resolveTreeAbsPath(rel)); err == nil {
 			return info.IsDir()
 		}
 	}
@@ -917,8 +1020,22 @@ func (a *App) makeTreeDragItem(n *treeNode, flat []flatTreeRow) treeDragItem {
 }
 
 func (a *App) requestDeleteTreePaths(relPaths []string) {
-	targets := dedupeNestedRelPaths(relPaths)
+	var filtered []string
+	skippedRoot := false
+	for _, rel := range relPaths {
+		if a.eng != nil {
+			if _, isRoot := a.eng.IsWorkspaceRootRel(rel); isRoot {
+				skippedRoot = true
+				continue
+			}
+		}
+		filtered = append(filtered, rel)
+	}
+	targets := dedupeNestedRelPaths(filtered)
 	if len(targets) == 0 {
+		if skippedRoot {
+			a.statusMsg = a.tr("不能删除工作区根目录，请右键选择「从工作区移除」", "Cannot delete a workspace root; right-click and choose Remove from Workspace")
+		}
 		return
 	}
 	a.treeDeleteTargets = targets
@@ -937,7 +1054,7 @@ func (a *App) deleteTreePaths(relPaths []string) {
 	deleted := 0
 	var errs []string
 	for _, relPath := range targets {
-		cleanAbs := filepath.Clean(filepath.Join(a.eng.RootDir(), filepath.FromSlash(relPath)))
+		cleanAbs := a.resolveTreeAbsPath(relPath)
 		if err := a.eng.DeletePath(relPath); err != nil {
 			errs = append(errs, fmt.Sprintf("%s: %v", filepath.Base(relPath), err))
 			continue
@@ -1224,7 +1341,7 @@ func (a *App) moveSingleTreeEntry(srcRel string, isDir bool, dstDir string) erro
 		dstRel = dstDir + "/" + base
 	}
 
-	oldAbs := filepath.Clean(filepath.Join(a.eng.RootDir(), filepath.FromSlash(srcRel)))
+	oldAbs := a.resolveTreeAbsPath(srcRel)
 	newAbs, err := a.eng.RenamePath(srcRel, dstRel)
 	if err != nil {
 		return err
@@ -1351,9 +1468,18 @@ func (a *App) sidebarView(c *ui.Context, p theme.Palette) {
 			})
 		})
 
-		// Winc Context Bar: `HA harbor ⌄` on the left, 5 contextual toolbar icons on the right!
+		// Winc Context Bar: `HA harbor ⌄` (or `HA harbor +N ⌄` in multi-root mode) + 5 toolbar icons
+		wsRoots := a.eng.WorkspaceRoots()
 		projName := filepath.Base(a.eng.RootDir())
 		mono := projectMonogram(projName)
+		projTip := a.eng.RootDir()
+		if len(wsRoots) > 1 {
+			names := make([]string, 0, len(wsRoots))
+			for _, r := range wsRoots {
+				names = append(names, r.Name)
+			}
+			projTip = strings.Join(names, " · ")
+		}
 		badgeBg := ui.Hex("#C2C8D4")
 		badgeFg := ui.Hex("#1B1E24")
 		if !p.Dark {
@@ -1364,7 +1490,7 @@ func (a *App) sidebarView(c *ui.Context, p theme.Palette) {
 		ui.Row(c).Height(34).Padding(0, 6, 0, 8).Gap(4).AlignItems(ui.Center).Children(func() {
 			projBtn := ui.Row(c.Key("sb-proj-btn")).Height(26).Padding(0, 4, 0, 2).Gap(5).
 				AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
-				Transition(theme.HoverTransition())
+				Tooltip(projTip).Transition(theme.HoverTransition())
 			if projBtn.Hovered() {
 				projBtn.Background(p.Hover)
 			}
@@ -1373,10 +1499,19 @@ func (a *App) sidebarView(c *ui.Context, p theme.Palette) {
 				ui.Row(c).Width(20).Height(20).Shrink(0).Center().Radius(10).Background(badgeBg).Children(func() {
 					ui.Text(c, mono).FontSize(9).Bold().TextColor(badgeFg).SingleLine()
 				})
-				ui.Text(c, projName).FontSize(12.5).TextColor(p.Text).MaxWidth(116).SingleLine().Ellipsis("…")
+				ui.Text(c, projName).FontSize(12.5).TextColor(p.Text).MaxWidth(96).SingleLine().Ellipsis("…")
+				if len(wsRoots) > 1 {
+					ui.Row(c).Height(16).Padding(0, 4).Shrink(0).Center().Radius(8).Background(p.Accent.Alpha(0.16)).Children(func() {
+						ui.Textf(c, "+%d", len(wsRoots)-1).FontSize(9.5).Bold().TextColor(p.Accent).SingleLine()
+					})
+				}
 				theme.DrawIcon(c, theme.IconChevD, 11, p.TextDim)
 			})
 			projBtn.ContextMenu(func(m *ui.Menu) {
+				if m.Item(a.tr("添加文件夹到当前工作区...", "Add Folder to Workspace...")).Chosen() {
+					a.pickFolderAndAddToWorkspace()
+				}
+				m.Separator()
 				followLbl := "开启切换文件自动跟随"
 				if a.cfg.AutoFollowTree {
 					followLbl = "✓ 切换文件时自动跟随定位"
@@ -1686,6 +1821,9 @@ func (a *App) explorerSidebarBody(c *ui.Context, p theme.Palette) {
 			a.collapseAllTreeDirs()
 		}
 		m.Separator()
+		if m.Item(a.tr("添加文件夹到工作区...", "Add Folder to Workspace...")).Chosen() {
+			a.pickFolderAndAddToWorkspace()
+		}
 		if m.Item("切换项目 / 打开目录...").Chosen() {
 			a.openProjectPicker()
 		}
@@ -1842,7 +1980,7 @@ func (a *App) renderMultiSelectContextMenu(c *ui.Context, m *ui.Menu, targets []
 	if m.Item(fmt.Sprintf(a.tr("复制 %d 个绝对路径", "Copy %d Absolute Paths"), len(targets))).Chosen() {
 		absList := make([]string, 0, len(targets))
 		for _, rel := range targets {
-			absList = append(absList, filepath.Join(a.eng.RootDir(), filepath.FromSlash(rel)))
+			absList = append(absList, a.resolveTreeAbsPath(rel))
 		}
 		c.WriteClipboard(strings.Join(absList, "\n"))
 		a.statusMsg = fmt.Sprintf(a.tr("已复制 %d 个绝对路径", "Copied %d absolute path(s)"), len(targets))
@@ -1865,8 +2003,12 @@ func (a *App) renderTreeDirRow(c *ui.Context, p theme.Palette, n *treeNode, dept
 
 	row := ui.Row(c.Key("dir:"+n.relPath)).Height(24).Padding(0, 10, 0, indent).Gap(5).
 		AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
-		Transition(theme.HoverTransition()).
-		Drag(a.makeTreeDragItem(n, flat))
+		Transition(theme.HoverTransition())
+	if !n.isWorkspaceRoot {
+		row.Drag(a.makeTreeDragItem(n, flat))
+	} else {
+		row.Height(26)
+	}
 
 	dragOver := false
 	if dragItem, over := ui.DragOver[treeDragItem](row); over && canDropTreeItem(dragItem, n.relPath) {
@@ -1905,10 +2047,21 @@ func (a *App) renderTreeDirRow(c *ui.Context, p theme.Palette, n *treeNode, dept
 		if n.ignored {
 			folderCol = p.TextDim
 		}
-		theme.DrawIcon(c, theme.IconFolder, 14, folderCol)
+		if n.isWorkspaceRoot {
+			ui.Row(c).Width(16).Height(16).Shrink(0).Center().Radius(4).Background(p.Accent.Alpha(0.16)).Children(func() {
+				ui.Text(c, projectMonogram(n.name)).FontSize(8).Bold().TextColor(p.Accent).SingleLine()
+			})
+		} else {
+			theme.DrawIcon(c, theme.IconFolder, 14, folderCol)
+		}
 
 		nameCol := a.treeGitColor(p, n.gitCode, n.ignored)
-		if len(n.segments) > 1 {
+		if n.isWorkspaceRoot {
+			ui.Text(c, n.name).FontSize(12.5).Bold().TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+			if st, ok := a.gitStatusByRoot[filepath.Clean(n.workspaceRootDir)]; ok && st.IsRepo && st.Branch != "" {
+				ui.Text(c, st.Branch).FontSize(10).TextColor(p.TextDim).MaxWidth(72).SingleLine().Ellipsis("…")
+			}
+		} else if len(n.segments) > 1 {
 			// Compact middle folders: `.agents / skills` (muted `/`, Winc style!)
 			ui.Row(c).Grow(1).MinWidth(0).Gap(3).AlignItems(ui.Center).Clip().Children(func() {
 				for si, seg := range n.segments {
@@ -1935,7 +2088,7 @@ func (a *App) renderTreeDirRow(c *ui.Context, p theme.Palette, n *treeNode, dept
 			a.renderMultiSelectContextMenu(c, m, a.selectedTreePaths(flat), flat)
 			return
 		}
-		absDir := filepath.Join(a.eng.RootDir(), filepath.FromSlash(n.relPath))
+		absDir := a.resolveTreeAbsPath(n.relPath)
 		if m.Item("新建文件").Chosen() {
 			a.beginTreeCreate("new_file", n.relPath)
 		}
@@ -1950,22 +2103,47 @@ func (a *App) renderTreeDirRow(c *ui.Context, p theme.Palette, n *treeNode, dept
 		if m.Item("在此目录打开新终端").Chosen() {
 			a.showBottom = true
 			a.bottomTab = bottomTerminal
-			a.spawnTerminalSessionInDir("zsh · "+filepath.Base(n.relPath), absDir)
+			a.spawnTerminalSessionInDir("zsh · "+filepath.Base(absDir), absDir)
 		}
-		if m.Item("运行此包 Go 测试").Chosen() {
-			a.runTestsFiltered("./"+n.relPath+"/...", "")
+		if !n.isWorkspaceRoot {
+			if m.Item("运行此包 Go 测试").Chosen() {
+				repoDir, localRel := a.gitRepoPathFor(absDir)
+				pkg := "./..."
+				if localRel != "" {
+					pkg = "./" + localRel + "/..."
+				}
+				a.runTestsFilteredInRoot(repoDir, pkg, "")
+			}
+		} else {
+			if st, ok := a.gitStatusByRoot[filepath.Clean(absDir)]; ok && st.IsRepo {
+				if m.Item(a.tr("在 Git 面板查看此仓库", "Inspect Repo in Git Sidebar")).Chosen() {
+					a.setActiveGitRoot(absDir)
+					a.showSidebar = true
+					a.sidebarTab = 2
+				}
+			}
 		}
-		if a.gitStatus.IsRepo {
+		if a.gitStatus.IsRepo || n.isWorkspaceRoot {
 			if m.Item(a.tr("查看目录提交历史", "View Folder History")).Chosen() {
 				a.openFileHistory(filepath.ToSlash(n.relPath))
 			}
 		}
 		m.Separator()
-		if m.Item("重命名").Chosen() {
-			a.beginTreeRename(n.relPath)
-		}
-		if m.Item("删除目录").Danger().Trailing(keymap.DisplayStroke("⌘⌫")).Chosen() {
-			a.requestDeleteTreePaths([]string{n.relPath})
+		if n.isWorkspaceRoot {
+			rmLabel := a.tr("从工作区移除", "Remove Folder from Workspace")
+			if n.isPrimaryRoot {
+				rmLabel = a.tr("从工作区移除 (主项目)", "Remove Folder (Primary)")
+			}
+			if m.Item(rmLabel).Disabled(n.isPrimaryRoot).Chosen() {
+				a.removeFolderFromWorkspace(absDir)
+			}
+		} else {
+			if m.Item("重命名").Chosen() {
+				a.beginTreeRename(n.relPath)
+			}
+			if m.Item("删除目录").Danger().Trailing(keymap.DisplayStroke("⌘⌫")).Chosen() {
+				a.requestDeleteTreePaths([]string{n.relPath})
+			}
 		}
 		m.Separator()
 		if m.Item("复制相对路径").Chosen() {
@@ -2040,6 +2218,12 @@ func (a *App) renderTreeFileRow(c *ui.Context, p theme.Palette, n *treeNode, dep
 			nameCol = p.Text
 		}
 		ui.Text(c, n.name).FontSize(12.5).TextColor(nameCol).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+		if n.entry != nil && a.eng.IsAgentEdited(n.entry.AbsPath) {
+			ui.Row(c).Height(15).Padding(0, 4).Center().Radius(3).
+				Background(p.AIViolet.Alpha(0.16)).BorderWidth(1).BorderColor(p.AIViolet.Alpha(0.35)).Children(func() {
+				ui.Text(c, "AI").FontSize(8.5).Bold().TextColor(p.AIViolet).SingleLine()
+			})
+		}
 		if n.errors > 0 {
 			ui.Textf(c, "%d", n.errors).FontSize(10).Bold().TextColor(p.Error)
 		}
@@ -2069,6 +2253,9 @@ func (a *App) renderTreeFileRow(c *ui.Context, p theme.Palette, n *treeNode, dep
 		if m.Item("在右侧分屏打开").Chosen() {
 			a.openInSplit(n.entry.AbsPath)
 		}
+		if m.Item("✨ 添加到 AI 对话上下文 (@)").Chosen() {
+			a.openAIWithPrompt("", []ai.ContextAttachment{{Kind: "file", Label: n.relPath, Path: n.relPath}}, false)
+		}
 		if m.Item("在所在目录新建文件").Chosen() {
 			a.beginTreeCreate("new_file", parent)
 		}
@@ -2085,23 +2272,36 @@ func (a *App) renderTreeFileRow(c *ui.Context, p theme.Palette, n *treeNode, dep
 		m.Separator()
 		if m.Item("审阅文件 Diff").Chosen() {
 			a.openFileTab(n.entry.AbsPath)
+			repoRoot, localRel := a.gitRepoPathFor(n.entry.AbsPath)
+			if filepath.Clean(a.activeGitRootDir()) != filepath.Clean(repoRoot) {
+				a.setActiveGitRoot(repoRoot)
+			}
 			a.page = 1
 			if a.gitStatus.IsRepo {
-				a.loadGitDiff(n.relPath, false)
+				a.loadGitDiff(localRel, false)
 			}
 		}
-		if a.gitStatus.IsRepo {
+		repoRoot, localRel := a.gitRepoPathFor(n.entry.AbsPath)
+		fileHasGit := a.gitStatus.IsRepo
+		if st, ok := a.gitStatusByRoot[filepath.Clean(repoRoot)]; ok && st.IsRepo {
+			fileHasGit = true
+		}
+		if fileHasGit {
 			if m.Item(a.tr("查看提交历史", "View File History")).Chosen() {
-				a.openFileHistory(filepath.ToSlash(n.relPath))
+				if filepath.Clean(a.activeGitRootDir()) != filepath.Clean(repoRoot) {
+					a.setActiveGitRoot(repoRoot)
+				}
+				a.openFileHistory(localRel)
 			}
 		}
 		if filepath.Ext(n.name) == ".go" {
+			localParent := filepath.ToSlash(filepath.Dir(localRel))
 			pkg := "."
-			if parent != "" {
-				pkg = "./" + parent
+			if localParent != "" && localParent != "." {
+				pkg = "./" + localParent
 			}
 			if m.Item("运行所在包 Go 测试").Chosen() {
-				a.runTestsFiltered(pkg, "")
+				a.runTestsFilteredInRoot(repoRoot, pkg, "")
 			}
 		}
 		m.Separator()

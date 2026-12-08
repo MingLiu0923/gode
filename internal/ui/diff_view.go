@@ -72,7 +72,7 @@ func (a *App) diffScrollState(key string) *ui.ScrollState {
 	if st, ok := diffScrollMap[k]; ok {
 		return st
 	}
-	if len(diffScrollMap) > 48 {
+	if len(diffScrollMap) > 256 {
 		clear(diffScrollMap)
 	}
 	st := &ui.ScrollState{}
@@ -146,7 +146,7 @@ func (a *App) requestDiffFileLines(relPath string, staged bool) {
 	var openBufText string
 	var hasOpenBuf bool
 	if a.eng != nil {
-		abs := filepath.Clean(filepath.Join(a.eng.RootDir(), filepath.FromSlash(rel)))
+		abs := filepath.Clean(filepath.Join(a.activeGitRootDir(), filepath.FromSlash(rel)))
 		if t, ok := a.tabs[abs]; ok && t != nil && t.doc != nil && !t.doc.BinaryFile {
 			openBufText = t.doc.Buffer.String()
 			hasOpenBuf = true
@@ -617,6 +617,9 @@ func (a *App) diffTargetAbsPaths(relPath string) []string {
 	if a.gitRepo != nil {
 		out = append(out, filepath.Clean(filepath.Join(a.gitRepo.Root(), filepath.FromSlash(relPath))))
 	}
+	if activeGit := a.activeGitRootDir(); activeGit != "" {
+		out = append(out, filepath.Clean(filepath.Join(activeGit, filepath.FromSlash(relPath))))
+	}
 	if a.eng != nil {
 		out = append(out, filepath.Clean(filepath.Join(a.eng.RootDir(), filepath.FromSlash(relPath))))
 	}
@@ -712,7 +715,7 @@ func (a *App) syncOpenBufferFromDisk(relPath string) {
 	if a.eng == nil || relPath == "" {
 		return
 	}
-	abs := filepath.Clean(filepath.Join(a.eng.RootDir(), filepath.FromSlash(relPath)))
+	abs := filepath.Clean(filepath.Join(a.activeGitRootDir(), filepath.FromSlash(relPath)))
 	t, ok := a.tabs[abs]
 	if !ok || t == nil || t.doc == nil || t.doc.BinaryFile || t.doc.Buffer.Modified() {
 		return
@@ -1015,7 +1018,7 @@ func (a *App) diffTabView(c *ui.Context, p theme.Palette, dt *diffTab) {
 		dt.SelectedLines = make(map[string]map[int]bool)
 	}
 
-	if dt.Kind == diffTabAllChanges || dt.Kind == diffTabStash {
+	if dt.Kind == diffTabAllChanges || dt.Kind == diffTabStash || dt.Kind == diffTabCompareRefs {
 		a.renderMultiFileDiffTab(c, p, dt)
 		return
 	}
@@ -1180,7 +1183,7 @@ func (a *App) renderDiffSubHeader(
 			// Jump to source file
 			if rel != "" && a.eng != nil {
 				if wincIconBtn(c, p, "dh-open:"+dt.Key, theme.IconOpenExternal, 22, false, false, a.tr("跳转到源文件", "Open source file")) {
-					abs := filepath.Clean(filepath.Join(a.eng.RootDir(), filepath.FromSlash(rel)))
+					abs := filepath.Clean(filepath.Join(a.activeGitRootDir(), filepath.FromSlash(rel)))
 					a.openFileTab(abs)
 				}
 			}
@@ -1294,7 +1297,7 @@ func (a *App) renderMultiFileDiffTab(c *ui.Context, p theme.Palette, dt *diffTab
 		totalDeleted += files[i].Deleted
 		totalHunks += len(files[i].Hunks)
 	}
-	readOnly := dt.Kind == diffTabStash
+	readOnly := dt.Kind == diffTabStash || dt.Kind == diffTabCompareRefs
 	scrollSt := a.diffScrollState(dt.Key)
 	allExpanded := dt.ExpandedGaps["fold-all"]
 
@@ -1303,7 +1306,11 @@ func (a *App) renderMultiFileDiffTab(c *ui.Context, p theme.Palette, dt *diffTab
 		AlignItems(ui.Center).Background(p.CardBg).
 		BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 		ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
-			if dt.Kind == diffTabStash {
+			if dt.Kind == diffTabCompareRefs {
+				theme.DrawIcon(c, theme.IconDiff, 12, p.Accent)
+				ui.Textf(c, "%s · %s ↔ %s (%d %s)", a.tr("分支对比", "Compare"), dt.CompareBase, dt.CompareTarget, len(files), a.tr("个文件", "files")).
+					FontSize(11.5).Bold().TextColor(p.Text).MinWidth(0).SingleLine().Ellipsis("…")
+			} else if dt.Kind == diffTabStash {
 				theme.DrawIcon(c, theme.IconStash, 12, p.Accent)
 				ui.Textf(c, "%s · %s (%d %s)", a.tr("储藏", "Stash"), dt.StashRef, len(files), a.tr("个文件", "files")).
 					FontSize(11.5).Bold().TextColor(p.Text)
@@ -1398,9 +1405,14 @@ func (a *App) renderMultiFileDiffTab(c *ui.Context, p theme.Palette, dt *diffTab
 	}
 	if len(files) == 0 {
 		ui.Column(c).Grow(1).Center().Gap(10).Children(func() {
-			ui.Text(c, a.tr("工作区干净，暂无更改", "Working tree is clean")).FontSize(14).Bold().TextColor(p.Text)
-			ui.Text(c, a.tr("修改任意文件后，此处将统一汇总展示所有文件差异。", "Modified files will appear here as a unified diff stream.")).
-				FontSize(12).TextColor(p.TextMuted)
+			if dt.Kind == diffTabCompareRefs {
+				ui.Text(c, a.tr("两个分支之间无文件差异", "No differences between branches")).FontSize(14).Bold().TextColor(p.Text)
+				ui.Textf(c, "%s ↔ %s", dt.CompareBase, dt.CompareTarget).FontSize(12).TextColor(p.TextMuted)
+			} else {
+				ui.Text(c, a.tr("工作区干净，暂无更改", "Working tree is clean")).FontSize(14).Bold().TextColor(p.Text)
+				ui.Text(c, a.tr("修改任意文件后，此处将统一汇总展示所有文件差异。", "Modified files will appear here as a unified diff stream.")).
+					FontSize(12).TextColor(p.TextMuted)
+			}
 			if last, ok := a.latestDiffHistory(a.diffUndoStack, dt); ok {
 				lbl := fmt.Sprintf(a.tr("↩ 撤回「%s」(%s)", "↩ Undo %q (%s)"), last.Label, keymap.DisplayStroke("⌘Z"))
 				if wincPillBtn(c, p, "dm-empty-undo:"+dt.Key, lbl, true) {
@@ -1488,7 +1500,7 @@ func (a *App) renderMultiFileDiffTab(c *ui.Context, p theme.Palette, dt *diffTab
 						if a.eng != nil {
 							if wincIconBtn(c, p, fmt.Sprintf("mf-open-%d:%s", fi, f.RelPath), theme.IconOpenExternal, 20, false, false, a.tr("跳转到源文件", "Open source file")) {
 								actClicked = true
-								abs := filepath.Clean(filepath.Join(a.eng.RootDir(), filepath.FromSlash(f.RelPath)))
+								abs := filepath.Clean(filepath.Join(a.activeGitRootDir(), filepath.FromSlash(f.RelPath)))
 								a.openFileTab(abs)
 							}
 						}
@@ -1784,45 +1796,262 @@ func (a *App) renderFileSplitBezierDiff(
 
 	const centerW float32 = 52
 	prefix := fmt.Sprintf("f%d:", fileIdx)
+	tabKey := "__legacy__"
+	if dt != nil && dt.Key != "" {
+		tabKey = dt.Key
+	}
+	charW := font.Size * 0.64
+	if charW < 6.5 {
+		charW = 7.6
+	}
+	leftMinW, rightMinW := estimateDiffPaneWidths(res, plans, charW)
+
+	renderSplitGutterRow := func(key string, dl git.DiffLine, kind string, numOnRight, selectable, checked bool, onToggle func()) {
+		row := ui.Row(c.Key(key)).Height(theme.CodeLineHeight).FillWidth().AlignItems(ui.Center)
+		bg, _ := diffRowColors(kind, checked, p)
+		if bg != ui.Transparent {
+			row.Background(bg)
+		}
+		renderChk := func() {
+			ui.Row(c).Width(16).Shrink(0).Center().Children(func() {
+				if !selectable {
+					return
+				}
+				cb := ui.Row(c.Key(key + ":chk")).Width(13).Height(13).Center().Radius(3).
+					BorderWidth(1).Cursor(ui.CursorPointer)
+				if checked {
+					cb.Background(p.AccentFill).BorderColor(p.Accent)
+				} else if cb.Hovered() {
+					cb.Background(p.Hover).BorderColor(p.Accent)
+				} else {
+					cb.BorderColor(p.TextDim.Alpha(0.65))
+				}
+				cb.Children(func() {
+					if checked {
+						theme.DrawIcon(c, theme.IconCheck, 8.5, p.OnAccent)
+					}
+				})
+				if cb.Clicked() && onToggle != nil {
+					onToggle()
+				}
+			})
+		}
+		renderNum := func() {
+			ui.Row(c).Width(36).Shrink(0).Padding(0, 5).Justify(ui.End).Children(func() {
+				if dl.Num > 0 {
+					numCol := p.Gutter
+					if kind != "" {
+						numCol = p.GutterCur
+					}
+					ui.Textf(c, "%d", dl.Num).FontSize(10.5).TextColor(numCol).FontFeatures("tnum").SingleLine()
+				}
+			})
+		}
+		row.Children(func() {
+			if numOnRight {
+				renderNum()
+				renderChk()
+			} else {
+				renderChk()
+				renderNum()
+			}
+		})
+	}
+
+	renderSplitCodeRow := func(key string, dl git.DiffLine, kind string, checked bool, minW float32) {
+		row := ui.Row(c.Key(key)).Height(theme.CodeLineHeight).MinWidth(minW).FillWidth().
+			Padding(0, 8).AlignItems(ui.Center).Tooltip(dl.Text)
+		bg, wordBg := diffRowColors(kind, checked, p)
+		if bg != ui.Transparent {
+			row.Background(bg)
+		}
+		row.Children(func() {
+			renderSyntaxDiffLineNamed(c, p, langName, tok, dl.Text, dl.Spans, wordBg, font)
+		})
+	}
+
+	renderSplitBlameRow := func(key string, bl *git.BlameLine, kind string, checked bool) {
+		row := ui.Row(c.Key(key)).Height(theme.CodeLineHeight).FillWidth().Padding(0, 6).Gap(4).
+			AlignItems(ui.Center).BorderWidth(0, 1, 0, 0).BorderColor(p.Border).Clip()
+		bg, _ := diffRowColors(kind, checked, p)
+		if bg != ui.Transparent {
+			row.Background(bg)
+		}
+		row.Children(func() {
+			if bl != nil {
+				ageCol := p.Accent
+				if bl.AgeBucket == 1 {
+					ageCol = p.GitAdd
+				} else if bl.AgeBucket == 2 {
+					ageCol = p.TextDim
+				}
+				ui.Box(c).Width(2).Height(16).Shrink(0).Background(ageCol)
+				ui.Text(c, bl.Author).FontSize(10).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				ui.Text(c, bl.TimeAgo).FontSize(10).TextColor(p.TextDim).Shrink(0).SingleLine()
+			}
+		})
+	}
+
+	renderGapGutter := func(key string, g diffGapSpec, isLeft bool) {
+		bar := ui.Row(c.Key(key)).Height(theme.CodeLineHeight).FillWidth().Center().
+			Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Cursor(ui.CursorPointer)
+		if bar.Hovered() {
+			bar.Background(p.Hover)
+		}
+		bar.Children(func() {
+			ui.Text(c, "↕").FontSize(11).TextColor(p.TextDim).SingleLine()
+		})
+		if bar.Clicked() {
+			toggleGap(g)
+		}
+		if g.expanded && g.showLines > 0 {
+			startNum := g.newFrom
+			if isLeft {
+				startNum = g.oldFrom
+			}
+			for i := 0; i < g.showLines; i++ {
+				renderSplitGutterRow(fmt.Sprintf("%s-eg-%d", key, i), git.DiffLine{Num: startNum + i}, "", isLeft, false, false, nil)
+			}
+		}
+	}
+
+	renderGapCode := func(key string, g diffGapSpec, isLeft bool, minW float32) {
+		label := fmt.Sprintf("%d %s", g.count, a.tr("行未更改", "unchanged lines"))
+		if g.expanded {
+			label = a.tr("收起 ", "Collapse ") + label
+		}
+		bar := ui.Row(c.Key(key)).Height(theme.CodeLineHeight).MinWidth(minW).FillWidth().Padding(0, 10).Gap(6).
+			AlignItems(ui.Center).Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Cursor(ui.CursorPointer)
+		if bar.Hovered() {
+			bar.Background(p.Hover)
+		}
+		bar.Children(func() {
+			ui.Text(c, label).FontSize(10.5).TextColor(p.TextDim).SingleLine()
+		})
+		if bar.Clicked() {
+			toggleGap(g)
+		}
+		if g.expanded && g.showLines > 0 {
+			lines := g.newLines
+			if isLeft {
+				lines = g.oldLines
+			}
+			for i := 0; i < g.showLines; i++ {
+				txt := ""
+				if i < len(lines) {
+					txt = lines[i]
+				}
+				renderSplitCodeRow(fmt.Sprintf("%s-ec-%d", key, i), git.DiffLine{Text: txt}, "", false, minW)
+			}
+		}
+	}
+
+	renderGapBlame := func(key string, g diffGapSpec) {
+		ui.Box(c.Key(key)).Height(theme.CodeLineHeight).FillWidth().Background(p.GroupBg).
+			BorderWidth(0, 1, 1, 0).BorderColor(p.Border)
+		if g.expanded && g.showLines > 0 {
+			for i := 0; i < g.showLines; i++ {
+				renderSplitBlameRow(fmt.Sprintf("%s-eb-%d", key, i), blameAt(g.oldFrom+i), "", false)
+			}
+		}
+	}
 
 	ui.Row(c.Key(prefix + "split-row")).FillWidth().AlignItems(ui.Start).Children(func() {
-		// LEFT PANE (HEAD / Old) — code on left, line number + mini checkbox facing center!
-		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-			for hi, h := range res.Hunks {
-				pl := plans[hi]
-				if pl.gapBefore.count > 0 {
-					a.renderDiffGapRows(c, p, prefix+"lgap", hi, pl.gapBefore, true, langName, tok, font, toggleGap)
-				}
-				oldCtxStart := max(1, h.OldStart-len(h.CtxBefore))
-				for ci, cl := range h.CtxBefore {
-					dl := cl
-					dl.Num = oldCtxStart + ci
-					a.diffSyntaxCodeRow(c, p, fmt.Sprintf("%slcb-%d-%d", prefix, hi, ci),
-						dl, "", true, a.cfg.GutterBlame, blameAt(dl.Num), langName, tok, font, false, false, nil)
-				}
-				if pl.selCount > 0 {
-					a.renderDiffSelectionBarLeft(c, p, fmt.Sprintf("%slsel-%d", prefix, hi), dt, pl.selKey, h, pl.selCount)
-				}
-				if len(h.LeftLines) > 0 {
-					for li, ll := range h.LeftLines {
-						lineIdx := li
-						selKey := pl.selKey
-						checked := isLineSelected(selKey, lineIdx)
-						a.diffSyntaxCodeRow(c, p, fmt.Sprintf("%sll-%d-%d", prefix, hi, li),
-							ll, h.Kind, true, a.cfg.GutterBlame, blameAt(ll.Num), langName, tok, font,
-							!readOnly, checked, func() { toggleLineSel(selKey, lineIdx) })
+		// LEFT PANE (HEAD / Old): optional pinned Blame + horizontally scrollable Code + right-pinned Gutter!
+		ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Start).Children(func() {
+			if a.cfg.GutterBlame {
+				ui.Column(c).Width(112).Shrink(0).Children(func() {
+					for hi, h := range res.Hunks {
+						pl := plans[hi]
+						if pl.gapBefore.count > 0 {
+							renderGapBlame(fmt.Sprintf("%slgb-%d", prefix, hi), pl.gapBefore)
+						}
+						oldCtxStart := max(1, h.OldStart-len(h.CtxBefore))
+						for ci := range h.CtxBefore {
+							renderSplitBlameRow(fmt.Sprintf("%slbb-%d-%d", prefix, hi, ci), blameAt(oldCtxStart+ci), "", false)
+						}
+						if pl.selCount > 0 {
+							ui.Box(c).Height(28).FillWidth().Background(p.Accent.Alpha(0.10)).
+								BorderWidth(1, 1, 1, 0).BorderColor(p.Accent.Alpha(0.26))
+						}
+						if len(h.LeftLines) > 0 {
+							for li, ll := range h.LeftLines {
+								renderSplitBlameRow(fmt.Sprintf("%slbl-%d-%d", prefix, hi, li), blameAt(ll.Num), h.Kind, isLineSelected(pl.selKey, li))
+							}
+						} else {
+							ui.Box(c).Height(2).FillWidth().Background(p.DiffAddEdge)
+						}
+						oldAfterStart := h.OldStart + len(h.LeftLines)
+						for ci := range h.CtxAfter {
+							renderSplitBlameRow(fmt.Sprintf("%slba-%d-%d", prefix, hi, ci), blameAt(oldAfterStart+ci), "", false)
+						}
 					}
-				} else {
-					ui.Box(c).Height(2).FillWidth().Background(p.DiffAddEdge)
-				}
-				oldAfterStart := h.OldStart + len(h.LeftLines)
-				for ci, cl := range h.CtxAfter {
-					dl := cl
-					dl.Num = oldAfterStart + ci
-					a.diffSyntaxCodeRow(c, p, fmt.Sprintf("%slca-%d-%d", prefix, hi, ci),
-						dl, "", true, a.cfg.GutterBlame, blameAt(dl.Num), langName, tok, font, false, false, nil)
-				}
+				})
 			}
+
+			hxL := ui.ScrollHorizontal(c.Key(tabKey + ":" + prefix + "hx-l")).Grow(1).MinWidth(0)
+			leftColW := max(leftMinW, hxL.Bounds().W)
+			hxL.Children(func() {
+				ui.Column(c).MinWidth(leftColW).Children(func() {
+					for hi, h := range res.Hunks {
+						pl := plans[hi]
+						if pl.gapBefore.count > 0 {
+							renderGapCode(fmt.Sprintf("%slgapc-%d", prefix, hi), pl.gapBefore, true, leftColW)
+						}
+						for ci, cl := range h.CtxBefore {
+							renderSplitCodeRow(fmt.Sprintf("%slcb-%d-%d", prefix, hi, ci), cl, "", false, leftColW)
+						}
+						if pl.selCount > 0 {
+							a.renderDiffSelectionBarLeft(c, p, fmt.Sprintf("%slsel-%d", prefix, hi), dt, pl.selKey, h, pl.selCount, leftColW)
+						}
+						if len(h.LeftLines) > 0 {
+							for li, ll := range h.LeftLines {
+								renderSplitCodeRow(fmt.Sprintf("%sll-%d-%d", prefix, hi, li), ll, h.Kind, isLineSelected(pl.selKey, li), leftColW)
+							}
+						} else {
+							ui.Box(c).Height(2).MinWidth(leftColW).FillWidth().Background(p.DiffAddEdge)
+						}
+						for ci, cl := range h.CtxAfter {
+							renderSplitCodeRow(fmt.Sprintf("%slca-%d-%d", prefix, hi, ci), cl, "", false, leftColW)
+						}
+					}
+				})
+			})
+
+			ui.Column(c).Width(52).Shrink(0).BorderWidth(0, 0, 0, 1).BorderColor(p.Border.Alpha(0.45)).Children(func() {
+				for hi, h := range res.Hunks {
+					pl := plans[hi]
+					if pl.gapBefore.count > 0 {
+						renderGapGutter(fmt.Sprintf("%slgapg-%d", prefix, hi), pl.gapBefore, true)
+					}
+					oldCtxStart := max(1, h.OldStart-len(h.CtxBefore))
+					for ci, cl := range h.CtxBefore {
+						dl := cl
+						dl.Num = oldCtxStart + ci
+						renderSplitGutterRow(fmt.Sprintf("%slgcb-%d-%d", prefix, hi, ci), dl, "", true, false, false, nil)
+					}
+					if pl.selCount > 0 {
+						ui.Box(c).Height(28).FillWidth().Background(p.Accent.Alpha(0.10)).
+							BorderWidth(1, 0, 1, 0).BorderColor(p.Accent.Alpha(0.26))
+					}
+					if len(h.LeftLines) > 0 {
+						for li, ll := range h.LeftLines {
+							lineIdx := li
+							selKey := pl.selKey
+							checked := isLineSelected(selKey, lineIdx)
+							renderSplitGutterRow(fmt.Sprintf("%slgl-%d-%d", prefix, hi, li), ll, h.Kind, true, !readOnly, checked, func() { toggleLineSel(selKey, lineIdx) })
+						}
+					} else {
+						ui.Box(c).Height(2).FillWidth().Background(p.DiffAddEdge)
+					}
+					oldAfterStart := h.OldStart + len(h.LeftLines)
+					for ci, cl := range h.CtxAfter {
+						dl := cl
+						dl.Num = oldAfterStart + ci
+						renderSplitGutterRow(fmt.Sprintf("%slgca-%d-%d", prefix, hi, ci), dl, "", true, false, false, nil)
+					}
+				}
+			})
 		})
 
 		// CENTER GPU BEZIER RIBBON (52px wide) + » Revert & □/☑ Stage/Unstage Hunk controls!
@@ -1915,107 +2144,132 @@ func (a *App) renderFileSplitBezierDiff(
 			}
 		})
 
-		// RIGHT PANE (Working Tree / New) — mini checkbox + line number facing center, code on right!
-		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-			for hi, h := range res.Hunks {
-				pl := plans[hi]
-				if pl.gapBefore.count > 0 {
-					a.renderDiffGapRows(c, p, prefix+"rgap", hi, pl.gapBefore, false, langName, tok, font, toggleGap)
-				}
-				newCtxStart := max(1, h.NewStart-len(h.CtxBefore))
-				for ci, cl := range h.CtxBefore {
-					dl := cl
-					dl.Num = newCtxStart + ci
-					a.diffSyntaxCodeRow(c, p, fmt.Sprintf("%srcb-%d-%d", prefix, hi, ci),
-						dl, "", false, false, nil, langName, tok, font, false, false, nil)
-				}
-				if pl.selCount > 0 {
-					a.renderDiffSelectionBarRight(c, p, fmt.Sprintf("%srsel-%d", prefix, hi), dt, rel, hi, res.Staged, pl.selKey, pl.selCount, selectedSorted)
-				}
-				if len(h.RightLines) > 0 {
-					for ri, rl := range h.RightLines {
-						lineIdx := len(h.LeftLines) + ri
-						selKey := pl.selKey
-						checked := isLineSelected(selKey, lineIdx)
-						a.diffSyntaxCodeRow(c, p, fmt.Sprintf("%srl-%d-%d", prefix, hi, ri),
-							rl, h.Kind, false, false, nil, langName, tok, font,
-							!readOnly, checked, func() { toggleLineSel(selKey, lineIdx) })
+		// RIGHT PANE (Working Tree / New): left-pinned Gutter + horizontally scrollable Code!
+		ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Start).Children(func() {
+			ui.Column(c).Width(52).Shrink(0).BorderWidth(0, 1, 0, 0).BorderColor(p.Border.Alpha(0.45)).Children(func() {
+				for hi, h := range res.Hunks {
+					pl := plans[hi]
+					if pl.gapBefore.count > 0 {
+						renderGapGutter(fmt.Sprintf("%srgapg-%d", prefix, hi), pl.gapBefore, false)
 					}
-				} else {
-					ui.Box(c).Height(2).FillWidth().Background(p.DiffDelEdge)
+					newCtxStart := max(1, h.NewStart-len(h.CtxBefore))
+					for ci, cl := range h.CtxBefore {
+						dl := cl
+						dl.Num = newCtxStart + ci
+						renderSplitGutterRow(fmt.Sprintf("%srgcb-%d-%d", prefix, hi, ci), dl, "", false, false, false, nil)
+					}
+					if pl.selCount > 0 {
+						ui.Box(c).Height(28).FillWidth().Background(p.Accent.Alpha(0.10)).
+							BorderWidth(1, 0, 1, 0).BorderColor(p.Accent.Alpha(0.26))
+					}
+					if len(h.RightLines) > 0 {
+						for ri, rl := range h.RightLines {
+							lineIdx := len(h.LeftLines) + ri
+							selKey := pl.selKey
+							checked := isLineSelected(selKey, lineIdx)
+							renderSplitGutterRow(fmt.Sprintf("%srgl-%d-%d", prefix, hi, ri), rl, h.Kind, false, !readOnly, checked, func() { toggleLineSel(selKey, lineIdx) })
+						}
+					} else {
+						ui.Box(c).Height(2).FillWidth().Background(p.DiffDelEdge)
+					}
+					newAfterStart := h.NewStart + len(h.RightLines)
+					for ci, cl := range h.CtxAfter {
+						dl := cl
+						dl.Num = newAfterStart + ci
+						renderSplitGutterRow(fmt.Sprintf("%srgca-%d-%d", prefix, hi, ci), dl, "", false, false, false, nil)
+					}
 				}
-				newAfterStart := h.NewStart + len(h.RightLines)
-				for ci, cl := range h.CtxAfter {
-					dl := cl
-					dl.Num = newAfterStart + ci
-					a.diffSyntaxCodeRow(c, p, fmt.Sprintf("%srca-%d-%d", prefix, hi, ci),
-						dl, "", false, false, nil, langName, tok, font, false, false, nil)
-				}
-			}
+			})
+
+			hxR := ui.ScrollHorizontal(c.Key(tabKey + ":" + prefix + "hx-r")).Grow(1).MinWidth(0)
+			rightColW := max(rightMinW, hxR.Bounds().W)
+			hxR.Children(func() {
+				ui.Column(c).MinWidth(rightColW).Children(func() {
+					for hi, h := range res.Hunks {
+						pl := plans[hi]
+						if pl.gapBefore.count > 0 {
+							renderGapCode(fmt.Sprintf("%srgapc-%d", prefix, hi), pl.gapBefore, false, rightColW)
+						}
+						for ci, cl := range h.CtxBefore {
+							renderSplitCodeRow(fmt.Sprintf("%srcb-%d-%d", prefix, hi, ci), cl, "", false, rightColW)
+						}
+						if pl.selCount > 0 {
+							a.renderDiffSelectionBarRight(c, p, fmt.Sprintf("%srsel-%d", prefix, hi), dt, rel, hi, res.Staged, pl.selKey, pl.selCount, selectedSorted, rightColW)
+						}
+						if len(h.RightLines) > 0 {
+							for ri, rl := range h.RightLines {
+								lineIdx := len(h.LeftLines) + ri
+								renderSplitCodeRow(fmt.Sprintf("%srl-%d-%d", prefix, hi, ri), rl, h.Kind, isLineSelected(pl.selKey, lineIdx), rightColW)
+							}
+						} else {
+							ui.Box(c).Height(2).MinWidth(rightColW).FillWidth().Background(p.DiffDelEdge)
+						}
+						for ci, cl := range h.CtxAfter {
+							renderSplitCodeRow(fmt.Sprintf("%srca-%d-%d", prefix, hi, ci), cl, "", false, rightColW)
+						}
+					}
+				})
+			})
 		})
 	})
 }
 
-func (a *App) renderDiffGapRows(
-	c *ui.Context,
-	p theme.Palette,
-	prefix string,
-	hunkIdx int,
-	g diffGapSpec,
-	isLeft bool,
-	langName string,
-	tok editor.Tokenizer,
-	font ui.Font,
-	onToggle func(diffGapSpec),
-) {
-	label := fmt.Sprintf("%d %s", g.count, a.tr("行未更改", "unchanged lines"))
-	if g.expanded {
-		label = a.tr("收起 ", "Collapse ") + label
+func diffRowColors(kind string, checked bool, p theme.Palette) (bg, wordBg ui.Color) {
+	switch kind {
+	case "mod":
+		bg, wordBg = p.DiffModBg, p.DiffModWord
+	case "add":
+		bg, wordBg = p.DiffAddBg, p.DiffAddWord
+	case "del":
+		bg, wordBg = p.DiffDelBg, p.DiffDelWord
 	}
-	bar := ui.Row(c.Key(fmt.Sprintf("%s-%d", prefix, hunkIdx))).
-		Height(theme.CodeLineHeight).FillWidth().Padding(0, 10).Gap(6).AlignItems(ui.Center).
-		Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).
-		Cursor(ui.CursorPointer)
-	if bar.Hovered() {
-		bar.Background(p.Hover)
+	if checked {
+		bg = p.Accent.Alpha(0.18)
 	}
-	bar.Children(func() {
-		if isLeft {
-			ui.Text(c, label).FontSize(10.5).TextColor(p.TextDim).Grow(1)
-			ui.Text(c, "↕").FontSize(11).TextColor(p.TextDim)
-		} else {
-			ui.Text(c, "↕").FontSize(11).TextColor(p.TextDim)
-			ui.Text(c, label).FontSize(10.5).TextColor(p.TextDim).Grow(1)
-		}
-	})
-	if bar.Clicked() && onToggle != nil {
-		onToggle(g)
-	}
-
-	if g.expanded && g.showLines > 0 {
-		lines := g.newLines
-		startNum := g.newFrom
-		if isLeft {
-			lines = g.oldLines
-			startNum = g.oldFrom
-		}
-		for i := 0; i < g.showLines; i++ {
-			txt := ""
-			if i < len(lines) {
-				txt = lines[i]
-			}
-			dl := git.DiffLine{Num: startNum + i, Text: txt}
-			a.diffSyntaxCodeRow(c, p, fmt.Sprintf("%s-exp-%d-%d", prefix, hunkIdx, i),
-				dl, "", isLeft, false, nil, langName, tok, font, false, false, nil)
-		}
-	}
+	return bg, wordBg
 }
 
-func (a *App) renderDiffSelectionBarLeft(c *ui.Context, p theme.Palette, key string, dt *diffTab, selKey string, h git.DiffHunk, selCount int) {
-	ui.Row(c.Key(key)).Height(28).FillWidth().Padding(0, 10).Gap(6).AlignItems(ui.Center).
+func estimateDiffPaneWidths(res *git.FileDiffResult, plans []diffHunkPlan, charW float32) (leftW, rightW float32) {
+	leftW, rightW = 360, 360
+	measure := func(dst *float32, lines []git.DiffLine) {
+		if len(lines) == 0 {
+			return
+		}
+		texts := make([]string, len(lines))
+		for i, l := range lines {
+			texts[i] = l.Text
+		}
+		if w := estimateCodeWidth(texts, charW) + 24; w > *dst {
+			*dst = w
+		}
+	}
+	measureRaw := func(dst *float32, lines []string) {
+		if len(lines) == 0 {
+			return
+		}
+		if w := estimateCodeWidth(lines, charW) + 24; w > *dst {
+			*dst = w
+		}
+	}
+	for hi, h := range res.Hunks {
+		if hi < len(plans) && plans[hi].gapBefore.expanded {
+			measureRaw(&leftW, plans[hi].gapBefore.oldLines)
+			measureRaw(&rightW, plans[hi].gapBefore.newLines)
+		}
+		measure(&leftW, h.CtxBefore)
+		measure(&leftW, h.LeftLines)
+		measure(&leftW, h.CtxAfter)
+		measure(&rightW, h.CtxBefore)
+		measure(&rightW, h.RightLines)
+		measure(&rightW, h.CtxAfter)
+	}
+	return leftW, rightW
+}
+
+func (a *App) renderDiffSelectionBarLeft(c *ui.Context, p theme.Palette, key string, dt *diffTab, selKey string, h git.DiffHunk, selCount int, minW float32) {
+	ui.Row(c.Key(key)).Height(28).MinWidth(minW).FillWidth().Padding(0, 10).Gap(6).AlignItems(ui.Center).
 		Background(p.Accent.Alpha(0.10)).BorderWidth(1, 0, 1, 0).BorderColor(p.Accent.Alpha(0.26)).Children(func() {
-		ui.Textf(c, a.tr("已选 %d 行", "%d selected"), selCount).FontSize(11).Bold().TextColor(p.Accent).FontFeatures("tnum")
-		ui.Box(c).Grow(1)
+		ui.Textf(c, a.tr("已选 %d 行", "%d selected"), selCount).FontSize(11).Bold().TextColor(p.Accent).FontFeatures("tnum").SingleLine()
 		total := len(h.LeftLines) + len(h.RightLines)
 		if selCount < total {
 			if diffMicroTextBtn(c, p, key+"-all", a.tr("全选此块", "Select hunk"), false, "") {
@@ -2030,6 +2284,7 @@ func (a *App) renderDiffSelectionBarLeft(c *ui.Context, p theme.Palette, key str
 		if diffMicroTextBtn(c, p, key+"-clr", a.tr("清除", "Clear"), false, "") {
 			delete(dt.SelectedLines, selKey)
 		}
+		ui.Box(c).Grow(1)
 	})
 }
 
@@ -2044,12 +2299,13 @@ func (a *App) renderDiffSelectionBarRight(
 	selKey string,
 	selCount int,
 	selectedSorted func(string) []int,
+	minW float32,
 ) {
 	var opTab *diffTab
 	if dt != nil && dt.Key != "__legacy__" {
 		opTab = dt
 	}
-	ui.Row(c.Key(key)).Height(28).FillWidth().Padding(0, 10).Gap(6).AlignItems(ui.Center).
+	ui.Row(c.Key(key)).Height(28).MinWidth(minW).FillWidth().Padding(0, 10).Gap(6).AlignItems(ui.Center).
 		Background(p.Accent.Alpha(0.10)).BorderWidth(1, 0, 1, 0).BorderColor(p.Accent.Alpha(0.26)).Children(func() {
 		if staged {
 			if diffMicroAccentBtn(c, p, key+"-unstg", fmt.Sprintf("%s (%d)", a.tr("取消暂存选中", "Unstage Selected"), selCount), "") {
@@ -2141,12 +2397,114 @@ func (a *App) renderFileInlineDiff(
 	if dt != nil && dt.Key != "__legacy__" {
 		opTab = dt
 	}
+	tabKey := "__legacy__"
+	if dt != nil && dt.Key != "" {
+		tabKey = dt.Key
+	}
+	charW := font.Size * 0.64
+	if charW < 6.5 {
+		charW = 7.6
+	}
+
+	renderInlineGutter := func(key string, dl git.DiffLine, kind string, selectable, checked bool, onToggle func()) {
+		row := ui.Row(c.Key(key)).Height(theme.CodeLineHeight).FillWidth().AlignItems(ui.Center)
+		bg, _ := diffRowColors(kind, checked, p)
+		if bg != ui.Transparent {
+			row.Background(bg)
+		}
+		row.Children(func() {
+			ui.Row(c).Width(16).Shrink(0).Center().Children(func() {
+				if !selectable {
+					return
+				}
+				cb := ui.Row(c.Key(key + ":chk")).Width(13).Height(13).Center().Radius(3).
+					BorderWidth(1).Cursor(ui.CursorPointer)
+				if checked {
+					cb.Background(p.AccentFill).BorderColor(p.Accent)
+				} else if cb.Hovered() {
+					cb.Background(p.Hover).BorderColor(p.Accent)
+				} else {
+					cb.BorderColor(p.TextDim.Alpha(0.65))
+				}
+				cb.Children(func() {
+					if checked {
+						theme.DrawIcon(c, theme.IconCheck, 8.5, p.OnAccent)
+					}
+				})
+				if cb.Clicked() && onToggle != nil {
+					onToggle()
+				}
+			})
+			ui.Row(c).Width(36).Shrink(0).Padding(0, 5).Justify(ui.End).Children(func() {
+				if dl.Num > 0 {
+					numCol := p.Gutter
+					if kind != "" {
+						numCol = p.GutterCur
+					}
+					ui.Textf(c, "%d", dl.Num).FontSize(10.5).TextColor(numCol).FontFeatures("tnum").SingleLine()
+				}
+			})
+		})
+	}
+
+	renderInlineCode := func(key string, dl git.DiffLine, kind string, checked bool, minW float32) {
+		row := ui.Row(c.Key(key)).Height(theme.CodeLineHeight).MinWidth(minW).FillWidth().
+			Padding(0, 8).AlignItems(ui.Center).Tooltip(dl.Text)
+		bg, wordBg := diffRowColors(kind, checked, p)
+		if bg != ui.Transparent {
+			row.Background(bg)
+		}
+		row.Children(func() {
+			renderSyntaxDiffLineNamed(c, p, langName, tok, dl.Text, dl.Spans, wordBg, font)
+		})
+	}
 
 	ui.Column(c.Key(prefix+"col")).FillWidth().Padding(0, 0, 20, 0).Children(func() {
 		for hi, h := range res.Hunks {
 			pl := plans[hi]
 			if pl.gapBefore.count > 0 {
-				a.renderDiffGapRows(c, p, prefix+"gap", hi, pl.gapBefore, false, langName, tok, font, toggleGap)
+				g := pl.gapBefore
+				label := fmt.Sprintf("%d %s", g.count, a.tr("行未更改", "unchanged lines"))
+				if g.expanded {
+					label = a.tr("收起 ", "Collapse ") + label
+				}
+				bar := ui.Row(c.Key(fmt.Sprintf("%sgap-%d", prefix, hi))).
+					Height(theme.CodeLineHeight).FillWidth().Padding(0, 10).Gap(6).AlignItems(ui.Center).
+					Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).
+					Cursor(ui.CursorPointer)
+				if bar.Hovered() {
+					bar.Background(p.Hover)
+				}
+				bar.Children(func() {
+					ui.Text(c, "↕").FontSize(11).TextColor(p.TextDim).SingleLine()
+					ui.Text(c, label).FontSize(10.5).TextColor(p.TextDim).Grow(1).SingleLine()
+				})
+				if bar.Clicked() {
+					toggleGap(g)
+				}
+				if g.expanded && g.showLines > 0 {
+					gapMinW := estimateCodeWidth(g.newLines, charW) + 24
+					ui.Row(c).FillWidth().AlignItems(ui.Start).Children(func() {
+						ui.Column(c).Width(52).Shrink(0).BorderWidth(0, 1, 0, 0).BorderColor(p.Border.Alpha(0.45)).Children(func() {
+							for i := 0; i < g.showLines; i++ {
+								renderInlineGutter(fmt.Sprintf("%sgapg-%d-%d", prefix, hi, i), git.DiffLine{Num: g.newFrom + i}, "", false, false, nil)
+							}
+						})
+						hxG := ui.ScrollHorizontal(c.Key(fmt.Sprintf("%s:%sgaphx-%d", tabKey, prefix, hi))).Grow(1).MinWidth(0)
+						gapColW := max(gapMinW, hxG.Bounds().W)
+						hxG.Children(func() {
+							ui.Column(c).MinWidth(gapColW).Children(func() {
+								for i := 0; i < g.showLines; i++ {
+									txt := ""
+									if i < len(g.newLines) {
+										txt = g.newLines[i]
+									}
+									renderInlineCode(fmt.Sprintf("%sgapc-%d-%d", prefix, hi, i), git.DiffLine{Text: txt}, "", false, gapColW)
+								}
+							})
+						})
+					})
+				}
 			}
 			// Compact inline hunk header with hunk-level actions
 			if !readOnly {
@@ -2208,32 +2566,70 @@ func (a *App) renderFileInlineDiff(
 				})
 			}
 
-			for ci, cl := range h.CtxBefore {
-				a.diffSyntaxCodeRow(c, p, fmt.Sprintf("%sucb-%d-%d", prefix, hi, ci),
-					cl, "", false, false, nil, langName, tok, font, false, false, nil)
-			}
-			for li, ll := range h.LeftLines {
-				lineIdx := li
-				selKey := pl.selKey
-				checked := dt != nil && dt.SelectedLines != nil && dt.SelectedLines[selKey][lineIdx]
-				a.diffSyntaxCodeRow(c, p, fmt.Sprintf("%sul-%d-%d", prefix, hi, li),
-					ll, "del", false, false, nil, langName, tok, font,
-					!readOnly, checked, func() { toggleLineSel(selKey, lineIdx) })
-			}
-			for ri, rl := range h.RightLines {
-				lineIdx := len(h.LeftLines) + ri
-				selKey := pl.selKey
-				checked := dt != nil && dt.SelectedLines != nil && dt.SelectedLines[selKey][lineIdx]
-				a.diffSyntaxCodeRow(c, p, fmt.Sprintf("%sur-%d-%d", prefix, hi, ri),
-					rl, "add", false, false, nil, langName, tok, font,
-					!readOnly, checked, func() { toggleLineSel(selKey, lineIdx) })
-			}
-			for ci, cl := range h.CtxAfter {
-				a.diffSyntaxCodeRow(c, p, fmt.Sprintf("%suca-%d-%d", prefix, hi, ci),
-					cl, "", false, false, nil, langName, tok, font, false, false, nil)
-			}
+			hunkMinW := estimateHunkInlineWidth(h, charW)
+			ui.Row(c).FillWidth().AlignItems(ui.Start).Children(func() {
+				ui.Column(c).Width(52).Shrink(0).BorderWidth(0, 1, 0, 0).BorderColor(p.Border.Alpha(0.45)).Children(func() {
+					for ci, cl := range h.CtxBefore {
+						renderInlineGutter(fmt.Sprintf("%sugcb-%d-%d", prefix, hi, ci), cl, "", false, false, nil)
+					}
+					for li, ll := range h.LeftLines {
+						lineIdx := li
+						selKey := pl.selKey
+						checked := dt != nil && dt.SelectedLines != nil && dt.SelectedLines[selKey][lineIdx]
+						renderInlineGutter(fmt.Sprintf("%sugl-%d-%d", prefix, hi, li), ll, "del", !readOnly, checked, func() { toggleLineSel(selKey, lineIdx) })
+					}
+					for ri, rl := range h.RightLines {
+						lineIdx := len(h.LeftLines) + ri
+						selKey := pl.selKey
+						checked := dt != nil && dt.SelectedLines != nil && dt.SelectedLines[selKey][lineIdx]
+						renderInlineGutter(fmt.Sprintf("%sugr-%d-%d", prefix, hi, ri), rl, "add", !readOnly, checked, func() { toggleLineSel(selKey, lineIdx) })
+					}
+					for ci, cl := range h.CtxAfter {
+						renderInlineGutter(fmt.Sprintf("%sugca-%d-%d", prefix, hi, ci), cl, "", false, false, nil)
+					}
+				})
+
+				hxU := ui.ScrollHorizontal(c.Key(fmt.Sprintf("%s:%shx-%d", tabKey, prefix, hi))).Grow(1).MinWidth(0)
+				hunkColW := max(hunkMinW, hxU.Bounds().W)
+				hxU.Children(func() {
+					ui.Column(c).MinWidth(hunkColW).Children(func() {
+						for ci, cl := range h.CtxBefore {
+							renderInlineCode(fmt.Sprintf("%sucb-%d-%d", prefix, hi, ci), cl, "", false, hunkColW)
+						}
+						for li, ll := range h.LeftLines {
+							checked := dt != nil && dt.SelectedLines != nil && dt.SelectedLines[pl.selKey][li]
+							renderInlineCode(fmt.Sprintf("%sul-%d-%d", prefix, hi, li), ll, "del", checked, hunkColW)
+						}
+						for ri, rl := range h.RightLines {
+							lineIdx := len(h.LeftLines) + ri
+							checked := dt != nil && dt.SelectedLines != nil && dt.SelectedLines[pl.selKey][lineIdx]
+							renderInlineCode(fmt.Sprintf("%sur-%d-%d", prefix, hi, ri), rl, "add", checked, hunkColW)
+						}
+						for ci, cl := range h.CtxAfter {
+							renderInlineCode(fmt.Sprintf("%suca-%d-%d", prefix, hi, ci), cl, "", false, hunkColW)
+						}
+					})
+				})
+			})
 		}
 	})
+}
+
+func estimateHunkInlineWidth(h git.DiffHunk, charW float32) float32 {
+	texts := make([]string, 0, len(h.CtxBefore)+len(h.LeftLines)+len(h.RightLines)+len(h.CtxAfter))
+	for _, l := range h.CtxBefore {
+		texts = append(texts, l.Text)
+	}
+	for _, l := range h.LeftLines {
+		texts = append(texts, l.Text)
+	}
+	for _, l := range h.RightLines {
+		texts = append(texts, l.Text)
+	}
+	for _, l := range h.CtxAfter {
+		texts = append(texts, l.Text)
+	}
+	return estimateCodeWidth(texts, charW) + 24
 }
 
 // renderDiffOverviewBar paints Winc's 8px vertical Diff Overview Bar docked to the right edge
@@ -2436,7 +2832,7 @@ func (a *App) diffSyntaxCodeRow(
 	}
 
 	renderCode := func() {
-		ui.Row(c).Grow(1).MinWidth(0).Padding(0, 8).AlignItems(ui.Center).Clip().Children(func() {
+		ui.Row(c).Grow(1).MinWidth(0).Padding(0, 8).AlignItems(ui.Center).Clip().Tooltip(dl.Text).Children(func() {
 			renderSyntaxDiffLineNamed(c, p, langName, tok, dl.Text, dl.Spans, wordBg, font)
 		})
 	}

@@ -29,6 +29,7 @@ func newDiffSafetyRepo(t *testing.T, committed, edits map[string]string) *diffSa
 	SetUILocale("zh-Hans")
 	ws := t.TempDir()
 	runGitIn(t, ws, "init", "-b", "main")
+	runGitIn(t, ws, "config", "core.autocrlf", "false")
 	runGitIn(t, ws, "config", "user.name", "tester")
 	runGitIn(t, ws, "config", "user.email", "tester@gode.dev")
 	for rel, body := range committed {

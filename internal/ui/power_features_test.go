@@ -17,6 +17,7 @@ import (
 	"gode/internal/config"
 	"gode/internal/engine"
 	"gode/internal/gotools"
+	"gode/internal/keymap"
 )
 
 func TestPowerFeaturesEndToEnd(t *testing.T) {
@@ -91,18 +92,20 @@ func TestPowerFeaturesEndToEnd(t *testing.T) {
 		t.Fatalf("expected 0 remaining AI-edited files after Accept All")
 	}
 
-	// 2. Bookmarks (F3 toggle + ⌘F3 modal)
+	// 2. Bookmarks (toggle + show modal via active platform keymap)
 	app.openFileTab(aAbs)
 	tt.Frame()
-	tt.Key(0, ui.KeyF3)
+	bmMods, bmKey := testActionStroke(t, app, keymap.ActionToggleBookmark)
+	tt.Key(bmMods, bmKey)
 	tt.Frame()
 	if len(app.bookmarks) != 1 {
-		t.Fatalf("expected 1 bookmark after F3, got %d", len(app.bookmarks))
+		t.Fatalf("expected 1 bookmark after %s, got %d", keymap.FormatStroke(bmMods, bmKey), len(app.bookmarks))
 	}
-	tt.Key(ui.Cmd, ui.KeyF3)
+	showMods, showKey := testActionStroke(t, app, keymap.ActionShowBookmarks)
+	tt.Key(showMods, showKey)
 	tt.Frame()
 	if !app.bookmarksOpen || !tt.HasText("书签列表") {
-		t.Fatalf("expected Bookmarks modal open on Cmd+F3")
+		t.Fatalf("expected Bookmarks modal open on %s", keymap.FormatStroke(showMods, showKey))
 	}
 	app.bookmarksOpen = false
 	tt.Frame()
