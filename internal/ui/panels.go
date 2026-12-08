@@ -741,10 +741,12 @@ func (a *App) runTaskInTerminal(rc config.RunConfig) {
 	}
 	rcCopy := rc
 	kind := rcCopy.EffectiveKind()
+	// Same rule as DebugLaunch: add -mod=readonly for an out-of-sync vendor/ unless the
+	// user already chose a -mod= mode, keeping any other build flags.
 	if (kind == "go-run" || kind == "go-test" || kind == "go-build") &&
-		strings.TrimSpace(rcCopy.BuildFlags) == "" &&
+		!strings.Contains(rcCopy.BuildFlags, "-mod=") &&
 		a.eng != nil && a.eng.UsesModReadonly() {
-		rcCopy.BuildFlags = "-mod=readonly"
+		rcCopy.BuildFlags = strings.TrimSpace(strings.TrimSpace(rcCopy.BuildFlags) + " -mod=readonly")
 	}
 	title := strings.TrimSpace(rc.Name)
 	if title == "" {

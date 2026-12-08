@@ -4,9 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
-	"time"
 
-	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
 
 	"gode/internal/config"
@@ -142,62 +140,6 @@ func (a *App) openRunConfigModal(prefill *config.RunConfig) {
 			}
 		}
 	}
-}
-
-// runConfigInTerminal executes rc inside the built-in Ghostty terminal with Env, BuildFlags, WorkDir, and Args.
-func (a *App) runConfigInTerminal(rc config.RunConfig) {
-	pkg := strings.TrimSpace(rc.Package)
-	if pkg == "" {
-		pkg = "."
-	}
-	workDir := a.eng.RootDir()
-	if wd := strings.TrimSpace(rc.WorkDir); wd != "" {
-		if filepath.IsAbs(wd) {
-			workDir = wd
-		} else {
-			workDir = filepath.Join(a.eng.RootDir(), wd)
-		}
-	}
-	a.showBottom = true
-	a.bottomTab = bottomTerminal
-	title := "run · " + rc.Name
-	if strings.TrimSpace(rc.Name) == "" {
-		title = "run · " + filepath.Base(pkg)
-	}
-	sess := a.spawnTerminalSessionInDir(title, workDir)
-
-	var sb strings.Builder
-	for k, v := range config.ParseEnvMap(rc.Env) {
-		sb.WriteString(fmt.Sprintf("%s=%q ", k, v))
-	}
-	if rc.Mode == "test" {
-		sb.WriteString("go test -v ")
-	} else {
-		sb.WriteString("go run ")
-	}
-	flags := strings.TrimSpace(rc.BuildFlags)
-	if a.eng != nil && a.eng.UsesModReadonly() && !strings.Contains(flags, "-mod=") {
-		if flags == "" {
-			flags = "-mod=readonly"
-		} else {
-			flags += " -mod=readonly"
-		}
-	}
-	if flags != "" {
-		sb.WriteString(flags + " ")
-	}
-	sb.WriteString(pkg)
-	if args := strings.TrimSpace(rc.Args); args != "" {
-		sb.WriteString(" " + args)
-	}
-	cmdLine := sb.String() + "\n"
-	if sess != nil && sess.term != nil {
-		go func(t *terminal.Terminal, line string) {
-			time.Sleep(180 * time.Millisecond)
-			t.Send([]byte(line))
-		}(sess.term, cmdLine)
-	}
-	a.statusMsg = "正在运行配置: " + rc.Name
 }
 
 // debugRunConfig launches Delve DAP using rc's exact Mode, Package, Args, Env, BuildFlags, and WorkDir.
