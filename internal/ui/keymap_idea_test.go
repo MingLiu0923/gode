@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo/ui/editor"
 
 	"gode/internal/engine"
+	"gode/internal/keymap"
 )
 
 // TestIdeaKeymapShortcutsWhenEditorFocused verifies that authentic JetBrains
@@ -82,11 +83,12 @@ func TestIdeaKeymapShortcutsWhenEditorFocused(t *testing.T) {
 		t.Fatalf("expected ⌘D to duplicate 'return 1' line, got:\n%s", tab.doc.Buffer.String())
 	}
 
-	// 4. ⌘⌫ (IDEA Delete Line — NOT Zed DeleteToLineStart!)
-	tt.Key(ui.Cmd, ui.KeyBackspace)
+	// 4. Delete Line (⌘⌫ on macOS, Ctrl+Shift+Delete on Linux/Windows)
+	delMods, delKey := testActionStroke(t, app, keymap.ActionDeleteLine)
+	tt.Key(delMods, delKey)
 	tt.Frame()
 	if strings.Count(tab.doc.Buffer.String(), "return 1") != 1 {
-		t.Fatalf("expected ⌘⌫ to delete duplicated 'return 1' line, got:\n%s", tab.doc.Buffer.String())
+		t.Fatalf("expected Delete Line (%s) to delete duplicated 'return 1' line, got:\n%s", keymap.FormatStroke(delMods, delKey), tab.doc.Buffer.String())
 	}
 
 	// 5. ⌘/ (Toggle Line Comment — must toggle once, NOT double-toggle!)
@@ -150,7 +152,7 @@ func TestIdeaKeymapShortcutsWhenEditorFocused(t *testing.T) {
 		t.Fatalf("expected ⇧Enter to keep 'return 1' intact on line 3, got %q", tab.doc.Buffer.Line(3))
 	}
 	// Delete the blank line we inserted
-	tt.Key(ui.Cmd, ui.KeyBackspace)
+	tt.Key(delMods, delKey)
 	tt.Frame()
 
 	// 10. ⌃↓ / ⌃↑ (IDEA Next / Previous Method)

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"gode/internal/engine"
+	"gode/internal/keymap"
 	"gode/internal/theme"
 )
 
@@ -24,6 +26,7 @@ func TestDiffViewUndoAfterRevertToZeroDiff(t *testing.T) {
 		}
 	}
 	runGit("init", "-b", "main")
+	runGit("config", "core.autocrlf", "false")
 	runGit("config", "user.name", "tester")
 	runGit("config", "user.email", "tester@gode.dev")
 	demoAbs := filepath.Join(ws, "demo.go")
@@ -74,8 +77,9 @@ func TestDiffViewUndoAfterRevertToZeroDiff(t *testing.T) {
 	if !tt.HasText("与 HEAD 相比无差异") {
 		t.Fatalf("expected zero-diff screen after reverting last hunk")
 	}
-	if !tt.HasText("↩ 撤回「还原改动块」(⌘Z)") {
-		t.Fatalf("expected Undo CTA button on zero-diff screen")
+	wantUndo := fmt.Sprintf("↩ 撤回「还原改动块」(%s)", keymap.DisplayStroke("⌘Z"))
+	if !tt.HasText(wantUndo) {
+		t.Fatalf("expected Undo CTA button %q on zero-diff screen", wantUndo)
 	}
 
 	// Trigger Undo -> diff and working file + open editor buffer must all be restored!
@@ -154,8 +158,9 @@ func ValidateOrder() bool {
 	// 2. Open View Breakpoints modal (⇧⌘F8) and verify breakpoints + preview + condition update
 	app.openBreakpointsModal()
 	ttEd.Frame()
-	if !ttEd.HasText("全部断点 (Breakpoints · ⇧⌘F8)") || !ttEd.HasText("service.go:8") || !ttEd.HasText("service.go:14") {
-		t.Fatalf("expected View Breakpoints modal listing both breakpoints")
+	wantBPTitle := fmt.Sprintf("全部断点 (Breakpoints · %s)", app.shortcutHint(keymap.ActionViewBreakpoints))
+	if !ttEd.HasText(wantBPTitle) || !ttEd.HasText("service.go:8") || !ttEd.HasText("service.go:14") {
+		t.Fatalf("expected View Breakpoints modal %q listing both breakpoints", wantBPTitle)
 	}
 
 	if err := eng.SetBreakpointCondition(codeAbs, 8, "x == 10"); err != nil {
