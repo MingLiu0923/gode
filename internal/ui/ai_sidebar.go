@@ -918,7 +918,7 @@ func (a *App) acceptAIFollowUp(sess ai.Session, s ai.FollowUpSuggestion, sendNow
 	a.ai.input = s.Prompt
 	a.ai.lastObservedInput = s.Prompt
 	a.ai.popover = ""
-	a.statusMsg = a.tr("已填入下一句建议（按 ⌘↵ 发送）", "Filled suggested prompt (⌘↵ to send)")
+	a.statusMsg = a.tr("已填入下一句建议（按 Enter 发送）", "Filled suggested prompt (Enter to send)")
 }
 
 func (a *App) pasteAIImageFromClipboard() bool {
@@ -1373,7 +1373,7 @@ func buildAISlashHelpMarkdown() string {
 - ` + "`/new`" + `（` + "`/clear`" + `）· ` + "`/import`" + ` · ` + "`/fork`" + ` · ` + "`/compact`" + ` · ` + "`/export`" + `：会话管理与按项目导入本机历史
 - 自动发现项目与主目录下的 ` + "`.claude/commands/*.md`" + ` 与 ` + "`.agents/skills/*/SKILL.md`" + `
 
-**常用快捷键**：` + "`⌘I`" + ` 切换 AI 侧栏 · ` + "`⇧⌘L`" + ` 发送选区 · ` + "`⇧Tab`" + ` 切换 Plan · ` + "`⌘↵`" + ` 发送/允许确认
+**常用快捷键**：` + "`⌘I`" + ` 切换 AI 侧栏 · ` + "`⇧⌘L`" + ` 发送选区 · ` + "`Enter`" + ` 发送 · ` + "`⇧↵`" + ` 换行 · ` + "`⇧Tab`" + ` 切换 Plan · ` + "`⌘↵`" + ` 允许确认
 `)
 }
 
@@ -2834,29 +2834,7 @@ func (a *App) aiFollowUpBar(c *ui.Context, p theme.Palette, sess ai.Session, sug
 func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, running, hasPending bool, caps ai.BackendCapabilities, suggestions []ai.FollowUpSuggestion) {
 	// Auto-trigger `/` Slash Command Palette and `@` Context Picker as the user types!
 	if a.ai.input != a.ai.lastObservedInput {
-		prevInput := a.ai.lastObservedInput
 		a.ai.lastObservedInput = a.ai.input
-		// If the user pressed plain Enter while the Slash Command Palette was open,
-		// execute the highlighted command instead of inserting a stray newline!
-		if a.ai.popover == "slash" && strings.HasPrefix(prevInput, "/") && strings.HasSuffix(a.ai.input, "\n") &&
-			strings.TrimSuffix(a.ai.input, "\n") == prevInput {
-			allCmds := a.refreshAISlashCommands()
-			q := strings.TrimPrefix(strings.TrimSpace(prevInput), "/")
-			filtered := ai.FilterSlashCommands(allCmds, q)
-			if len(filtered) > 0 {
-				idx := a.ai.slashIdx
-				if idx < 0 || idx >= len(filtered) {
-					idx = 0
-				}
-				a.activateSlashCommandItem(sess, filtered[idx])
-				return
-			}
-			// Fall back to submitting raw slash input (e.g. `/model opus` or Claude CLI command).
-			a.ai.input = prevInput
-			a.ai.lastObservedInput = prevInput
-			a.submitAIComposer()
-			return
-		}
 		if a.ai.input != a.ai.dismissedInlinePop {
 			a.ai.dismissedInlinePop = ""
 			if strings.HasPrefix(a.ai.input, "/") && !strings.ContainsAny(a.ai.input, " \t\n\r") {
@@ -2912,63 +2890,86 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 				})
 			}
 
-			// Multi-line prompt input
+			// Multi-line prompt input: Enter sends, Shift+Enter inserts a newline.
 			ui.Box(c).FillWidth().Height(62).Children(func() {
-				ph := fmt.Sprintf(a.tr("输入任务，`/` 唤起命令，`@` 附加上下文… (%s 发送)", "Type a task, `/` for commands, `@` for context… (%s)"), keymap.DisplayStroke("⌘↵"))
+				ph := a.tr("输入任务，Enter 发送，⇧↵ 换行，`/` 命令，`@` 上下文…", "Type a task (Enter to send, ⇧↵ newline, / commands, @ context)…")
 				if running {
-					ph = a.tr("运行中，可继续输入并加入排队补充…", "Running—type a follow-up to queue…")
+					ph = a.tr("运行中，输入后按 Enter 加入排队补充（⇧↵ 换行）…", "Running—type a follow-up and press Enter to queue (⇧↵ newline)…")
 				} else if !hasPending && len(suggestions) > 0 {
 					ph = fmt.Sprintf(a.tr("💡 %s  (Tab 填入)", "💡 %s  (Tab to fill)"), suggestions[0].Prompt)
 				}
 				ta := ui.TextArea(c.Key("ai-composer-input"), &a.ai.input).Bind(&a.ai.composer).Fill().
-					Background(ui.Transparent).BorderWidth(0).Placeholder(ph)
-
-				// ⇧Tab toggles orthogonal Plan Mode cleanly (Claude Code / Codex / Agent Desk convention!)
-				if ta.Focused() && c.Shortcut(ui.Shift, ui.KeyTab) {
-					a.toggleAIPlanMode(sess)
-				}
-
-				// Tab fills the top ghost prompt suggestion when composer is idle & empty!
-				if ta.Focused() && !running && !hasPending && a.ai.popover == "" &&
-					strings.TrimSpace(a.ai.input) == "" && len(suggestions) > 0 && c.Shortcut(0, ui.KeyTab) {
-					a.acceptAIFollowUp(sess, suggestions[0], false)
-				}
+					Background(ui.Transparent).BorderWidth(0).Placeholder(ph).
+					OnTextKey(func(k ui.TextKey) bool {
+						// ⇧Tab toggles orthogonal Plan Mode cleanly.
+						if k.Mods == ui.Shift && k.Key == ui.KeyTab {
+							a.toggleAIPlanMode(sess)
+							return true
+						}
+						// Shift+Enter inserts a newline inside the multi-line composer.
+						if k.Mods == ui.Shift && k.Key == ui.KeyEnter {
+							return false
+						}
+						cur := k.Text()
+						// Slash command palette navigation & execution.
+						if a.ai.popover == "slash" && (k.Mods == 0 || (k.Mods == ui.Cmd && k.Key == ui.KeyEnter)) {
+							allCmds := a.refreshAISlashCommands()
+							q := strings.TrimPrefix(strings.TrimSpace(cur), "/")
+							filtered := ai.FilterSlashCommands(allCmds, q)
+							if len(filtered) > 0 {
+								if a.ai.slashIdx >= len(filtered) || a.ai.slashIdx < 0 {
+									a.ai.slashIdx = 0
+								}
+								switch k.Key {
+								case ui.KeyDown:
+									a.ai.slashIdx = (a.ai.slashIdx + 1) % len(filtered)
+									return true
+								case ui.KeyUp:
+									a.ai.slashIdx = (a.ai.slashIdx - 1 + len(filtered)) % len(filtered)
+									return true
+								case ui.KeyTab:
+									chosen := filtered[a.ai.slashIdx]
+									next := "/" + chosen.Name + " "
+									a.ai.input = next
+									a.ai.lastObservedInput = next
+									a.ai.popover = ""
+									k.SetText(next)
+									return true
+								case ui.KeyEnter:
+									a.ai.input = cur
+									a.ai.lastObservedInput = cur
+									chosen := filtered[a.ai.slashIdx]
+									a.activateSlashCommandItem(sess, chosen)
+									k.SetText(a.ai.input)
+									return true
+								}
+							}
+						}
+						// Tab fills the top ghost prompt suggestion when composer is idle & empty.
+						if k.Mods == 0 && k.Key == ui.KeyTab && !running && !hasPending &&
+							a.ai.popover == "" && strings.TrimSpace(cur) == "" && len(suggestions) > 0 {
+							a.acceptAIFollowUp(sess, suggestions[0], false)
+							k.SetText(a.ai.input)
+							return true
+						}
+						// Plain Enter (or ⌘↵ when no approval card is pending) sends the message!
+						if k.Key == ui.KeyEnter && (k.Mods == 0 || k.Mods == ui.Cmd) {
+							if hasPending {
+								return true
+							}
+							a.ai.input = cur
+							a.ai.lastObservedInput = cur
+							a.submitAIComposer()
+							k.SetText(a.ai.input)
+							return true
+						}
+						return false
+					})
 
 				// ⌘V / Ctrl+V with empty clipboard text automatically checks for a clipboard screenshot!
 				if ta.Focused() && (a.win != nil || a.ai.clipboardImageReader != nil) &&
 					c.Shortcut(ui.Cmd, ui.KeyV) && strings.TrimSpace(c.ReadClipboard()) == "" {
 					a.pasteAIImageFromClipboard()
-				}
-
-				// Keyboard navigation for Slash Command Palette while composer is focused!
-				if ta.Focused() && a.ai.popover == "slash" {
-					allCmds := a.refreshAISlashCommands()
-					q := strings.TrimPrefix(strings.TrimSpace(a.ai.input), "/")
-					filtered := ai.FilterSlashCommands(allCmds, q)
-					if len(filtered) > 0 {
-						if a.ai.slashIdx >= len(filtered) || a.ai.slashIdx < 0 {
-							a.ai.slashIdx = 0
-						}
-						if c.Shortcut(0, ui.KeyDown) {
-							a.ai.slashIdx = (a.ai.slashIdx + 1) % len(filtered)
-						}
-						if c.Shortcut(0, ui.KeyUp) {
-							a.ai.slashIdx = (a.ai.slashIdx - 1 + len(filtered)) % len(filtered)
-						}
-						if c.Shortcut(0, ui.KeyTab) {
-							chosen := filtered[a.ai.slashIdx]
-							a.ai.input = "/" + chosen.Name + " "
-							a.ai.lastObservedInput = a.ai.input
-							a.ai.popover = ""
-						}
-						if c.Shortcut(ui.Cmd, ui.KeyEnter) {
-							chosen := filtered[a.ai.slashIdx]
-							a.activateSlashCommandItem(sess, chosen)
-							return
-						}
-					}
-				} else if ta.Focused() && !hasPending && c.Shortcut(ui.Cmd, ui.KeyEnter) {
-					a.submitAIComposer()
 				}
 			})
 
@@ -4116,7 +4117,7 @@ func (a *App) aiSlashPopover(c *ui.Context, p theme.Palette, sess ai.Session) {
 			ui.Row(c).FillWidth().Padding(7, 10).Gap(6).AlignItems(ui.Center).
 				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 				ui.Text(c, a.tr("斜杠命令 (/)", "Slash Commands (/)")).FontSize(11).Bold().TextColor(p.Text).Grow(1)
-				ui.Text(c, a.tr("↑↓ 选择 · Tab 补全 · ⌘↵ 执行", "↑↓ Nav · Tab Complete · ⌘↵ Run")).FontSize(9.5).TextColor(p.TextDim)
+				ui.Text(c, a.tr("↑↓ 选择 · Tab 补全 · Enter 执行", "↑↓ Nav · Tab Complete · Enter Run")).FontSize(9.5).TextColor(p.TextDim)
 			})
 
 			ui.Scroll(c.Key("ai-slash-scroll")).Grow(1).FillWidth().MaxHeight(274).TrackScroll(&a.ai.slashScroll).Children(func() {

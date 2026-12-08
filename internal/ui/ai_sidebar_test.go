@@ -853,19 +853,42 @@ func TestAISidebarSuggestionsPlanQuestionContextAndImage(t *testing.T) {
 	if app.ai.input != "Run race tests for cache" {
 		t.Fatalf("expected Tab in empty composer to fill suggestion, got %q", app.ai.input)
 	}
-	app.ai.input = ""
-	app.ai.lastObservedInput = ""
+	// Shift+Enter inserts a newline without sending; plain Enter sends the message!
+	tt.Key(ui.Shift, ui.KeyEnter)
+	tt.Type("also check benchmarks")
 	tt.Frame()
-	if err := tt.Click("Run race tests for cache"); err != nil {
-		t.Fatalf("click follow-up suggestion chip: %v", err)
+	if !strings.Contains(app.ai.input, "\n") || !strings.Contains(app.ai.input, "also check benchmarks") {
+		t.Fatalf("expected Shift+Enter to insert newline without sending, got %q", app.ai.input)
 	}
-	for time.Now().Before(time.Now().Add(3 * time.Second)) {
-		if !app.ai.mgr.IsRunning(sess.ID) && len(mock.prompts) >= 2 {
+	prevPromptCount := len(mock.prompts)
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	enterDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(enterDeadline) {
+		if !app.ai.mgr.IsRunning(sess.ID) && len(mock.prompts) > prevPromptCount {
 			break
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	if len(mock.prompts) < 2 || mock.prompts[1] != "Run race tests for cache" {
+	if len(mock.prompts) <= prevPromptCount || !strings.Contains(mock.prompts[len(mock.prompts)-1], "also check benchmarks") {
+		t.Fatalf("expected plain Enter to send multi-line prompt, got prompts=%v", mock.prompts)
+	}
+	if app.ai.input != "" {
+		t.Fatalf("expected composer input cleared after Enter send, got %q", app.ai.input)
+	}
+	tt.Frame()
+	prevPromptCount = len(mock.prompts)
+	if err := tt.Click("Run race tests for cache"); err != nil {
+		t.Fatalf("click follow-up suggestion chip: %v", err)
+	}
+	chipDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(chipDeadline) {
+		if !app.ai.mgr.IsRunning(sess.ID) && len(mock.prompts) > prevPromptCount {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if len(mock.prompts) <= prevPromptCount || mock.prompts[len(mock.prompts)-1] != "Run race tests for cache" {
 		t.Fatalf("expected clicking follow-up chip to send prompt, got prompts=%v", mock.prompts)
 	}
 
@@ -883,7 +906,8 @@ func TestAISidebarSuggestionsPlanQuestionContextAndImage(t *testing.T) {
 		})
 		ansCh <- ans
 	}()
-	for time.Now().Before(time.Now().Add(2 * time.Second)) {
+	qDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(qDeadline) {
 		if app.ai.mgr.PendingQuestion(sess.ID) != nil {
 			break
 		}
