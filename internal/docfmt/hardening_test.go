@@ -386,6 +386,23 @@ func TestParseDOCXEscapesMarkdownInText(t *testing.T) {
 	}
 }
 
+func TestParseDOCXPlainTextIsUnescaped(t *testing.T) {
+	p := buildStreamingZip(t, "plain.docx", []streamZipEntry{
+		{"word/document.xml", strGen(`<document><body>
+<p><pPr><pStyle val="Heading1"/></pPr><r><t>Title [1]</t></r></p>
+<p><r><t>a *b* </t></r><r><rPr><b/></rPr><t>c_d</t></r></p>
+<tbl><tr><tc><p><r><t>x|y</t></r></p></tc><tc><p><r><t>z</t></r></p></tc></tr></tbl>
+</body></document>`)},
+	})
+	doc, err := ParseDOCX(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "Title [1]\n\na *b* c_d\n\nx|y\tz"; doc.Text != want {
+		t.Fatalf("plain text for copying:\n got %q\nwant %q", doc.Text, want)
+	}
+}
+
 func TestParseDOCXNestedTableFlattensIntoCell(t *testing.T) {
 	p := buildStreamingZip(t, "nest.docx", []streamZipEntry{
 		{"word/document.xml", strGen(`<document><body><tbl>

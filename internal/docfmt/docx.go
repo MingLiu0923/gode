@@ -16,10 +16,33 @@ const MaxDOCXMarkdownBytes = 8 << 20
 // images, raw HTML or block syntax: only the structure Gode derives does.
 type DocxDocument struct {
 	Markdown   string
+	Text       string // plain text, unescaped: paragraphs, and table rows of tab-separated cells
 	Paragraphs int
 	Tables     int
 	Words      int
-	Truncated  bool // Markdown stops at MaxDOCXMarkdownBytes
+	Truncated  bool // Markdown and Text stop at MaxDOCXMarkdownBytes
+}
+
+// appendDocxBlock adds block to b after a blank line, cutting it off at
+// MaxDOCXMarkdownBytes; it reports false once the cap is reached.
+func appendDocxBlock(b *strings.Builder, block string) bool {
+	sep := 0
+	if b.Len() > 0 {
+		sep = 2
+	}
+	room := MaxDOCXMarkdownBytes - b.Len() - sep
+	if room <= 0 {
+		return false
+	}
+	if sep > 0 {
+		b.WriteString("\n\n")
+	}
+	if len(block) > room {
+		b.WriteString(truncateUTF8(block, room))
+		return false
+	}
+	b.WriteString(block)
+	return true
 }
 
 // ParseDOCX parses a Word .docx file into clean GFM Markdown (headings, inline
@@ -49,29 +72,15 @@ func ParseDOCX(filePath string) (*DocxDocument, error) {
 	defer rc.Close()
 
 	dec := xml.NewDecoder(rc)
-	var out strings.Builder
+	var out, plain strings.Builder
 	doc := &DocxDocument{}
-
-	// appendBlock adds a block, cutting the document off at MaxDOCXMarkdownBytes.
-	appendBlock := func(block string) bool {
-		sep := 0
-		if out.Len() > 0 {
-			sep = 2
-		}
-		if out.Len()+sep+len(block) > MaxDOCXMarkdownBytes {
-			if room := MaxDOCXMarkdownBytes - out.Len() - sep; room > 0 {
-				if sep > 0 {
-					out.WriteString("\n\n")
-				}
-				out.WriteString(truncateUTF8(block, room))
-			}
+	appendBlock := func(md, text string) bool {
+		mdOK := appendDocxBlock(&out, md)
+		textOK := appendDocxBlock(&plain, text)
+		if !mdOK || !textOK {
 			doc.Truncated = true
 			return false
 		}
-		if sep > 0 {
-			out.WriteString("\n\n")
-		}
-		out.WriteString(block)
 		return true
 	}
 
@@ -90,33 +99,35 @@ parse:
 		}
 		switch se.Name.Local {
 		case "p":
-			line, words := decodeDocxParagraph(dec)
+			line, text, words := decodeDocxParagraph(dec)
 			if strings.TrimSpace(line) == "" {
 				continue
 			}
 			doc.Paragraphs++
 			doc.Words += words
-			if !appendBlock(line) {
+			if !appendBlock(line, text) {
 				break parse
 			}
 		case "tbl":
-			mdTbl, words := decodeDocxTable(dec)
+			mdTbl, text, words := decodeDocxTable(dec)
 			if mdTbl == "" {
 				continue
 			}
 			doc.Tables++
 			doc.Words += words
-			if !appendBlock(mdTbl) {
+			if !appendBlock(mdTbl, text) {
 				break parse
 			}
 		}
 	}
 
 	doc.Markdown = out.String()
+	doc.Text = plain.String()
 	return doc, nil
 }
 
-func decodeDocxParagraph(dec *xml.Decoder) (string, int) {
+// decodeDocxParagraph returns a paragraph as Markdown, as plain text, and its word count.
+func decodeDocxParagraph(dec *xml.Decoder) (string, string, int) {
 	var style string
 	var isList bool
 	var body, raw strings.Builder
@@ -154,18 +165,19 @@ func decodeDocxParagraph(dec *xml.Decoder) (string, int) {
 
 	txt := strings.TrimSpace(body.String())
 	if txt == "" {
-		return "", 0
+		return "", "", 0
 	}
 	txt = escapeMarkdownLineStarts(txt)
-	words := len(strings.Fields(raw.String()))
+	text := strings.TrimSpace(raw.String())
+	words := len(strings.Fields(text))
 	prefix := docxHeadingPrefix(style)
 	if prefix != "" {
-		return prefix + txt, words
+		return prefix + txt, text, words
 	}
 	if isList {
-		return "- " + txt, words
+		return "- " + txt, text, words
 	}
-	return txt, words
+	return txt, text, words
 }
 
 // decodeDocxRun returns a run as Markdown (escaped text in its emphasis) and as plain text.
@@ -258,9 +270,11 @@ func docxHeadingPrefix(style string) string {
 	}
 }
 
-func decodeDocxTable(dec *xml.Decoder) (string, int) {
-	var rows [][]string
-	var curRow []string
+// decodeDocxTable returns a table as GFM Markdown, as plain text (a line of
+// tab-separated cells per row), and its word count.
+func decodeDocxTable(dec *xml.Decoder) (string, string, int) {
+	var rows, rawRows [][]string
+	var curRow, curRaw []string
 	var cell docxTextJoiner
 	inRow := false
 	inCell := false
@@ -287,7 +301,7 @@ func decodeDocxTable(dec *xml.Decoder) (string, int) {
 				continue
 			case "tr":
 				inRow = true
-				curRow = nil
+				curRow, curRaw = nil, nil
 			case "tc":
 				if inRow {
 					inCell = true
@@ -318,11 +332,13 @@ func decodeDocxTable(dec *xml.Decoder) (string, int) {
 					cellTxt := strings.TrimSpace(strings.NewReplacer("\r", " ", "\n", " ").Replace(cell.String()))
 					words += len(strings.Fields(cellTxt))
 					curRow = append(curRow, escapeMarkdownInline(cellTxt))
+					curRaw = append(curRaw, cellTxt)
 					inCell = false
 				}
 			case "tr":
 				if inRow && len(curRow) > 0 {
 					rows = append(rows, curRow)
+					rawRows = append(rawRows, curRaw)
 				}
 				inRow = false
 			}
@@ -331,14 +347,18 @@ func decodeDocxTable(dec *xml.Decoder) (string, int) {
 	}
 
 	if len(rows) == 0 {
-		return "", 0
+		return "", "", 0
 	}
 	maxCols := 0
 	for _, r := range rows {
 		maxCols = max(maxCols, len(r))
 	}
 	if maxCols == 0 {
-		return "", 0
+		return "", "", 0
+	}
+	plain := make([]string, len(rawRows))
+	for i, r := range rawRows {
+		plain[i] = strings.Join(r, "\t")
 	}
 
 	var b strings.Builder
@@ -362,7 +382,7 @@ func decodeDocxTable(dec *xml.Decoder) (string, int) {
 	for _, r := range rows[1:] {
 		writeRow(r)
 	}
-	return strings.TrimRight(b.String(), "\n"), words
+	return strings.TrimRight(b.String(), "\n"), strings.Join(plain, "\n"), words
 }
 
 // flattenDocxTable reads a table through its end tag and returns its plain
