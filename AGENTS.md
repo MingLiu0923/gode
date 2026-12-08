@@ -4,9 +4,11 @@
 Whenever releasing a new version of Gode, always use the automated tag-driven GitHub Actions Release pipeline:
 
 1. **Verify before tagging**:
+   - Check formatting: `gofmt -l $(git ls-files '*.go')` must print nothing
    - Run `go tool mygo vet .`
    - Run `CGO_ENABLED=0 go test -count=1 ./internal/ui/...`
-   - Run `go test -race -count=1 ./internal/buildinfo/... ./internal/cli/... ./internal/config/... ./internal/dap/... ./internal/engine/... ./internal/git/... ./internal/gotools/... ./internal/ipc/... ./internal/keymap/... ./internal/lsp/... ./internal/mcpserver/... ./internal/theme/... .`
+   - Run `go test -race -count=1 ./internal/buildinfo/... ./internal/cli/... ./internal/config/... ./internal/dap/... ./internal/docfmt/... ./internal/engine/... ./internal/git/... ./internal/gotools/... ./internal/ipc/... ./internal/keymap/... ./internal/lsp/... ./internal/mcpserver/... ./internal/theme/... .`
+   - Run the same core package list again **without** `-race` (the race detector's slowdown can hide timing bugs)
    - Verify cross-platform compilation: `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./...` and `GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...`
 2. **Bump version, update `CHANGELOG.md`, commit, and tag**:
    - Run `./scripts/release.sh <patch|minor|major|X.Y.Z>` (updates `mygo.json`, `internal/buildinfo/buildinfo.go`, prepends `CHANGELOG.md`, commits `chore(release): vX.Y.Z`, and creates annotated tag `vX.Y.Z`).

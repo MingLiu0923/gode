@@ -24,6 +24,15 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Check gofmt
+        run: |
+          unformatted="$(gofmt -l $(git ls-files '*.go'))"
+          if [ -n "$unformatted" ]; then
+            echo "Run gofmt -w on:"
+            echo "$unformatted"
+            exit 1
+          fi
+
       - name: MyGo vet
         run: go tool mygo vet .
 
@@ -37,6 +46,27 @@ jobs:
             ./internal/cli/... \
             ./internal/config/... \
             ./internal/dap/... \
+            ./internal/docfmt/... \
+            ./internal/engine/... \
+            ./internal/git/... \
+            ./internal/gotools/... \
+            ./internal/ipc/... \
+            ./internal/keymap/... \
+            ./internal/lsp/... \
+            ./internal/mcpserver/... \
+            ./internal/theme/... \
+            .
+
+      # The race detector slows goroutines down enough to hide some timing bugs
+      # (e.g. stale LSP status callbacks), so run the same packages without it too.
+      - name: Run core tests without race detector
+        run: |
+          go test -count=1 \
+            ./internal/buildinfo/... \
+            ./internal/cli/... \
+            ./internal/config/... \
+            ./internal/dap/... \
+            ./internal/docfmt/... \
             ./internal/engine/... \
             ./internal/git/... \
             ./internal/gotools/... \
@@ -66,7 +96,7 @@ jobs:
       - name: Run UI & core tests
         run: |
           CGO_ENABLED=0 go test -count=1 ./internal/ui/...
-          go test -race -count=1 ./internal/buildinfo/... ./internal/config/... ./internal/engine/... ./internal/git/... ./internal/ipc/... ./internal/keymap/... ./internal/mcpserver/...
+          go test -race -count=1 ./internal/buildinfo/... ./internal/config/... ./internal/docfmt/... ./internal/engine/... ./internal/git/... ./internal/ipc/... ./internal/keymap/... ./internal/mcpserver/...
 
       - name: Verify MyGo Linux build
         run: go tool mygo build -platform linux/amd64
@@ -94,7 +124,7 @@ jobs:
         shell: pwsh
         run: |
           $env:CGO_ENABLED = "0"
-          go test -count=1 ./internal/buildinfo/... ./internal/config/... ./internal/keymap/... ./internal/theme/... ./internal/ui/...
+          go test -count=1 ./internal/buildinfo/... ./internal/config/... ./internal/docfmt/... ./internal/keymap/... ./internal/theme/... ./internal/ui/...
 
       - name: Verify MyGo Windows build
         shell: pwsh
