@@ -160,6 +160,7 @@ type lspEntry struct {
 	key       string // map key in e.lspEntries ("go" for primary root, "go\x00<rootDir>" for attached roots)
 	serverKey string // canonical config key (e.g. "go", "typescript")
 	rootDir   string // workspace root directory for this server instance
+	buildTags string // optional Go build tags (e.g. "wireinject") for on-demand tagged gopls views
 	cfg       lsp.ServerConfig
 	client    *lsp.Client
 	status    string
@@ -202,6 +203,11 @@ type Engine struct {
 	lspPrimaryKey  string
 	lspAutoStart   bool
 	lspIdleTimeout time.Duration
+
+	logMu           sync.RWMutex
+	logs            []LogEntry
+	logSeq          uint64
+	unreadLogErrors int
 
 	dapMu           sync.RWMutex
 	dapClient       *dap.Client
@@ -428,6 +434,34 @@ func (e *Engine) StartLSP(ctx context.Context, cfg lsp.ServerConfig) error {
 // StartLSPInRoot launches a language server scoped to rootDir (supporting
 // independent per-project LSP instances in multi-root workspaces).
 func (e *Engine) StartLSPInRoot(ctx context.Context, cfg lsp.ServerConfig, rootDir string) error {
+	return e.startLSPForEntry(ctx, cfg, rootDir, "")
+}
+
+func (e *Engine) lspEntryKeyWithTags(rootDir, serverKey, buildTags string) string {
+	if buildTags != "" {
+		serverKey = serverKey + "#tags=" + buildTags
+	}
+	return e.lspEntryKey(rootDir, serverKey)
+}
+
+func (e *Engine) docLSPBuildTags(doc *Document) string {
+	if doc == nil || doc.LanguageID != "go" {
+		return ""
+	}
+	tags := extractDocBuildTags(doc)
+	if len(tags) == 0 {
+		return ""
+	}
+	e.lspMu.RLock()
+	cfg, hasCfg := e.lspConfigs["go"]
+	e.lspMu.RUnlock()
+	if hasCfg && buildTagsAlreadyConfigured(tags, cfg) {
+		return ""
+	}
+	return strings.Join(tags, ",")
+}
+
+func (e *Engine) startLSPForEntry(ctx context.Context, cfg lsp.ServerConfig, rootDir, buildTags string) error {
 	key := cfg.CanonicalKey()
 	if key == "" {
 		return errors.New("lsp server config missing language ID")
@@ -442,33 +476,46 @@ func (e *Engine) StartLSPInRoot(ctx context.Context, cfg lsp.ServerConfig, rootD
 		rootDir = e.rootDir
 	}
 	rootDir = filepath.Clean(rootDir)
-	entryKey := e.lspEntryKey(rootDir, key)
+
+	if buildTags != "" {
+		tagFlag := "-tags=" + buildTags
+		if !slices.Contains(cfg.ExtraBuildFlags, tagFlag) {
+			cfg.ExtraBuildFlags = append(slices.Clone(cfg.ExtraBuildFlags), tagFlag)
+		}
+		if !strings.Contains(cfg.Name, "-tags=") {
+			cfg.Name = fmt.Sprintf("%s (%s)", cfg.Name, tagFlag)
+		}
+	}
+	entryKey := e.lspEntryKeyWithTags(rootDir, key, buildTags)
 
 	var prevClient *lsp.Client
 	e.lspMu.Lock()
-	if _, exists := e.lspConfigs[key]; !exists {
-		e.lspConfigOrd = append(e.lspConfigOrd, key)
-	}
-	e.lspConfigs[key] = cfg
-	for _, lid := range cfg.AllLanguageIDs() {
-		e.lspLangToKey[lid] = key
-	}
-	for _, ext := range cfg.Extensions {
-		ext = strings.ToLower(strings.TrimSpace(ext))
-		if ext != "" && detectBuiltinLanguageID("file"+ext) == "plaintext" {
-			if !strings.HasPrefix(ext, ".") {
-				ext = "." + ext
+	if buildTags == "" {
+		if _, exists := e.lspConfigs[key]; !exists {
+			e.lspConfigOrd = append(e.lspConfigOrd, key)
+		}
+		e.lspConfigs[key] = cfg
+		for _, lid := range cfg.AllLanguageIDs() {
+			e.lspLangToKey[lid] = key
+		}
+		for _, ext := range cfg.Extensions {
+			ext = strings.ToLower(strings.TrimSpace(ext))
+			if ext != "" && detectBuiltinLanguageID("file"+ext) == "plaintext" {
+				if !strings.HasPrefix(ext, ".") {
+					ext = "." + ext
+				}
+				e.lspExtToLang[ext] = cfg.LanguageID
 			}
-			e.lspExtToLang[ext] = cfg.LanguageID
 		}
 	}
 	ent := e.lspEntries[entryKey]
 	if ent == nil {
-		ent = &lspEntry{key: entryKey, serverKey: key, rootDir: rootDir}
+		ent = &lspEntry{key: entryKey, serverKey: key, rootDir: rootDir, buildTags: buildTags}
 		e.lspEntries[entryKey] = ent
 	}
 	ent.serverKey = key
 	ent.rootDir = rootDir
+	ent.buildTags = buildTags
 	if ent.idleTimer != nil {
 		ent.idleTimer.Stop()
 		ent.idleTimer = nil
@@ -480,7 +527,7 @@ func (e *Engine) StartLSPInRoot(ctx context.Context, cfg lsp.ServerConfig, rootD
 	ent.starting = true
 	ent.gen++
 	gen := ent.gen
-	if e.lspPrimaryKey == "" || (key == "go" && sameDirPath(rootDir, e.rootDir)) {
+	if buildTags == "" && (e.lspPrimaryKey == "" || (key == "go" && sameDirPath(rootDir, e.rootDir))) {
 		e.lspPrimaryKey = key
 	}
 	e.lspMu.Unlock()
@@ -498,6 +545,7 @@ func (e *Engine) StartLSPInRoot(ctx context.Context, cfg lsp.ServerConfig, rootD
 			cur.status = "unavailable: " + err.Error()
 		}
 		e.lspMu.Unlock()
+		e.Log("error", "LSP · "+cfg.Name, "语言服务器启动失败", err.Error())
 		e.notifyChange()
 		return err
 	}
@@ -518,6 +566,20 @@ func (e *Engine) StartLSPInRoot(ctx context.Context, cfg lsp.ServerConfig, rootD
 			e.notifyChange()
 		}
 	})
+	client.SetLogHandler(func(level, message string) {
+		e.lspMu.RLock()
+		active := e.lspEntries[entryKey] == ent && ent.gen == gen
+		e.lspMu.RUnlock()
+		if active {
+			title := cfg.Name
+			if level == "error" {
+				title = cfg.Name + " 错误"
+			} else if level == "warn" {
+				title = cfg.Name + " 警告"
+			}
+			e.Log(level, "LSP · "+cfg.Name, title, message)
+		}
+	})
 
 	e.lspMu.Lock()
 	if cur := e.lspEntries[entryKey]; cur == ent && cur.gen == gen {
@@ -532,11 +594,13 @@ func (e *Engine) StartLSPInRoot(ctx context.Context, cfg lsp.ServerConfig, rootD
 	}
 	e.lspMu.Unlock()
 
-	// Sync any open documents belonging to this server's root & language(s).
+	// Sync any open documents belonging to this server's root, language(s), and build tags.
 	e.mu.RLock()
 	docs := make([]*Document, 0, len(e.docs))
 	for _, d := range e.docs {
-		if e.serverKeyForLang(d.LanguageID) == key && sameDirPath(e.RootDirForPath(d.AbsPath), rootDir) {
+		if e.serverKeyForLang(d.LanguageID) == key &&
+			sameDirPath(e.RootDirForPath(d.AbsPath), rootDir) &&
+			e.docLSPBuildTags(d) == buildTags {
 			docs = append(docs, d)
 		}
 	}
@@ -674,25 +738,31 @@ func (e *Engine) EnsureLSPForDoc(doc *Document) {
 	if doc == nil || doc.LargeFile || doc.BinaryFile {
 		return
 	}
-	e.ensureLSPForLangInRoot(doc.LanguageID, e.RootDirForPath(doc.AbsPath))
+	e.ensureLSPForLangInRootWithTags(doc.LanguageID, e.RootDirForPath(doc.AbsPath), e.docLSPBuildTags(doc))
 }
 
 func (e *Engine) ensureLSPForLang(langID string) {
-	e.ensureLSPForLangInRoot(langID, e.rootDir)
+	e.ensureLSPForLangInRootWithTags(langID, e.rootDir, "")
 }
 
 func (e *Engine) ensureLSPForLangInRoot(langID, rootDir string) {
+	e.ensureLSPForLangInRootWithTags(langID, rootDir, "")
+}
+
+func (e *Engine) ensureLSPForLangInRootWithTags(langID, rootDir, buildTags string) {
 	if strings.TrimSpace(rootDir) == "" {
 		rootDir = e.rootDir
 	}
 	rootDir = filepath.Clean(rootDir)
 	e.lspMu.Lock()
-	if !e.lspAutoStart {
+	key := e.lspLangToKey[strings.ToLower(strings.TrimSpace(langID))]
+	if key == "" {
 		e.lspMu.Unlock()
 		return
 	}
-	key := e.lspLangToKey[strings.ToLower(strings.TrimSpace(langID))]
-	if key == "" {
+	baseEnt := e.lspEntries[e.lspEntryKey(rootDir, key)]
+	baseActive := baseEnt != nil && (baseEnt.client != nil || baseEnt.starting)
+	if !e.lspAutoStart && !(buildTags != "" && baseActive) {
 		e.lspMu.Unlock()
 		return
 	}
@@ -701,7 +771,7 @@ func (e *Engine) ensureLSPForLangInRoot(langID, rootDir string) {
 		e.lspMu.Unlock()
 		return
 	}
-	entryKey := e.lspEntryKey(rootDir, key)
+	entryKey := e.lspEntryKeyWithTags(rootDir, key, buildTags)
 	ent := e.lspEntries[entryKey]
 	if ent != nil && ent.idleTimer != nil {
 		ent.idleTimer.Stop()
@@ -712,10 +782,10 @@ func (e *Engine) ensureLSPForLangInRoot(langID, rootDir string) {
 		return
 	}
 	if ent == nil {
-		ent = &lspEntry{key: entryKey, serverKey: key, rootDir: rootDir, cfg: cfg}
+		ent = &lspEntry{key: entryKey, serverKey: key, rootDir: rootDir, buildTags: buildTags, cfg: cfg}
 		e.lspEntries[entryKey] = ent
 	}
-	if e.lspPrimaryKey == "" {
+	if buildTags == "" && e.lspPrimaryKey == "" {
 		e.lspPrimaryKey = key
 	}
 	if lsp.ResolveBinary(cfg.Command) == "" {
@@ -727,12 +797,15 @@ func (e *Engine) ensureLSPForLangInRoot(langID, rootDir string) {
 	ent.starting = true
 	ent.status = "starting"
 	e.lspMu.Unlock()
+	if buildTags != "" {
+		e.Log("info", "LSP", "自动启用 Go 构建标签", fmt.Sprintf("检测到 //go:build %s，正在按需启动 %s (-tags=%s)", buildTags, cfg.Name, buildTags))
+	}
 	e.notifyChange()
 
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
-		_ = e.StartLSPInRoot(ctx, cfg, rootDir)
+		_ = e.startLSPForEntry(ctx, cfg, rootDir, buildTags)
 	}()
 }
 
@@ -805,12 +878,19 @@ func (e *Engine) lspClientStatusHandler(ent *lspEntry, gen uint64) func(status s
 			e.lspMu.Unlock()
 			return
 		}
+		name := ent.cfg.Name
+		if name == "" {
+			name = ent.serverKey
+		}
 		ent.status = status
 		if status == "disconnected" {
 			ent.client = nil
 			ent.starting = false
 		}
 		e.lspMu.Unlock()
+		if status == "disconnected" || strings.HasPrefix(status, "error:") {
+			e.Log("warn", "LSP · "+name, "语言服务器状态变化", status)
+		}
 		e.notifyChange()
 	}
 }
@@ -831,21 +911,21 @@ func (e *Engine) LSPStatus() string {
 }
 
 // LSPStatusForDoc returns the server display name and live status for doc's
-// language and owning workspace root.
+// language, owning workspace root, and any auto-detected Go build tags.
 func (e *Engine) LSPStatusForDoc(doc *Document) (name, status string) {
 	if doc == nil {
 		return "", ""
 	}
-	return e.lspStatusForLangInRoot(doc.LanguageID, e.RootDirForPath(doc.AbsPath))
+	return e.lspStatusForLangInRootWithTags(doc.LanguageID, e.RootDirForPath(doc.AbsPath), e.docLSPBuildTags(doc))
 }
 
 // LSPStatusForLanguage returns the server display name and live status for a
 // document LanguageID (e.g. "typescript" -> ("vtsls", "ready")).
 func (e *Engine) LSPStatusForLanguage(langID string) (name, status string) {
-	return e.lspStatusForLangInRoot(langID, e.rootDir)
+	return e.lspStatusForLangInRootWithTags(langID, e.rootDir, "")
 }
 
-func (e *Engine) lspStatusForLangInRoot(langID, rootDir string) (name, status string) {
+func (e *Engine) lspStatusForLangInRootWithTags(langID, rootDir, buildTags string) (name, status string) {
 	e.lspMu.RLock()
 	defer e.lspMu.RUnlock()
 	key := e.lspLangToKey[strings.ToLower(strings.TrimSpace(langID))]
@@ -860,11 +940,14 @@ func (e *Engine) lspStatusForLangInRoot(langID, rootDir string) (name, status st
 	if name == "" {
 		name = cfg.Command
 	}
-	entryKey := e.lspEntryKey(rootDir, key)
+	if buildTags != "" {
+		name = fmt.Sprintf("%s (-tags=%s)", name, buildTags)
+	}
+	entryKey := e.lspEntryKeyWithTags(rootDir, key, buildTags)
 	if ent := e.lspEntries[entryKey]; ent != nil && ent.status != "" {
 		return name, ent.status
 	}
-	if entryKey != key {
+	if buildTags == "" && entryKey != key {
 		if ent := e.lspEntries[key]; ent != nil && ent.status != "" {
 			return name, ent.status
 		}
@@ -951,13 +1034,17 @@ func (e *Engine) getLSPForLang(langID string) *lsp.Client {
 }
 
 func (e *Engine) getLSPForLangInRoot(langID, rootDir string) *lsp.Client {
+	return e.getLSPForLangInRootWithTags(langID, rootDir, "")
+}
+
+func (e *Engine) getLSPForLangInRootWithTags(langID, rootDir, buildTags string) *lsp.Client {
 	e.lspMu.RLock()
 	key := e.lspLangToKey[strings.ToLower(strings.TrimSpace(langID))]
 	if key == "" {
 		e.lspMu.RUnlock()
 		return nil
 	}
-	entryKey := e.lspEntryKey(rootDir, key)
+	entryKey := e.lspEntryKeyWithTags(rootDir, key, buildTags)
 	ent := e.lspEntries[entryKey]
 	var c *lsp.Client
 	if ent != nil {
@@ -971,7 +1058,7 @@ func (e *Engine) getLSPForDoc(doc *Document) *lsp.Client {
 	if doc == nil {
 		return nil
 	}
-	return e.getLSPForLangInRoot(doc.LanguageID, e.RootDirForPath(doc.AbsPath))
+	return e.getLSPForLangInRootWithTags(doc.LanguageID, e.RootDirForPath(doc.AbsPath), e.docLSPBuildTags(doc))
 }
 
 func (e *Engine) isLSPStartingForDoc(doc *Document) bool {
@@ -979,13 +1066,14 @@ func (e *Engine) isLSPStartingForDoc(doc *Document) bool {
 		return false
 	}
 	rootDir := e.RootDirForPath(doc.AbsPath)
+	buildTags := e.docLSPBuildTags(doc)
 	e.lspMu.RLock()
 	defer e.lspMu.RUnlock()
 	key := e.lspLangToKey[strings.ToLower(strings.TrimSpace(doc.LanguageID))]
 	if key == "" {
 		return false
 	}
-	ent := e.lspEntries[e.lspEntryKey(rootDir, key)]
+	ent := e.lspEntries[e.lspEntryKeyWithTags(rootDir, key, buildTags)]
 	return ent != nil && ent.starting
 }
 
@@ -1231,7 +1319,7 @@ func (e *Engine) CloseDocument(absPath string) {
 	if client != nil && uri != "" {
 		_ = client.DidClose(uri)
 	}
-	e.maybeScheduleIdleLSPReapInRoot(doc.LanguageID, e.RootDirForPath(doc.AbsPath))
+	e.maybeScheduleIdleLSPReapInRootWithTags(doc.LanguageID, e.RootDirForPath(doc.AbsPath), e.docLSPBuildTags(doc))
 }
 
 // SetLSPIdleTimeout configures how long an LSP server stays alive after the last
@@ -1242,7 +1330,7 @@ func (e *Engine) SetLSPIdleTimeout(d time.Duration) {
 	e.lspMu.Unlock()
 }
 
-func (e *Engine) openDocsCountForEntry(serverKey, rootDir string) int {
+func (e *Engine) openDocsCountForEntry(serverKey, rootDir, buildTags string) int {
 	if serverKey == "" {
 		return 0
 	}
@@ -1257,19 +1345,20 @@ func (e *Engine) openDocsCountForEntry(serverKey, rootDir string) int {
 	for _, d := range docs {
 		if d != nil && !d.LargeFile && !d.BinaryFile &&
 			e.serverKeyForLang(d.LanguageID) == serverKey &&
-			sameDirPath(e.RootDirForPath(d.AbsPath), rootDir) {
+			sameDirPath(e.RootDirForPath(d.AbsPath), rootDir) &&
+			e.docLSPBuildTags(d) == buildTags {
 			count++
 		}
 	}
 	return count
 }
 
-func (e *Engine) maybeScheduleIdleLSPReapInRoot(langID, rootDir string) {
+func (e *Engine) maybeScheduleIdleLSPReapInRootWithTags(langID, rootDir, buildTags string) {
 	serverKey := e.serverKeyForLang(langID)
-	if serverKey == "" || e.openDocsCountForEntry(serverKey, rootDir) > 0 {
+	if serverKey == "" || e.openDocsCountForEntry(serverKey, rootDir, buildTags) > 0 {
 		return
 	}
-	entryKey := e.lspEntryKey(rootDir, serverKey)
+	entryKey := e.lspEntryKeyWithTags(rootDir, serverKey, buildTags)
 	e.lspMu.Lock()
 	timeout := e.lspIdleTimeout
 	ent := e.lspEntries[entryKey]
@@ -1281,13 +1370,13 @@ func (e *Engine) maybeScheduleIdleLSPReapInRoot(langID, rootDir string) {
 		ent.idleTimer.Stop()
 	}
 	ent.idleTimer = time.AfterFunc(timeout, func() {
-		e.reapIdleLSP(entryKey, serverKey, rootDir)
+		e.reapIdleLSP(entryKey, serverKey, rootDir, buildTags)
 	})
 	e.lspMu.Unlock()
 }
 
-func (e *Engine) reapIdleLSP(entryKey, serverKey, rootDir string) {
-	if e.openDocsCountForEntry(serverKey, rootDir) > 0 {
+func (e *Engine) reapIdleLSP(entryKey, serverKey, rootDir, buildTags string) {
+	if e.openDocsCountForEntry(serverKey, rootDir, buildTags) > 0 {
 		return
 	}
 	e.lspMu.Lock()

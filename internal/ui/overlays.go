@@ -593,6 +593,13 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 			},
 		},
 		{
+			ID: "open-logs", Category: "调试", Title: "打开错误与 LSP 运行日志面板 (Open Error & LSP Logs)",
+			Shortcut: "",
+			Run: func() {
+				a.openLogsPanel("all")
+			},
+		},
+		{
 			ID: "demo-mcp-perm", Category: "AI / MCP", Title: "测试 Passenger 120s MCP 权限审批弹窗",
 			Shortcut: "",
 			Run: func() {

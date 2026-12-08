@@ -33,6 +33,7 @@ const (
 	bottomProfiler = 5
 	bottomMCP      = 6
 	bottomUsages   = 7
+	bottomLogs     = 8
 )
 
 type evalHistoryItem struct {
@@ -810,6 +811,8 @@ func (a *App) bottomDrawerView(c *ui.Context, p theme.Palette) {
 			a.mcpPanelView(c, p)
 		case bottomUsages:
 			a.usagesPanelView(c, p)
+		case bottomLogs:
+			a.logsPanelView(c, p)
 		}
 	})
 }
@@ -1243,6 +1246,17 @@ func (a *App) terminalHeaderView(c *ui.Context, p theme.Palette, diags []engineD
 					a.bottomTab = bottomUsages
 				}
 
+				totalLogErrs, unreadLogErrs := a.eng.ErrorLogCount()
+				logsItem := m.Item(a.tr("日志 (Logs)", "Logs"))
+				if unreadLogErrs > 0 {
+					logsItem.Trailing(fmt.Sprintf("%d", unreadLogErrs))
+				} else if totalLogErrs > 0 {
+					logsItem.Trailing(fmt.Sprintf("%d", totalLogErrs))
+				}
+				if logsItem.Chosen() {
+					a.openLogsPanel("")
+				}
+
 				m.Separator()
 				gitItem := m.Item(a.tr("Git 日志", "Git Log"))
 				if len(a.gitCommits) > 0 {
@@ -1441,6 +1455,18 @@ func (a *App) toolDrawerHeaderView(c *ui.Context, p theme.Palette, diags []engin
 			if len(a.usagesItems) > 0 || a.bottomTab == bottomUsages {
 				tabBtn(bottomUsages, "usages", theme.IconSearch, a.tr("用法", "Usages"), fmt.Sprintf("%d", len(a.usagesItems)), p.Accent, false)
 			}
+
+			totalLogErrs, unreadLogErrs := a.eng.ErrorLogCount()
+			logsBadge := ""
+			logsCol := p.TextDim
+			if unreadLogErrs > 0 {
+				logsBadge = fmt.Sprintf("%d", unreadLogErrs)
+				logsCol = p.Error
+			} else if totalLogErrs > 0 {
+				logsBadge = fmt.Sprintf("%d", totalLogErrs)
+				logsCol = p.Warning
+			}
+			tabBtn(bottomLogs, "logs", theme.IconInfo, a.tr("日志", "Logs"), logsBadge, logsCol, false)
 		})
 
 		// Contextual actions + dock/max/collapse controls

@@ -110,6 +110,9 @@ type Client struct {
 	progressLast  string
 	onProgress    func(summary string)
 
+	logMu sync.RWMutex
+	onLog func(level, message string)
+
 	closing     atomic.Bool
 	closed      atomic.Bool
 	done        chan struct{}
@@ -197,10 +200,24 @@ func Start(ctx context.Context, cfg ServerConfig, rootDir string, onDiag func(ur
 		}
 		env = applyGoplsMemoryEnv(env)
 	}
-	if cfg.LanguageID == "go" && !cfg.DisableAutoModReadonly && hasInconsistentVendorCtx(ctx, absRoot) {
-		initBuildFlags = []string{"-mod=readonly"}
-		env = appendOrReplaceEnv(env, "GOFLAGS", appendModReadonly(os.Getenv("GOFLAGS")))
-		readyStatus = "ready (-mod=readonly)"
+	if cfg.LanguageID == "go" {
+		goFlags := strings.TrimSpace(os.Getenv("GOFLAGS"))
+		if !cfg.DisableAutoModReadonly && hasInconsistentVendorCtx(ctx, absRoot) {
+			initBuildFlags = append(initBuildFlags, "-mod=readonly")
+			goFlags = appendGoFlag(goFlags, "-mod=readonly")
+		}
+		for _, fl := range cfg.ExtraBuildFlags {
+			fl = strings.TrimSpace(fl)
+			if fl == "" {
+				continue
+			}
+			initBuildFlags = append(initBuildFlags, fl)
+			goFlags = appendGoFlag(goFlags, fl)
+		}
+		if len(initBuildFlags) > 0 {
+			env = appendOrReplaceEnv(env, "GOFLAGS", goFlags)
+			readyStatus = "ready (" + strings.Join(initBuildFlags, " ") + ")"
+		}
 	}
 	cmd.Env = env
 
@@ -268,6 +285,27 @@ func (c *Client) SetProgressHandler(fn func(summary string)) {
 	c.progressMu.Lock()
 	c.onProgress = fn
 	c.progressMu.Unlock()
+}
+
+// SetLogHandler registers a callback invoked when the language server sends
+// window/showMessage or window/logMessage error/warning notifications.
+func (c *Client) SetLogHandler(fn func(level, message string)) {
+	c.logMu.Lock()
+	c.onLog = fn
+	c.logMu.Unlock()
+}
+
+func (c *Client) emitLog(level, message string) {
+	message = strings.TrimSpace(message)
+	if message == "" {
+		return
+	}
+	c.logMu.RLock()
+	fn := c.onLog
+	c.logMu.RUnlock()
+	if fn != nil {
+		fn(level, message)
+	}
 }
 
 // ProgressStatus returns the current active LSP work-done progress label
@@ -346,11 +384,19 @@ func ensureEnvPathDir(env []string, dir string) []string {
 }
 
 func appendModReadonly(existing string) string {
+	return appendGoFlag(existing, "-mod=readonly")
+}
+
+func appendGoFlag(existing, flagStr string) string {
 	existing = strings.TrimSpace(existing)
-	if existing == "" {
-		return "-mod=readonly"
+	flagStr = strings.TrimSpace(flagStr)
+	if flagStr == "" {
+		return existing
 	}
-	return existing + " -mod=readonly"
+	if existing == "" {
+		return flagStr
+	}
+	return existing + " " + flagStr
 }
 
 func appendOrReplaceEnv(env []string, key, val string) []string {
@@ -835,10 +881,33 @@ func (c *Client) handleNotification(msg rpcMessage) {
 			Type    int    `json:"type"`
 			Message string `json:"message"`
 		}
-		if err := json.Unmarshal(msg.Params, &p); err == nil && p.Type == 1 && p.Message != "" {
-			_, _ = c.stderr.Write([]byte("lsp error: " + p.Message + "\n"))
-			if strings.Contains(p.Message, "Error loading workspace") && c.onStatus != nil {
-				c.onStatus("error: workspace load failed")
+		if err := json.Unmarshal(msg.Params, &p); err == nil && strings.TrimSpace(p.Message) != "" {
+			switch p.Type {
+			case 1:
+				_, _ = c.stderr.Write([]byte("lsp error: " + p.Message + "\n"))
+				c.emitLog("error", p.Message)
+				if strings.Contains(p.Message, "Error loading workspace") && c.onStatus != nil {
+					c.onStatus("error: workspace load failed")
+				}
+			case 2:
+				_, _ = c.stderr.Write([]byte("lsp warn: " + p.Message + "\n"))
+				c.emitLog("warn", p.Message)
+			case 3:
+				c.emitLog("info", p.Message)
+			}
+		}
+	case "window/logMessage":
+		var p struct {
+			Type    int    `json:"type"`
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal(msg.Params, &p); err == nil && strings.TrimSpace(p.Message) != "" {
+			switch p.Type {
+			case 1:
+				_, _ = c.stderr.Write([]byte("lsp log error: " + p.Message + "\n"))
+				c.emitLog("error", p.Message)
+			case 2:
+				c.emitLog("warn", p.Message)
 			}
 		}
 	}

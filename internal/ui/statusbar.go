@@ -290,6 +290,40 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				}
 			}
 
+			// IDE / LSP Error Log badge (always surfaces errors so nothing disappears with a toast!)
+			if totalLogErrs, unreadLogErrs := a.eng.ErrorLogCount(); totalLogErrs > 0 {
+				hasUnread := unreadLogErrs > 0
+				logCol := p.Warning
+				if hasUnread {
+					logCol = p.Error
+				}
+				logTip := a.tr("点击打开错误与 LSP 日志面板", "Click to open Error & LSP Logs panel")
+				logBtn := ui.Row(c.Key("sb-logs")).Height(26).Padding(0, 7).Gap(5).AlignItems(ui.Center).
+					Shrink(0).Radius(5).Cursor(ui.CursorPointer).Transition(theme.HoverTransition()).
+					Tooltip(logTip)
+				if hasUnread {
+					logBtn.Background(p.Error.Alpha(0.14))
+				}
+				if logBtn.Hovered() {
+					logBtn.Background(p.Hover)
+				}
+				logBtn.Children(func() {
+					ic := theme.IconAlert
+					if hasUnread {
+						ic = theme.IconErrorCircle
+					}
+					theme.DrawIcon(c, ic, 13.5, logCol)
+					n := totalLogErrs
+					if hasUnread {
+						n = unreadLogErrs
+					}
+					ui.Textf(c, "%s · %d", a.tr("日志", "Logs"), n).FontSize(12).Bold().TextColor(logCol).FontFeatures("tnum").SingleLine()
+				})
+				if logBtn.Clicked() {
+					a.openLogsPanel("errors")
+				}
+			}
+
 			// Compact Delve Debug chip (only when debugging, errored, or breakpoints exist)
 			if a.cfg.ModuleEnabled("debug") && (len(bps) > 0 || (dbg != nil && (dbg.State == "starting" || dbg.State == "paused" || dbg.State == "running" || dbg.State == "error"))) {
 				bpBtn := ui.Row(c.Key("sb-dbg")).Height(26).Padding(0, 7).Gap(5).AlignItems(ui.Center).
@@ -452,6 +486,18 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					if lspBtn.Clicked() {
 						a.openSettings("lsp")
 					}
+					lspBtn.ContextMenu(func(m *ui.Menu) {
+						if m.Item(a.tr("查看 LSP 与跳转日志", "View LSP & Navigation Logs")).Chosen() {
+							a.openLogsPanel("lsp")
+						}
+						if m.Item(a.tr("查看 LSP 原始输出 (stderr)", "View LSP Raw Output (stderr)")).Chosen() {
+							a.openLogsPanel("stderr")
+						}
+						m.Separator()
+						if m.Item(a.tr("打开 LSP 设置", "Open LSP Settings")).Chosen() {
+							a.openSettings("lsp")
+						}
+					})
 				}
 			}
 

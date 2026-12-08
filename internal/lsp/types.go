@@ -23,6 +23,7 @@ type ServerConfig struct {
 	InitOptions            map[string]any // Optional custom initializationOptions
 	Settings               map[string]any // Optional workspace/configuration payload
 	DisableAutoModReadonly bool
+	ExtraBuildFlags        []string `json:"-"` // Runtime-only Go buildFlags (e.g. "-tags=wireinject")
 }
 
 // CanonicalKey returns the normalized routing key for this server configuration.

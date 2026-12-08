@@ -303,6 +303,7 @@ type App struct {
 	navigatingHistory bool
 	navSeq            uint64
 	navCancel         context.CancelFunc
+	logsFilter        string
 	lastEditLoc       *navEntry
 	zenHidden         bool
 	zenPrevSidebar    bool
@@ -1500,8 +1501,10 @@ func (a *App) smartJump(doc *engine.Document, offset int) {
 					return
 				}
 				msg := a.formatNavError(doc, err)
+				line := doc.Buffer.Pos(max(0, min(offset, doc.Buffer.Len()))).Line + 1
+				a.eng.LogAt("error", "Navigation", a.tr("跳转失败", "Navigation Failed"), err.Error(), doc.AbsPath, line)
 				a.statusMsg = "Jump failed: " + msg
-				a.notifyToast(a.tr("跳转失败", "Navigation Failed"), msg, "warning")
+				a.notifyToastSilentLog(a.tr("跳转失败", "Navigation Failed"), msg, "warning")
 				return
 			}
 			if res.IsSelfDeclaration {
@@ -1552,8 +1555,10 @@ func (a *App) jumpImplementations(doc *engine.Document, offset int) {
 					return
 				}
 				msg := a.formatNavError(doc, err)
+				line := doc.Buffer.Pos(max(0, min(offset, doc.Buffer.Len()))).Line + 1
+				a.eng.LogAt("error", "Navigation", a.tr("查找实现失败", "Implementation Lookup Failed"), err.Error(), doc.AbsPath, line)
 				a.statusMsg = "Implementation: " + msg
-				a.notifyToast(a.tr("查找实现失败", "Implementation Lookup Failed"), msg, "warning")
+				a.notifyToastSilentLog(a.tr("查找实现失败", "Implementation Lookup Failed"), msg, "warning")
 				return
 			}
 			if len(locs) == 0 {
@@ -1599,8 +1604,10 @@ func (a *App) jumpRawDefinition(doc *engine.Document, offset int) {
 					return
 				}
 				msg := a.formatNavError(doc, err)
+				line := doc.Buffer.Pos(max(0, min(offset, doc.Buffer.Len()))).Line + 1
+				a.eng.LogAt("error", "Navigation", a.tr("跳转定义失败", "Definition Lookup Failed"), err.Error(), doc.AbsPath, line)
 				a.statusMsg = "Definition: " + msg
-				a.notifyToast(a.tr("跳转定义失败", "Definition Lookup Failed"), msg, "warning")
+				a.notifyToastSilentLog(a.tr("跳转定义失败", "Definition Lookup Failed"), msg, "warning")
 				return
 			}
 			if len(locs) == 0 {
@@ -1873,11 +1880,26 @@ func (a *App) selectTheme(id theme.ID, dark bool) {
 }
 
 func (a *App) notifyToast(title, desc, kind string) {
+	if a.eng != nil && (kind == "error" || kind == "warning") {
+		lvl := "warn"
+		if kind == "error" {
+			lvl = "error"
+		}
+		a.eng.Log(lvl, "IDE", title, desc)
+	}
+	a.notifyToastSilentLog(title, desc, kind)
+}
+
+func (a *App) notifyToastSilentLog(title, desc, kind string) {
+	timeout := 3500 * time.Millisecond
+	if kind == "error" || kind == "warning" {
+		timeout = 5000 * time.Millisecond
+	}
 	a.pendingToasts = append(a.pendingToasts, ui.Toast{
 		Title:       title,
 		Description: desc,
 		Type:        kind,
-		Timeout:     3500 * time.Millisecond,
+		Timeout:     timeout,
 	})
 }
 
@@ -2900,8 +2922,10 @@ func (a *App) jumpTypeDefinition(doc *engine.Document, offset int) {
 					return
 				}
 				msg := a.formatNavError(doc, err)
+				line := doc.Buffer.Pos(max(0, min(offset, doc.Buffer.Len()))).Line + 1
+				a.eng.LogAt("error", "Navigation", a.tr("跳转类型定义失败", "Type Definition Failed"), err.Error(), doc.AbsPath, line)
 				a.statusMsg = "Type definition: " + msg
-				a.notifyToast(a.tr("跳转类型定义失败", "Type Definition Failed"), msg, "warning")
+				a.notifyToastSilentLog(a.tr("跳转类型定义失败", "Type Definition Failed"), msg, "warning")
 				return
 			}
 			if len(locs) == 0 {
