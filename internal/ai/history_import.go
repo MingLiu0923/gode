@@ -690,8 +690,10 @@ func loadClaudeExternalSession(ext ExternalSession) (*Session, error) {
 					Model   string          `json:"model"`
 					Content json.RawMessage `json:"content"`
 					Usage   *struct {
-						InputTokens  int `json:"input_tokens"`
-						OutputTokens int `json:"output_tokens"`
+						InputTokens              int `json:"input_tokens"`
+						OutputTokens             int `json:"output_tokens"`
+						CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+						CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 					} `json:"usage"`
 				} `json:"message"`
 			}
@@ -760,6 +762,10 @@ func loadClaudeExternalSession(ext ExternalSession) (*Session, error) {
 					if rec.Message.Usage != nil {
 						sess.InputTokens += rec.Message.Usage.InputTokens
 						sess.OutputTokens += rec.Message.Usage.OutputTokens
+						stepCtx := rec.Message.Usage.InputTokens + rec.Message.Usage.CacheReadInputTokens + rec.Message.Usage.CacheCreationInputTokens
+						if stepCtx > 0 {
+							sess.ContextUsed = stepCtx
+						}
 					}
 					var rawBlocks []struct {
 						Type     string          `json:"type"`
@@ -815,6 +821,9 @@ func loadClaudeExternalSession(ext ExternalSession) (*Session, error) {
 
 	if len(sess.Messages) == 0 {
 		return nil, errors.New("该 Claude 历史对话不包含有效消息")
+	}
+	if sess.ContextUsed > 0 && sess.ContextWindow <= 0 {
+		sess.ContextWindow = EstimateContextWindow(sess.Model)
 	}
 	if sess.Title == "" {
 		sess.Title = "导入的 Claude 对话"
@@ -940,9 +949,45 @@ func loadCodexExternalSession(ext ExternalSession) (*Session, error) {
 						Type    string `json:"type"`
 						Message string `json:"message"`
 						Text    string `json:"text"`
+						Info    *struct {
+							ModelContextWindow int `json:"model_context_window"`
+							TotalTokenUsage    *struct {
+								InputTokens  int `json:"input_tokens"`
+								OutputTokens int `json:"output_tokens"`
+								TotalTokens  int `json:"total_tokens"`
+							} `json:"total_token_usage"`
+							LastTokenUsage *struct {
+								InputTokens  int `json:"input_tokens"`
+								OutputTokens int `json:"output_tokens"`
+								TotalTokens  int `json:"total_tokens"`
+							} `json:"last_token_usage"`
+						} `json:"info"`
 					}
 					if json.Unmarshal(rec.Payload, &ev) == nil {
 						switch ev.Type {
+						case "token_count":
+							if ev.Info != nil {
+								if ev.Info.ModelContextWindow > 0 {
+									sess.ContextWindow = ev.Info.ModelContextWindow
+								}
+								if ev.Info.LastTokenUsage != nil {
+									used := ev.Info.LastTokenUsage.InputTokens
+									if used <= 0 {
+										used = ev.Info.LastTokenUsage.TotalTokens
+									}
+									if used > 0 {
+										sess.ContextUsed = used
+									}
+								}
+								if ev.Info.TotalTokenUsage != nil {
+									if ev.Info.TotalTokenUsage.InputTokens > 0 {
+										sess.InputTokens = ev.Info.TotalTokenUsage.InputTokens
+									}
+									if ev.Info.TotalTokenUsage.OutputTokens > 0 {
+										sess.OutputTokens = ev.Info.TotalTokenUsage.OutputTokens
+									}
+								}
+							}
 						case "user_message":
 							if txt := cleanCodexUserMessage(ev.Message); txt != "" && txt != lastUserText {
 								seenEventUser = true
@@ -1072,6 +1117,9 @@ func loadCodexExternalSession(ext ExternalSession) (*Session, error) {
 
 	if len(sess.Messages) == 0 {
 		return nil, errors.New("该 Codex 历史对话不包含有效消息")
+	}
+	if sess.ContextUsed > 0 && sess.ContextWindow <= 0 {
+		sess.ContextWindow = EstimateContextWindow(sess.Model)
 	}
 	if sess.Title == "" {
 		sess.Title = "导入的 Codex 对话"

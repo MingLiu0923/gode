@@ -38,7 +38,7 @@ func TestScanAndImportProjectHistoryClaudeAndCodex(t *testing.T) {
 	claudeJSONL1 := strings.Join([]string{
 		`{"type":"user","sessionId":"` + claudeUUID1 + `","cwd":"` + filepath.ToSlash(rootA) + `","timestamp":"2026-12-08T08:00:00Z","isMeta":true,"message":{"role":"user","content":"<local-command-caveat>ignore</local-command-caveat>"}}`,
 		`{"type":"user","sessionId":"` + claudeUUID1 + `","cwd":"` + filepath.ToSlash(rootA) + `","timestamp":"2026-12-08T08:00:01Z","message":{"role":"user","content":"<project_knowledge>\nshared context\n</project_knowledge>\n\n帮我重构 Go HTTP 路由中间件"}}`,
-		`{"type":"assistant","sessionId":"` + claudeUUID1 + `","cwd":"` + filepath.ToSlash(rootA) + `","timestamp":"2026-12-08T08:00:05Z","message":{"role":"assistant","model":"claude-opus-4-6","usage":{"input_tokens":120,"output_tokens":80},"content":[{"type":"thinking","thinking":"先看看路由文件"},{"type":"tool_use","id":"tu1","name":"Read","input":{"file_path":"router.go"}},{"type":"text","text":"已完成 router.go 审阅。"}]}}`,
+		`{"type":"assistant","sessionId":"` + claudeUUID1 + `","cwd":"` + filepath.ToSlash(rootA) + `","timestamp":"2026-12-08T08:00:05Z","message":{"role":"assistant","model":"claude-opus-4-6","usage":{"input_tokens":120,"output_tokens":80,"cache_read_input_tokens":18000,"cache_creation_input_tokens":880},"content":[{"type":"thinking","thinking":"先看看路由文件"},{"type":"tool_use","id":"tu1","name":"Read","input":{"file_path":"router.go"}},{"type":"text","text":"已完成 router.go 审阅。"}]}}`,
 		`{"type":"user","sessionId":"` + claudeUUID1 + `","cwd":"` + filepath.ToSlash(rootA) + `","timestamp":"2026-12-08T08:00:06Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"package router"}]}}`,
 	}, "\n") + "\n"
 	_ = os.WriteFile(filepath.Join(claudeProjA, claudeUUID1+".jsonl"), []byte(claudeJSONL1), 0o644)
@@ -65,6 +65,7 @@ func TestScanAndImportProjectHistoryClaudeAndCodex(t *testing.T) {
 		`{"timestamp":"2026-12-08T09:00:04Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","call_id":"fc1","arguments":"{\"cmd\":\"go test ./auth/...\"}"}}`,
 		`{"timestamp":"2026-12-08T09:00:05Z","type":"response_item","payload":{"type":"function_call_output","call_id":"fc1","output":"ok auth 0.05s"}}`,
 		`{"timestamp":"2026-12-08T09:00:06Z","type":"event_msg","payload":{"type":"agent_message","message":"已补充 auth 并发测试并通过 -race 验证。"}}`,
+		`{"timestamp":"2026-12-08T09:00:07Z","type":"event_msg","payload":{"type":"token_count","info":{"model_context_window":258400,"last_token_usage":{"input_tokens":31200,"output_tokens":450,"total_tokens":31650},"total_token_usage":{"input_tokens":48000,"output_tokens":900,"total_tokens":48900}}}}`,
 	}, "\n") + "\n"
 	_ = os.WriteFile(filepath.Join(codexDayDir, "rollout-2026-12-08-worktree.jsonl"), []byte(codexJSONL1), 0o644)
 
@@ -132,6 +133,9 @@ func TestScanAndImportProjectHistoryClaudeAndCodex(t *testing.T) {
 	if len(sess1.Messages) != 2 || sess1.InputTokens != 120 || sess1.OutputTokens != 80 {
 		t.Fatalf("unexpected imported claude messages/tokens: %+v", sess1)
 	}
+	if sess1.ContextUsed != 19000 || sess1.ContextWindow != 200000 {
+		t.Fatalf("expected imported claude ContextUsed=19000 ContextWindow=200000, got %d/%d", sess1.ContextUsed, sess1.ContextWindow)
+	}
 	// Verify assistant blocks reconstructed thinking + tool (with paired output!) + text.
 	asst := sess1.Messages[1]
 	if len(asst.Blocks) != 3 || asst.Blocks[0].Type != "thinking" || asst.Blocks[1].Type != "tool" || asst.Blocks[1].Tool.Output != "package router" || asst.Blocks[2].Type != "text" {
@@ -154,6 +158,10 @@ func TestScanAndImportProjectHistoryClaudeAndCodex(t *testing.T) {
 	}
 	if len(lastSess.Messages[1].Blocks) < 2 || lastSess.Messages[1].Blocks[0].Type != "tool" || lastSess.Messages[1].Blocks[0].Tool.Output != "ok auth 0.05s" {
 		t.Fatalf("unexpected imported codex assistant blocks: %+v", lastSess.Messages[1].Blocks)
+	}
+	if lastSess.ContextUsed != 31200 || lastSess.ContextWindow != 258400 || lastSess.InputTokens != 48000 || lastSess.OutputTokens != 900 {
+		t.Fatalf("expected imported codex context/token stats populated, got used=%d win=%d in=%d out=%d",
+			lastSess.ContextUsed, lastSess.ContextWindow, lastSess.InputTokens, lastSess.OutputTokens)
 	}
 
 	// Re-scanning with ExistingSessions flags both imported sessions as AlreadyImported!

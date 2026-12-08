@@ -100,6 +100,40 @@ func EstimateContextWindow(model string) int {
 	}
 }
 
+// EstimateSessionContextUsed returns the current context window usage (in tokens)
+// for sess. When the backend or importer recorded an exact ContextUsed value it is
+// returned with estimated=false; otherwise, for non-empty sessions (e.g. legacy
+// imported sessions persisted before ContextUsed tracking), it falls back to a
+// lightweight UTF-8 byte-based token estimate (~4 bytes/token across English/code
+// and CJK) with estimated=true.
+func EstimateSessionContextUsed(sess Session) (used int, estimated bool) {
+	if sess.ContextUsed > 0 {
+		return sess.ContextUsed, false
+	}
+	if len(sess.Messages) == 0 {
+		return 0, false
+	}
+	totalBytes := 0
+	for _, msg := range sess.Messages {
+		totalBytes += len(msg.Text)
+		for _, att := range msg.Attachments {
+			totalBytes += len(att.Label) + len(att.Path) + len(att.Content)
+		}
+		for _, blk := range msg.Blocks {
+			totalBytes += len(blk.Text)
+			if blk.Tool != nil {
+				totalBytes += len(blk.Tool.Name) + len(blk.Tool.InputJSON) + len(blk.Tool.Output)
+			}
+		}
+	}
+	// Baseline system/tool prompt overhead (~1.2k tok) + ~24 tok framing per message.
+	est := 1200 + len(sess.Messages)*24 + totalBytes/4
+	if sess.InputTokens > 0 && len(sess.Messages) <= 2 && sess.InputTokens > est {
+		est = sess.InputTokens
+	}
+	return est, true
+}
+
 // NormalizePlanStepStatus maps agent plan/todo statuses onto "pending",
 // "in_progress", "done", or "failed".
 func NormalizePlanStepStatus(raw string) string {

@@ -178,6 +178,59 @@ func TestClaudeStreamParserSuggestionPlanAndContext(t *testing.T) {
 	}
 }
 
+func TestClaudeStreamParserLiveContextAndModelUsageWindow(t *testing.T) {
+	var usageEvents []Event
+	p := newClaudeStreamParser(func(ev Event) {
+		if ev.Kind == EventUsage {
+			usageEvents = append(usageEvents, ev)
+		}
+	})
+
+	p.FeedLine(`{"type":"system","subtype":"init","session_id":"s-live","model":"claude-opus-4-6[1m]"}`)
+	// Step 1 message_start streams initial context usage before turn ends.
+	p.FeedLine(`{"type":"stream_event","event":{"type":"message_start","message":{"model":"claude-opus-4-6[1m]","usage":{"input_tokens":500,"cache_read_input_tokens":20000,"cache_creation_input_tokens":1500}}}}`)
+	// Step 2 assistant message updates live context usage after tool result.
+	p.FeedLine(`{"type":"assistant","message":{"model":"claude-opus-4-6[1m]","usage":{"input_tokens":800,"cache_read_input_tokens":25000,"cache_creation_input_tokens":2200},"content":[{"type":"text","text":"done"}]}}`)
+	// Result carries cumulative usage across both steps (should NOT overwrite single-step 28000!)
+	// plus exact modelUsage.contextWindow = 1000000.
+	p.FeedLine(`{"type":"result","session_id":"s-live","total_cost_usd":0.25,"usage":{"input_tokens":1300,"output_tokens":600,"cache_read_input_tokens":45000,"cache_creation_input_tokens":3700},"modelUsage":{"claude-opus-4-6[1m]":{"contextWindow":1000000}}}`)
+
+	if len(usageEvents) != 3 {
+		t.Fatalf("expected 3 usage events (message_start + assistant + result), got %d: %+v", len(usageEvents), usageEvents)
+	}
+	if usageEvents[0].ContextUsed != 22000 || usageEvents[0].InputTokens != 0 {
+		t.Fatalf("unexpected live step 1 usage: %+v", usageEvents[0])
+	}
+	if usageEvents[1].ContextUsed != 28000 || usageEvents[1].InputTokens != 0 {
+		t.Fatalf("unexpected live step 2 usage: %+v", usageEvents[1])
+	}
+	final := usageEvents[2]
+	if final.ContextUsed != 28000 || final.ContextWindow != 1000000 || final.InputTokens != 1300 || final.OutputTokens != 600 {
+		t.Fatalf("unexpected final result usage: %+v", final)
+	}
+}
+
+func TestEstimateSessionContextUsed(t *testing.T) {
+	// Empty session -> 0, exact.
+	if used, est := EstimateSessionContextUsed(Session{}); used != 0 || est {
+		t.Fatalf("empty session: got used=%d est=%v, want 0/false", used, est)
+	}
+	// Exact ContextUsed recorded -> returned directly.
+	if used, est := EstimateSessionContextUsed(Session{ContextUsed: 42000}); used != 42000 || est {
+		t.Fatalf("exact session: got used=%d est=%v, want 42000/false", used, est)
+	}
+	// Legacy session with messages but ContextUsed == 0 -> positive estimate.
+	used, est := EstimateSessionContextUsed(Session{
+		Messages: []Message{
+			{Role: "user", Text: "请帮我重构 router.go"},
+			{Role: "assistant", Blocks: []ContentBlock{{Type: "text", Text: strings.Repeat("code ", 200)}}},
+		},
+	})
+	if used <= 1200 || !est {
+		t.Fatalf("legacy session estimate: got used=%d est=%v, want >1200/true", used, est)
+	}
+}
+
 func TestACPHandleUpdatePlanAndUsage(t *testing.T) {
 	var events []Event
 	ts := &acpTurnState{

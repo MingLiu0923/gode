@@ -761,12 +761,88 @@ type claudeStreamParser struct {
 	blockToolInput map[int]*strings.Builder
 
 	// Tool call start timestamps and metadata for duration + result matching.
-	startedTools map[string]claudeToolState
-	emittedTools map[string]bool
-	lastModel    string
+	startedTools      map[string]claudeToolState
+	emittedTools      map[string]bool
+	lastModel         string
+	lastContextUsed   int
+	lastContextWindow int
 
 	sawDone  bool
 	sawError bool
+}
+
+type claudeUsagePayload struct {
+	InputTokens              int `json:"input_tokens"`
+	OutputTokens             int `json:"output_tokens"`
+	CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+}
+
+func (u claudeUsagePayload) contextTokens() int {
+	return u.InputTokens + u.CacheReadInputTokens + u.CacheCreationInputTokens
+}
+
+type claudeModelUsagePayload struct {
+	ContextWindow      int `json:"contextWindow"`
+	ContextWindowSnake int `json:"context_window"`
+}
+
+func (m claudeModelUsagePayload) window() int {
+	if m.ContextWindow > 0 {
+		return m.ContextWindow
+	}
+	return m.ContextWindowSnake
+}
+
+func extractClaudeContextWindow(modelUsage map[string]claudeModelUsagePayload, preferredModel string) int {
+	if len(modelUsage) > 0 {
+		pref := strings.ToLower(strings.TrimSpace(preferredModel))
+		if pref != "" {
+			for k, v := range modelUsage {
+				if w := v.window(); w > 0 {
+					kl := strings.ToLower(strings.TrimSpace(k))
+					if kl == pref || strings.Contains(kl, pref) || strings.Contains(pref, kl) {
+						return w
+					}
+				}
+			}
+		}
+		best := 0
+		for _, v := range modelUsage {
+			if w := v.window(); w > best {
+				best = w
+			}
+		}
+		if best > 0 {
+			return best
+		}
+	}
+	return EstimateContextWindow(preferredModel)
+}
+
+func (p *claudeStreamParser) emitLiveContextUsage(usage *claudeUsagePayload) {
+	if usage == nil {
+		return
+	}
+	ctxUsed := usage.contextTokens()
+	if ctxUsed <= 0 {
+		return
+	}
+	ctxWin := p.lastContextWindow
+	if ctxWin <= 0 {
+		ctxWin = EstimateContextWindow(p.lastModel)
+	}
+	if ctxUsed == p.lastContextUsed && ctxWin == p.lastContextWindow {
+		return
+	}
+	p.lastContextUsed = ctxUsed
+	p.lastContextWindow = ctxWin
+	p.emit(Event{
+		Kind:          EventUsage,
+		ContextUsed:   ctxUsed,
+		ContextWindow: ctxWin,
+		ManagedByCLI:  true,
+	})
 }
 
 type claudeToolState struct {
@@ -789,26 +865,22 @@ func newClaudeStreamParser(emit func(Event)) *claudeStreamParser {
 
 func (p *claudeStreamParser) FeedLine(line string) {
 	var env struct {
-		Type          string          `json:"type"`
-		Subtype       string          `json:"subtype"`
-		SessionID     string          `json:"session_id"`
-		Model         string          `json:"model"`
-		SlashCommands []string        `json:"slash_commands"`
-		Skills        []string        `json:"skills"`
-		IsError       bool            `json:"is_error"`
-		Result        string          `json:"result"`
-		Suggestion    string          `json:"suggestion"`
-		Text          string          `json:"text"`
-		TotalCost     float64         `json:"total_cost_usd"`
-		StopReason    string          `json:"stop_reason"`
-		Event         json.RawMessage `json:"event"`
-		Message       json.RawMessage `json:"message"`
-		Usage         struct {
-			InputTokens              int `json:"input_tokens"`
-			OutputTokens             int `json:"output_tokens"`
-			CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-			CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
-		} `json:"usage"`
+		Type          string                             `json:"type"`
+		Subtype       string                             `json:"subtype"`
+		SessionID     string                             `json:"session_id"`
+		Model         string                             `json:"model"`
+		SlashCommands []string                           `json:"slash_commands"`
+		Skills        []string                           `json:"skills"`
+		IsError       bool                               `json:"is_error"`
+		Result        string                             `json:"result"`
+		Suggestion    string                             `json:"suggestion"`
+		Text          string                             `json:"text"`
+		TotalCost     float64                            `json:"total_cost_usd"`
+		StopReason    string                             `json:"stop_reason"`
+		Event         json.RawMessage                    `json:"event"`
+		Message       json.RawMessage                    `json:"message"`
+		Usage         claudeUsagePayload                 `json:"usage"`
+		ModelUsage    map[string]claudeModelUsagePayload `json:"modelUsage"`
 	}
 	if err := json.Unmarshal([]byte(line), &env); err != nil {
 		return
@@ -851,14 +923,24 @@ func (p *claudeStreamParser) FeedLine(line string) {
 		if env.SessionID != "" {
 			p.emit(Event{Kind: EventSessionInit, CLISessionID: env.SessionID})
 		}
-		ctxUsed := env.Usage.InputTokens + env.Usage.CacheReadInputTokens + env.Usage.CacheCreationInputTokens
+		ctxWin := extractClaudeContextWindow(env.ModelUsage, p.lastModel)
+		if ctxWin > 0 {
+			p.lastContextWindow = ctxWin
+		}
+		// Prefer the latest single-step assistant/message_start context occupancy
+		// when observed (Claude CLI's result.usage sums across every tool-loop step,
+		// which over-counts actual context window usage in multi-step turns).
+		ctxUsed := p.lastContextUsed
+		if ctxUsed <= 0 {
+			ctxUsed = env.Usage.contextTokens()
+		}
 		if env.Usage.InputTokens > 0 || env.Usage.OutputTokens > 0 || ctxUsed > 0 || env.TotalCost > 0 {
 			p.emit(Event{
 				Kind:          EventUsage,
 				InputTokens:   env.Usage.InputTokens,
 				OutputTokens:  env.Usage.OutputTokens,
 				ContextUsed:   ctxUsed,
-				ContextWindow: EstimateContextWindow(p.lastModel),
+				ContextWindow: ctxWin,
 				CostUSD:       env.TotalCost,
 				ManagedByCLI:  true,
 			})
@@ -885,8 +967,12 @@ func (p *claudeStreamParser) handleStreamEvent(raw json.RawMessage) {
 		return
 	}
 	var ev struct {
-		Type         string `json:"type"`
-		Index        int    `json:"index"`
+		Type    string `json:"type"`
+		Index   int    `json:"index"`
+		Message struct {
+			Model string              `json:"model"`
+			Usage *claudeUsagePayload `json:"usage"`
+		} `json:"message"`
 		ContentBlock struct {
 			Type string `json:"type"`
 			ID   string `json:"id"`
@@ -905,6 +991,10 @@ func (p *claudeStreamParser) handleStreamEvent(raw json.RawMessage) {
 
 	switch ev.Type {
 	case "message_start":
+		if ev.Message.Model != "" && !strings.HasPrefix(ev.Message.Model, "<") {
+			p.lastModel = ev.Message.Model
+		}
+		p.emitLiveContextUsage(ev.Message.Usage)
 		p.streamedTextThisMsg = false
 		p.streamedThinkingThisMsg = false
 		p.blockKinds = make(map[int]string)
@@ -960,7 +1050,8 @@ func (p *claudeStreamParser) handleAssistantMessage(raw json.RawMessage) {
 		return
 	}
 	var msg struct {
-		Model   string `json:"model"`
+		Model   string              `json:"model"`
+		Usage   *claudeUsagePayload `json:"usage"`
 		Content []struct {
 			Type     string          `json:"type"`
 			Text     string          `json:"text"`
@@ -973,6 +1064,10 @@ func (p *claudeStreamParser) handleAssistantMessage(raw json.RawMessage) {
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		return
 	}
+	if msg.Model != "" && !strings.HasPrefix(msg.Model, "<") {
+		p.lastModel = msg.Model
+	}
+	p.emitLiveContextUsage(msg.Usage)
 	for _, blk := range msg.Content {
 		switch blk.Type {
 		case "thinking":

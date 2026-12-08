@@ -812,6 +812,11 @@ func TestAISidebarSuggestionsPlanQuestionContextAndImage(t *testing.T) {
 	tt.Advance(300 * time.Millisecond)
 	tt.Frame()
 
+	// Empty session immediately displays the 0% context meter pill in composer footer!
+	if !tt.HasText("0%") {
+		t.Fatalf("expected 0%% context meter visible on fresh AI session; texts=%v", tt.Texts())
+	}
+
 	// 1. Send initial prompt -> emits PlanSteps, 80% Context Meter, and Native Next-Turn Suggestion!
 	app.ai.input = "Audit cache"
 	app.submitAIComposer()
@@ -836,9 +841,22 @@ func TestAISidebarSuggestionsPlanQuestionContextAndImage(t *testing.T) {
 		t.Fatalf("expected expanded PlanSteps list; texts=%v", tt.Texts())
 	}
 
-	// Context Window Usage Meter (80% >= 75% shows 1-click Compact pill!)
+	// Context Window Usage Meter (80% >= 75% shows 1-click Compact pill, and clicking opens detail popover!)
 	if !tt.HasText("80%") || !tt.HasText("压缩") {
 		t.Fatalf("expected 80%% context meter & Compact button; texts=%v", tt.Texts())
+	}
+	if err := tt.Click("80%"); err != nil {
+		t.Fatalf("click context meter pill: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("上下文窗口") || !tt.HasText("已用 160.0k / 200.0k") || !tt.HasText("AGENTS.md") || !tt.HasText("压缩上下文 (/compact)") {
+		t.Fatalf("expected context detail popover with token breakdown, rules & /compact; texts=%v", tt.Texts())
+	}
+	// Close context popover via Escape before continuing prompt tests.
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if app.ai.popover != "" {
+		t.Fatalf("expected Escape to dismiss context popover, got %q", app.ai.popover)
 	}
 
 	// Next-Turn Prompt Suggestion chip visible -> Tab fills composer input, and clicking sends immediately!

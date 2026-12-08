@@ -1908,6 +1908,8 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 			a.aiAtContextPopover(c, p)
 		case "scope":
 			a.aiScopePopover(c, p, sess)
+		case "context":
+			a.aiContextPopover(c, p, sess, running, pending != nil || pendingQ != nil)
 		}
 	})
 }
@@ -3062,7 +3064,7 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 				}
 
 				setBtn := ui.Row(c.Key("ai-session-settings-trigger")).Height(22).Padding(0, 6).Gap(4).
-					AlignItems(ui.Center).Radius(5).MinWidth(0).Cursor(ui.CursorPointer).
+					AlignItems(ui.Center).Radius(5).MinWidth(0).Shrink(1).Cursor(ui.CursorPointer).
 					Tooltip(a.tr("模型、思考强度、Fast、Plan 与权限设置 (/model)", "Model, Effort, Fast, Plan & Permission (/model)"))
 				if a.ai.popover == "settings" {
 					setBtn.Background(p.Selected)
@@ -3070,12 +3072,12 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 					setBtn.Background(p.Hover)
 				}
 				setBtn.Children(func() {
-					ui.Text(c, modelDisp).FontSize(11).Bold().TextColor(p.Text).SingleLine()
+					ui.Text(c, modelDisp).FontSize(11).Bold().TextColor(p.Text).MinWidth(0).SingleLine().Ellipsis("…")
 					if effortDisp != "" {
-						ui.Text(c, effortDisp).FontSize(10.5).TextColor(p.TextDim).SingleLine()
+						ui.Text(c, effortDisp).FontSize(10.5).TextColor(p.TextDim).Shrink(0).SingleLine()
 					}
-					ui.Text(c, "·").FontSize(10).TextColor(p.TextDim).SingleLine()
-					pTxt := ui.Text(c, permDisp).FontSize(10.5).TextColor(permCol).SingleLine()
+					ui.Text(c, "·").FontSize(10).TextColor(p.TextDim).Shrink(0).SingleLine()
+					pTxt := ui.Text(c, permDisp).FontSize(10.5).TextColor(permCol).Shrink(0).SingleLine()
 					if sess.Approval == ai.ApprovalBypass || sess.Mode == ai.ModePlan {
 						pTxt.Bold()
 					}
@@ -3150,68 +3152,100 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 
 				ui.Box(c).Grow(1)
 
-				// Context Window Usage Meter (+ 1-click Compact alert >= 75%) or token count
-				if sess.ContextUsed > 0 {
-					winSize := sess.ContextWindow
-					if winSize <= 0 {
-						winSize = ai.EstimateContextWindow(sess.Model)
+				// Context Window Usage Meter (always visible, clickable for details & /compact)
+				ctxUsed, ctxWin, ctxPct, ctxEst := aiSessionContextStats(sess)
+				highCtx := ctxPct >= 75
+				critCtx := ctxPct >= 90
+				ctxLabel := fmt.Sprintf("%d%%", ctxPct)
+				if sess.ContextUsed == 0 && caps.SupportsTokenCount && sess.InputTokens+sess.OutputTokens > 0 {
+					ctxLabel = formatTokenCount(sess.InputTokens + sess.OutputTokens)
+				} else if ctxEst {
+					ctxLabel = fmt.Sprintf("~%d%%", ctxPct)
+				}
+				var ctxTip string
+				switch {
+				case sess.ContextUsed > 0:
+					ctxTip = fmt.Sprintf(a.tr("上下文窗口已用 %s / %s (%d%%) · 点击查看详情", "Context window: %s / %s (%d%%) · Click for details"),
+						formatTokenCount(ctxUsed), formatTokenCount(ctxWin), ctxPct)
+				case ctxEst:
+					ctxTip = fmt.Sprintf(a.tr("上下文估算已用 ~%s / %s (~%d%%) · 点击查看详情", "Estimated context: ~%s / %s (~%d%%) · Click for details"),
+						formatTokenCount(ctxUsed), formatTokenCount(ctxWin), ctxPct)
+				default:
+					ctxTip = fmt.Sprintf(a.tr("上下文窗口 0 / %s (0%%) · 点击查看当前注入上下文", "Context window: 0 / %s (0%%) · Click to inspect context"),
+						formatTokenCount(ctxWin))
+				}
+				meter := ui.Row(c.Key("ai-ctx-meter")).Height(20).Padding(0, 6).Gap(4).AlignItems(ui.Center).
+					Radius(4).Shrink(0).Cursor(ui.CursorPointer).Tooltip(ctxTip)
+				if a.ai.popover == "context" {
+					meter.Background(p.Selected).BorderWidth(1).BorderColor(p.AIViolet.Alpha(0.5))
+				} else if critCtx {
+					meter.Background(p.Error.Alpha(0.16)).BorderWidth(1).BorderColor(p.Error.Alpha(0.45))
+				} else if highCtx {
+					meter.Background(p.Warning.Alpha(0.16)).BorderWidth(1).BorderColor(p.Warning.Alpha(0.45))
+				} else if meter.Hovered() {
+					meter.Background(p.Hover).BorderWidth(1).BorderColor(p.Border)
+				} else {
+					meter.Background(p.CardBg.Alpha(0.75)).BorderWidth(1).BorderColor(p.Border.Alpha(0.7))
+				}
+				meter.Children(func() {
+					barCol := p.AIViolet
+					txtCol := p.TextMuted
+					if critCtx {
+						barCol = p.Error
+						txtCol = p.Error
+					} else if highCtx {
+						barCol = p.Warning
+						txtCol = p.Warning
+					} else if ctxPct == 0 {
+						txtCol = p.TextDim
 					}
-					pct := int(math.Round(float64(sess.ContextUsed) * 100.0 / float64(winSize)))
-					if pct < 1 {
-						pct = 1
+					const barW float32 = 16
+					fillW := barW * float32(ctxPct) / 100.0
+					if ctxPct > 0 && fillW < 2.5 {
+						fillW = 2.5
 					}
-					if pct > 100 {
-						pct = 100
-					}
-					high := pct >= 75
-					tip := fmt.Sprintf(a.tr("上下文窗口已用 %s / %s (%d%%)", "Context window: %s / %s (%d%%)"),
-						formatTokenCount(sess.ContextUsed), formatTokenCount(winSize), pct)
-					meter := ui.Row(c.Key("ai-ctx-meter")).Height(18).Padding(0, 5).Center().Radius(4).Tooltip(tip)
-					if high {
-						meter.Background(p.Warning.Alpha(0.16)).BorderWidth(1).BorderColor(p.Warning.Alpha(0.45))
-					} else {
-						meter.Background(p.CardBg.Alpha(0.65))
-					}
-					meter.Children(func() {
-						col := p.TextDim
-						if high {
-							col = p.Warning
-						}
-						t := ui.Textf(c, "%d%%", pct).FontSize(9.5).TextColor(col).SingleLine()
-						if high {
-							t.Bold()
+					ui.Box(c).Width(barW).Height(4.5).Radius(2.5).Background(p.Border).Clip().Shrink(0).Children(func() {
+						if fillW > 0 {
+							ui.Box(c).Width(fillW).Height(4.5).Radius(2.5).Background(barCol)
 						}
 					})
-					if high && !running && !hasPending {
-						cmpBtn := ui.Row(c.Key("ai-ctx-compact")).Height(18).Padding(0, 5).Center().Radius(4).
-							Background(p.Warning.Alpha(0.18)).Cursor(ui.CursorPointer).
-							Tooltip(a.tr("上下文接近上限，点击执行 /compact 压缩上下文", "Context nearing limit—click to run /compact"))
-						if cmpBtn.Hovered() {
-							cmpBtn.Background(p.Warning.Alpha(0.30))
-						}
-						cmpBtn.Children(func() {
-							ui.Text(c, a.tr("压缩", "Compact")).FontSize(9.5).Bold().TextColor(p.Warning).SingleLine()
-						})
-						if cmpBtn.Clicked() {
-							if rt := a.ai.mgr.GetRuntime(sess.WorkspaceRoot, sess.ID); rt != nil && rt.Session != nil {
-								a.tryHandleSlashSubmit(rt.Session, "compact", "")
-							}
-						}
+					t := ui.Text(c, ctxLabel).FontSize(9.5).TextColor(txtCol).SingleLine()
+					if highCtx || critCtx {
+						t.Bold()
 					}
-				} else if caps.SupportsTokenCount {
-					if total := sess.InputTokens + sess.OutputTokens; total > 0 {
-						ui.Text(c, formatTokenCount(total)).FontSize(10).TextColor(p.TextDim).SingleLine()
+				})
+				if meter.Clicked() {
+					if a.ai.popover == "context" {
+						a.ai.popover = ""
+					} else {
+						a.ai.popover = "context"
+					}
+				}
+				if highCtx && !running && !hasPending {
+					cmpBtn := ui.Row(c.Key("ai-ctx-compact")).Height(20).Padding(0, 5).Center().Radius(4).Shrink(0).
+						Background(p.Warning.Alpha(0.18)).Cursor(ui.CursorPointer).
+						Tooltip(a.tr("上下文接近上限，点击执行 /compact 压缩上下文", "Context nearing limit—click to run /compact"))
+					if cmpBtn.Hovered() {
+						cmpBtn.Background(p.Warning.Alpha(0.30))
+					}
+					cmpBtn.Children(func() {
+						ui.Text(c, a.tr("压缩", "Compact")).FontSize(9.5).Bold().TextColor(p.Warning).SingleLine()
+					})
+					if cmpBtn.Clicked() {
+						if rt := a.ai.mgr.GetRuntime(sess.WorkspaceRoot, sess.ID); rt != nil && rt.Session != nil {
+							a.tryHandleSlashSubmit(rt.Session, "compact", "")
+						}
 					}
 				}
 
 				// Send / Queue / Stop button (Reviewer #3 & #7!)
 				if hasPending {
-					ui.Row(c.Key("ai-send-blocked")).Height(22).Padding(0, 8).Center().Radius(5).Background(p.Hover).Children(func() {
+					ui.Row(c.Key("ai-send-blocked")).Height(22).Padding(0, 8).Center().Radius(5).Shrink(0).Background(p.Hover).Children(func() {
 						ui.Text(c, a.tr("先处理确认", "Resolve First")).FontSize(10.5).TextColor(p.TextDim).SingleLine()
 					})
 				} else if running {
 					if strings.TrimSpace(a.ai.input) != "" {
-						qBtn := ui.Row(c.Key("ai-queue-btn")).Height(22).Padding(0, 8).Center().
+						qBtn := ui.Row(c.Key("ai-queue-btn")).Height(22).Padding(0, 8).Center().Shrink(0).
 							Radius(5).Background(p.AIViolet.Alpha(0.16)).Cursor(ui.CursorPointer)
 						if qBtn.Hovered() {
 							qBtn.Background(p.AIViolet.Alpha(0.28))
@@ -3223,7 +3257,7 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 							a.submitAIComposer()
 						}
 					}
-					stopBtn := ui.Row(c.Key("ai-stop-btn")).Height(22).Padding(0, 8).Gap(4).Center().
+					stopBtn := ui.Row(c.Key("ai-stop-btn")).Height(22).Padding(0, 8).Gap(4).Center().Shrink(0).
 						Radius(5).Background(p.Error.Alpha(0.16)).BorderWidth(1).BorderColor(p.Error.Alpha(0.45)).Cursor(ui.CursorPointer)
 					if stopBtn.Hovered() {
 						stopBtn.Background(p.Error.Alpha(0.28))
@@ -3238,7 +3272,7 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 					}
 				} else {
 					canSend := strings.TrimSpace(a.ai.input) != "" || len(a.ai.attachments) > 0
-					sendBtn := ui.Row(c.Key("ai-send-btn")).Height(22).Padding(0, 10).Center().
+					sendBtn := ui.Row(c.Key("ai-send-btn")).Height(22).Padding(0, 10).Center().Shrink(0).
 						Radius(5).Cursor(ui.CursorPointer)
 					if canSend {
 						sendBtn.Background(p.AIViolet)
@@ -3265,10 +3299,44 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 }
 
 func formatTokenCount(n int) string {
+	if n >= 1_000_000 {
+		return fmt.Sprintf("%.2fM tok", float64(n)/1_000_000.0)
+	}
 	if n >= 1000 {
 		return fmt.Sprintf("%.1fk tok", float64(n)/1000.0)
 	}
 	return fmt.Sprintf("%d tok", n)
+}
+
+func formatCompactTokens(n int) string {
+	if n >= 1_000_000 {
+		return fmt.Sprintf("%.2fM", float64(n)/1_000_000.0)
+	}
+	if n >= 1000 {
+		return fmt.Sprintf("%.1fk", float64(n)/1000.0)
+	}
+	return fmt.Sprintf("%d", n)
+}
+
+func aiSessionContextStats(sess ai.Session) (used int, winSize int, pct int, estimated bool) {
+	winSize = sess.ContextWindow
+	if winSize <= 0 {
+		winSize = ai.EstimateContextWindow(sess.Model)
+	}
+	if winSize <= 0 {
+		winSize = 200_000
+	}
+	used, estimated = ai.EstimateSessionContextUsed(sess)
+	if used > 0 {
+		pct = int(math.Round(float64(used) * 100.0 / float64(winSize)))
+		if pct < 1 {
+			pct = 1
+		}
+		if pct > 100 {
+			pct = 100
+		}
+	}
+	return used, winSize, pct, estimated
 }
 
 // -----------------------------------------------------------------------------
@@ -4328,6 +4396,186 @@ func (a *App) aiScopePopover(c *ui.Context, p theme.Palette, sess ai.Session) {
 			for _, rt := range a.eng.WorkspaceRoots() {
 				opt(rt.Name, rt.Name)
 			}
+		})
+	})
+}
+
+func (a *App) aiContextPopover(c *ui.Context, p theme.Palette, sess ai.Session, running, hasPending bool) {
+	used, winSize, pct, estimated := aiSessionContextStats(sess)
+	remain := winSize - used
+	if remain < 0 {
+		remain = 0
+	}
+	barCol := p.AIViolet
+	if pct >= 90 {
+		barCol = p.Error
+	} else if pct >= 75 {
+		barCol = p.Warning
+	}
+
+	ui.Box(c.Key("ai-ctx-backdrop")).Absolute().Fill().Children(func() {
+		dim := ui.Box(c.Key("ai-ctx-dismiss")).Absolute().Fill().Background(ui.RGBA(0, 0, 0, 0.12))
+		if dim.Clicked() {
+			a.ai.popover = ""
+		}
+		ui.Column(c.Key("ai-ctx-pop")).Absolute().Bottom(42).Right(8).Width(296).
+			Radius(theme.RadiusPopup).Material(glass.Glass{Tint: p.PopupBg.Alpha(0.96), Clarity: 0.25}).
+			BorderWidth(1).BorderColor(p.PopupBorder).Shadow(0, 8, 22, 0, ui.RGBA(0, 0, 0, 0.24)).Padding(10).Gap(8).Children(func() {
+			// Header: title + percentage badge
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+				ui.Text(c, a.tr("上下文窗口", "Context Window")).FontSize(11.5).Bold().TextColor(p.Text).Grow(1).SingleLine()
+				pctText := fmt.Sprintf("%d%%", pct)
+				if estimated {
+					pctText = fmt.Sprintf("~%d%%", pct)
+				}
+				ui.Row(c).Height(18).Padding(0, 6).Center().Radius(4).Background(barCol.Alpha(0.15)).Shrink(0).Children(func() {
+					ui.Text(c, pctText).FontSize(10.5).Bold().TextColor(barCol).SingleLine()
+				})
+			})
+
+			// Progress bar (full width)
+			const popBarW float32 = 274
+			fillW := popBarW * float32(pct) / 100.0
+			if pct > 0 && fillW < 4 {
+				fillW = 4
+			}
+			ui.Box(c).FillWidth().Height(6).Radius(3).Background(p.Border).Clip().Children(func() {
+				if fillW > 0 {
+					ui.Box(c).Width(fillW).Height(6).Radius(3).Background(barCol)
+				}
+			})
+
+			// Token usage & remaining breakdown
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+				usedStr := formatCompactTokens(used)
+				if estimated {
+					usedStr = "~" + usedStr
+				}
+				ui.Textf(c, a.tr("已用 %s / %s", "Used %s / %s"), usedStr, formatCompactTokens(winSize)).
+					FontSize(10.5).TextColor(p.Text).Grow(1).SingleLine()
+				ui.Textf(c, a.tr("剩余 %s", "%s left"), formatCompactTokens(remain)).
+					FontSize(10).TextColor(p.TextDim).Shrink(0).SingleLine()
+			})
+
+			if estimated {
+				ui.Text(c, a.tr("旧历史会话按消息内容估算，继续对话后将更新为精确值。",
+					"Estimated from saved messages; updates to exact usage on next turn.")).
+					FontSize(9.5).TextColor(p.TextDim).Wrap()
+			}
+			if sess.InputTokens+sess.OutputTokens > 0 || sess.CostUSD > 0 {
+				meta := fmt.Sprintf(a.tr("本会话累计：输入 %s · 输出 %s", "Session total: in %s · out %s"),
+					formatCompactTokens(sess.InputTokens), formatCompactTokens(sess.OutputTokens))
+				if sess.CostUSD > 0 {
+					meta += fmt.Sprintf(" · $%.3f", sess.CostUSD)
+				}
+				ui.Text(c, meta).FontSize(9.5).TextColor(p.TextDim).SingleLine().Ellipsis("…")
+			}
+
+			ui.Box(c).FillWidth().Height(1).Background(p.Border)
+
+			// Active & Auto-Injected Context section
+			ui.Column(c).FillWidth().Gap(5).Children(func() {
+				ui.Text(c, a.tr("当前携带上下文", "INCLUDED CONTEXT")).FontSize(9.5).Bold().TextColor(p.TextDim)
+
+				// 1. Active editor file (auto-injected)
+				activeFile := ""
+				if tab := a.currentTab(); tab != nil && tab.doc != nil {
+					activeFile = tab.doc.RelPath
+				}
+				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+					theme.DrawIcon(c, theme.IconFile, 11, p.TextMuted)
+					if activeFile != "" {
+						ui.Text(c, activeFile).FontSize(10.5).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+						ui.Row(c).Height(16).Padding(0, 5).Center().Radius(3).Background(p.Accent.Alpha(0.14)).Shrink(0).Children(func() {
+							ui.Text(c, a.tr("当前文件", "Active")).FontSize(9).TextColor(p.Accent).SingleLine()
+						})
+					} else {
+						ui.Text(c, a.tr("无活动编辑文件", "No active editor file")).FontSize(10.5).TextColor(p.TextDim).Grow(1).SingleLine()
+					}
+				})
+
+				// 2. Auto-loaded project rules (AGENTS.md / CLAUDE.md)
+				rules := a.projectRuleFiles()
+				if len(rules) > 0 {
+					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+						theme.DrawIcon(c, theme.IconInfo, 11, p.TextMuted)
+						ui.Text(c, strings.Join(rules, ", ")).FontSize(10.5).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+						ui.Row(c).Height(16).Padding(0, 5).Center().Radius(3).Background(p.Success.Alpha(0.14)).Shrink(0).Children(func() {
+							ui.Text(c, a.tr("项目规则", "Rules")).FontSize(9).TextColor(p.Success).SingleLine()
+						})
+					})
+				}
+
+				// 3. Pending @ attachments
+				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, "@").FontSize(10.5).Bold().TextColor(p.AIViolet).Shrink(0)
+					if len(a.ai.attachments) > 0 {
+						names := make([]string, 0, len(a.ai.attachments))
+						for _, att := range a.ai.attachments {
+							names = append(names, att.Label)
+						}
+						ui.Textf(c, a.tr("已附加 %d 项：%s", "%d attached: %s"), len(a.ai.attachments), strings.Join(names, ", ")).
+							FontSize(10.5).TextColor(p.AIViolet).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+					} else {
+						ui.Text(c, a.tr("未手动附加 @ 上下文", "No @ attachments")).FontSize(10.5).TextColor(p.TextDim).Grow(1).SingleLine()
+					}
+					addBtn := ui.Row(c.Key("ai-ctx-add-at")).Height(18).Padding(0, 6).Center().Radius(4).
+						Background(p.AIViolet.Alpha(0.14)).Shrink(0).Cursor(ui.CursorPointer)
+					if addBtn.Hovered() {
+						addBtn.Background(p.AIViolet.Alpha(0.25))
+					}
+					addBtn.Children(func() {
+						ui.Text(c, a.tr("+ 添加", "+ Add")).FontSize(9.5).Bold().TextColor(p.AIViolet).SingleLine()
+					})
+					if addBtn.Clicked() {
+						a.ai.popover = "at"
+						a.ai.atQuery = ""
+						a.ai.atFromTyping = false
+					}
+				})
+			})
+
+			ui.Box(c).FillWidth().Height(1).Background(p.Border)
+
+			// Footer actions: /compact + New Chat
+			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+				canCompact := !running && !hasPending && len(sess.Messages) > 0
+				cmpBtn := ui.Row(c.Key("ai-ctx-pop-compact")).Grow(1).Height(24).Padding(0, 8).Center().Radius(5)
+				if canCompact {
+					cmpBtn.Cursor(ui.CursorPointer).Background(p.AIViolet.Alpha(0.15))
+					if cmpBtn.Hovered() {
+						cmpBtn.Background(p.AIViolet.Alpha(0.26))
+					}
+				} else {
+					cmpBtn.Background(p.Hover.Alpha(0.5))
+				}
+				cmpBtn.Children(func() {
+					col := p.TextDim
+					if canCompact {
+						col = p.AIViolet
+					}
+					ui.Text(c, a.tr("压缩上下文 (/compact)", "Compact (/compact)")).FontSize(10.5).Bold().TextColor(col).SingleLine()
+				})
+				if canCompact && cmpBtn.Clicked() {
+					a.ai.popover = ""
+					if rt := a.ai.mgr.GetRuntime(sess.WorkspaceRoot, sess.ID); rt != nil && rt.Session != nil {
+						a.tryHandleSlashSubmit(rt.Session, "compact", "")
+					}
+				}
+
+				newBtn := ui.Row(c.Key("ai-ctx-pop-new")).Height(24).Padding(0, 8).Center().Radius(5).
+					Background(p.GroupBg).BorderWidth(1).BorderColor(p.Border).Shrink(0).Cursor(ui.CursorPointer)
+				if newBtn.Hovered() {
+					newBtn.Background(p.Hover)
+				}
+				newBtn.Children(func() {
+					ui.Text(c, a.tr("新对话", "New")).FontSize(10.5).TextColor(p.TextMuted).SingleLine()
+				})
+				if newBtn.Clicked() {
+					a.ai.popover = ""
+					a.newAIDraftSession()
+				}
+			})
 		})
 	})
 }
