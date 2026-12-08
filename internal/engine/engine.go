@@ -200,6 +200,8 @@ type Engine struct {
 	dapLaunchSeq    uint64
 	dapLaunchCancel context.CancelFunc
 	lastDebug       dap.Snapshot
+	// dapBpMu serializes breakpoint pushes to Delve (see pushFileBreakpoints).
+	dapBpMu sync.Mutex
 
 	vendorMu            sync.Mutex
 	vendorChecked       bool
@@ -2438,6 +2440,9 @@ func (e *Engine) snapshotBreakpointsByFile() map[string][]dap.BreakpointSpec {
 	return out
 }
 
+// syncFileBreakpointsToDAP pushes absPath's breakpoints to the installed debug session.
+// While a launch is still starting there is no client yet; DebugLaunch reads the
+// breakpoints after the build and pushes later changes once it installs the client.
 func (e *Engine) syncFileBreakpointsToDAP(absPath string) {
 	e.dapMu.RLock()
 	dc := e.dapClient
@@ -2445,14 +2450,41 @@ func (e *Engine) syncFileBreakpointsToDAP(absPath string) {
 	if dc == nil {
 		return
 	}
+	go e.pushFileBreakpoints(dc, absPath)
+}
+
+// pushFileBreakpoints sends absPath's current breakpoints (an empty list clears them) to
+// dc. Pushes are serialized and read the breakpoints under that lock, so the last one to
+// reach Delve always carries the latest state even when toggles race.
+func (e *Engine) pushFileBreakpoints(dc *dap.Client, absPath string) {
+	e.dapBpMu.Lock()
+	defer e.dapBpMu.Unlock()
 	bps := e.BreakpointsForFile(absPath)
 	specs := make([]dap.BreakpointSpec, 0, len(bps))
 	for _, bp := range bps {
 		specs = append(specs, dap.BreakpointSpec{Line: bp.Line, Condition: bp.Condition})
 	}
-	go func() {
-		_ = dc.SetBreakpoints(context.Background(), absPath, specs)
-	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = dc.SetBreakpoints(ctx, absPath, specs)
+}
+
+// changedBreakpointFiles lists (sorted) the files whose breakpoints in current differ
+// from those in sent, including files that had breakpoints in sent but none now.
+func changedBreakpointFiles(sent, current map[string][]dap.BreakpointSpec) []string {
+	var out []string
+	for path, specs := range current {
+		if !slices.Equal(specs, sent[path]) {
+			out = append(out, path)
+		}
+	}
+	for path, specs := range sent {
+		if _, listed := current[path]; !listed && len(specs) > 0 {
+			out = append(out, path)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // DebugLaunch starts a new Delve DAP session with all shared user + AI breakpoints.
@@ -2504,8 +2536,20 @@ func (e *Engine) DebugLaunch(ctx context.Context, cfg dap.LaunchConfig) (*dap.Sn
 	var collectedOutput []string
 	var collectedMu sync.Mutex
 
-	bps := e.snapshotBreakpointsByFile()
-	dc, err := dap.Start(launchCtx, e.rootDir, cfg, bps, func(snap dap.Snapshot) {
+	// Breakpoints are read once the program is built (toggles made while compiling are
+	// included); sentBps records them so later changes can be pushed after install.
+	var (
+		sentMu  sync.Mutex
+		sentBps map[string][]dap.BreakpointSpec
+	)
+	readBreakpoints := func() map[string][]dap.BreakpointSpec {
+		bps := e.snapshotBreakpointsByFile()
+		sentMu.Lock()
+		sentBps = bps
+		sentMu.Unlock()
+		return bps
+	}
+	dc, err := dap.StartWithBreakpoints(launchCtx, e.rootDir, cfg, readBreakpoints, func(snap dap.Snapshot) {
 		collectedMu.Lock()
 		if len(snap.Output) > 0 {
 			collectedOutput = append([]string(nil), snap.Output...)
@@ -2552,7 +2596,6 @@ func (e *Engine) DebugLaunch(ctx context.Context, cfg dap.LaunchConfig) (*dap.Sn
 		return nil, err
 	}
 
-	snap := dc.Snapshot()
 	e.dapMu.Lock()
 	if e.dapLaunchSeq != mySeq {
 		// Superseded by a newer launch or Stop while we were starting.
@@ -2563,9 +2606,19 @@ func (e *Engine) DebugLaunch(ctx context.Context, cfg dap.LaunchConfig) (*dap.Sn
 	}
 	e.dapClient = dc
 	e.dapLaunchCancel = nil
+	snap := dc.Snapshot()
 	e.lastDebug = snap
 	e.dapMu.Unlock()
 	e.notifyChange()
+
+	// Breakpoints toggled after they were sent but before the client was installed
+	// (syncFileBreakpointsToDAP had no client to reach) are pushed now.
+	sentMu.Lock()
+	sent := sentBps
+	sentMu.Unlock()
+	for _, path := range changedBreakpointFiles(sent, e.snapshotBreakpointsByFile()) {
+		e.pushFileBreakpoints(dc, path)
+	}
 	return &snap, nil
 }
 

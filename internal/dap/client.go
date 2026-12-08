@@ -136,6 +136,13 @@ type Client struct {
 
 // Start launches `dlv dap`, connects over TCP, sets initial breakpoints, and starts execution.
 func Start(ctx context.Context, rootDir string, cfg LaunchConfig, breakpoints map[string][]BreakpointSpec, onChange func(Snapshot)) (*Client, error) {
+	return StartWithBreakpoints(ctx, rootDir, cfg, func() map[string][]BreakpointSpec { return breakpoints }, onChange)
+}
+
+// StartWithBreakpoints is Start with the initial breakpoints read lazily: breakpoints is
+// called once Delve has built the program, right before configurationDone, so edits
+// made while it was still compiling take effect.
+func StartWithBreakpoints(ctx context.Context, rootDir string, cfg LaunchConfig, breakpoints func() map[string][]BreakpointSpec, onChange func(Snapshot)) (*Client, error) {
 	absRoot, err := filepath.Abs(rootDir)
 	if err != nil {
 		return nil, err
@@ -399,8 +406,12 @@ func Start(ctx context.Context, rootDir string, cfg LaunchConfig, breakpoints ma
 		return nil, errOut
 	}
 
-	// 4. send initial breakpoints
-	for filePath, specs := range breakpoints {
+	// 4. send initial breakpoints (read now, after the build, not at launch time)
+	var initialBps map[string][]BreakpointSpec
+	if breakpoints != nil {
+		initialBps = breakpoints()
+	}
+	for filePath, specs := range initialBps {
 		if len(specs) == 0 {
 			continue
 		}
