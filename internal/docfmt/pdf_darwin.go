@@ -86,30 +86,25 @@ func loadCGPDF() bool {
 }
 
 func inspectPDFNative(filePath string) (int, bool) {
-	if !loadCGPDF() {
+	n, err := openNativePDF(filePath)
+	if err != nil {
 		return 0, false
 	}
-	data, err := os.ReadFile(filePath)
-	if err != nil || len(data) == 0 {
-		return 0, false
-	}
-	provider := cgPDF.dataProviderMem(nil, unsafe.Pointer(&data[0]), uintptr(len(data)), 0)
-	if provider == 0 {
-		return 0, false
-	}
-	defer func() {
-		cgPDF.releaseProvider(provider)
-		runtime.KeepAlive(data)
-	}()
-	doc := cgPDF.docCreate(provider)
-	if doc == 0 {
-		return 0, false
-	}
-	defer cgPDF.docRelease(doc)
-	return int(cgPDF.docNumPages(doc)), true
+	defer n.close()
+	return n.pages, true
 }
 
-func renderPDFPageNative(filePath string, page1Based int, scale float64) (*image.RGBA, error) {
+// nativePDF is a CGPDFDocument over the file's bytes, which stay pinned (the
+// data provider reads them in place) until close releases the document.
+type nativePDF struct {
+	data     []byte
+	pin      runtime.Pinner
+	provider uintptr
+	doc      uintptr
+	pages    int
+}
+
+func openNativePDF(filePath string) (*nativePDF, error) {
 	if !loadCGPDF() {
 		return nil, fmt.Errorf("CoreGraphics unavailable")
 	}
@@ -120,22 +115,42 @@ func renderPDFPageNative(filePath string, page1Based int, scale float64) (*image
 	if len(data) == 0 {
 		return nil, fmt.Errorf("empty pdf")
 	}
-	provider := cgPDF.dataProviderMem(nil, unsafe.Pointer(&data[0]), uintptr(len(data)), 0)
-	if provider == 0 {
+	n := &nativePDF{data: data}
+	n.pin.Pin(&data[0])
+	n.provider = cgPDF.dataProviderMem(nil, unsafe.Pointer(&data[0]), uintptr(len(data)), 0)
+	if n.provider == 0 {
+		n.close()
 		return nil, fmt.Errorf("failed to create CGDataProvider")
 	}
-	defer func() {
-		cgPDF.releaseProvider(provider)
-		runtime.KeepAlive(data)
-	}()
-
-	doc := cgPDF.docCreate(provider)
-	if doc == 0 {
+	n.doc = cgPDF.docCreate(n.provider)
+	if n.doc == 0 {
+		n.close()
 		return nil, fmt.Errorf("invalid or encrypted PDF document")
 	}
-	defer cgPDF.docRelease(doc)
+	n.pages = int(cgPDF.docNumPages(n.doc))
+	return n, nil
+}
 
-	total := int(cgPDF.docNumPages(doc))
+// close releases the document, then the provider reading data, then unpins data.
+func (n *nativePDF) close() {
+	if n.doc != 0 {
+		cgPDF.docRelease(n.doc)
+		n.doc = 0
+	}
+	if n.provider != 0 {
+		cgPDF.releaseProvider(n.provider)
+		n.provider = 0
+	}
+	n.pin.Unpin()
+	n.data = nil
+}
+
+func (n *nativePDF) render(page1Based int, scale float64) (*image.RGBA, error) {
+	doc := n.doc
+	if doc == 0 {
+		return nil, fmt.Errorf("pdf document closed")
+	}
+	total := n.pages
 	if total <= 0 {
 		return nil, fmt.Errorf("PDF contains no pages")
 	}

@@ -2,10 +2,12 @@ package docfmt
 
 import (
 	"bytes"
+	"fmt"
 	"image"
 	"os"
 	"regexp"
 	"strconv"
+	"sync"
 )
 
 // PDFInfo describes basic metadata for a PDF document.
@@ -39,15 +41,78 @@ func InspectPDF(filePath string) (PDFInfo, error) {
 }
 
 // RenderPDFPage rasterizes a 1-based PDF page into an RGBA image at scale (e.g. 2.0 for Retina).
-// Returns (nil, nil) on platforms without native PDF rendering.
+// Returns (nil, nil) on platforms without native PDF rendering. Viewers that
+// render several pages should keep a PDFDocument open instead.
 func RenderPDFPage(filePath string, page1Based int, scale float64) (*image.RGBA, error) {
+	doc, err := OpenPDF(filePath)
+	if err != nil {
+		return nil, err
+	}
+	defer doc.Close()
+	return doc.RenderPage(page1Based, scale)
+}
+
+// PDFDocument is an open PDF whose bytes are read once and reused for every
+// page it renders. Its methods are safe for concurrent use; renders are serialized.
+type PDFDocument struct {
+	mu     sync.Mutex
+	native *nativePDF // nil where the platform has no native renderer
+	pages  int
+	closed bool
+}
+
+// OpenPDF opens filePath for rendering. On platforms without native PDF
+// rendering it reads nothing and the document renders (nil, nil).
+func OpenPDF(filePath string) (*PDFDocument, error) {
+	n, err := openNativePDF(filePath)
+	if err != nil {
+		return nil, err
+	}
+	d := &PDFDocument{native: n}
+	if n != nil {
+		d.pages = n.pages
+	}
+	return d, nil
+}
+
+// PageCount returns the number of pages the native renderer reports (0 without one).
+func (d *PDFDocument) PageCount() int {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.pages
+}
+
+// RenderPage rasterizes a 1-based page at scale, like RenderPDFPage.
+func (d *PDFDocument) RenderPage(page1Based int, scale float64) (*image.RGBA, error) {
 	if page1Based < 1 {
 		page1Based = 1
 	}
 	if scale <= 0 {
 		scale = 1.5
 	}
-	return renderPDFPageNative(filePath, page1Based, scale)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return nil, fmt.Errorf("pdf document closed")
+	}
+	if d.native == nil {
+		return nil, nil
+	}
+	return d.native.render(page1Based, scale)
+}
+
+// Close releases the document and its bytes. It is safe to call more than once.
+func (d *PDFDocument) Close() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closed {
+		return
+	}
+	d.closed = true
+	if d.native != nil {
+		d.native.close()
+		d.native = nil
+	}
 }
 
 func fallbackPDFPageCount(filePath string) int {
