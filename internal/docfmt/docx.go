@@ -2,19 +2,24 @@ package docfmt
 
 import (
 	"archive/zip"
-	"bytes"
 	"encoding/xml"
 	"fmt"
 	"io"
 	"strings"
 )
 
+// MaxDOCXMarkdownBytes caps the Markdown produced for a .docx preview.
+const MaxDOCXMarkdownBytes = 8 << 20
+
 // DocxDocument holds extracted Markdown and structural metrics from a Word .docx file.
+// The document's own text is escaped, so it can never form Markdown links,
+// images, raw HTML or block syntax: only the structure Gode derives does.
 type DocxDocument struct {
 	Markdown   string
 	Paragraphs int
 	Tables     int
 	Words      int
+	Truncated  bool // Markdown stops at MaxDOCXMarkdownBytes
 }
 
 // ParseDOCX parses a Word .docx file into clean GFM Markdown (headings, inline
@@ -37,15 +42,40 @@ func ParseDOCX(filePath string) (*DocxDocument, error) {
 		return nil, fmt.Errorf("missing word/document.xml in docx")
 	}
 
-	data, err := readZipBytes(docFile)
+	rc, err := openZipPart(docFile, MaxPreviewPartBytes)
 	if err != nil {
 		return nil, fmt.Errorf("read word/document.xml: %w", err)
 	}
+	defer rc.Close()
 
-	dec := xml.NewDecoder(bytes.NewReader(data))
+	dec := xml.NewDecoder(rc)
 	var out strings.Builder
 	doc := &DocxDocument{}
 
+	// appendBlock adds a block, cutting the document off at MaxDOCXMarkdownBytes.
+	appendBlock := func(block string) bool {
+		sep := 0
+		if out.Len() > 0 {
+			sep = 2
+		}
+		if out.Len()+sep+len(block) > MaxDOCXMarkdownBytes {
+			if room := MaxDOCXMarkdownBytes - out.Len() - sep; room > 0 {
+				if sep > 0 {
+					out.WriteString("\n\n")
+				}
+				out.WriteString(truncateUTF8(block, room))
+			}
+			doc.Truncated = true
+			return false
+		}
+		if sep > 0 {
+			out.WriteString("\n\n")
+		}
+		out.WriteString(block)
+		return true
+	}
+
+parse:
 	for {
 		tok, tErr := dec.Token()
 		if tErr == io.EOF {
@@ -61,23 +91,23 @@ func ParseDOCX(filePath string) (*DocxDocument, error) {
 		switch se.Name.Local {
 		case "p":
 			line, words := decodeDocxParagraph(dec)
-			if strings.TrimSpace(line) != "" {
-				doc.Paragraphs++
-				doc.Words += words
-				if out.Len() > 0 {
-					out.WriteString("\n\n")
-				}
-				out.WriteString(line)
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			doc.Paragraphs++
+			doc.Words += words
+			if !appendBlock(line) {
+				break parse
 			}
 		case "tbl":
 			mdTbl, words := decodeDocxTable(dec)
-			if mdTbl != "" {
-				doc.Tables++
-				doc.Words += words
-				if out.Len() > 0 {
-					out.WriteString("\n\n")
-				}
-				out.WriteString(mdTbl)
+			if mdTbl == "" {
+				continue
+			}
+			doc.Tables++
+			doc.Words += words
+			if !appendBlock(mdTbl) {
+				break parse
 			}
 		}
 	}
@@ -89,7 +119,7 @@ func ParseDOCX(filePath string) (*DocxDocument, error) {
 func decodeDocxParagraph(dec *xml.Decoder) (string, int) {
 	var style string
 	var isList bool
-	var body strings.Builder
+	var body, raw strings.Builder
 
 	depth := 1
 	for depth > 0 {
@@ -111,8 +141,9 @@ func decodeDocxParagraph(dec *xml.Decoder) (string, int) {
 				isList = true
 				depth++
 			case "r":
-				runText := decodeDocxRun(dec)
-				body.WriteString(runText)
+				md, text := decodeDocxRun(dec)
+				body.WriteString(md)
+				raw.WriteString(text)
 			default:
 				depth++
 			}
@@ -125,7 +156,8 @@ func decodeDocxParagraph(dec *xml.Decoder) (string, int) {
 	if txt == "" {
 		return "", 0
 	}
-	words := len(strings.Fields(txt))
+	txt = escapeMarkdownLineStarts(txt)
+	words := len(strings.Fields(raw.String()))
 	prefix := docxHeadingPrefix(style)
 	if prefix != "" {
 		return prefix + txt, words
@@ -136,7 +168,8 @@ func decodeDocxParagraph(dec *xml.Decoder) (string, int) {
 	return txt, words
 }
 
-func decodeDocxRun(dec *xml.Decoder) string {
+// decodeDocxRun returns a run as Markdown (escaped text in its emphasis) and as plain text.
+func decodeDocxRun(dec *xml.Decoder) (string, string) {
 	var bold, italic, strike bool
 	var txt strings.Builder
 	depth := 1
@@ -177,11 +210,11 @@ func decodeDocxRun(dec *xml.Decoder) string {
 	}
 	s := txt.String()
 	if strings.TrimSpace(s) == "" {
-		return s
+		return s, s
 	}
 	lead := s[:len(s)-len(strings.TrimLeft(s, " \t"))]
 	trail := s[len(strings.TrimRight(s, " \t")):]
-	core := strings.TrimSpace(s)
+	core := escapeMarkdownInline(strings.TrimSpace(s))
 	if strike {
 		core = "~~" + core + "~~"
 	}
@@ -192,7 +225,7 @@ func decodeDocxRun(dec *xml.Decoder) string {
 	} else if italic {
 		core = "*" + core + "*"
 	}
-	return lead + core + trail
+	return lead + core + trail, s
 }
 
 func docxAttrFalse(attrs []xml.Attr) bool {
@@ -228,9 +261,10 @@ func docxHeadingPrefix(style string) string {
 func decodeDocxTable(dec *xml.Decoder) (string, int) {
 	var rows [][]string
 	var curRow []string
-	var curCell strings.Builder
+	var cell docxTextJoiner
 	inRow := false
 	inCell := false
+	words := 0
 	depth := 1
 
 	for depth > 0 {
@@ -241,40 +275,49 @@ func decodeDocxTable(dec *xml.Decoder) (string, int) {
 		switch el := tok.(type) {
 		case xml.StartElement:
 			switch el.Name.Local {
+			case "tbl":
+				// A table nested in a cell joins that cell's text rather than
+				// adding (and losing) rows of the outer table.
+				nested := flattenDocxTable(dec)
+				if inCell {
+					cell.separate(docxSepSpace)
+					cell.write(nested)
+					cell.separate(docxSepSpace)
+				}
+				continue
 			case "tr":
 				inRow = true
 				curRow = nil
-				depth++
 			case "tc":
 				if inRow {
 					inCell = true
-					curCell.Reset()
+					cell.reset()
 				}
-				depth++
 			case "t":
 				if inCell {
 					var v string
 					if dec.DecodeElement(&v, &el) == nil {
-						curCell.WriteString(v)
+						cell.write(v)
 					}
 					continue
 				}
-				depth++
-			case "br":
+			case "br", "tab":
 				if inCell {
-					curCell.WriteString(" ")
+					cell.separate(docxSepSpace)
 				}
-				depth++
-			default:
-				depth++
 			}
+			depth++
 		case xml.EndElement:
 			switch el.Name.Local {
+			case "p":
+				if inCell {
+					cell.separate(docxSepSpace)
+				}
 			case "tc":
 				if inCell {
-					cellTxt := strings.ReplaceAll(strings.TrimSpace(curCell.String()), "|", "\\|")
-					cellTxt = strings.ReplaceAll(cellTxt, "\n", " ")
-					curRow = append(curRow, cellTxt)
+					cellTxt := strings.TrimSpace(strings.NewReplacer("\r", " ", "\n", " ").Replace(cell.String()))
+					words += len(strings.Fields(cellTxt))
+					curRow = append(curRow, escapeMarkdownInline(cellTxt))
 					inCell = false
 				}
 			case "tr":
@@ -291,14 +334,8 @@ func decodeDocxTable(dec *xml.Decoder) (string, int) {
 		return "", 0
 	}
 	maxCols := 0
-	words := 0
 	for _, r := range rows {
-		if len(r) > maxCols {
-			maxCols = len(r)
-		}
-		for _, c := range r {
-			words += len(strings.Fields(c))
-		}
+		maxCols = max(maxCols, len(r))
 	}
 	if maxCols == 0 {
 		return "", 0
@@ -327,3 +364,89 @@ func decodeDocxTable(dec *xml.Decoder) (string, int) {
 	}
 	return strings.TrimRight(b.String(), "\n"), words
 }
+
+// flattenDocxTable reads a table through its end tag and returns its plain
+// text on one line, cells joined by " / " and rows by "; ". Tables nested in
+// it, to any depth, flatten the same way, without recursion.
+func flattenDocxTable(dec *xml.Decoder) string {
+	var j docxTextJoiner
+	depth := 1
+	for depth > 0 {
+		tok, err := dec.Token()
+		if err != nil {
+			break
+		}
+		switch el := tok.(type) {
+		case xml.StartElement:
+			if el.Name.Local == "t" {
+				var v string
+				if dec.DecodeElement(&v, &el) == nil {
+					j.write(v)
+				}
+				continue
+			}
+			depth++
+		case xml.EndElement:
+			depth--
+			switch el.Name.Local {
+			case "p", "br", "tab":
+				j.separate(docxSepSpace)
+			case "tc":
+				j.separate(docxSepCell)
+			case "tr":
+				j.separate(docxSepRow)
+			}
+		}
+	}
+	return strings.TrimSpace(j.String())
+}
+
+const (
+	docxSepSpace = " "
+	docxSepCell  = " / "
+	docxSepRow   = "; "
+)
+
+func docxSepRank(sep string) int {
+	switch sep {
+	case docxSepSpace:
+		return 1
+	case docxSepCell:
+		return 2
+	case docxSepRow:
+		return 3
+	default:
+		return 0
+	}
+}
+
+// docxTextJoiner concatenates text, writing the strongest separator asked for
+// between two pieces of it (never before the first or after the last).
+type docxTextJoiner struct {
+	b   strings.Builder
+	sep string
+}
+
+func (j *docxTextJoiner) write(s string) {
+	if s == "" {
+		return
+	}
+	if j.b.Len() > 0 && j.sep != "" {
+		j.b.WriteString(j.sep)
+	}
+	j.sep = ""
+	j.b.WriteString(s)
+}
+
+func (j *docxTextJoiner) separate(sep string) {
+	if docxSepRank(sep) > docxSepRank(j.sep) {
+		j.sep = sep
+	}
+}
+
+func (j *docxTextJoiner) reset() {
+	j.b.Reset()
+	j.sep = ""
+}
+
+func (j *docxTextJoiner) String() string { return j.b.String() }

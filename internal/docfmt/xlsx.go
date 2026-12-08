@@ -5,10 +5,13 @@ import (
 	"bytes"
 	"encoding/csv"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"path"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -17,15 +20,33 @@ import (
 const (
 	MaxXLSXRowsPerSheet = 50000
 	MaxXLSXColsPerSheet = 256
+
+	// MaxXLSXSharedStrings caps the number of xl/sharedStrings.xml entries.
+	MaxXLSXSharedStrings = 1_000_000
+	// MaxXLSXSharedStringBytes caps the decoded text of all shared strings.
+	MaxXLSXSharedStringBytes = 32 << 20
+	// MaxXLSXCellBytes caps a single cell's text (Excel itself stops at 32,767 characters).
+	MaxXLSXCellBytes = 32 << 10
+	// MaxXLSXWorkbookCells caps stored cell slots (interior blanks included) across all sheets.
+	MaxXLSXWorkbookCells = 3_000_000
+	// MaxXLSXWorkbookTextBytes caps the text stored in cells across all sheets.
+	MaxXLSXWorkbookTextBytes = 48 << 20
+	// MaxXLSXWorkbookRows caps stored rows across all sheets.
+	MaxXLSXWorkbookRows = 250_000
+	// MaxXLSXSheets caps how many worksheets a workbook preview lists.
+	MaxXLSXSheets = 512
 )
 
 // SpreadsheetWorkbook holds parsed sheets from an .xlsx / .xlsm workbook.
 type SpreadsheetWorkbook struct {
 	Sheets    []*SpreadsheetSheet
 	SizeBytes int64
+	Notice    string // set when worksheets were left out of the preview
 }
 
 // SpreadsheetSheet holds a single worksheet's normalized headers and rows.
+// Rows are sparse: a row holds cells up to its last non-empty one, and
+// readers treat missing trailing cells as empty.
 type SpreadsheetSheet struct {
 	Name       string
 	Headers    []string
@@ -33,7 +54,20 @@ type SpreadsheetSheet struct {
 	TotalRows  int
 	TotalCols  int
 	Truncated  bool
-	HeaderRow  int // 1-based source row used as header (0 if synthetic A/B/C headers)
+	Notice     string // why the sheet was truncated, when it was
+	HeaderRow  int    // 1-based source row used as header (0 if synthetic A/B/C headers)
+}
+
+// xlsxBudget is what a workbook preview may still store. Its sheets share it,
+// so many sheets cannot multiply the memory a single sheet may use.
+type xlsxBudget struct {
+	cells int
+	text  int
+	rows  int
+}
+
+func newXLSXBudget() *xlsxBudget {
+	return &xlsxBudget{cells: MaxXLSXWorkbookCells, text: MaxXLSXWorkbookTextBytes, rows: MaxXLSXWorkbookRows}
 }
 
 // ParseXLSX reads an Excel .xlsx / .xlsm workbook from path using Go stdlib
@@ -53,7 +87,10 @@ func ParseXLSX(filePath string) (*SpreadsheetWorkbook, error) {
 		totalSize += int64(f.CompressedSize64)
 	}
 
-	sharedStrings := parseXLSXSharedStrings(files["xl/sharedStrings.xml"])
+	sharedStrings, err := parseXLSXSharedStrings(files["xl/sharedStrings.xml"])
+	if err != nil {
+		return nil, err
+	}
 	dateStyles := parseXLSXDateStyles(files["xl/styles.xml"])
 	sheetDefs, date1904, err := parseXLSXWorkbookMeta(files["xl/workbook.xml"], files["xl/_rels/workbook.xml.rels"])
 	if err != nil {
@@ -70,27 +107,27 @@ func ParseXLSX(filePath string) (*SpreadsheetWorkbook, error) {
 				})
 			}
 		}
+		sort.Slice(sheetDefs, func(i, j int) bool { return sheetDefs[i].Target < sheetDefs[j].Target })
 	}
 
 	wb := &SpreadsheetWorkbook{
-		Sheets:    make([]*SpreadsheetSheet, 0, len(sheetDefs)),
+		Sheets:    make([]*SpreadsheetSheet, 0, min(len(sheetDefs), MaxXLSXSheets)),
 		SizeBytes: totalSize,
 	}
+	budget := newXLSXBudget()
+	seen := make(map[*zip.File]bool, len(sheetDefs))
 	for _, sd := range sheetDefs {
-		zf := files[sd.Target]
-		if zf == nil {
-			// Case-insensitive lookup fallback for non-standard producers.
-			for k, cand := range files {
-				if strings.EqualFold(k, sd.Target) {
-					zf = cand
-					break
-				}
-			}
-		}
-		if zf == nil {
+		zf := lookupXLSXPart(files, sd.Target)
+		// Several <sheet> entries may name the same part; parse it only once.
+		if zf == nil || seen[zf] {
 			continue
 		}
-		sheet, sErr := parseXLSXWorksheet(sd.Name, zf, sharedStrings, dateStyles, date1904)
+		seen[zf] = true
+		if len(wb.Sheets) >= MaxXLSXSheets {
+			wb.Notice = fmt.Sprintf("showing the first %d worksheets", MaxXLSXSheets)
+			break
+		}
+		sheet, sErr := parseXLSXWorksheet(sd.Name, zf, sharedStrings, dateStyles, date1904, budget)
 		if sErr != nil {
 			sheet = &SpreadsheetSheet{
 				Name:    sd.Name,
@@ -106,7 +143,21 @@ func ParseXLSX(filePath string) (*SpreadsheetWorkbook, error) {
 	return wb, nil
 }
 
-// SheetToCSV encodes a parsed worksheet into standard RFC 4180 CSV text.
+func lookupXLSXPart(files map[string]*zip.File, target string) *zip.File {
+	if zf := files[target]; zf != nil {
+		return zf
+	}
+	// Case-insensitive lookup fallback for non-standard producers.
+	for k, cand := range files {
+		if strings.EqualFold(k, target) {
+			return cand
+		}
+	}
+	return nil
+}
+
+// SheetToCSV encodes a parsed worksheet into standard RFC 4180 CSV text,
+// padding sparse rows to the header width as they are written.
 func SheetToCSV(s *SpreadsheetSheet) string {
 	if s == nil {
 		return ""
@@ -116,8 +167,15 @@ func SheetToCSV(s *SpreadsheetSheet) string {
 	if len(s.Headers) > 0 {
 		_ = w.Write(s.Headers)
 	}
+	padded := make([]string, len(s.Headers))
 	for _, r := range s.Rows {
-		_ = w.Write(r)
+		if len(r) >= len(padded) {
+			_ = w.Write(r)
+			continue
+		}
+		n := copy(padded, r)
+		clear(padded[n:])
+		_ = w.Write(padded)
 	}
 	w.Flush()
 	return buf.String()
@@ -152,7 +210,11 @@ func parseXLSXWorkbookMeta(wbFile, relsFile *zip.File) ([]xlsxSheetDef, bool, er
 	}
 	rels := map[string]string{}
 	if relsFile != nil {
-		if data, err := readZipBytes(relsFile); err == nil {
+		data, err := readZipPart(relsFile, maxMetaPartBytes)
+		if errors.Is(err, ErrPreviewTooLarge) {
+			return nil, false, err
+		}
+		if err == nil {
 			var parsed struct {
 				Relationships []struct {
 					ID     string `xml:"Id,attr"`
@@ -167,7 +229,7 @@ func parseXLSXWorkbookMeta(wbFile, relsFile *zip.File) ([]xlsxSheetDef, bool, er
 		}
 	}
 
-	data, err := readZipBytes(wbFile)
+	data, err := readZipPart(wbFile, maxMetaPartBytes)
 	if err != nil {
 		return nil, false, fmt.Errorf("read xl/workbook.xml: %w", err)
 	}
@@ -244,13 +306,19 @@ func parseXLSXWorkbookMeta(wbFile, relsFile *zip.File) ([]xlsxSheetDef, bool, er
 	return defs, date1904, nil
 }
 
-func parseXLSXSharedStrings(f *zip.File) []string {
+// parseXLSXSharedStrings reads the shared string table. A malformed table yields
+// what was read before the damage; one over the preview limits is an error,
+// since cells would otherwise silently show the wrong text.
+func parseXLSXSharedStrings(f *zip.File) ([]string, error) {
 	if f == nil {
-		return nil
+		return nil, nil
 	}
-	rc, err := f.Open()
+	rc, err := openZipPart(f, MaxPreviewPartBytes)
 	if err != nil {
-		return nil
+		if errors.Is(err, ErrPreviewTooLarge) {
+			return nil, err
+		}
+		return nil, nil
 	}
 	defer rc.Close()
 
@@ -258,34 +326,47 @@ func parseXLSXSharedStrings(f *zip.File) []string {
 	var stringsOut []string
 	var inSI bool
 	var cur strings.Builder
+	textBytes := 0
 
 	for {
 		tok, tErr := dec.Token()
 		if tErr != nil {
+			if errors.Is(tErr, ErrPreviewTooLarge) {
+				return nil, tErr
+			}
 			break
 		}
 		switch el := tok.(type) {
 		case xml.StartElement:
 			switch el.Name.Local {
 			case "si":
+				if len(stringsOut) >= MaxXLSXSharedStrings {
+					return nil, fmt.Errorf("shared strings exceed %d entries: %w", MaxXLSXSharedStrings, ErrPreviewTooLarge)
+				}
 				inSI = true
 				cur.Reset()
 			case "t":
 				if inSI {
 					var txt string
 					if dec.DecodeElement(&txt, &el) == nil {
-						cur.WriteString(txt)
+						textBytes += len(txt)
+						if textBytes > MaxXLSXSharedStringBytes {
+							return nil, tooLargeError("shared strings text", MaxXLSXSharedStringBytes)
+						}
+						if cur.Len() < MaxXLSXCellBytes {
+							cur.WriteString(txt)
+						}
 					}
 				}
 			}
 		case xml.EndElement:
 			if el.Name.Local == "si" && inSI {
-				stringsOut = append(stringsOut, cur.String())
+				stringsOut = append(stringsOut, truncateCell(cur.String()))
 				inSI = false
 			}
 		}
 	}
-	return stringsOut
+	return stringsOut, nil
 }
 
 // parseXLSXDateStyles returns a map of xf style index -> format kind ("date", "datetime", "time").
@@ -294,7 +375,9 @@ func parseXLSXDateStyles(f *zip.File) map[int]string {
 	if f == nil {
 		return out
 	}
-	data, err := readZipBytes(f)
+	// Styles only affect date formatting: an unreadable or oversized
+	// styles.xml shows serial numbers instead of failing the preview.
+	data, err := readZipPart(f, maxMetaPartBytes)
 	if err != nil {
 		return out
 	}
@@ -404,9 +487,20 @@ func formatExcelSerialDate(val string, kind string, date1904 bool) (string, bool
 	}
 }
 
-func parseXLSXWorksheet(name string, f *zip.File, shared []string, dateStyles map[int]string, date1904 bool) (*SpreadsheetSheet, error) {
-	rc, err := f.Open()
+func parseXLSXWorksheet(name string, f *zip.File, shared []string, dateStyles map[int]string, date1904 bool, budget *xlsxBudget) (*SpreadsheetSheet, error) {
+	sheet := &SpreadsheetSheet{Name: name}
+	truncate := func(notice string) {
+		sheet.Truncated = true
+		if sheet.Notice == "" {
+			sheet.Notice = notice
+		}
+	}
+	rc, err := openZipPart(f, MaxPreviewPartBytes)
 	if err != nil {
+		if errors.Is(err, ErrPreviewTooLarge) {
+			truncate(err.Error())
+			return sheet, nil
+		}
 		return nil, err
 	}
 	defer rc.Close()
@@ -414,33 +508,40 @@ func parseXLSXWorksheet(name string, f *zip.File, shared []string, dateStyles ma
 	dec := xml.NewDecoder(rc)
 	var rawRows [][]string
 	maxCol := 0
-	truncated := false
-	totalRows := 0
 
 	var inRow bool
-	var curRow []string
+	var curRow []string // scratch row, reused; stored rows are exact-size copies
 	var nextCol int
 
+parse:
 	for {
 		tok, tErr := dec.Token()
 		if tErr == io.EOF {
 			break
 		}
 		if tErr != nil {
+			if errors.Is(tErr, ErrPreviewTooLarge) {
+				// Keep the rows read so far and say why the rest is missing.
+				truncate(tErr.Error())
+				break
+			}
 			return nil, tErr
 		}
 		switch el := tok.(type) {
 		case xml.StartElement:
 			switch el.Name.Local {
 			case "row":
-				totalRows++
+				sheet.TotalRows++
 				if len(rawRows) >= MaxXLSXRowsPerSheet {
-					truncated = true
-					_ = dec.Skip()
-					continue
+					truncate(fmt.Sprintf("showing the first %d rows", MaxXLSXRowsPerSheet))
+					break parse
+				}
+				if budget.rows <= 0 || budget.cells <= 0 || budget.text <= 0 {
+					truncate("workbook preview limit reached")
+					break parse
 				}
 				inRow = true
-				curRow = nil
+				curRow = curRow[:0]
 				nextCol = 0
 			case "c":
 				if !inRow {
@@ -466,16 +567,11 @@ func parseXLSXWorksheet(name string, f *zip.File, shared []string, dateStyles ma
 					_ = dec.Skip()
 					continue
 				}
-				val := decodeXLSXCellValue(dec, cellType, styleStr, shared, dateStyles, date1904)
-				if colIdx >= len(curRow) {
-					grown := make([]string, colIdx+1)
-					copy(grown, curRow)
-					curRow = grown
+				val := truncateCell(decodeXLSXCellValue(dec, cellType, styleStr, shared, dateStyles, date1904))
+				for len(curRow) <= colIdx {
+					curRow = append(curRow, "")
 				}
 				curRow[colIdx] = val
-				if colIdx+1 > maxCol {
-					maxCol = colIdx + 1
-				}
 			}
 		case xml.EndElement:
 			if el.Name.Local == "row" && inRow {
@@ -485,11 +581,27 @@ func parseXLSXWorksheet(name string, f *zip.File, shared []string, dateStyles ma
 				for lastNonEmpty >= 0 && strings.TrimSpace(curRow[lastNonEmpty]) == "" {
 					lastNonEmpty--
 				}
-				if lastNonEmpty >= 0 {
-					rawRows = append(rawRows, curRow[:lastNonEmpty+1])
-				} else if len(rawRows) > 0 {
-					rawRows = append(rawRows, nil)
+				if lastNonEmpty < 0 {
+					if len(rawRows) > 0 {
+						rawRows = append(rawRows, nil)
+						budget.rows--
+					}
+					continue
 				}
+				cells := lastNonEmpty + 1
+				textBytes := 0
+				for _, v := range curRow[:cells] {
+					textBytes += len(v)
+				}
+				if cells > budget.cells || textBytes > budget.text {
+					truncate("workbook preview limit reached")
+					break parse
+				}
+				budget.cells -= cells
+				budget.text -= textBytes
+				budget.rows--
+				rawRows = append(rawRows, slices.Clone(curRow[:cells]))
+				maxCol = max(maxCol, cells)
 			}
 		}
 	}
@@ -499,12 +611,7 @@ func parseXLSXWorksheet(name string, f *zip.File, shared []string, dateStyles ma
 		rawRows = rawRows[:len(rawRows)-1]
 	}
 
-	sheet := &SpreadsheetSheet{
-		Name:      name,
-		TotalRows: totalRows,
-		TotalCols: maxCol,
-		Truncated: truncated,
-	}
+	sheet.TotalCols = maxCol
 	if len(rawRows) == 0 || maxCol == 0 {
 		return sheet, nil
 	}
@@ -524,14 +631,8 @@ func parseXLSXWorksheet(name string, f *zip.File, shared []string, dateStyles ma
 	}
 	sheet.Headers = headers
 	sheet.HeaderRow = 1
-
-	dataRows := make([][]string, 0, max(0, len(rawRows)-1))
-	for _, rr := range rawRows[1:] {
-		row := make([]string, maxCol)
-		copy(row, rr)
-		dataRows = append(dataRows, row)
-	}
-	sheet.Rows = dataRows
+	// Data rows stay sparse; viewers pad them to the header width lazily.
+	sheet.Rows = rawRows[1:]
 	return sheet, nil
 }
 
@@ -647,18 +748,13 @@ func parseCellRefCol(ref string) (int, bool) {
 		} else {
 			break
 		}
+		if col > 1<<24 {
+			// Far past any real column; stop before the arithmetic can wrap.
+			return 1 << 24, true
+		}
 	}
 	if !seen {
 		return 0, false
 	}
 	return col - 1, true
-}
-
-func readZipBytes(f *zip.File) ([]byte, error) {
-	rc, err := f.Open()
-	if err != nil {
-		return nil, err
-	}
-	defer rc.Close()
-	return io.ReadAll(rc)
 }
