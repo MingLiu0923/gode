@@ -362,8 +362,18 @@ func (r *Repo) Status(ctx context.Context) StatusSnapshot {
 	return snap
 }
 
+// literalPathspecs turns repository-relative paths into literal pathspecs so
+// names such as "a[1].go" never also match "a1.go" as a glob.
+func literalPathspecs(relPaths []string) []string {
+	out := make([]string, len(relPaths))
+	for i, p := range relPaths {
+		out[i] = literalPathspec(filepath.ToSlash(p))
+	}
+	return out
+}
+
 func (r *Repo) Stage(ctx context.Context, relPaths ...string) error {
-	args := append([]string{"add", "--"}, relPaths...)
+	args := append([]string{"add", "--"}, literalPathspecs(relPaths)...)
 	_, err := r.run(ctx, args...)
 	return err
 }
@@ -374,7 +384,7 @@ func (r *Repo) StageAll(ctx context.Context) error {
 }
 
 func (r *Repo) Unstage(ctx context.Context, relPaths ...string) error {
-	args := append([]string{"reset", "HEAD", "--"}, relPaths...)
+	args := append([]string{"reset", "HEAD", "--"}, literalPathspecs(relPaths)...)
 	_, err := r.run(ctx, args...)
 	return err
 }
@@ -390,7 +400,7 @@ func (r *Repo) DiscardUntracked(ctx context.Context, relPath string) error {
 	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || filepath.IsAbs(relPath) {
 		return fmt.Errorf("refusing to clean unsafe path %q", relPath)
 	}
-	_, err := r.run(ctx, "clean", "-fd", "--", clean)
+	_, err := r.run(ctx, "clean", "-fd", "--", literalPathspec(clean))
 	return err
 }
 
@@ -401,10 +411,10 @@ func (r *Repo) Discard(ctx context.Context, relPath string) error {
 		return fmt.Errorf("discard path is empty")
 	}
 	// Check whether path is tracked in index; if not, clean safely with -fd.
-	if ls, err := r.run(ctx, "ls-files", "--error-unmatch", "--", rel); err != nil || strings.TrimSpace(ls) == "" {
+	if ls, err := r.run(ctx, "ls-files", "--error-unmatch", "--", literalPathspec(rel)); err != nil || strings.TrimSpace(ls) == "" {
 		return r.DiscardUntracked(ctx, rel)
 	}
-	_, err := r.run(ctx, "checkout", "--", rel)
+	_, err := r.run(ctx, "checkout", "--", literalPathspec(rel))
 	return err
 }
 
@@ -590,7 +600,9 @@ func (r *Repo) Reset(ctx context.Context, ref string, mode string) error {
 	if ref == "" {
 		ref = "HEAD"
 	}
-	_, err := r.run(ctx, "reset", "--"+mode, ref)
+	// The trailing "--" forces ref to be a revision: a missing ref must never
+	// be reinterpreted as a path to reset.
+	_, err := r.run(ctx, "reset", "--"+mode, ref, "--")
 	return err
 }
 

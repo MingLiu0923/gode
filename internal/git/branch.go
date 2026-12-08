@@ -223,7 +223,9 @@ func quickWorktreeStats(ctx context.Context, wtPath string) (dirty, ahead, behin
 }
 
 func (r *Repo) Checkout(ctx context.Context, branch string) error {
-	_, err := r.run(ctx, "checkout", branch)
+	// The trailing "--" forces branch to be a revision: a missing branch must
+	// never be reinterpreted as a path whose edits checkout would discard.
+	_, err := r.run(ctx, "checkout", branch, "--")
 	return err
 }
 

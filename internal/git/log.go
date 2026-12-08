@@ -197,8 +197,10 @@ func (r *Repo) logInternal(ctx context.Context, filter LogFilter, follow bool) [
 	if hasIgnoreCase {
 		args = append(args, "-i")
 	}
+	// Path filters come from exact file/dir picks (not typed patterns), so match
+	// them literally; a directory still matches everything below it.
 	if p := filepath.ToSlash(strings.TrimSpace(filter.Path)); p != "" {
-		args = append(args, "--", p)
+		args = append(args, "--", literalPathspec(p))
 	}
 
 	var commits []Commit
@@ -233,7 +235,7 @@ func (r *Repo) logInternal(ctx context.Context, filter LogFilter, follow bool) [
 				}
 				shaArgs = append(shaArgs, resolved)
 				if p := filepath.ToSlash(strings.TrimSpace(filter.Path)); p != "" {
-					shaArgs = append(shaArgs, "--", p)
+					shaArgs = append(shaArgs, "--", literalPathspec(p))
 				}
 				if oneOut, err := r.run(ctx, shaArgs...); err == nil {
 					extra := parseGitLogRecords(oneOut)

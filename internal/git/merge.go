@@ -302,7 +302,7 @@ func (r *Repo) ResolveSideQuickly(ctx context.Context, relPath, side string) err
 	if side == "theirs" {
 		flag = "--theirs"
 	}
-	if _, err := r.run(ctx, "checkout", flag, "--", relPath); err != nil {
+	if _, err := r.run(ctx, "checkout", flag, "--", literalPathspec(filepath.ToSlash(relPath))); err != nil {
 		return err
 	}
 	return r.Stage(ctx, relPath)

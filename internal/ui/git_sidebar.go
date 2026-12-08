@@ -783,7 +783,7 @@ func (a *App) gitFileRow(c *ui.Context, p theme.Palette, f git.FileStatus, stage
 						acted = true
 						rel := f.RelPath
 						a.runDiffGitOp(nil, rel, a.tr("放弃更改 ", "Discard ")+base, func(ctx context.Context) error {
-							return a.gitRepo.DiscardFile(ctx, rel)
+							return a.gitRepo.DiscardFileExact(ctx, rel)
 						})
 					}
 					if wincIconBtn(c, p, "stg:"+f.RelPath, theme.IconPlus, 18, false, false, a.tr("暂存文件", "Stage File")) {
@@ -845,7 +845,7 @@ func (a *App) gitFileRow(c *ui.Context, p theme.Palette, f git.FileStatus, stage
 			}
 			if m.Item(a.tr("放弃更改 (Discard)", "Discard Changes")).Danger().Chosen() {
 				a.runDiffGitOp(nil, rel, a.tr("放弃更改 ", "Discard ")+filepath.Base(rel), func(ctx context.Context) error {
-					return a.gitRepo.DiscardFile(ctx, rel)
+					return a.gitRepo.DiscardFileExact(ctx, rel)
 				})
 			}
 		}
