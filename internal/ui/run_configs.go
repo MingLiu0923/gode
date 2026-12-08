@@ -83,6 +83,42 @@ func (a *App) openRunConfigForEdit(rc config.RunConfig) {
 	a.persistRunConfigs()
 }
 
+// uniqueRunConfigName returns the first "Go Build #n" (counting from the number of
+// saved configurations + 1) that no saved configuration uses yet.
+func (a *App) uniqueRunConfigName() string {
+	taken := make(map[string]bool, len(a.runConfigs.Configs))
+	for _, rc := range a.runConfigs.Configs {
+		taken[rc.Name] = true
+	}
+	for n := len(a.runConfigs.Configs) + 1; ; n++ {
+		if name := fmt.Sprintf("Go Build #%d", n); !taken[name] {
+			return name
+		}
+	}
+}
+
+// newRunConfig always appends a fresh, uniquely named Go Main configuration for the
+// workspace's first main package and opens the Run/Debug dialog on it. Unlike
+// openRunConfigModal's prefill (used by gutter ▶ entry points, which intentionally
+// reuse a matching configuration) it never selects an existing one.
+func (a *App) newRunConfig() {
+	pkg := "."
+	if mains := a.workspaceMainPackages(); len(mains) > 0 {
+		pkg = mains[0]
+	}
+	rc := config.RunConfig{
+		Name:    a.uniqueRunConfigName(),
+		Kind:    "go-run",
+		Mode:    "debug",
+		Package: pkg,
+	}
+	a.runConfigs.Configs = append(a.runConfigs.Configs, rc)
+	a.runConfigSelIdx = len(a.runConfigs.Configs) - 1
+	a.runConfigs.Active = rc.Name
+	a.runConfigOpen = true
+	a.persistRunConfigs()
+}
+
 func (a *App) openRunConfigModal(prefill *config.RunConfig) {
 	a.runConfigOpen = true
 	if prefill != nil {
@@ -183,20 +219,7 @@ func (a *App) runConfigModal(c *ui.Context, p theme.Palette) {
 				theme.DrawIcon(c, theme.IconPlay, 12.5, p.GitAdd)
 				ui.Text(c, "运行与调试配置 (Run / Debug Configurations)").FontSize(13).Bold().TextColor(p.Text).Grow(1)
 				if wincPillBtn(c, p, "rc-add", "+ 新建配置", false) {
-					n := len(a.runConfigs.Configs) + 1
-					defaultPkg := "."
-					if mains := a.workspaceMainPackages(); len(mains) > 0 {
-						defaultPkg = mains[0]
-					}
-					rc := config.RunConfig{
-						Name:    fmt.Sprintf("Go Build #%d", n),
-						Mode:    "debug",
-						Package: defaultPkg,
-					}
-					a.runConfigs.Configs = append(a.runConfigs.Configs, rc)
-					a.runConfigSelIdx = len(a.runConfigs.Configs) - 1
-					a.runConfigs.Active = rc.Name
-					a.persistRunConfigs()
+					a.newRunConfig()
 				}
 				if wincIconBtn(c, p, "rc-close", theme.IconClose, 22, false, false, "关闭") {
 					a.runConfigOpen = false

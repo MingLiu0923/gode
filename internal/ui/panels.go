@@ -1112,17 +1112,7 @@ func (a *App) terminalHeaderView(c *ui.Context, p theme.Palette, diags []engineD
 					a.openRunConfigModal(nil)
 				}
 				if m.Item(a.tr("+ 新建运行/调试配置…", "+ New Run / Debug Configuration…")).Chosen() {
-					n := len(a.runConfigs.Configs) + 1
-					defaultPkg := "."
-					if mains := a.workspaceMainPackages(); len(mains) > 0 {
-						defaultPkg = mains[0]
-					}
-					a.openRunConfigModal(&config.RunConfig{
-						Name:    fmt.Sprintf("Go Build #%d", n),
-						Kind:    "go-run",
-						Mode:    "debug",
-						Package: defaultPkg,
-					})
+					a.newRunConfig()
 				}
 				m.Separator()
 				if len(allRunConfigs) == 0 {
