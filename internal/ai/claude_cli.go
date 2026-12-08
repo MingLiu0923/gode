@@ -1,0 +1,706 @@
+package ai
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const (
+	// Claude native write tools disabled in Agent mode so file mutations route
+	// through Gode's MCP server -> live editor.Buffer + Pre-Turn Checkpoint.
+	claudeAgentDisallowedTools = "Edit,Write,NotebookEdit"
+
+	// Read-only Gode MCP tools allowed in Plan/Ask mode.
+	claudeReadOnlyAllowedTools = "mcp__gode__workspace_roots,mcp__gode__workspace_files,mcp__gode__workspace_search,mcp__gode__editor_context,mcp__gode__editor_read,mcp__gode__lsp_diagnostics,mcp__gode__lsp_hover,mcp__gode__lsp_definition,mcp__gode__lsp_references,mcp__gode__lsp_implementations,mcp__gode__lsp_symbols,mcp__gode__lsp_type_definition,mcp__gode__lsp_workspace_symbols,mcp__gode__lsp_code_actions,mcp__gode__debug_list_breakpoints,mcp__gode__debug_state,mcp__gode__git_status,mcp__gode__git_diff,mcp__gode__git_log,mcp__gode__git_blame"
+
+	// Mutating tools explicitly blocked in Plan/Ask mode.
+	claudeReadOnlyDisallowedTools = "Edit,Write,NotebookEdit,Bash,mcp__gode__editor_edit,mcp__gode__editor_save,mcp__gode__workspace_create_file,mcp__gode__workspace_rename_path,mcp__gode__workspace_delete_path,mcp__gode__lsp_format,mcp__gode__lsp_rename,mcp__gode__lsp_apply_code_action,mcp__gode__go_test_run,mcp__gode__go_profile,mcp__gode__go_build,mcp__gode__go_vet,mcp__gode__debug_toggle_breakpoint,mcp__gode__debug_launch,mcp__gode__debug_control,mcp__gode__debug_eval,mcp__gode__git_stage,mcp__gode__git_commit"
+)
+
+// DetectClaudeCLI auto-discovers a local `claude` CLI binary and queries its version.
+func DetectClaudeCLI() CLIStatus {
+	st := CLIStatus{Name: "Claude Code"}
+	bin := resolveClaudeBinary("")
+	if bin == "" {
+		st.Error = "未在 PATH 或 ~/.local/bin 中检测到 claude 命令"
+		return st
+	}
+	st.Installed = true
+	st.Path = bin
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, bin, "--version").CombinedOutput()
+	if err == nil {
+		line := strings.TrimSpace(strings.Split(strings.TrimSpace(string(out)), "\n")[0])
+		st.Version = line
+	}
+	return st
+}
+
+func resolveClaudeBinary(customPath string) string {
+	if p := strings.TrimSpace(customPath); p != "" {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			return p
+		}
+		if found, err := exec.LookPath(p); err == nil {
+			return found
+		}
+	}
+	if found, err := exec.LookPath("claude"); err == nil {
+		return found
+	}
+	home, _ := os.UserHomeDir()
+	candidates := []string{
+		filepath.Join(home, ".local", "bin", "claude"),
+		"/opt/homebrew/bin/claude",
+		"/usr/local/bin/claude",
+	}
+	for _, c := range candidates {
+		if c == "" {
+			continue
+		}
+		if info, err := os.Stat(c); err == nil && !info.IsDir() {
+			return c
+		}
+	}
+	return ""
+}
+
+// ClaudeCLIBackend bridges Gode's built-in AI sidebar to a locally installed
+// `claude` CLI process using `-p --output-format stream-json` with Gode's
+// multi-root MCP server injected via `--mcp-config`.
+type ClaudeCLIBackend struct {
+	BinaryPath     string // optional override; auto-detected when empty
+	GodeBinaryPath string // optional override for `gode --mcp`; defaults to os.Executable()
+	DefaultModel   string // optional model alias/ID override
+}
+
+func (b *ClaudeCLIBackend) ID() string        { return "claude_cli" }
+func (b *ClaudeCLIBackend) Name() string      { return "Claude Code" }
+func (b *ClaudeCLIBackend) Kind() BackendKind { return BackendClaudeCLI }
+
+func (b *ClaudeCLIBackend) Capabilities() BackendCapabilities {
+	return BackendCapabilities{
+		SupportsTokenCount:   false,
+		SupportsNativeResume: true,
+		SupportsDirectTools:  false,
+		SupportsEffort:       true,
+		SupportsServiceTier:  true,
+		PermissionModeLabel:  "经 Gode MCP 缓冲审阅",
+	}
+}
+
+// BuildClaudeArgs constructs the exact `claude` CLI arguments for req.
+// Exported for deterministic unit testing.
+func BuildClaudeArgs(req TurnRequest, mcpConfigPath, defaultModel string) []string {
+	args := []string{
+		"-p",
+		"--output-format", "stream-json",
+		"--verbose",
+		"--include-partial-messages",
+	}
+
+	if mcpConfigPath != "" {
+		args = append(args, "--mcp-config", mcpConfigPath)
+	}
+
+	// Pass all attached secondary multi-root folders so even read-only native
+	// CLI tools (Read/Glob/Grep) can access every mounted project cleanly.
+	for i, r := range req.WorkspaceRoots {
+		if i == 0 || strings.TrimSpace(r.Dir) == "" {
+			continue
+		}
+		args = append(args, "--add-dir", r.Dir)
+	}
+
+	mode := req.Mode
+	if mode == "" {
+		mode = ModeAgent
+	}
+	switch mode {
+	case ModePlan, ModeAsk:
+		args = append(args,
+			"--permission-mode", "plan",
+			"--allowedTools", claudeReadOnlyAllowedTools,
+			"--disallowedTools", claudeReadOnlyDisallowedTools,
+		)
+	default:
+		// Agent mode: map Gode's unified ApprovalPolicy to Claude CLI's native
+		// --permission-mode AND route file edits through Gode's MCP tools so live
+		// buffers, Pre-Turn Checkpoints, and Hunk review work seamlessly.
+		cliPermMode := "acceptEdits"
+		switch req.Approval {
+		case ApprovalAuto:
+			cliPermMode = "auto"
+		case ApprovalBypass:
+			cliPermMode = "bypassPermissions"
+		case ApprovalReadOnly:
+			cliPermMode = "dontAsk"
+		}
+		args = append(args,
+			"--permission-mode", cliPermMode,
+			"--allowedTools", "mcp__gode__*",
+			"--disallowedTools", claudeAgentDisallowedTools,
+		)
+	}
+
+	if sid := strings.TrimSpace(req.CLISessionID); sid != "" {
+		args = append(args, "--resume", sid)
+		if req.ForkCLISession {
+			args = append(args, "--fork-session")
+		}
+	}
+
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		model = strings.TrimSpace(defaultModel)
+	}
+	if model != "" && !strings.EqualFold(model, "default") {
+		args = append(args, "--model", model)
+	}
+
+	if effort := strings.TrimSpace(req.Effort); effort != "" && !strings.EqualFold(effort, "default") {
+		args = append(args, "--effort", effort)
+	}
+	if IsFastServiceTier(req.ServiceTier) {
+		args = append(args, "--settings", `{"fastMode":true}`)
+	}
+
+	if sysPrompt := buildGodeSystemPrompt(req); sysPrompt != "" {
+		args = append(args, "--append-system-prompt", sysPrompt)
+	}
+
+	return args
+}
+
+func buildGodeSystemPrompt(req TurnRequest) string {
+	var sb strings.Builder
+	sb.WriteString("You are running embedded inside the Gode native IDE sidebar.\n")
+	if len(req.WorkspaceRoots) > 1 {
+		sb.WriteString("This is a MULTI-ROOT workspace with the following mounted roots:\n")
+		for i, r := range req.WorkspaceRoots {
+			role := "attached"
+			if i == 0 {
+				role = "primary"
+			}
+			fmt.Fprintf(&sb, "- %s (%s): %s\n", r.Name, role, r.Dir)
+		}
+		sb.WriteString("Use virtual paths '<rootName>/<relPath>' (or absolute paths) with mcp__gode__* tools, and pass the 'root' parameter when targeting a specific repo/module for go_test_run, go_build, go_vet, or git_* tools.\n")
+	}
+	if scope := strings.TrimSpace(req.ScopeRoot); scope != "" {
+		fmt.Fprintf(&sb, "The user scoped this request to workspace root %q; prioritize inspecting and editing files in that root.\n", scope)
+	}
+	if req.ActiveFile != "" {
+		fmt.Fprintf(&sb, "Active editor file: %s\n", req.ActiveFile)
+	}
+	if req.Mode == ModePlan {
+		sb.WriteString("MODE=PLAN: Read-only exploration only. Do not modify files or run mutating commands; produce a concise, actionable implementation plan.\n")
+	} else if req.Mode == ModeAsk {
+		sb.WriteString("MODE=ASK: Answer concisely based on workspace context without modifying files.\n")
+	} else {
+		sb.WriteString("Always prefer mcp__gode__editor_edit and mcp__gode__workspace_create_file for file changes (do NOT use shell redirection to edit source files) so edits appear live in the editor with checkpoint undo and hunk review. Use mcp__gode__lsp_* for Go type/reference lookups and mcp__gode__go_test_run to verify tests.\n")
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+func buildPromptWithAttachments(req TurnRequest) string {
+	var sb strings.Builder
+	if len(req.Attachments) > 0 {
+		sb.WriteString("<gode_context>\n")
+		for _, att := range req.Attachments {
+			fmt.Fprintf(&sb, "[%s: %s]\n", att.Kind, att.Label)
+			if strings.TrimSpace(att.Content) != "" {
+				sb.WriteString(att.Content)
+				if !strings.HasSuffix(att.Content, "\n") {
+					sb.WriteByte('\n')
+				}
+			}
+		}
+		sb.WriteString("</gode_context>\n\n")
+	}
+	// If switching from another backend (no CLISessionID yet) with prior history,
+	// include a compact transcript summary so conversation continuity is preserved.
+	if strings.TrimSpace(req.CLISessionID) == "" && len(req.History) > 0 {
+		sb.WriteString("<prior_conversation>\n")
+		start := 0
+		if len(req.History) > 8 {
+			start = len(req.History) - 8
+		}
+		for _, m := range req.History[start:] {
+			txt := strings.TrimSpace(m.PlainText())
+			if txt == "" {
+				continue
+			}
+			if len(txt) > 1200 {
+				txt = txt[:1200] + "…"
+			}
+			fmt.Fprintf(&sb, "%s: %s\n", strings.ToUpper(m.Role), txt)
+		}
+		sb.WriteString("</prior_conversation>\n\n")
+	}
+	sb.WriteString(strings.TrimSpace(req.Prompt))
+	return sb.String()
+}
+
+func writeTempMCPConfig(godeBin, primaryRoot string) (string, error) {
+	if strings.TrimSpace(godeBin) == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			return "", fmt.Errorf("locate gode executable: %w", err)
+		}
+		godeBin = exe
+	}
+	if strings.TrimSpace(primaryRoot) == "" {
+		primaryRoot = "."
+	}
+	payload := map[string]any{
+		"mcpServers": map[string]any{
+			"gode": map[string]any{
+				"command": godeBin,
+				"args":    []string{"--mcp", primaryRoot},
+			},
+		},
+	}
+	raw, err := json.MarshalIndent(payload, "", "  ")
+	if err != nil {
+		return "", err
+	}
+	f, err := os.CreateTemp("", "gode-claude-mcp-*.json")
+	if err != nil {
+		return "", err
+	}
+	path := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", err
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return "", err
+	}
+	return path, nil
+}
+
+// RunTurn spawns the local `claude` CLI in stream-json mode and streams normalized
+// Events into emit until completion or ctx cancellation.
+func (b *ClaudeCLIBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Event)) error {
+	bin := resolveClaudeBinary(b.BinaryPath)
+	if bin == "" {
+		err := errors.New("未检测到本机 claude CLI，请先安装 Claude Code 或在设置中指定路径")
+		emit(Event{Kind: EventError, Err: err.Error()})
+		return err
+	}
+
+	primaryRoot := strings.TrimSpace(req.PrimaryRoot)
+	if primaryRoot == "" && len(req.WorkspaceRoots) > 0 {
+		primaryRoot = req.WorkspaceRoots[0].Dir
+	}
+	mcpCfgPath, err := writeTempMCPConfig(b.GodeBinaryPath, primaryRoot)
+	if err != nil {
+		emit(Event{Kind: EventError, Err: err.Error()})
+		return err
+	}
+	defer os.Remove(mcpCfgPath)
+
+	args := BuildClaudeArgs(req, mcpCfgPath, b.DefaultModel)
+	cmd := exec.Command(bin, args...)
+	if primaryRoot != "" {
+		cmd.Dir = primaryRoot
+	}
+	cmd.Env = os.Environ()
+	configureChildProcGroup(cmd)
+	cmd.Stdin = strings.NewReader(buildPromptWithAttachments(req))
+
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		emit(Event{Kind: EventError, Err: err.Error()})
+		return err
+	}
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		err = fmt.Errorf("启动 claude CLI 失败: %w", err)
+		emit(Event{Kind: EventError, Err: err.Error()})
+		return err
+	}
+
+	// Watch context cancellation so clicking Stop (⌘.) terminates the whole process group.
+	doneWatch := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			killChildProcGroup(cmd)
+		case <-doneWatch:
+		}
+	}()
+
+	parser := newClaudeStreamParser(emit)
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		parser.FeedLine(line)
+	}
+	scanErr := scanner.Err()
+	waitErr := cmd.Wait()
+	close(doneWatch)
+
+	if ctx.Err() != nil {
+		emit(Event{Kind: EventDone, StopReason: "cancelled"})
+		return ctx.Err()
+	}
+	if scanErr != nil && !parser.sawDone {
+		emit(Event{Kind: EventError, Err: scanErr.Error()})
+		return scanErr
+	}
+	if waitErr != nil && !parser.sawError {
+		msg := strings.TrimSpace(stderrBuf.String())
+		if msg == "" {
+			msg = waitErr.Error()
+		}
+		emit(Event{Kind: EventError, Err: "claude CLI 退出异常: " + msg})
+		return fmt.Errorf("claude CLI exited: %s", msg)
+	}
+	if !parser.sawDone {
+		emit(Event{Kind: EventDone, StopReason: "end_turn"})
+	}
+	return nil
+}
+
+// --- Claude Code stream-json NDJSON parser ---
+
+type claudeStreamParser struct {
+	emit func(Event)
+
+	// Per-turn dedup flags so partial stream_event chunks aren't duplicated
+	// when the full `assistant` message envelope arrives afterwards.
+	streamedTextThisMsg     bool
+	streamedThinkingThisMsg bool
+
+	// Active partial content block tracking (by content_block index).
+	blockKinds     map[int]string
+	blockToolIDs   map[int]string
+	blockToolNames map[int]string
+	blockToolInput map[int]*strings.Builder
+
+	// Tool call start timestamps and metadata for duration + result matching.
+	startedTools map[string]claudeToolState
+	emittedTools map[string]bool
+
+	sawDone  bool
+	sawError bool
+}
+
+type claudeToolState struct {
+	name      string
+	startedAt time.Time
+	inputJSON string
+}
+
+func newClaudeStreamParser(emit func(Event)) *claudeStreamParser {
+	return &claudeStreamParser{
+		emit:           emit,
+		blockKinds:     make(map[int]string),
+		blockToolIDs:   make(map[int]string),
+		blockToolNames: make(map[int]string),
+		blockToolInput: make(map[int]*strings.Builder),
+		startedTools:   make(map[string]claudeToolState),
+		emittedTools:   make(map[string]bool),
+	}
+}
+
+func (p *claudeStreamParser) FeedLine(line string) {
+	var env struct {
+		Type          string          `json:"type"`
+		Subtype       string          `json:"subtype"`
+		SessionID     string          `json:"session_id"`
+		Model         string          `json:"model"`
+		SlashCommands []string        `json:"slash_commands"`
+		Skills        []string        `json:"skills"`
+		IsError       bool            `json:"is_error"`
+		Result        string          `json:"result"`
+		TotalCost     float64         `json:"total_cost_usd"`
+		StopReason    string          `json:"stop_reason"`
+		Event         json.RawMessage `json:"event"`
+		Message       json.RawMessage `json:"message"`
+		Usage         struct {
+			InputTokens  int `json:"input_tokens"`
+			OutputTokens int `json:"output_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal([]byte(line), &env); err != nil {
+		return
+	}
+
+	switch env.Type {
+	case "system":
+		if env.Subtype == "init" || env.SessionID != "" {
+			p.emit(Event{
+				Kind:          EventSessionInit,
+				CLISessionID:  env.SessionID,
+				Model:         env.Model,
+				SlashCommands: env.SlashCommands,
+				Skills:        env.Skills,
+			})
+		}
+
+	case "stream_event":
+		p.handleStreamEvent(env.Event)
+
+	case "assistant":
+		p.handleAssistantMessage(env.Message)
+
+	case "user":
+		p.handleUserToolResults(env.Message)
+
+	case "result":
+		if env.SessionID != "" {
+			p.emit(Event{Kind: EventSessionInit, CLISessionID: env.SessionID})
+		}
+		if env.Usage.InputTokens > 0 || env.Usage.OutputTokens > 0 || env.TotalCost > 0 {
+			p.emit(Event{
+				Kind:         EventUsage,
+				InputTokens:  env.Usage.InputTokens,
+				OutputTokens: env.Usage.OutputTokens,
+				CostUSD:      env.TotalCost,
+				ManagedByCLI: true,
+			})
+		}
+		if env.IsError {
+			p.sawError = true
+			msg := strings.TrimSpace(env.Result)
+			if msg == "" {
+				msg = "Claude CLI 执行失败"
+			}
+			p.emit(Event{Kind: EventError, Err: msg})
+		}
+		p.sawDone = true
+		reason := env.StopReason
+		if reason == "" {
+			reason = "end_turn"
+		}
+		p.emit(Event{Kind: EventDone, StopReason: reason})
+	}
+}
+
+func (p *claudeStreamParser) handleStreamEvent(raw json.RawMessage) {
+	if len(raw) == 0 {
+		return
+	}
+	var ev struct {
+		Type         string `json:"type"`
+		Index        int    `json:"index"`
+		ContentBlock struct {
+			Type string `json:"type"`
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"content_block"`
+		Delta struct {
+			Type        string `json:"type"`
+			Text        string `json:"text"`
+			Thinking    string `json:"thinking"`
+			PartialJSON string `json:"partial_json"`
+		} `json:"delta"`
+	}
+	if err := json.Unmarshal(raw, &ev); err != nil {
+		return
+	}
+
+	switch ev.Type {
+	case "message_start":
+		p.streamedTextThisMsg = false
+		p.streamedThinkingThisMsg = false
+		p.blockKinds = make(map[int]string)
+		p.blockToolIDs = make(map[int]string)
+		p.blockToolNames = make(map[int]string)
+		p.blockToolInput = make(map[int]*strings.Builder)
+
+	case "content_block_start":
+		p.blockKinds[ev.Index] = ev.ContentBlock.Type
+		if ev.ContentBlock.Type == "tool_use" {
+			p.blockToolIDs[ev.Index] = ev.ContentBlock.ID
+			p.blockToolNames[ev.Index] = ev.ContentBlock.Name
+			p.blockToolInput[ev.Index] = &strings.Builder{}
+			p.startedTools[ev.ContentBlock.ID] = claudeToolState{
+				name:      ev.ContentBlock.Name,
+				startedAt: time.Now(),
+			}
+		}
+
+	case "content_block_delta":
+		switch ev.Delta.Type {
+		case "text_delta":
+			if ev.Delta.Text != "" {
+				p.streamedTextThisMsg = true
+				p.emit(Event{Kind: EventTextDelta, Text: ev.Delta.Text})
+			}
+		case "thinking_delta":
+			if ev.Delta.Thinking != "" {
+				p.streamedThinkingThisMsg = true
+				p.emit(Event{Kind: EventThinkingDelta, Text: ev.Delta.Thinking})
+			}
+		case "input_json_delta":
+			if sb := p.blockToolInput[ev.Index]; sb != nil {
+				sb.WriteString(ev.Delta.PartialJSON)
+			}
+		}
+
+	case "content_block_stop":
+		if p.blockKinds[ev.Index] == "tool_use" {
+			id := p.blockToolIDs[ev.Index]
+			name := p.blockToolNames[ev.Index]
+			inputJSON := ""
+			if sb := p.blockToolInput[ev.Index]; sb != nil {
+				inputJSON = sb.String()
+			}
+			p.emitToolStartOnce(id, name, inputJSON)
+		}
+	}
+}
+
+func (p *claudeStreamParser) handleAssistantMessage(raw json.RawMessage) {
+	if len(raw) == 0 {
+		return
+	}
+	var msg struct {
+		Model   string `json:"model"`
+		Content []struct {
+			Type     string          `json:"type"`
+			Text     string          `json:"text"`
+			Thinking string          `json:"thinking"`
+			ID       string          `json:"id"`
+			Name     string          `json:"name"`
+			Input    json.RawMessage `json:"input"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		return
+	}
+	for _, blk := range msg.Content {
+		switch blk.Type {
+		case "thinking":
+			if !p.streamedThinkingThisMsg && blk.Thinking != "" {
+				p.emit(Event{Kind: EventThinkingDelta, Text: blk.Thinking})
+			}
+		case "text":
+			if !p.streamedTextThisMsg && blk.Text != "" {
+				p.emit(Event{Kind: EventTextDelta, Text: blk.Text})
+			}
+		case "tool_use":
+			p.emitToolStartOnce(blk.ID, blk.Name, string(blk.Input))
+		}
+	}
+	// Reset partial flags for the next assistant message in a multi-step tool loop.
+	p.streamedTextThisMsg = false
+	p.streamedThinkingThisMsg = false
+}
+
+func (p *claudeStreamParser) emitToolStartOnce(id, name, inputJSON string) {
+	if id == "" || p.emittedTools[id] {
+		return
+	}
+	p.emittedTools[id] = true
+	st, ok := p.startedTools[id]
+	if !ok {
+		st = claudeToolState{name: name, startedAt: time.Now()}
+	}
+	st.inputJSON = inputJSON
+	p.startedTools[id] = st
+
+	meta := ClassifyTool(name, inputJSON)
+	p.emit(Event{
+		Kind:        EventToolStart,
+		ToolCallID:  id,
+		ToolName:    meta.CanonicalName,
+		DisplayVerb: meta.Verb,
+		Target:      meta.Target,
+		InputJSON:   inputJSON,
+		ReadOnly:    meta.ReadOnly,
+		FilePath:    meta.FilePath,
+	})
+}
+
+func (p *claudeStreamParser) handleUserToolResults(raw json.RawMessage) {
+	if len(raw) == 0 {
+		return
+	}
+	var msg struct {
+		Content []struct {
+			Type      string          `json:"type"`
+			ToolUseID string          `json:"tool_use_id"`
+			IsError   bool            `json:"is_error"`
+			Content   json.RawMessage `json:"content"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(raw, &msg); err != nil {
+		return
+	}
+	for _, blk := range msg.Content {
+		if blk.Type != "tool_result" || blk.ToolUseID == "" {
+			continue
+		}
+		outText := extractToolResultText(blk.Content)
+		st := p.startedTools[blk.ToolUseID]
+		var durMs int64
+		if !st.startedAt.IsZero() {
+			durMs = time.Since(st.startedAt).Milliseconds()
+		}
+		meta := ClassifyTool(st.name, st.inputJSON)
+		p.emit(Event{
+			Kind:        EventToolDone,
+			ToolCallID:  blk.ToolUseID,
+			ToolName:    meta.CanonicalName,
+			DisplayVerb: meta.Verb,
+			Target:      meta.Target,
+			Output:      outText,
+			ReadOnly:    meta.ReadOnly,
+			IsError:     blk.IsError,
+			DurationMs:  durMs,
+			FilePath:    meta.FilePath,
+		})
+	}
+}
+
+func extractToolResultText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err == nil {
+		return s
+	}
+	var arr []struct {
+		Type string `json:"type"`
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal(raw, &arr); err == nil {
+		var parts []string
+		for _, item := range arr {
+			if item.Text != "" {
+				parts = append(parts, item.Text)
+			}
+		}
+		return strings.Join(parts, "\n")
+	}
+	return string(raw)
+}

@@ -1,0 +1,1718 @@
+package ai
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	acpProtocolVersion   = 1
+	acpInitTimeout       = 25 * time.Second
+	acpCancelGracePeriod = 600 * time.Millisecond
+	acpMaxStderrBytes    = 16 * 1024
+)
+
+// ACPProbeStatus captures the live connectivity and capability state reported
+// by an ACP CLI during initialize + session/new probing.
+type ACPProbeStatus struct {
+	Probed       bool      `json:"probed"`
+	Connected    bool      `json:"connected"`
+	AgentName    string    `json:"agent_name,omitempty"`
+	AgentVersion string    `json:"agent_version,omitempty"`
+	ModelCount   int       `json:"model_count,omitempty"`
+	CurrentModel string    `json:"current_model,omitempty"`
+	Error        string    `json:"error,omitempty"`
+	ProbedAt     time.Time `json:"probed_at,omitempty"`
+}
+
+// ACPBackend bridges Gode's AI sidebar to any Agent Client Protocol (ACP)
+// JSON-RPC 2.0 stdio CLI (Antigravity `agy`, Cursor `cursor-agent`,
+// `codex-acp`, `opencode`, `gemini`, `goose`, custom `*-acp`, etc.).
+type ACPBackend struct {
+	Info           DiscoveredACP
+	GodeBinaryPath string
+	Broker         *ApprovalBroker
+
+	mu                  sync.Mutex
+	procs               map[string]*acpSessionProc // keyed by Gode sessionID
+	warmProc            *acpSessionProc            // pre-warmed session from ProbeCapabilities
+	cachedModels        []ModelOption
+	cachedEfforts       []string
+	cachedSlashCommands []string
+	currentModel        string
+	effortConfigID      string
+	fastConfigID        string
+	fastOnValue         string
+	fastOffValue        string
+	collabConfigID      string
+	availableModes      map[string]bool
+	probeStatus         ACPProbeStatus
+}
+
+func (b *ACPBackend) ID() string        { return b.Info.ID }
+func (b *ACPBackend) Name() string      { return b.Info.Name }
+func (b *ACPBackend) Kind() BackendKind { return BackendACP }
+func (b *ACPBackend) Spec() DiscoveredACP {
+	cp := b.Info
+	cp.Args = append([]string(nil), b.Info.Args...)
+	return cp
+}
+
+func (b *ACPBackend) Capabilities() BackendCapabilities {
+	b.mu.Lock()
+	hasFast := b.fastConfigID != ""
+	b.mu.Unlock()
+	return BackendCapabilities{
+		SupportsTokenCount:   false,
+		SupportsNativeResume: true,
+		SupportsDirectTools:  false,
+		SupportsEffort:       true,
+		SupportsServiceTier:  hasFast,
+		PermissionModeLabel:  "ACP 协议 + Gode MCP",
+	}
+}
+
+// AvailableModels returns any clean, deduplicated models reported by the ACP
+// server during probe or session initialization.
+func (b *ACPBackend) AvailableModels() []ModelOption {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.cachedModels) == 0 {
+		return nil
+	}
+	out := make([]ModelOption, len(b.cachedModels))
+	copy(out, b.cachedModels)
+	return out
+}
+
+// CurrentModel returns the ACP server's default/active model ID reported by session/new.
+func (b *ACPBackend) CurrentModel() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.currentModel
+}
+
+// CachedSlashCommands returns any slash commands advertised by the ACP server.
+func (b *ACPBackend) CachedSlashCommands() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]string(nil), b.cachedSlashCommands...)
+}
+
+// ProbeStatus returns the most recent live ACP connection & capability probe result.
+func (b *ACPBackend) ProbeStatus() ACPProbeStatus {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.probeStatus
+}
+
+// ProbeCapabilities connects to the ACP CLI (`initialize` + `session/new`),
+// populates models, efforts, Fast Mode, modes, slash commands, and agent version,
+// and keeps the warmed session ready for the next fresh conversation turn.
+func (b *ACPBackend) ProbeCapabilities(ctx context.Context, primaryRoot string) error {
+	if strings.TrimSpace(b.Info.Path) == "" {
+		err := fmt.Errorf("%s 可执行路径为空", b.Info.Name)
+		b.recordProbeError(err)
+		return err
+	}
+	proc, err := b.spawnAndInitProc(ctx, TurnRequest{
+		PrimaryRoot: primaryRoot,
+	})
+	if err != nil {
+		b.recordProbeError(err)
+		return err
+	}
+
+	// Keep the warmed proc ready to be claimed by the next new session in the same root.
+	b.mu.Lock()
+	oldWarm := b.warmProc
+	b.warmProc = proc
+	b.probeStatus = ACPProbeStatus{
+		Probed:       true,
+		Connected:    true,
+		AgentName:    proc.agentName,
+		AgentVersion: proc.agentVersion,
+		ModelCount:   len(b.cachedModels),
+		CurrentModel: b.currentModel,
+		ProbedAt:     time.Now(),
+	}
+	b.mu.Unlock()
+
+	if oldWarm != nil && oldWarm != proc {
+		oldWarm.close()
+	}
+	return nil
+}
+
+func (b *ACPBackend) recordProbeError(err error) {
+	b.mu.Lock()
+	b.probeStatus = ACPProbeStatus{
+		Probed:    true,
+		Connected: false,
+		Error:     err.Error(),
+		ProbedAt:  time.Now(),
+	}
+	b.mu.Unlock()
+}
+
+// CloseSession gracefully terminates the persistent ACP process bound to sessionID.
+func (b *ACPBackend) CloseSession(sessionID string) {
+	b.mu.Lock()
+	proc := b.procs[sessionID]
+	delete(b.procs, sessionID)
+	b.mu.Unlock()
+	if proc != nil {
+		proc.close()
+	}
+}
+
+// Close terminates every active or warmed ACP subprocess owned by this backend.
+func (b *ACPBackend) Close() {
+	b.mu.Lock()
+	procs := b.procs
+	b.procs = nil
+	warm := b.warmProc
+	b.warmProc = nil
+	b.mu.Unlock()
+	for _, proc := range procs {
+		if proc != nil {
+			proc.close()
+		}
+	}
+	if warm != nil {
+		warm.close()
+	}
+}
+
+// RunTurn executes one streaming ACP turn over JSON-RPC 2.0 stdio, attaching
+// Gode's MCP server and routing `session/request_permission` through ApprovalBroker.
+func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Event)) error {
+	if strings.TrimSpace(b.Info.Path) == "" {
+		return fmt.Errorf("%s 可执行路径为空", b.Info.Name)
+	}
+
+	proc, reusedSession, err := b.ensureSessionProc(ctx, req)
+	if err != nil {
+		b.recordProbeError(err)
+		return err
+	}
+
+	// Emit init metadata (session ID + detected model + any cached commands).
+	cmds := proc.takePendingCommands()
+	if len(cmds) == 0 {
+		cmds = b.CachedSlashCommands()
+	}
+	emit(Event{
+		Kind:          EventSessionInit,
+		CLISessionID:  proc.acpSessionID,
+		Model:         proc.currentModel,
+		SlashCommands: cmds,
+	})
+
+	// Apply mode / model / effort / fast-mode updates (best-effort; some ACP servers omit optional methods).
+	b.applyTurnConfig(ctx, proc, req)
+
+	// Build prompt text. If this is a fresh ACP session (no native session/load
+	// and not an already-live multi-turn session), clear CLISessionID on promptReq
+	// so buildPromptWithAttachments includes <prior_conversation> handoff cleanly!
+	promptReq := req
+	if reusedSession {
+		promptReq.CLISessionID = proc.acpSessionID
+	} else {
+		promptReq.CLISessionID = ""
+	}
+	promptText := buildPromptWithAttachments(promptReq)
+	if !reusedSession {
+		if sys := buildGodeSystemPrompt(req); sys != "" {
+			promptText = "<ide_instructions>\n" + sys + "\n</ide_instructions>\n\n" + promptText
+		}
+	}
+
+	turn := &acpTurnState{
+		ctx:       ctx,
+		sessionID: req.SessionID,
+		mode:      req.Mode,
+		approval:  req.Approval,
+		emit:      emit,
+		broker:    b.Broker,
+		tools:     make(map[string]*acpToolTracker),
+	}
+	proc.setActiveTurn(turn)
+	defer proc.clearActiveTurn(turn)
+
+	var promptResult struct {
+		StopReason string `json:"stopReason"`
+		Usage      *struct {
+			InputTokens  int     `json:"inputTokens"`
+			OutputTokens int     `json:"outputTokens"`
+			CostUSD      float64 `json:"costUsd"`
+		} `json:"usage"`
+	}
+
+	callErr := proc.client.call(ctx, "session/prompt", map[string]any{
+		"sessionId": proc.acpSessionID,
+		"prompt": []map[string]any{
+			{
+				"type": "text",
+				"text": promptText,
+			},
+		},
+	}, &promptResult)
+
+	if callErr != nil {
+		if ctx.Err() != nil {
+			_ = proc.client.notify("session/cancel", map[string]any{
+				"sessionId": proc.acpSessionID,
+			})
+			select {
+			case <-proc.client.doneCh:
+			case <-time.After(acpCancelGracePeriod):
+			}
+			b.dropSessionProc(req.SessionID, proc)
+			return ctx.Err()
+		}
+		if proc.client.isClosed() {
+			b.dropSessionProc(req.SessionID, proc)
+		}
+		return fmt.Errorf("%s 执行失败: %w", b.Info.Name, callErr)
+	}
+
+	// Mark any still-running tool blocks completed when the turn finishes cleanly.
+	turn.finalizePendingTools()
+
+	if promptResult.Usage != nil && (promptResult.Usage.InputTokens > 0 || promptResult.Usage.OutputTokens > 0 || promptResult.Usage.CostUSD > 0) {
+		emit(Event{
+			Kind:         EventUsage,
+			InputTokens:  promptResult.Usage.InputTokens,
+			OutputTokens: promptResult.Usage.OutputTokens,
+			CostUSD:      promptResult.Usage.CostUSD,
+		})
+	}
+
+	emit(Event{
+		Kind:       EventDone,
+		StopReason: promptResult.StopReason,
+	})
+	return nil
+}
+
+func (b *ACPBackend) ensureSessionProc(ctx context.Context, req TurnRequest) (*acpSessionProc, bool, error) {
+	b.mu.Lock()
+	if b.procs == nil {
+		b.procs = make(map[string]*acpSessionProc)
+	}
+	existing := b.procs[req.SessionID]
+	var warm *acpSessionProc
+	// Claim the pre-warmed proc if we don't have a live session proc and aren't resuming a specific external CLISessionID.
+	if existing == nil && strings.TrimSpace(req.CLISessionID) == "" && b.warmProc != nil &&
+		!b.warmProc.client.isClosed() && b.warmProc.primaryRoot == req.PrimaryRoot {
+		warm = b.warmProc
+		b.warmProc = nil
+		b.procs[req.SessionID] = warm
+	}
+	b.mu.Unlock()
+
+	if warm != nil {
+		return warm, false, nil
+	}
+
+	if existing != nil && !existing.client.isClosed() && existing.primaryRoot == req.PrimaryRoot && !req.ForkCLISession {
+		if req.CLISessionID == "" || req.CLISessionID == existing.acpSessionID {
+			return existing, true, nil
+		}
+	}
+	if existing != nil {
+		b.dropSessionProc(req.SessionID, existing)
+	}
+
+	proc, err := b.spawnAndInitProc(ctx, req)
+	if err != nil {
+		return nil, false, err
+	}
+
+	b.mu.Lock()
+	if b.procs == nil {
+		b.procs = make(map[string]*acpSessionProc)
+	}
+	b.procs[req.SessionID] = proc
+	b.probeStatus = ACPProbeStatus{
+		Probed:       true,
+		Connected:    true,
+		AgentName:    proc.agentName,
+		AgentVersion: proc.agentVersion,
+		ModelCount:   len(b.cachedModels),
+		CurrentModel: b.currentModel,
+		ProbedAt:     time.Now(),
+	}
+	b.mu.Unlock()
+	return proc, proc.resumedViaLoad, nil
+}
+
+func (b *ACPBackend) dropSessionProc(sessionID string, proc *acpSessionProc) {
+	b.mu.Lock()
+	if b.procs != nil && b.procs[sessionID] == proc {
+		delete(b.procs, sessionID)
+	}
+	b.mu.Unlock()
+	if proc != nil {
+		proc.close()
+	}
+}
+
+func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*acpSessionProc, error) {
+	proc := &acpSessionProc{
+		backend:     b,
+		primaryRoot: req.PrimaryRoot,
+	}
+
+	client, err := startACPStdioClient(b.Info.Path, b.Info.Args, b.Info.Env, req.PrimaryRoot, proc.handleNotify, proc.handleRequest)
+	if err != nil {
+		return nil, fmt.Errorf("启动 %s 失败: %w", b.Info.Name, err)
+	}
+	proc.client = client
+
+	initCtx, cancel := context.WithTimeout(ctx, acpInitTimeout)
+	defer cancel()
+
+	var initRes struct {
+		ProtocolVersion   int `json:"protocolVersion"`
+		AgentCapabilities struct {
+			LoadSession bool `json:"loadSession"`
+		} `json:"agentCapabilities"`
+		AgentInfo struct {
+			Name    string `json:"name"`
+			Title   string `json:"title"`
+			Version string `json:"version"`
+		} `json:"agentInfo"`
+	}
+	if err := client.call(initCtx, "initialize", map[string]any{
+		"protocolVersion":    acpProtocolVersion,
+		"clientCapabilities": map[string]any{},
+		"clientInfo": map[string]any{
+			"name":    "gode",
+			"version": "0.5.1",
+		},
+	}, &initRes); err != nil {
+		client.close()
+		return nil, fmt.Errorf("%s ACP initialize 失败: %w", b.Info.Name, err)
+	}
+	proc.canLoadSession = initRes.AgentCapabilities.LoadSession
+	proc.agentName = initRes.AgentInfo.Title
+	if proc.agentName == "" {
+		proc.agentName = initRes.AgentInfo.Name
+	}
+	proc.agentVersion = initRes.AgentInfo.Version
+
+	mcpServers := buildACPMCPServers(b.GodeBinaryPath, req.PrimaryRoot)
+
+	// Try session/load if resuming an existing ACP/Codex session and the agent supports it.
+	if sid := strings.TrimSpace(req.CLISessionID); sid != "" && proc.canLoadSession && !req.ForkCLISession {
+		var loadRes acpSessionCreateResult
+		loadErr := client.call(initCtx, "session/load", map[string]any{
+			"sessionId":  sid,
+			"cwd":        acpEffectiveCwd(req.PrimaryRoot),
+			"mcpServers": mcpServers,
+		}, &loadRes)
+		if loadErr != nil && len(mcpServers) > 0 {
+			loadErr = client.call(initCtx, "session/load", map[string]any{
+				"sessionId":  sid,
+				"cwd":        acpEffectiveCwd(req.PrimaryRoot),
+				"mcpServers": []any{},
+			}, &loadRes)
+		}
+		if loadErr == nil {
+			proc.acpSessionID = sid
+			if loadRes.SessionID != "" {
+				proc.acpSessionID = loadRes.SessionID
+			}
+			proc.resumedViaLoad = true
+			b.ingestSessionMetadata(proc, loadRes)
+			return proc, nil
+		}
+	}
+
+	// Create a new ACP session (with automatic fallback to empty mcpServers if rejected).
+	var newRes acpSessionCreateResult
+	newErr := client.call(initCtx, "session/new", map[string]any{
+		"cwd":        acpEffectiveCwd(req.PrimaryRoot),
+		"mcpServers": mcpServers,
+	}, &newRes)
+	if newErr != nil && len(mcpServers) > 0 {
+		newErr = client.call(initCtx, "session/new", map[string]any{
+			"cwd":        acpEffectiveCwd(req.PrimaryRoot),
+			"mcpServers": []any{},
+		}, &newRes)
+	}
+	if newErr != nil {
+		client.close()
+		return nil, fmt.Errorf("%s 创建 ACP 会话失败: %w", b.Info.Name, newErr)
+	}
+	if strings.TrimSpace(newRes.SessionID) == "" {
+		client.close()
+		return nil, fmt.Errorf("%s 未返回有效的 ACP sessionId", b.Info.Name)
+	}
+	proc.acpSessionID = newRes.SessionID
+	b.ingestSessionMetadata(proc, newRes)
+	return proc, nil
+}
+
+func (b *ACPBackend) applyTurnConfig(ctx context.Context, proc *acpSessionProc, req TurnRequest) {
+	cfgCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	b.mu.Lock()
+	availModes := b.availableModes
+	collabID := b.collabConfigID
+	effortID := b.effortConfigID
+	fastID := b.fastConfigID
+	fastOnVal := b.fastOnValue
+	fastOffVal := b.fastOffValue
+	b.mu.Unlock()
+
+	// 1. Mode / permission policy (adapted to the exact mode IDs advertised by this ACP server!).
+	desiredMode := acpModeForRequest(req.Mode, req.Approval, availModes)
+	if desiredMode != "" && desiredMode != proc.lastMode {
+		if err := proc.client.call(cfgCtx, "session/set_mode", map[string]any{
+			"sessionId": proc.acpSessionID,
+			"modeId":    desiredMode,
+		}, nil); err == nil {
+			proc.lastMode = desiredMode
+		}
+	}
+
+	// 1b. Orthogonal collaboration_mode (e.g. Codex ACP's Plan mode toggle).
+	if collabID != "" {
+		collabVal := "default"
+		if req.Mode == ModePlan {
+			collabVal = "plan"
+		}
+		if collabVal != proc.lastCollabMode {
+			if err := proc.client.call(cfgCtx, "session/set_config_option", map[string]any{
+				"sessionId": proc.acpSessionID,
+				"configId":  collabID,
+				"value":     collabVal,
+			}, nil); err == nil {
+				proc.lastCollabMode = collabVal
+			}
+		}
+	}
+
+	// 2. Model override.
+	model := strings.TrimSpace(req.Model)
+	if model != "" && !strings.EqualFold(model, "default") && model != proc.lastModel {
+		err := proc.client.call(cfgCtx, "session/set_config_option", map[string]any{
+			"sessionId": proc.acpSessionID,
+			"configId":  "model",
+			"value":     model,
+		}, nil)
+		if err != nil {
+			err = proc.client.call(cfgCtx, "session/set_model", map[string]any{
+				"sessionId": proc.acpSessionID,
+				"modelId":   model,
+			}, nil)
+		}
+		if err == nil {
+			proc.lastModel = model
+			proc.currentModel = model
+		}
+	}
+
+	// 3. Thinking / reasoning effort.
+	effort := strings.TrimSpace(req.Effort)
+	if effort != "" && !strings.EqualFold(effort, "default") && effort != proc.lastEffort {
+		if effortID == "" {
+			effortID = "thought_level"
+		}
+		if err := proc.client.call(cfgCtx, "session/set_config_option", map[string]any{
+			"sessionId": proc.acpSessionID,
+			"configId":  effortID,
+			"value":     effort,
+		}, nil); err == nil {
+			proc.lastEffort = effort
+		}
+	}
+
+	// 4. Optional Fast / Speed mode config option (e.g. Codex ACP's `fast-mode`: "on"/"off").
+	if fastID != "" {
+		tierVal := fastOffVal
+		if tierVal == "" {
+			tierVal = "off"
+		}
+		if IsFastServiceTier(req.ServiceTier) {
+			tierVal = fastOnVal
+			if tierVal == "" {
+				tierVal = "on"
+			}
+		}
+		if tierVal != proc.lastFastTier {
+			if err := proc.client.call(cfgCtx, "session/set_config_option", map[string]any{
+				"sessionId": proc.acpSessionID,
+				"configId":  fastID,
+				"value":     tierVal,
+			}, nil); err == nil {
+				proc.lastFastTier = tierVal
+			}
+		}
+	}
+}
+
+type acpSessionCreateResult struct {
+	SessionID string `json:"sessionId"`
+	Modes     *struct {
+		CurrentModeID  string `json:"currentModeId"`
+		AvailableModes []struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"availableModes"`
+	} `json:"modes"`
+	Models *struct {
+		CurrentModelID  string `json:"currentModelId"`
+		AvailableModels []struct {
+			ModelID     string `json:"modelId"`
+			Name        string `json:"name"`
+			Description string `json:"description"`
+		} `json:"availableModels"`
+	} `json:"models"`
+	ConfigOptions []acpConfigOption `json:"configOptions"`
+}
+
+type acpConfigOption struct {
+	ID           string          `json:"id"`
+	Name         string          `json:"name"`
+	Category     string          `json:"category"`
+	CurrentValue string          `json:"currentValue"`
+	Options      json.RawMessage `json:"options"`
+}
+
+type acpConfigChoice struct {
+	Value       string `json:"value"`
+	Name        string `json:"name"`
+	Description string `json:"description"`
+}
+
+func parseACPConfigChoices(raw json.RawMessage) []acpConfigChoice {
+	if len(raw) == 0 {
+		return nil
+	}
+	var items []json.RawMessage
+	if json.Unmarshal(raw, &items) != nil {
+		return nil
+	}
+	var out []acpConfigChoice
+	for _, it := range items {
+		var grp struct {
+			Group   string            `json:"group"`
+			Options []acpConfigChoice `json:"options"`
+		}
+		if json.Unmarshal(it, &grp) == nil && len(grp.Options) > 0 {
+			out = append(out, grp.Options...)
+			continue
+		}
+		var ch acpConfigChoice
+		if json.Unmarshal(it, &ch) == nil && strings.TrimSpace(ch.Value) != "" {
+			out = append(out, ch)
+		}
+	}
+	return out
+}
+
+func (b *ACPBackend) ingestSessionMetadata(proc *acpSessionProc, res acpSessionCreateResult) {
+	var (
+		models         []ModelOption
+		efforts        []string
+		effortConfigID string
+		fastConfigID   string
+		fastOnVal      string
+		fastOffVal     string
+		collabConfigID string
+		availModes     = make(map[string]bool)
+		seenModels     = make(map[string]bool)
+	)
+
+	if res.Modes != nil {
+		for _, m := range res.Modes.AvailableModes {
+			if id := strings.TrimSpace(m.ID); id != "" {
+				availModes[id] = true
+			}
+		}
+	}
+
+	// Prefer clean configOptions (avoids Cartesian-product effort-expanded legacy
+	// models.availableModels on Antigravity & Codex ACP!).
+	for _, opt := range res.ConfigOptions {
+		idLow := strings.ToLower(strings.TrimSpace(opt.ID))
+		catLow := strings.ToLower(strings.TrimSpace(opt.Category))
+		choices := parseACPConfigChoices(opt.Options)
+		switch {
+		case catLow == "thought_level" || idLow == "thought_level" || idLow == "reasoning_effort" || idLow == "effort":
+			effortConfigID = opt.ID
+			for _, c := range choices {
+				if v := strings.TrimSpace(c.Value); v != "" {
+					efforts = append(efforts, v)
+				}
+			}
+		case catLow == "speed" || idLow == "fast-mode" || idLow == "fast_mode" || idLow == "service_tier" || idLow == "speed":
+			fastConfigID = opt.ID
+			for _, c := range choices {
+				vLow := strings.ToLower(strings.TrimSpace(c.Value))
+				switch vLow {
+				case "on", "fast", "priority", "true", "enabled":
+					if fastOnVal == "" {
+						fastOnVal = c.Value
+					}
+				case "off", "default", "standard", "false", "disabled":
+					if fastOffVal == "" {
+						fastOffVal = c.Value
+					}
+				}
+			}
+		case catLow == "collaboration_mode" || idLow == "collaboration_mode":
+			collabConfigID = opt.ID
+		case catLow == "mode" || idLow == "mode":
+			for _, c := range choices {
+				if v := strings.TrimSpace(c.Value); v != "" {
+					availModes[v] = true
+				}
+			}
+		case catLow == "model" || idLow == "model":
+			if opt.CurrentValue != "" && proc.currentModel == "" {
+				proc.currentModel = opt.CurrentValue
+			}
+			for _, c := range choices {
+				id := strings.TrimSpace(c.Value)
+				if id == "" || seenModels[id] {
+					continue
+				}
+				seenModels[id] = true
+				lbl := strings.TrimSpace(c.Name)
+				if lbl == "" {
+					lbl = id
+				}
+				models = append(models, ModelOption{ID: id, Label: lbl})
+			}
+		}
+	}
+
+	// Fall back to legacy res.Models.AvailableModels ONLY when configOptions had no model list.
+	if len(models) == 0 && res.Models != nil {
+		if res.Models.CurrentModelID != "" && proc.currentModel == "" {
+			proc.currentModel = res.Models.CurrentModelID
+		}
+		for _, m := range res.Models.AvailableModels {
+			id := strings.TrimSpace(m.ModelID)
+			if id == "" || seenModels[id] {
+				continue
+			}
+			seenModels[id] = true
+			lbl := strings.TrimSpace(m.Name)
+			if lbl == "" {
+				lbl = id
+			}
+			models = append(models, ModelOption{ID: id, Label: lbl})
+		}
+	}
+
+	if len(efforts) == 0 {
+		efforts = []string{"low", "medium", "high"}
+	}
+	fastTier := ""
+	if fastConfigID != "" {
+		fastTier = "fast"
+	}
+	for i := range models {
+		models[i].Efforts = append([]string(nil), efforts...)
+		models[i].FastTier = fastTier
+		if proc.currentModel != "" && strings.EqualFold(models[i].ID, proc.currentModel) && models[i].Badge == "" {
+			models[i].Badge = "默认"
+		}
+	}
+
+	b.mu.Lock()
+	if len(models) > 0 {
+		b.cachedModels = models
+	}
+	if len(efforts) > 0 {
+		b.cachedEfforts = efforts
+	}
+	if proc.currentModel != "" {
+		b.currentModel = proc.currentModel
+	}
+	if effortConfigID != "" {
+		b.effortConfigID = effortConfigID
+	}
+	if fastConfigID != "" {
+		b.fastConfigID = fastConfigID
+		b.fastOnValue = fastOnVal
+		b.fastOffValue = fastOffVal
+	}
+	if collabConfigID != "" {
+		b.collabConfigID = collabConfigID
+	}
+	if len(availModes) > 0 {
+		b.availableModes = availModes
+	}
+	b.mu.Unlock()
+}
+
+func (b *ACPBackend) recordSlashCommands(cmds []string) {
+	if len(cmds) == 0 {
+		return
+	}
+	b.mu.Lock()
+	seen := make(map[string]bool, len(b.cachedSlashCommands))
+	for _, c := range b.cachedSlashCommands {
+		seen[c] = true
+	}
+	for _, c := range cmds {
+		if c != "" && !seen[c] {
+			seen[c] = true
+			b.cachedSlashCommands = append(b.cachedSlashCommands, c)
+		}
+	}
+	b.mu.Unlock()
+}
+
+func acpModeForRequest(mode AgentMode, approval ApprovalPolicy, availModes map[string]bool) string {
+	has := func(id string) bool {
+		return len(availModes) > 0 && availModes[id]
+	}
+
+	// Codex ACP style modes: read-only / workspace-write / agent / agent-full-access
+	if has("workspace-write") || has("agent-full-access") || has("read-only") {
+		if mode == ModePlan || mode == ModeAsk {
+			if has("read-only") {
+				return "read-only"
+			}
+		}
+		switch approval {
+		case ApprovalBypass:
+			if has("agent-full-access") {
+				return "agent-full-access"
+			}
+		case ApprovalAuto:
+			if has("agent") {
+				return "agent"
+			}
+		case ApprovalReadOnly:
+			if has("read-only") {
+				return "read-only"
+			}
+		default:
+			if has("workspace-write") {
+				return "workspace-write"
+			}
+		}
+	}
+
+	// Standard ACP / Antigravity style modes: plan / accept-edits / auto / default
+	if mode == ModePlan || mode == ModeAsk {
+		return "plan"
+	}
+	switch approval {
+	case ApprovalAuto, ApprovalBypass:
+		return "auto"
+	case ApprovalReadOnly:
+		return "default"
+	default:
+		return "accept-edits"
+	}
+}
+
+func acpEffectiveCwd(primaryRoot string) string {
+	if p := strings.TrimSpace(primaryRoot); p != "" {
+		return p
+	}
+	if cwd, err := os.Getwd(); err == nil && cwd != "" {
+		return cwd
+	}
+	return "."
+}
+
+func buildACPMCPServers(godeBin, primaryRoot string) []map[string]any {
+	if strings.TrimSpace(primaryRoot) == "" {
+		return []map[string]any{}
+	}
+	bin := strings.TrimSpace(godeBin)
+	if bin == "" {
+		if exe, err := os.Executable(); err == nil && exe != "" {
+			bin = exe
+		}
+	}
+	if bin == "" {
+		return []map[string]any{}
+	}
+	return []map[string]any{
+		{
+			"name":    "gode",
+			"command": bin,
+			"args":    []string{"--mcp", primaryRoot},
+			"env":     []any{},
+		},
+	}
+}
+
+// --- Active Session & Turn State ---
+
+type acpSessionProc struct {
+	backend        *ACPBackend
+	client         *acpStdioClient
+	primaryRoot    string
+	acpSessionID   string
+	currentModel   string
+	agentName      string
+	agentVersion   string
+	canLoadSession bool
+	resumedViaLoad bool
+	lastMode       string
+	lastCollabMode string
+	lastModel      string
+	lastEffort     string
+	lastFastTier   string
+
+	mu              sync.Mutex
+	activeTurn      *acpTurnState
+	pendingCommands []string
+}
+
+func (p *acpSessionProc) close() {
+	if p.client != nil {
+		p.client.close()
+	}
+}
+
+func (p *acpSessionProc) setActiveTurn(t *acpTurnState) {
+	p.mu.Lock()
+	p.activeTurn = t
+	p.mu.Unlock()
+}
+
+func (p *acpSessionProc) clearActiveTurn(t *acpTurnState) {
+	p.mu.Lock()
+	if p.activeTurn == t {
+		p.activeTurn = nil
+	}
+	p.mu.Unlock()
+}
+
+func (p *acpSessionProc) takePendingCommands() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.pendingCommands) == 0 {
+		return nil
+	}
+	out := append([]string(nil), p.pendingCommands...)
+	p.pendingCommands = nil
+	return out
+}
+
+func (p *acpSessionProc) handleNotify(method string, params json.RawMessage) {
+	if method != "session/update" {
+		return
+	}
+	var env struct {
+		SessionID string          `json:"sessionId"`
+		Update    json.RawMessage `json:"update"`
+	}
+	if json.Unmarshal(params, &env) != nil || len(env.Update) == 0 {
+		return
+	}
+
+	var head struct {
+		SessionUpdate string `json:"sessionUpdate"`
+	}
+	if json.Unmarshal(env.Update, &head) != nil {
+		return
+	}
+
+	// Capture available_commands_update even if it arrives right after session/new
+	// before session/prompt starts.
+	if head.SessionUpdate == "available_commands_update" {
+		var payload struct {
+			AvailableCommands []struct {
+				Name string `json:"name"`
+			} `json:"availableCommands"`
+		}
+		if json.Unmarshal(env.Update, &payload) == nil && len(payload.AvailableCommands) > 0 {
+			cmds := make([]string, 0, len(payload.AvailableCommands))
+			for _, c := range payload.AvailableCommands {
+				name := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
+				if name != "" {
+					cmds = append(cmds, name)
+				}
+			}
+			if p.backend != nil {
+				p.backend.recordSlashCommands(cmds)
+			}
+			p.mu.Lock()
+			t := p.activeTurn
+			if t == nil {
+				p.pendingCommands = append(p.pendingCommands, cmds...)
+			}
+			p.mu.Unlock()
+			if t != nil {
+				t.emit(Event{Kind: EventSessionInit, SlashCommands: cmds})
+			}
+		}
+		return
+	}
+
+	p.mu.Lock()
+	turn := p.activeTurn
+	p.mu.Unlock()
+	if turn == nil {
+		return
+	}
+	turn.handleUpdate(head.SessionUpdate, env.Update)
+}
+
+func (p *acpSessionProc) handleRequest(ctx context.Context, method string, params json.RawMessage) (any, *acpRPCError) {
+	if method != "session/request_permission" {
+		return nil, &acpRPCError{Code: -32601, Message: "method not supported by gode client: " + method}
+	}
+	p.mu.Lock()
+	turn := p.activeTurn
+	p.mu.Unlock()
+	if turn == nil {
+		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
+	}
+	res := turn.handlePermissionRequest(ctx, params)
+	return res, nil
+}
+
+type acpToolTracker struct {
+	name      string
+	title     string
+	kind      string
+	inputJSON string
+	startedAt time.Time
+	started   bool
+	done      bool
+}
+
+type acpTurnState struct {
+	ctx       context.Context
+	sessionID string
+	mode      AgentMode
+	approval  ApprovalPolicy
+	emit      func(Event)
+	broker    *ApprovalBroker
+
+	mu    sync.Mutex
+	tools map[string]*acpToolTracker
+}
+
+func (t *acpTurnState) handleUpdate(kind string, raw json.RawMessage) {
+	switch kind {
+	case "agent_thought_chunk":
+		if txt := extractACPChunkText(raw); txt != "" {
+			t.emit(Event{Kind: EventThinkingDelta, Text: txt})
+		}
+
+	case "agent_message_chunk":
+		if txt := extractACPChunkText(raw); txt != "" {
+			t.emit(Event{Kind: EventTextDelta, Text: txt})
+		}
+
+	case "tool_call", "tool_call_update":
+		t.handleToolUpdate(raw)
+
+	case "usage_update":
+		var u struct {
+			InputTokens  int     `json:"inputTokens"`
+			OutputTokens int     `json:"outputTokens"`
+			CostUSD      float64 `json:"costUsd"`
+		}
+		if json.Unmarshal(raw, &u) == nil && (u.InputTokens > 0 || u.OutputTokens > 0 || u.CostUSD > 0) {
+			t.emit(Event{
+				Kind:         EventUsage,
+				InputTokens:  u.InputTokens,
+				OutputTokens: u.OutputTokens,
+				CostUSD:      u.CostUSD,
+			})
+		}
+	}
+}
+
+func (t *acpTurnState) handleToolUpdate(raw json.RawMessage) {
+	var p struct {
+		ToolCallID string          `json:"toolCallId"`
+		Name       string          `json:"name"`
+		Title      string          `json:"title"`
+		Kind       string          `json:"kind"`
+		Status     string          `json:"status"`
+		RawInput   json.RawMessage `json:"rawInput"`
+		RawOutput  json.RawMessage `json:"rawOutput"`
+		Content    json.RawMessage `json:"content"`
+	}
+	if json.Unmarshal(raw, &p) != nil || p.ToolCallID == "" {
+		return
+	}
+
+	t.mu.Lock()
+	tr := t.tools[p.ToolCallID]
+	if tr == nil {
+		tr = &acpToolTracker{startedAt: time.Now()}
+		t.tools[p.ToolCallID] = tr
+	}
+	if p.Name != "" {
+		tr.name = p.Name
+	}
+	if p.Title != "" {
+		tr.title = p.Title
+	}
+	if p.Kind != "" {
+		tr.kind = p.Kind
+	}
+	if len(p.RawInput) > 0 && string(p.RawInput) != "null" {
+		tr.inputJSON = string(p.RawInput)
+	}
+
+	toolName := tr.name
+	if toolName == "" {
+		toolName = tr.title
+	}
+	if toolName == "" {
+		toolName = tr.kind
+	}
+	meta := ClassifyTool(toolName, tr.inputJSON)
+	if meta.Target == "" && tr.title != "" && tr.title != meta.CanonicalName {
+		meta.Target = tr.title
+	}
+	if tr.kind == "read" || tr.kind == "search" || tr.kind == "fetch" {
+		meta.ReadOnly = true
+	}
+
+	var startEv, doneEv *Event
+	if !tr.started {
+		tr.started = true
+		ev := Event{
+			Kind:        EventToolStart,
+			ToolCallID:  p.ToolCallID,
+			ToolName:    meta.CanonicalName,
+			DisplayVerb: meta.Verb,
+			Target:      meta.Target,
+			InputJSON:   tr.inputJSON,
+			ReadOnly:    meta.ReadOnly,
+			FilePath:    meta.FilePath,
+		}
+		startEv = &ev
+	}
+
+	statusLow := strings.ToLower(strings.TrimSpace(p.Status))
+	if !tr.done && (statusLow == "completed" || statusLow == "failed" || statusLow == "error" || statusLow == "cancelled") {
+		tr.done = true
+		outText := extractACPToolOutput(p.RawOutput, p.Content)
+		ev := Event{
+			Kind:        EventToolDone,
+			ToolCallID:  p.ToolCallID,
+			ToolName:    meta.CanonicalName,
+			DisplayVerb: meta.Verb,
+			Target:      meta.Target,
+			Output:      outText,
+			ReadOnly:    meta.ReadOnly,
+			IsError:     statusLow != "completed",
+			DurationMs:  time.Since(tr.startedAt).Milliseconds(),
+			FilePath:    meta.FilePath,
+		}
+		doneEv = &ev
+	}
+	t.mu.Unlock()
+
+	if startEv != nil {
+		t.emit(*startEv)
+	}
+	if doneEv != nil {
+		t.emit(*doneEv)
+	}
+}
+
+func (t *acpTurnState) finalizePendingTools() {
+	t.mu.Lock()
+	var events []Event
+	for id, tr := range t.tools {
+		if tr.started && !tr.done {
+			tr.done = true
+			name := tr.name
+			if name == "" {
+				name = tr.title
+			}
+			meta := ClassifyTool(name, tr.inputJSON)
+			events = append(events, Event{
+				Kind:        EventToolDone,
+				ToolCallID:  id,
+				ToolName:    meta.CanonicalName,
+				DisplayVerb: meta.Verb,
+				Target:      meta.Target,
+				ReadOnly:    meta.ReadOnly,
+				DurationMs:  time.Since(tr.startedAt).Milliseconds(),
+				FilePath:    meta.FilePath,
+			})
+		}
+	}
+	t.mu.Unlock()
+	for _, ev := range events {
+		t.emit(ev)
+	}
+}
+
+type acpPermissionOption struct {
+	OptionID string `json:"optionId"`
+	Name     string `json:"name"`
+	Kind     string `json:"kind"` // "allow_once", "allow_always", "reject_once", "reject_always"
+}
+
+func (t *acpTurnState) handlePermissionRequest(reqCtx context.Context, raw json.RawMessage) map[string]any {
+	var p struct {
+		SessionID string `json:"sessionId"`
+		ToolCall  struct {
+			ToolCallID string          `json:"toolCallId"`
+			Name       string          `json:"name"`
+			Title      string          `json:"title"`
+			Kind       string          `json:"kind"`
+			RawInput   json.RawMessage `json:"rawInput"`
+		} `json:"toolCall"`
+		Options []acpPermissionOption `json:"options"`
+	}
+	if json.Unmarshal(raw, &p) != nil {
+		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
+	}
+
+	toolName := p.ToolCall.Name
+	if toolName == "" {
+		toolName = p.ToolCall.Title
+	}
+	if toolName == "" {
+		toolName = p.ToolCall.Kind
+	}
+	inputJSON := ""
+	if len(p.ToolCall.RawInput) > 0 && string(p.ToolCall.RawInput) != "null" {
+		inputJSON = string(p.ToolCall.RawInput)
+	}
+	meta := ClassifyTool(toolName, inputJSON)
+	kindLow := strings.ToLower(strings.TrimSpace(p.ToolCall.Kind))
+	isReadOnly := meta.ReadOnly || kindLow == "read" || kindLow == "search" || kindLow == "fetch"
+
+	// Fast path 1: Read-only tools are always safe to allow immediately.
+	if isReadOnly {
+		if optID := pickACPOption(p.Options, true, false); optID != "" {
+			return acpSelectedOutcome(optID)
+		}
+	}
+
+	// Fast path 2: Auto / Bypass policies auto-approve in Agent mode.
+	if (t.approval == ApprovalAuto || t.approval == ApprovalBypass) && t.mode != ModePlan && t.mode != ModeAsk {
+		if optID := pickACPOption(p.Options, true, true); optID != "" {
+			return acpSelectedOutcome(optID)
+		}
+	}
+
+	// Fast path 3: dontAsk policy denies mutating tool requests without prompting.
+	if t.approval == ApprovalReadOnly {
+		if optID := pickACPOption(p.Options, false, false); optID != "" {
+			return acpSelectedOutcome(optID)
+		}
+		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
+	}
+
+	// Interactive approval via Gode's Sticky Approval Card.
+	if t.broker == nil {
+		if optID := pickACPOption(p.Options, true, false); optID != "" {
+			return acpSelectedOutcome(optID)
+		}
+		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
+	}
+
+	waitCtx := t.ctx
+	if waitCtx == nil {
+		waitCtx = reqCtx
+	}
+	target := meta.Target
+	if target == "" {
+		target = p.ToolCall.Title
+	}
+	if target == "" {
+		target = toolName
+	}
+	cat := "tool"
+	switch kindLow {
+	case "edit", "delete":
+		cat = "edit"
+	case "execute":
+		cat = "exec"
+	default:
+		if strings.Contains(strings.ToLower(toolName), "bash") || strings.Contains(strings.ToLower(toolName), "command") || strings.Contains(strings.ToLower(toolName), "terminal") {
+			cat = "exec"
+		}
+	}
+	reason := "ACP Agent 请求执行此操作"
+	if t.mode == ModePlan || t.mode == ModeAsk {
+		reason = "当前为只读模式，ACP Agent 请求执行变更操作"
+	}
+
+	dec, err := t.broker.RequestDecision(waitCtx, PendingApproval{
+		SessionID: t.sessionID,
+		ToolName:  meta.CanonicalName,
+		Category:  cat,
+		Verb:      meta.Verb,
+		Target:    target,
+		Reason:    reason,
+		InputJSON: inputJSON,
+		Preview:   truncateApprovalPreview(inputJSON),
+	})
+	if waitCtx.Err() != nil {
+		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
+	}
+	if err != nil || dec == DecisionDeny {
+		if optID := pickACPOption(p.Options, false, false); optID != "" {
+			return acpSelectedOutcome(optID)
+		}
+		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
+	}
+	allowAlways := dec == DecisionAllowSession
+	if optID := pickACPOption(p.Options, true, allowAlways); optID != "" {
+		return acpSelectedOutcome(optID)
+	}
+	return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
+}
+
+func acpSelectedOutcome(optionID string) map[string]any {
+	return map[string]any{
+		"outcome": map[string]any{
+			"outcome":  "selected",
+			"optionId": optionID,
+		},
+	}
+}
+
+func pickACPOption(opts []acpPermissionOption, allow, preferAlways bool) string {
+	findKind := func(want string) string {
+		for _, o := range opts {
+			if strings.EqualFold(strings.TrimSpace(o.Kind), want) && o.OptionID != "" {
+				return o.OptionID
+			}
+		}
+		return ""
+	}
+	if allow {
+		if preferAlways {
+			if id := findKind("allow_always"); id != "" {
+				return id
+			}
+			if id := findKind("allow_once"); id != "" {
+				return id
+			}
+		} else {
+			if id := findKind("allow_once"); id != "" {
+				return id
+			}
+			if id := findKind("allow_always"); id != "" {
+				return id
+			}
+		}
+		for _, o := range opts {
+			if !strings.HasPrefix(strings.ToLower(o.Kind), "reject") && o.OptionID != "" {
+				return o.OptionID
+			}
+		}
+		return ""
+	}
+	if id := findKind("reject_once"); id != "" {
+		return id
+	}
+	if id := findKind("reject_always"); id != "" {
+		return id
+	}
+	return ""
+}
+
+func truncateApprovalPreview(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) > 260 {
+		return s[:260] + "…"
+	}
+	return s
+}
+
+func extractACPChunkText(raw json.RawMessage) string {
+	var p struct {
+		Content struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if json.Unmarshal(raw, &p) == nil && p.Content.Text != "" {
+		return p.Content.Text
+	}
+	return ""
+}
+
+func extractACPToolOutput(rawOutput, content json.RawMessage) string {
+	if s := extractToolResultText(rawOutput); strings.TrimSpace(s) != "" {
+		return s
+	}
+	if len(content) > 0 {
+		var blocks []struct {
+			Type    string `json:"type"`
+			Text    string `json:"text"`
+			Content *struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		}
+		if json.Unmarshal(content, &blocks) == nil {
+			var parts []string
+			for _, b := range blocks {
+				if b.Text != "" {
+					parts = append(parts, b.Text)
+				} else if b.Content != nil && b.Content.Text != "" {
+					parts = append(parts, b.Content.Text)
+				}
+			}
+			if len(parts) > 0 {
+				return strings.Join(parts, "\n")
+			}
+		}
+		return extractToolResultText(content)
+	}
+	return ""
+}
+
+// --- Zero-dependency NDJSON JSON-RPC 2.0 Stdio Client ---
+
+type acpRPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+func (e *acpRPCError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return fmt.Sprintf("ACP error %d: %s", e.Code, e.Message)
+}
+
+type acpRPCResult struct {
+	result json.RawMessage
+	err    error
+}
+
+type acpStdioClient struct {
+	cmd       *exec.Cmd
+	stdin     io.WriteCloser
+	onNotify  func(method string, params json.RawMessage)
+	onRequest func(ctx context.Context, method string, params json.RawMessage) (any, *acpRPCError)
+
+	writeMu sync.Mutex
+	mu      sync.Mutex
+	nextID  atomic.Int64
+	pending map[int64]chan acpRPCResult
+	closed  bool
+	closeCh chan struct{}
+	doneCh  chan struct{}
+	stderr  *acpBoundedBuffer
+	ctx     context.Context
+	cancel  context.CancelFunc
+}
+
+func startACPStdioClient(
+	binPath string,
+	args []string,
+	extraEnv map[string]string,
+	workDir string,
+	onNotify func(string, json.RawMessage),
+	onRequest func(context.Context, string, json.RawMessage) (any, *acpRPCError),
+) (*acpStdioClient, error) {
+	cmd := exec.Command(binPath, args...)
+	if strings.TrimSpace(workDir) != "" {
+		cmd.Dir = workDir
+	}
+	configureChildProcGroup(cmd)
+	if len(extraEnv) > 0 {
+		env := os.Environ()
+		for k, v := range extraEnv {
+			env = append(env, k+"="+v)
+		}
+		cmd.Env = env
+	}
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
+	stderrBuf := &acpBoundedBuffer{max: acpMaxStderrBytes}
+	cmd.Stderr = stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		return nil, err
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &acpStdioClient{
+		cmd:       cmd,
+		stdin:     stdin,
+		onNotify:  onNotify,
+		onRequest: onRequest,
+		pending:   make(map[int64]chan acpRPCResult),
+		closeCh:   make(chan struct{}),
+		doneCh:    make(chan struct{}),
+		stderr:    stderrBuf,
+		ctx:       ctx,
+		cancel:    cancel,
+	}
+
+	go c.readLoop(stdout)
+	return c, nil
+}
+
+func (c *acpStdioClient) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
+}
+
+func (c *acpStdioClient) call(ctx context.Context, method string, params any, out any) error {
+	id := c.nextID.Add(1)
+	ch := make(chan acpRPCResult, 1)
+
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return errors.New("ACP 连接已关闭")
+	}
+	c.pending[id] = ch
+	c.mu.Unlock()
+
+	defer func() {
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+	}()
+
+	req := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      id,
+		"method":  method,
+		"params":  params,
+	}
+	if err := c.writeJSON(req); err != nil {
+		return err
+	}
+
+	select {
+	case res := <-ch:
+		if res.err != nil {
+			return res.err
+		}
+		if out != nil && len(res.result) > 0 && string(res.result) != "null" {
+			if err := json.Unmarshal(res.result, out); err != nil {
+				return fmt.Errorf("解析 ACP %s 响应失败: %w", method, err)
+			}
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-c.closeCh:
+		return c.closedError()
+	}
+}
+
+func (c *acpStdioClient) notify(method string, params any) error {
+	msg := map[string]any{
+		"jsonrpc": "2.0",
+		"method":  method,
+		"params":  params,
+	}
+	return c.writeJSON(msg)
+}
+
+func (c *acpStdioClient) writeJSON(v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	_, err = c.stdin.Write(raw)
+	return err
+}
+
+func (c *acpStdioClient) readLoop(r io.Reader) {
+	defer func() {
+		waitErr := c.cmd.Wait()
+		c.finish(waitErr)
+		close(c.doneCh)
+	}()
+
+	br := bufio.NewReaderSize(r, 64*1024)
+	for {
+		line, err := br.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			c.dispatchLine(trimmed)
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+func (c *acpStdioClient) dispatchLine(line []byte) {
+	var msg struct {
+		ID     json.RawMessage `json:"id"`
+		Method string          `json:"method"`
+		Params json.RawMessage `json:"params"`
+		Result json.RawMessage `json:"result"`
+		Error  *acpRPCError    `json:"error"`
+	}
+	if json.Unmarshal(line, &msg) != nil {
+		return
+	}
+
+	hasID := len(msg.ID) > 0 && string(bytes.TrimSpace(msg.ID)) != "null"
+
+	// Server-to-client RPC request (e.g. session/request_permission).
+	if msg.Method != "" && hasID {
+		idCopy := append(json.RawMessage(nil), msg.ID...)
+		paramsCopy := append(json.RawMessage(nil), msg.Params...)
+		go func() {
+			var (
+				res    any
+				rpcErr *acpRPCError
+			)
+			if c.onRequest != nil {
+				res, rpcErr = c.onRequest(c.ctx, msg.Method, paramsCopy)
+			} else {
+				rpcErr = &acpRPCError{Code: -32601, Message: "method not found"}
+			}
+			resp := map[string]any{
+				"jsonrpc": "2.0",
+				"id":      idCopy,
+			}
+			if rpcErr != nil {
+				resp["error"] = rpcErr
+			} else {
+				resp["result"] = res
+			}
+			_ = c.writeJSON(resp)
+		}()
+		return
+	}
+
+	// Server-to-client notification (e.g. session/update).
+	if msg.Method != "" {
+		if c.onNotify != nil {
+			c.onNotify(msg.Method, msg.Params)
+		}
+		return
+	}
+
+	// Response to our outbound request.
+	if hasID {
+		var id int64
+		if json.Unmarshal(msg.ID, &id) != nil {
+			return
+		}
+		c.mu.Lock()
+		ch := c.pending[id]
+		delete(c.pending, id)
+		c.mu.Unlock()
+		if ch != nil {
+			if msg.Error != nil {
+				ch <- acpRPCResult{err: msg.Error}
+			} else {
+				ch <- acpRPCResult{result: msg.Result}
+			}
+		}
+	}
+}
+
+func (c *acpStdioClient) closedError() error {
+	if msg := strings.TrimSpace(c.stderr.String()); msg != "" {
+		return fmt.Errorf("ACP 进程已退出: %s", msg)
+	}
+	return errors.New("ACP 进程已退出")
+}
+
+func (c *acpStdioClient) finish(waitErr error) {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return
+	}
+	c.closed = true
+	pending := c.pending
+	c.pending = make(map[int64]chan acpRPCResult)
+	close(c.closeCh)
+	c.mu.Unlock()
+
+	c.cancel()
+	err := c.closedError()
+	if waitErr != nil && strings.TrimSpace(c.stderr.String()) == "" {
+		err = fmt.Errorf("ACP 进程异常退出: %w", waitErr)
+	}
+	for _, ch := range pending {
+		select {
+		case ch <- acpRPCResult{err: err}:
+		default:
+		}
+	}
+}
+
+func (c *acpStdioClient) close() {
+	c.cancel()
+	c.writeMu.Lock()
+	_ = c.stdin.Close()
+	c.writeMu.Unlock()
+	killChildProcGroup(c.cmd)
+	select {
+	case <-c.doneCh:
+	case <-time.After(1500 * time.Millisecond):
+	}
+}
+
+type acpBoundedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	max int
+}
+
+func (b *acpBoundedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := len(p)
+	if b.max > 0 && b.buf.Len()+len(p) > b.max {
+		combined := append(b.buf.Bytes(), p...)
+		if len(combined) > b.max {
+			combined = combined[len(combined)-b.max:]
+		}
+		b.buf.Reset()
+		b.buf.Write(combined)
+		return n, nil
+	}
+	b.buf.Write(p)
+	return n, nil
+}
+
+func (b *acpBoundedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}

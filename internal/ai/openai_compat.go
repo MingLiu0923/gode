@@ -1,0 +1,574 @@
+package ai
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+
+	"gode/internal/config"
+	"gode/internal/engine"
+)
+
+const maxDirectAgentSteps = 24
+
+var defaultTransport http.RoundTripper
+
+// OpenAICompatBackend connects directly to any OpenAI-compatible Chat Completions
+// SSE endpoint (OpenAI, DeepSeek, Gemini OpenAI endpoint, Ollama /v1, OneAPI, OpenRouter)
+// and invokes Gode's in-process engine.Service tools with zero stdio MCP overhead.
+type OpenAICompatBackend struct {
+	Preset     config.AIProviderPreset
+	Service    engine.Service
+	Broker     *ApprovalBroker
+	HTTPClient *http.Client
+}
+
+func (b *OpenAICompatBackend) ID() string {
+	if strings.TrimSpace(b.Preset.ID) != "" {
+		return b.Preset.ID
+	}
+	return "openai"
+}
+
+func (b *OpenAICompatBackend) Name() string {
+	if strings.TrimSpace(b.Preset.Name) != "" {
+		return b.Preset.Name
+	}
+	return "OpenAI 兼容"
+}
+
+func (b *OpenAICompatBackend) Kind() BackendKind { return BackendOpenAICompat }
+
+func (b *OpenAICompatBackend) Capabilities() BackendCapabilities {
+	return BackendCapabilities{
+		SupportsTokenCount:   true,
+		SupportsNativeResume: false,
+		SupportsDirectTools:  true,
+		SupportsEffort:       true,
+		SupportsServiceTier:  true,
+		PermissionModeLabel:  "缓冲审阅 · 直连引擎",
+	}
+}
+
+type chatMsg struct {
+	Role       string           `json:"role"`
+	Content    any              `json:"content,omitempty"`
+	ToolCallID string           `json:"tool_call_id,omitempty"`
+	ToolCalls  []openaiToolCall `json:"tool_calls,omitempty"`
+}
+
+type openaiToolCall struct {
+	ID       string `json:"id"`
+	Type     string `json:"type"`
+	Function struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	} `json:"function"`
+}
+
+func (b *OpenAICompatBackend) httpClient() *http.Client {
+	if b.HTTPClient != nil {
+		return b.HTTPClient
+	}
+	return &http.Client{Timeout: 0} // streaming controlled by ctx cancellation
+}
+
+func (b *OpenAICompatBackend) endpointURL() string {
+	base := strings.TrimRight(strings.TrimSpace(b.Preset.BaseURL), "/")
+	if base == "" {
+		base = "https://api.openai.com/v1"
+	}
+	if strings.HasSuffix(base, "/chat/completions") {
+		return base
+	}
+	return base + "/chat/completions"
+}
+
+// RunTurn runs a streaming multi-step Agent loop against the OpenAI-compatible API,
+// invoking Gode's in-process engine.Service directly whenever the model calls tools.
+func (b *OpenAICompatBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Event)) error {
+	apiKey, err := ResolveAPIKey(b.Preset.KeyRef)
+	if err != nil {
+		emit(Event{Kind: EventError, Err: err.Error()})
+		return err
+	}
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		model = strings.TrimSpace(b.Preset.Model)
+	}
+	if model == "" {
+		err := errors.New("未配置模型名称，请在设置 → AI 与 MCP 中填写默认模型")
+		emit(Event{Kind: EventError, Err: err.Error()})
+		return err
+	}
+
+	messages := b.buildInitialMessages(req)
+	tools := buildDirectToolDefs(req.Mode)
+
+	for step := 0; step < maxDirectAgentSteps; step++ {
+		if ctx.Err() != nil {
+			emit(Event{Kind: EventDone, StopReason: "cancelled"})
+			return ctx.Err()
+		}
+
+		res, err := b.streamOneCompletion(ctx, apiKey, model, req.Effort, req.ServiceTier, messages, tools, emit)
+		if err != nil {
+			if ctx.Err() != nil {
+				emit(Event{Kind: EventDone, StopReason: "cancelled"})
+				return ctx.Err()
+			}
+			emit(Event{Kind: EventError, Err: err.Error()})
+			return err
+		}
+
+		if len(res.toolCalls) == 0 {
+			reason := res.finishReason
+			if reason == "" {
+				reason = "stop"
+			}
+			emit(Event{Kind: EventDone, StopReason: reason})
+			return nil
+		}
+
+		// Record assistant message containing its requested tool_calls.
+		asst := chatMsg{
+			Role:      "assistant",
+			ToolCalls: res.toolCalls,
+		}
+		if res.text != "" {
+			asst.Content = res.text
+		}
+		messages = append(messages, asst)
+
+		// Execute every requested tool directly against engine.Service!
+		for _, tc := range res.toolCalls {
+			if ctx.Err() != nil {
+				emit(Event{Kind: EventDone, StopReason: "cancelled"})
+				return ctx.Err()
+			}
+			meta := ClassifyTool(tc.Function.Name, tc.Function.Arguments)
+			emit(Event{
+				Kind:        EventToolStart,
+				ToolCallID:  tc.ID,
+				ToolName:    meta.CanonicalName,
+				DisplayVerb: meta.Verb,
+				Target:      meta.Target,
+				InputJSON:   tc.Function.Arguments,
+				ReadOnly:    meta.ReadOnly,
+				FilePath:    meta.FilePath,
+			})
+
+			start := time.Now()
+			out, isErr, added, deleted := executeDirectTool(ctx, b.Service, b.Broker, req, tc.Function.Name, tc.Function.Arguments)
+			emit(Event{
+				Kind:         EventToolDone,
+				ToolCallID:   tc.ID,
+				ToolName:     meta.CanonicalName,
+				DisplayVerb:  meta.Verb,
+				Target:       meta.Target,
+				Output:       out,
+				ReadOnly:     meta.ReadOnly,
+				IsError:      isErr,
+				DurationMs:   time.Since(start).Milliseconds(),
+				FilePath:     meta.FilePath,
+				AddedLines:   added,
+				DeletedLines: deleted,
+			})
+
+			messages = append(messages, chatMsg{
+				Role:       "tool",
+				ToolCallID: tc.ID,
+				Content:    out,
+			})
+		}
+	}
+
+	emit(Event{Kind: EventError, Err: "已达到单轮最大工具调用步数上限 (24 步)"})
+	emit(Event{Kind: EventDone, StopReason: "max_steps"})
+	return nil
+}
+
+func (b *OpenAICompatBackend) buildInitialMessages(req TurnRequest) []chatMsg {
+	msgs := []chatMsg{{
+		Role:    "system",
+		Content: buildDirectSystemPrompt(req),
+	}}
+	// Replay prior conversation turns cleanly (bounding to recent 16 messages).
+	start := 0
+	if len(req.History) > 16 {
+		start = len(req.History) - 16
+	}
+	for _, m := range req.History[start:] {
+		txt := strings.TrimSpace(m.PlainText())
+		if txt == "" {
+			continue
+		}
+		role := m.Role
+		if role != "user" && role != "assistant" {
+			continue
+		}
+		msgs = append(msgs, chatMsg{Role: role, Content: txt})
+	}
+	// Current user message with any attached @ context snippets.
+	userReq := req
+	userReq.History = nil
+	userReq.CLISessionID = "omit" // avoid duplicate prior_conversation block
+	msgs = append(msgs, chatMsg{
+		Role:    "user",
+		Content: buildPromptWithAttachments(userReq),
+	})
+	return msgs
+}
+
+func buildDirectSystemPrompt(req TurnRequest) string {
+	var sb strings.Builder
+	sb.WriteString("You are Gode's built-in native Go & polyglot Coding Agent running directly inside the IDE.\n")
+	sb.WriteString("You have direct, zero-latency tools to inspect files, run LSP queries, edit live editor buffers, run go test/build/vet, control Delve debugger breakpoints, and inspect Git.\n")
+	if len(req.WorkspaceRoots) > 1 {
+		sb.WriteString("This is a MULTI-ROOT workspace:\n")
+		for i, r := range req.WorkspaceRoots {
+			role := "attached"
+			if i == 0 {
+				role = "primary"
+			}
+			fmt.Fprintf(&sb, "- %s (%s): %s\n", r.Name, role, r.Dir)
+		}
+		sb.WriteString("Use virtual paths '<rootName>/<relPath>' (or absolute paths), and pass `root` when targeting a specific repo/module.\n")
+	}
+	if scope := strings.TrimSpace(req.ScopeRoot); scope != "" {
+		fmt.Fprintf(&sb, "Active scope root: %q. Focus edits and searches on this root unless asked otherwise.\n", scope)
+	}
+	if req.ActiveFile != "" {
+		fmt.Fprintf(&sb, "Current active file: %s\n", req.ActiveFile)
+	}
+	switch req.Mode {
+	case ModePlan:
+		sb.WriteString("MODE=PLAN: Read-only exploration only. Produce a clear, concrete step-by-step plan without editing files.\n")
+	case ModeAsk:
+		sb.WriteString("MODE=ASK: Answer concisely using read-only workspace inspection without editing files.\n")
+	default:
+		sb.WriteString("MODE=AGENT: Prefer editing live buffers via editor_edit (with save=false so user can review hunks), verify with lsp_diagnostics and go_test_run, and cite exact `path:line` references in Markdown.\n")
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+type completionResult struct {
+	text         string
+	finishReason string
+	toolCalls    []openaiToolCall
+}
+
+func (b *OpenAICompatBackend) streamOneCompletion(
+	ctx context.Context,
+	apiKey, model, effort, serviceTier string,
+	messages []chatMsg,
+	tools []openAIToolDef,
+	emit func(Event),
+) (*completionResult, error) {
+	bodyObj := map[string]any{
+		"model":    model,
+		"messages": messages,
+		"stream":   true,
+	}
+	if len(tools) > 0 {
+		bodyObj["tools"] = tools
+	}
+	if ef := strings.TrimSpace(effort); ef != "" && !strings.EqualFold(ef, "default") {
+		bodyObj["reasoning_effort"] = ef
+	}
+	if IsFastServiceTier(serviceTier) {
+		tier := strings.TrimSpace(serviceTier)
+		if strings.EqualFold(tier, "fast") {
+			tier = "priority"
+		}
+		bodyObj["service_tier"] = tier
+	}
+	// Request streaming usage summary (widely supported by OpenAI, DeepSeek, Ollama, OpenRouter).
+	bodyObj["stream_options"] = map[string]any{"include_usage": true}
+
+	rawBody, err := json.Marshal(bodyObj)
+	if err != nil {
+		return nil, err
+	}
+
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, b.endpointURL(), bytes.NewReader(rawBody))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "text/event-stream")
+	if apiKey != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	for k, v := range b.Preset.Headers {
+		if strings.TrimSpace(k) != "" {
+			httpReq.Header.Set(k, v)
+		}
+	}
+
+	resp, err := b.httpClient().Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("请求 LLM API 失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		msg := strings.TrimSpace(string(errBody))
+		if msg == "" {
+			msg = resp.Status
+		}
+		return nil, fmt.Errorf("LLM API 返回 %d: %s", resp.StatusCode, msg)
+	}
+
+	res := &completionResult{}
+	var textBuf strings.Builder
+	type partialCall struct {
+		id   string
+		name string
+		args strings.Builder
+	}
+	callsByIdx := make(map[int]*partialCall)
+
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, ":") {
+			continue
+		}
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if payload == "" || payload == "[DONE]" {
+			continue
+		}
+		var chunk struct {
+			Choices []struct {
+				FinishReason string `json:"finish_reason"`
+				Delta        struct {
+					Content          string `json:"content"`
+					ReasoningContent string `json:"reasoning_content"`
+					Reasoning        string `json:"reasoning"`
+					ToolCalls        []struct {
+						Index    int    `json:"index"`
+						ID       string `json:"id"`
+						Type     string `json:"type"`
+						Function struct {
+							Name      string `json:"name"`
+							Arguments string `json:"arguments"`
+						} `json:"function"`
+					} `json:"tool_calls"`
+				} `json:"delta"`
+			} `json:"choices"`
+			Usage *struct {
+				PromptTokens     int `json:"prompt_tokens"`
+				CompletionTokens int `json:"completion_tokens"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+			continue
+		}
+		if chunk.Usage != nil && (chunk.Usage.PromptTokens > 0 || chunk.Usage.CompletionTokens > 0) {
+			emit(Event{
+				Kind:         EventUsage,
+				InputTokens:  chunk.Usage.PromptTokens,
+				OutputTokens: chunk.Usage.CompletionTokens,
+				ManagedByCLI: false,
+			})
+		}
+		for _, ch := range chunk.Choices {
+			if ch.FinishReason != "" {
+				res.finishReason = ch.FinishReason
+			}
+			if think := ch.Delta.ReasoningContent; think != "" {
+				emit(Event{Kind: EventThinkingDelta, Text: think})
+			} else if think2 := ch.Delta.Reasoning; think2 != "" {
+				emit(Event{Kind: EventThinkingDelta, Text: think2})
+			}
+			if ch.Delta.Content != "" {
+				textBuf.WriteString(ch.Delta.Content)
+				emit(Event{Kind: EventTextDelta, Text: ch.Delta.Content})
+			}
+			for _, tc := range ch.Delta.ToolCalls {
+				pc := callsByIdx[tc.Index]
+				if pc == nil {
+					pc = &partialCall{}
+					callsByIdx[tc.Index] = pc
+				}
+				if tc.ID != "" {
+					pc.id = tc.ID
+				}
+				if tc.Function.Name != "" {
+					pc.name += tc.Function.Name
+				}
+				if tc.Function.Arguments != "" {
+					pc.args.WriteString(tc.Function.Arguments)
+				}
+			}
+		}
+	}
+	if err := sc.Err(); err != nil && ctx.Err() == nil {
+		return nil, fmt.Errorf("读取流式响应失败: %w", err)
+	}
+
+	res.text = textBuf.String()
+	if len(callsByIdx) > 0 {
+		indices := make([]int, 0, len(callsByIdx))
+		for idx := range callsByIdx {
+			indices = append(indices, idx)
+		}
+		sort.Ints(indices)
+		for i, idx := range indices {
+			pc := callsByIdx[idx]
+			id := pc.id
+			if id == "" {
+				id = fmt.Sprintf("call_%d", i+1)
+			}
+			var tc openaiToolCall
+			tc.ID = id
+			tc.Type = "function"
+			tc.Function.Name = pc.name
+			tc.Function.Arguments = pc.args.String()
+			res.toolCalls = append(res.toolCalls, tc)
+		}
+	}
+	return res, nil
+}
+
+// TestOpenAIPreset verifies connectivity & credentials for an OpenAI-compatible
+// preset by hitting `<baseURL>/models` (or falling back to a 1-token check).
+func TestOpenAIPreset(ctx context.Context, preset config.AIProviderPreset) (string, error) {
+	apiKey, err := ResolveAPIKey(preset.KeyRef)
+	if err != nil {
+		return "", err
+	}
+	base := strings.TrimRight(strings.TrimSpace(preset.BaseURL), "/")
+	if base == "" {
+		return "", errors.New("Base URL 不能为空")
+	}
+	base = strings.TrimSuffix(base, "/chat/completions")
+	url := base + "/models"
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", err
+	}
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	cli := &http.Client{Timeout: 8 * time.Second, Transport: defaultTransport}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("连接失败: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return fmt.Sprintf("连接成功 (HTTP %d)", resp.StatusCode), nil
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+	return "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+}
+
+// FetchOllamaModels queries a local Ollama server's `/api/tags` endpoint to list
+// installed local models for 1-click selection in Settings.
+func FetchOllamaModels(ctx context.Context, baseURL string) ([]string, error) {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		base = "http://127.0.0.1:11434"
+	}
+	base = strings.TrimSuffix(base, "/v1")
+	base = strings.TrimSuffix(base, "/chat/completions")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/tags", nil)
+	if err != nil {
+		return nil, err
+	}
+	cli := &http.Client{Timeout: 4 * time.Second, Transport: defaultTransport}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Ollama HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		Models []struct {
+			Name string `json:"name"`
+		} `json:"models"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, len(payload.Models))
+	for _, m := range payload.Models {
+		if m.Name != "" {
+			out = append(out, m.Name)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// FetchOpenAIModels queries an OpenAI-compatible `<baseURL>/models` endpoint
+// to populate the live Model Picker for OpenAI, DeepSeek, Gemini, OneAPI, etc.
+func FetchOpenAIModels(ctx context.Context, preset config.AIProviderPreset) ([]string, error) {
+	apiKey, err := ResolveAPIKey(preset.KeyRef)
+	if err != nil {
+		return nil, err
+	}
+	base := strings.TrimRight(strings.TrimSpace(preset.BaseURL), "/")
+	if base == "" {
+		return nil, errors.New("Base URL 不能为空")
+	}
+	base = strings.TrimSuffix(base, "/chat/completions")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/models", nil)
+	if err != nil {
+		return nil, err
+	}
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
+	for k, v := range preset.Headers {
+		if strings.TrimSpace(k) != "" {
+			req.Header.Set(k, v)
+		}
+	}
+	cli := &http.Client{Timeout: 6 * time.Second, Transport: defaultTransport}
+	resp, err := cli.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+	}
+	var payload struct {
+		Data []struct {
+			ID string `json:"id"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return nil, err
+	}
+	seen := make(map[string]bool, len(payload.Data))
+	out := make([]string, 0, len(payload.Data))
+	for _, item := range payload.Data {
+		id := strings.TrimSpace(item.ID)
+		if id != "" && !seen[id] {
+			seen[id] = true
+			out = append(out, id)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}

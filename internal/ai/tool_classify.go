@@ -1,0 +1,232 @@
+package ai
+
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+)
+
+// ToolMeta describes how one tool call should be displayed and grouped in the AI sidebar.
+type ToolMeta struct {
+	CanonicalName string // stripped of "mcp__gode__" prefix when applicable
+	Category      string // "read", "search", "lsp", "git_read", "edit", "test", "debug", "exec", "git_write"
+	Verb          string // concise Chinese action verb for UI card
+	Target        string // concise target summary (file:line, query, package, etc.)
+	FilePath      string // file path if this tool targeted a specific workspace file
+	ReadOnly      bool   // true -> eligible for consecutive read-only collapsing
+}
+
+// ClassifyTool normalizes a tool name (whether direct engine.Service tool name,
+// "mcp__gode__*" MCP name, or Claude CLI native tool name) and extracts human-readable
+// display metadata from its JSON input arguments.
+func ClassifyTool(rawName, inputJSON string) ToolMeta {
+	canon := strings.TrimSpace(rawName)
+	canon = strings.TrimPrefix(canon, "mcp__gode__")
+
+	var args map[string]any
+	if strings.TrimSpace(inputJSON) != "" {
+		_ = json.Unmarshal([]byte(inputJSON), &args)
+	}
+	strArg := func(keys ...string) string {
+		for _, k := range keys {
+			if v, ok := args[k]; ok {
+				if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+					return strings.TrimSpace(s)
+				}
+			}
+		}
+		return ""
+	}
+	intArg := func(keys ...string) int {
+		for _, k := range keys {
+			if v, ok := args[k]; ok {
+				if f, ok := v.(float64); ok {
+					return int(f)
+				}
+			}
+		}
+		return 0
+	}
+
+	path := strArg("path", "file_path", "old_path", "new_path")
+	line := intArg("line", "start_line")
+	pathWithLine := path
+	if path != "" && line > 0 {
+		pathWithLine = fmt.Sprintf("%s:%d", path, line)
+	}
+
+	switch canon {
+	// --- Read-only workspace / file tools ---
+	case "workspace_roots":
+		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "查看工作区根目录", ReadOnly: true}
+	case "workspace_files", "Glob", "LS":
+		target := strArg("root", "pattern", "path")
+		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "列出文件", Target: target, ReadOnly: true}
+	case "editor_context":
+		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "获取编辑器状态", ReadOnly: true}
+	case "editor_read", "editor_open", "Read":
+		target := pathWithLine
+		if endLine := intArg("end_line"); path != "" && line > 0 && endLine >= line {
+			target = fmt.Sprintf("%s:L%d-%d", path, line, endLine)
+		}
+		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "读取文件", Target: target, FilePath: path, ReadOnly: true}
+	case "workspace_search", "Grep":
+		q := strArg("query", "pattern")
+		if root := strArg("root"); root != "" && q != "" {
+			q = fmt.Sprintf("%q (%s)", q, root)
+		} else if q != "" {
+			q = fmt.Sprintf("%q", q)
+		}
+		return ToolMeta{CanonicalName: canon, Category: "search", Verb: "搜索代码", Target: q, ReadOnly: true}
+
+	// --- Read-only LSP tools ---
+	case "lsp_diagnostics":
+		target := path
+		if target == "" {
+			target = strArg("root")
+		}
+		return ToolMeta{CanonicalName: canon, Category: "lsp", Verb: "检查诊断", Target: target, FilePath: path, ReadOnly: true}
+	case "lsp_hover":
+		return ToolMeta{CanonicalName: canon, Category: "lsp", Verb: "查看类型", Target: pathWithLine, FilePath: path, ReadOnly: true}
+	case "lsp_definition", "lsp_type_definition":
+		return ToolMeta{CanonicalName: canon, Category: "lsp", Verb: "查阅定义", Target: pathWithLine, FilePath: path, ReadOnly: true}
+	case "lsp_references":
+		return ToolMeta{CanonicalName: canon, Category: "lsp", Verb: "查阅引用", Target: pathWithLine, FilePath: path, ReadOnly: true}
+	case "lsp_implementations":
+		return ToolMeta{CanonicalName: canon, Category: "lsp", Verb: "查找实现", Target: pathWithLine, FilePath: path, ReadOnly: true}
+	case "lsp_symbols":
+		return ToolMeta{CanonicalName: canon, Category: "lsp", Verb: "读取符号", Target: path, FilePath: path, ReadOnly: true}
+	case "lsp_workspace_symbols":
+		return ToolMeta{CanonicalName: canon, Category: "lsp", Verb: "搜索符号", Target: strArg("query"), ReadOnly: true}
+	case "lsp_code_actions":
+		return ToolMeta{CanonicalName: canon, Category: "lsp", Verb: "查询快速修复", Target: pathWithLine, FilePath: path, ReadOnly: true}
+
+	// --- Read-only Git & Debug inspection ---
+	case "git_status":
+		return ToolMeta{CanonicalName: canon, Category: "git_read", Verb: "查看 Git 状态", Target: strArg("root"), ReadOnly: true}
+	case "git_diff":
+		return ToolMeta{CanonicalName: canon, Category: "git_read", Verb: "查看 Git Diff", Target: path, FilePath: path, ReadOnly: true}
+	case "git_log":
+		return ToolMeta{CanonicalName: canon, Category: "git_read", Verb: "查看提交历史", Target: strArg("root", "query"), ReadOnly: true}
+	case "git_blame":
+		return ToolMeta{CanonicalName: canon, Category: "git_read", Verb: "查看 Blame", Target: path, FilePath: path, ReadOnly: true}
+	case "debug_list_breakpoints", "debug_state":
+		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "查看调试状态", ReadOnly: true}
+
+	// --- Side-effect / Mutating tools (dedicated cards in UI!) ---
+	case "editor_edit", "Edit":
+		return ToolMeta{CanonicalName: canon, Category: "edit", Verb: "编辑缓冲", Target: path, FilePath: path, ReadOnly: false}
+	case "editor_save":
+		return ToolMeta{CanonicalName: canon, Category: "edit", Verb: "保存文件", Target: path, FilePath: path, ReadOnly: false}
+	case "workspace_create_file", "Write":
+		return ToolMeta{CanonicalName: canon, Category: "edit", Verb: "新建文件", Target: path, FilePath: path, ReadOnly: false}
+	case "workspace_rename_path":
+		newP := strArg("new_path")
+		target := path
+		if newP != "" {
+			target = path + " → " + newP
+		}
+		return ToolMeta{CanonicalName: canon, Category: "edit", Verb: "重命名路径", Target: target, FilePath: newP, ReadOnly: false}
+	case "workspace_delete_path":
+		return ToolMeta{CanonicalName: canon, Category: "edit", Verb: "删除路径", Target: path, FilePath: path, ReadOnly: false}
+	case "lsp_format":
+		return ToolMeta{CanonicalName: canon, Category: "edit", Verb: "格式化代码", Target: path, FilePath: path, ReadOnly: false}
+	case "lsp_rename":
+		newName := strArg("new_name")
+		target := pathWithLine
+		if newName != "" {
+			target = fmt.Sprintf("%s → %s", pathWithLine, newName)
+		}
+		return ToolMeta{CanonicalName: canon, Category: "edit", Verb: "LSP 重命名", Target: target, FilePath: path, ReadOnly: false}
+	case "lsp_apply_code_action":
+		return ToolMeta{CanonicalName: canon, Category: "edit", Verb: "应用快速修复", Target: strArg("title", "path"), FilePath: path, ReadOnly: false}
+
+	case "go_test_run":
+		pkg := strArg("package")
+		if pkg == "" {
+			pkg = "./..."
+		}
+		if root := strArg("root"); root != "" {
+			pkg = root + ": " + pkg
+		}
+		return ToolMeta{CanonicalName: canon, Category: "test", Verb: "运行测试", Target: "go test " + pkg, ReadOnly: false}
+	case "go_build":
+		pkg := strArg("package")
+		if pkg == "" {
+			pkg = "./..."
+		}
+		return ToolMeta{CanonicalName: canon, Category: "test", Verb: "编译检查", Target: "go build " + pkg, ReadOnly: false}
+	case "go_vet":
+		pkg := strArg("package")
+		if pkg == "" {
+			pkg = "./..."
+		}
+		return ToolMeta{CanonicalName: canon, Category: "test", Verb: "静态检查", Target: "go vet " + pkg, ReadOnly: false}
+	case "go_profile":
+		return ToolMeta{CanonicalName: canon, Category: "test", Verb: "性能采样", Target: strArg("kind", "package"), ReadOnly: false}
+
+	case "debug_toggle_breakpoint":
+		return ToolMeta{CanonicalName: canon, Category: "debug", Verb: "设置断点", Target: pathWithLine, FilePath: path, ReadOnly: false}
+	case "debug_launch", "debug_control", "debug_eval", "debug_select_frame":
+		return ToolMeta{CanonicalName: canon, Category: "debug", Verb: "调试操作", Target: strArg("program", "action", "expression"), ReadOnly: false}
+
+	case "git_stage":
+		return ToolMeta{CanonicalName: canon, Category: "git_write", Verb: "暂存变更", Target: strArg("root"), ReadOnly: false}
+	case "git_commit":
+		return ToolMeta{CanonicalName: canon, Category: "git_write", Verb: "提交 Git", Target: strArg("message"), ReadOnly: false}
+
+	case "Bash":
+		cmd := strArg("command")
+		if len(cmd) > 64 {
+			cmd = cmd[:64] + "…"
+		}
+		return ToolMeta{CanonicalName: canon, Category: "exec", Verb: "执行命令", Target: cmd, ReadOnly: false}
+
+	default:
+		return ToolMeta{CanonicalName: canon, Category: "exec", Verb: canon, Target: pathWithLine, FilePath: path, ReadOnly: false}
+	}
+}
+
+// SummarizeReadOnlyTools builds the compact 1-line summary for a collapsed group
+// of consecutive read-only tool calls (e.g. "已探索 4 个文件 · 2 次 LSP 查询 · 1 次搜索").
+func SummarizeReadOnlyTools(tools []*ToolCallBlock) string {
+	var reads, searches, lsps, gits, others int
+	for _, t := range tools {
+		if t == nil {
+			continue
+		}
+		meta := ClassifyTool(t.Name, "")
+		switch meta.Category {
+		case "read":
+			reads++
+		case "search":
+			searches++
+		case "lsp":
+			lsps++
+		case "git_read":
+			gits++
+		default:
+			others++
+		}
+	}
+	var parts []string
+	if reads > 0 {
+		parts = append(parts, fmt.Sprintf("探索了 %d 个文件/目录", reads))
+	}
+	if lsps > 0 {
+		parts = append(parts, fmt.Sprintf("%d 次 LSP 查询", lsps))
+	}
+	if searches > 0 {
+		parts = append(parts, fmt.Sprintf("%d 次搜索", searches))
+	}
+	if gits > 0 {
+		parts = append(parts, fmt.Sprintf("%d 次 Git 查询", gits))
+	}
+	if others > 0 {
+		parts = append(parts, fmt.Sprintf("%d 次只读查询", others))
+	}
+	if len(parts) == 0 {
+		return fmt.Sprintf("执行了 %d 次只读探索", len(tools))
+	}
+	return strings.Join(parts, " · ")
+}
