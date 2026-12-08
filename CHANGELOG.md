@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.6.4 (2026-12-08)
+
+- **Unified Caret/Mouse-Anchored Usages & Implementations Floating Picker**: Replaced the bottom-docked implementations list with the unified floating picker style used by Find Usages (distinguishing `N 个接口实现` vs `N 个父级接口`), anchored keyboard triggers (`⌘B` / `⌥⌘B` / `⌥F7` / Command Palette, including split editors) to the editor caret and mouse triggers (`⌘+Click` / context menus) to the cursor with 4-edge viewport anti-clipping and flip-above placement, and added instant auto-focused keyword filtering alongside `Tab` / `Shift+Tab` category pill cycling.
+- **Live AI Context Window Usage & Detail Popover**: Improved real-time context window usage tracking across Claude CLI and imported sessions, adding a detailed context breakdown popover in the AI sidebar.
+- **Automatic Go Build Tags (`wireinject`) & Logs Panel**: Automatically detects `//go:build` and `// +build` constraints (such as `wireinject`) for seamless `gopls` navigation in build-tagged Go files, and adds a bottom Logs panel with status bar access.
+
 ## v0.6.3 (2026-12-08)
 
 - **AI Composer `Enter` to Send & `Shift+Enter` for Newline**: Switched the AI Agent sidebar composer to native `TextArea.OnTextKey` handling so `Enter` sends messages immediately (and executes highlighted `/` slash commands) while `Shift+Enter` (`⇧↵`) inserts newlines, keeping `⌘↵` compatibility, `Tab` ghost-suggestion fill / slash completion, and `⇧Tab` Plan Mode toggle.
