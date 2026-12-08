@@ -18,6 +18,7 @@ type CursorPos struct {
 // split editor tabs, and Hot Exit unsaved buffer snapshots per workspace root
 // at ~/.config/gode/sessions/<hash>.json.
 type WorkspaceSession struct {
+	ExtraRoots          []string             `json:"extra_roots,omitempty"`
 	OpenFiles           []string             `json:"open_files,omitempty"`
 	RecentFiles         []string             `json:"recent_files,omitempty"`
 	ActiveFile          string               `json:"active_file,omitempty"`
@@ -36,6 +37,9 @@ type WorkspaceSession struct {
 	ShowSidebar         *bool                `json:"show_sidebar,omitempty"`
 	ShowBottom          *bool                `json:"show_bottom,omitempty"`
 	BottomTab           int                  `json:"bottom_tab,omitempty"`
+	ShowAI              *bool                `json:"show_ai,omitempty"`
+	AIWidth             float32              `json:"ai_width,omitempty"`
+	ActiveAISessionID   string               `json:"active_ai_session_id,omitempty"`
 }
 
 func sessionPath(rootDir string) string {

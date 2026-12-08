@@ -16,6 +16,9 @@ import (
 
 // CreateWorkspaceFile creates a new file inside the workspace with optional initial content.
 func (e *Engine) CreateWorkspaceFile(_ context.Context, relPath, content string) (string, error) {
+	if targetAbs, _, err := e.ensureWithinRoot(relPath); err == nil {
+		e.CapturePreEditSnapshot(targetAbs)
+	}
 	abs, err := e.CreateFile(relPath)
 	if err != nil {
 		return "", err
@@ -27,25 +30,23 @@ func (e *Engine) CreateWorkspaceFile(_ context.Context, relPath, content string)
 	}
 	e.MarkAgentEdited(abs)
 	e.notifyChange()
-	rel, err := filepath.Rel(e.rootDir, abs)
-	if err != nil {
-		return abs, nil
-	}
-	return filepath.ToSlash(rel), nil
+	return e.VirtualRelPath(abs), nil
 }
 
 // RenameWorkspacePath renames a file or directory inside the workspace safely.
 func (e *Engine) RenameWorkspacePath(_ context.Context, oldRel, newRel string) (string, error) {
+	if oldAbs, _, err := e.ensureWithinRoot(oldRel); err == nil {
+		e.CapturePreEditSnapshot(oldAbs)
+	}
+	if newAbs, _, err := e.ensureWithinRoot(newRel); err == nil {
+		e.CapturePreEditSnapshot(newAbs)
+	}
 	abs, err := e.RenamePath(oldRel, newRel)
 	if err != nil {
 		return "", err
 	}
 	e.notifyChange()
-	rel, err := filepath.Rel(e.rootDir, abs)
-	if err != nil {
-		return abs, nil
-	}
-	return filepath.ToSlash(rel), nil
+	return e.VirtualRelPath(abs), nil
 }
 
 // DeleteWorkspacePath deletes a file or directory inside the workspace safely.
@@ -62,6 +63,7 @@ func (e *Engine) DeleteWorkspacePath(_ context.Context, relPath string) error {
 		}
 		return err
 	}
+	e.CapturePreEditSnapshot(abs)
 	if err := e.DeletePath(relPath); err != nil {
 		return err
 	}
@@ -112,69 +114,119 @@ func (e *Engine) TypeDefinition(ctx context.Context, path string, line, col int)
 	return e.TypeDefinitionAtOffset(ctx, doc, off)
 }
 
-// GitLog returns recent commits from the workspace Git repository.
-func (e *Engine) GitLog(ctx context.Context, limit int, query string) ([]git.Commit, error) {
+// GitLog returns recent commits from the selected workspace Git repository.
+func (e *Engine) GitLog(ctx context.Context, limit int, query, root string) ([]git.Commit, error) {
+	target, err := e.ResolveWorkspaceRoot(root)
+	if err != nil {
+		return nil, err
+	}
 	if limit <= 0 {
 		limit = 30
 	}
-	return git.NewRepo(e.rootDir).Log(ctx, limit, "", query), nil
+	return git.NewRepo(target.Dir).Log(ctx, limit, "", query), nil
 }
 
 // GitBlame returns line-by-line git blame metadata for relPath.
-func (e *Engine) GitBlame(ctx context.Context, relPath string) ([]git.BlameLine, error) {
-	return git.NewRepo(e.rootDir).BlameFile(ctx, relPath)
+func (e *Engine) GitBlame(ctx context.Context, relPath, root string) ([]git.BlameLine, error) {
+	relPath = strings.TrimSpace(relPath)
+	if relPath == "" {
+		return nil, errors.New("path is required for git_blame")
+	}
+	target, localRel, err := e.ResolveGitTarget(root, relPath)
+	if err != nil {
+		return nil, err
+	}
+	return git.NewRepo(target.Dir).BlameFile(ctx, localRel)
 }
 
-// GitStage stages one or more workspace-relative file paths into the Git index.
-func (e *Engine) GitStage(ctx context.Context, paths []string) error {
+// GitStage stages one or more workspace file paths into their owning Git index
+// (automatically grouping across attached repositories when root is omitted).
+func (e *Engine) GitStage(ctx context.Context, paths []string, root string) error {
 	if len(paths) == 0 {
 		return errors.New("paths must not be empty")
 	}
-	err := git.NewRepo(e.rootDir).Stage(ctx, paths...)
-	if err == nil {
-		e.notifyChange()
+	type batch struct {
+		dir   string
+		files []string
 	}
-	return err
+	var order []string
+	byDir := make(map[string]*batch)
+	for _, p := range paths {
+		target, localRel, err := e.ResolveGitTarget(root, p)
+		if err != nil {
+			return err
+		}
+		if localRel == "" {
+			localRel = "."
+		}
+		key := filepath.Clean(target.Dir)
+		b, ok := byDir[key]
+		if !ok {
+			b = &batch{dir: key}
+			byDir[key] = b
+			order = append(order, key)
+		}
+		b.files = append(b.files, localRel)
+	}
+	for _, dir := range order {
+		if err := git.NewRepo(dir).Stage(ctx, byDir[dir].files...); err != nil {
+			return err
+		}
+	}
+	e.notifyChange()
+	return nil
 }
 
-// GitCommit commits staged changes with the provided commit message.
-func (e *Engine) GitCommit(ctx context.Context, message string) error {
+// GitCommit commits staged changes in the selected workspace repository.
+func (e *Engine) GitCommit(ctx context.Context, message, root string) error {
 	message = strings.TrimSpace(message)
 	if message == "" {
 		return errors.New("commit message must not be empty")
 	}
-	err := git.NewRepo(e.rootDir).Commit(ctx, message, false)
+	target, err := e.ResolveWorkspaceRoot(root)
+	if err != nil {
+		return err
+	}
+	err = git.NewRepo(target.Dir).Commit(ctx, message, false)
 	if err == nil {
 		e.notifyChange()
 	}
 	return err
 }
 
-// RunGoCheck runs `go build` or `go vet` inside the workspace (automatically applying
-// `-mod=readonly` when inconsistent vendor/ was detected).
-func (e *Engine) RunGoCheck(ctx context.Context, kind, pkg string) (*GoCheckResult, error) {
+// RunGoCheck runs `go build` or `go vet` inside the selected workspace root
+// (automatically applying `-mod=readonly` when inconsistent vendor/ was detected).
+func (e *Engine) RunGoCheck(ctx context.Context, kind, pkg, root string) (*GoCheckResult, error) {
 	kind = strings.ToLower(strings.TrimSpace(kind))
 	if kind != "vet" {
 		kind = "build"
 	}
-	pkg = strings.TrimSpace(pkg)
-	if pkg == "" {
-		pkg = "./..."
+	target, localPkg, err := e.ResolveRootAndPackage(root, pkg)
+	if err != nil {
+		return nil, err
+	}
+	if localPkg == "" {
+		localPkg = "./..."
 	}
 	args := []string{kind}
-	if e.usesModReadonly() {
+	if e.usesModReadonlyInDir(target.Dir) {
 		args = append(args, "-mod=readonly")
 	}
-	args = append(args, pkg)
+	args = append(args, localPkg)
 
 	start := time.Now()
 	cmd := exec.CommandContext(ctx, "go", args...)
-	cmd.Dir = e.rootDir
+	cmd.Dir = target.Dir
 	cmd.Env = os.Environ()
 	out, err := cmd.CombinedOutput()
+	resRoot := ""
+	if e.IsMultiRoot() || strings.TrimSpace(root) != "" {
+		resRoot = target.Name
+	}
 	return &GoCheckResult{
+		Root:       resRoot,
 		Kind:       kind,
-		Package:    pkg,
+		Package:    localPkg,
 		OK:         err == nil,
 		Output:     strings.TrimSpace(string(out)),
 		DurationMs: time.Since(start).Milliseconds(),

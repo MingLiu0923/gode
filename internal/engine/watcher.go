@@ -79,6 +79,7 @@ func (e *Engine) StartWatcher(interval time.Duration) {
 	}
 	stop := make(chan struct{})
 	e.watchStop = stop
+	e.watchInterval = interval
 	e.watchMu.Unlock()
 
 	go func() {
@@ -112,16 +113,33 @@ func (e *Engine) StopWatcher() {
 	}
 }
 
-// runNativeWatcher runs mygo.WatchFiles on the workspace root (plus any linked
-// git worktree gitdir/commondir). Returns true if it exited cleanly due to ctx
-// cancellation, or false if the caller should fall back to polling.
+func (e *Engine) restartWatcherIfRunning() {
+	e.watchMu.Lock()
+	running := e.watchStop != nil
+	interval := e.watchInterval
+	e.watchMu.Unlock()
+	if !running {
+		return
+	}
+	e.StopWatcher()
+	e.StartWatcher(interval)
+}
+
+// runNativeWatcher runs mygo.WatchFiles on all attached workspace roots (plus any
+// linked git worktree gitdir/commondir). Returns true if it exited cleanly due to
+// ctx cancellation, or false if the caller should fall back to polling.
 func (e *Engine) runNativeWatcher(ctx context.Context, debounce, maxDelay time.Duration) bool {
-	rootWatcher, err := mygo.WatchFiles(ctx, e.rootDir, mygo.FileWatchOptions{
+	roots := e.WorkspaceRoots()
+	primaryDir := e.rootDir
+	if len(roots) > 0 {
+		primaryDir = roots[0].Dir
+	}
+	rootWatcher, err := mygo.WatchFiles(ctx, primaryDir, mygo.FileWatchOptions{
 		Recursive: true,
 		Debounce:  debounce,
 		MaxDelay:  maxDelay,
 		Ignore: func(relPath string, isDir bool) bool {
-			return shouldIgnoreWatchedPath(e.rootDir, relPath, isDir)
+			return shouldIgnoreWatchedPath(primaryDir, relPath, isDir)
 		},
 	})
 	if err != nil {
@@ -129,9 +147,6 @@ func (e *Engine) runNativeWatcher(ctx context.Context, debounce, maxDelay time.D
 	}
 	defer rootWatcher.Close()
 
-	// For linked git worktrees (.git is a file containing `gitdir: ...`),
-	// attach additional narrow watchers to the resolved gitdir (and commondir
-	// for shared refs/packed-refs).
 	subCtx, subCancel := context.WithCancel(ctx)
 	var subWG sync.WaitGroup
 	defer func() {
@@ -139,11 +154,55 @@ func (e *Engine) runNativeWatcher(ctx context.Context, debounce, maxDelay time.D
 		subWG.Wait()
 	}()
 
-	if gitDir, commonDir, isLinked := resolveGitDirs(e.rootDir); isLinked && gitDir != "" {
-		e.startLinkedGitWatcher(subCtx, &subWG, gitDir, debounce, maxDelay, isWatchedGitRelPath)
-		if commonDir != "" && filepath.Clean(commonDir) != filepath.Clean(gitDir) {
-			e.startLinkedGitWatcher(subCtx, &subWG, commonDir, debounce, maxDelay, isWatchedGitCommonRelPath)
+	attachGitWatchers := func(dir string) {
+		if gitDir, commonDir, isLinked := resolveGitDirs(dir); isLinked && gitDir != "" {
+			e.startLinkedGitWatcher(subCtx, &subWG, gitDir, debounce, maxDelay, isWatchedGitRelPath)
+			if commonDir != "" && filepath.Clean(commonDir) != filepath.Clean(gitDir) {
+				e.startLinkedGitWatcher(subCtx, &subWG, commonDir, debounce, maxDelay, isWatchedGitCommonRelPath)
+			}
 		}
+	}
+	attachGitWatchers(primaryDir)
+
+	// Watch every attached secondary workspace root concurrently on subCtx.
+	for _, r := range roots[1:] {
+		extraDir := r.Dir
+		attachGitWatchers(extraDir)
+		w, wErr := mygo.WatchFiles(subCtx, extraDir, mygo.FileWatchOptions{
+			Recursive: true,
+			Debounce:  debounce,
+			MaxDelay:  maxDelay,
+			Ignore: func(relPath string, isDir bool) bool {
+				return shouldIgnoreWatchedPath(extraDir, relPath, isDir)
+			},
+		})
+		if wErr != nil {
+			continue
+		}
+		subWG.Add(1)
+		go func(dir string, watcher *mygo.FileWatcher) {
+			defer subWG.Done()
+			defer watcher.Close()
+			for {
+				batch, err := watcher.Next(subCtx)
+				if err != nil {
+					return
+				}
+				if len(batch) == 0 {
+					continue
+				}
+				ch, lspEvents := e.processNativeFileEventsForRoot(dir, batch)
+				if len(lspEvents) > 0 {
+					for _, client := range e.allActiveLSPs() {
+						_ = client.DidChangeWatchedFiles(lspEvents)
+					}
+				}
+				if ch.TreeChanged || ch.GitChanged || len(ch.ReloadedFiles) > 0 {
+					e.notifyWorkspaceChange(ch)
+					e.notifyChange()
+				}
+			}
+		}(extraDir, w)
 	}
 
 	for {
@@ -157,7 +216,7 @@ func (e *Engine) runNativeWatcher(ctx context.Context, debounce, maxDelay time.D
 		if len(batch) == 0 {
 			continue
 		}
-		ch, lspEvents := e.processNativeFileEvents(batch)
+		ch, lspEvents := e.processNativeFileEventsForRoot(primaryDir, batch)
 		if len(lspEvents) > 0 {
 			for _, client := range e.allActiveLSPs() {
 				_ = client.DidChangeWatchedFiles(lspEvents)
@@ -207,6 +266,10 @@ func (e *Engine) startLinkedGitWatcher(
 }
 
 func (e *Engine) processNativeFileEvents(batch []mygo.FileEvent) (WorkspaceChange, []lsp.FileEvent) {
+	return e.processNativeFileEventsForRoot(e.rootDir, batch)
+}
+
+func (e *Engine) processNativeFileEventsForRoot(rootDir string, batch []mygo.FileEvent) (WorkspaceChange, []lsp.FileEvent) {
 	var ch WorkspaceChange
 	var events []lsp.FileEvent
 	reloadedSeen := make(map[string]bool)
@@ -225,7 +288,7 @@ func (e *Engine) processNativeFileEvents(batch []mygo.FileEvent) (WorkspaceChang
 			continue
 		}
 
-		abs := filepath.Clean(filepath.Join(e.rootDir, filepath.FromSlash(rel)))
+		abs := filepath.Clean(filepath.Join(rootDir, filepath.FromSlash(rel)))
 		switch ev.Op {
 		case mygo.FileCreate:
 			ch.TreeChanged = true
@@ -424,59 +487,65 @@ func (e *Engine) runPollingWatcher(ctx context.Context, interval time.Duration) 
 
 func (e *Engine) scanWorkspaceSnapshot() (map[string]fileStamp, [3]fileStamp) {
 	snap := make(map[string]fileStamp, 256)
-	_ = filepath.WalkDir(e.rootDir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		if path == e.rootDir {
-			return nil
-		}
-		if len(snap) >= maxWorkspaceWalkEntries {
-			return filepath.SkipAll
-		}
-		name := d.Name()
-		if d.IsDir() {
-			if name == ".git" {
-				return filepath.SkipDir
-			}
-			info, iErr := d.Info()
-			if iErr == nil {
+	var gitStamps [3]fileStamp
+	for _, r := range e.WorkspaceRoots() {
+		rootDir := r.Dir
+		if len(snap) < maxWorkspaceWalkEntries {
+			_ = filepath.WalkDir(rootDir, func(path string, d fs.DirEntry, err error) error {
+				if err != nil {
+					return nil
+				}
+				if path == rootDir {
+					return nil
+				}
+				if len(snap) >= maxWorkspaceWalkEntries {
+					return filepath.SkipAll
+				}
+				name := d.Name()
+				if d.IsDir() {
+					if name == ".git" {
+						return filepath.SkipDir
+					}
+					info, iErr := d.Info()
+					if iErr == nil {
+						snap[filepath.Clean(path)] = fileStamp{
+							modNano: info.ModTime().UnixNano(),
+							isDir:   true,
+						}
+					}
+					if shouldSkipWorkspaceDir(rootDir, name) || name == "vendor" {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				if name == ".DS_Store" {
+					return nil
+				}
+				info, iErr := d.Info()
+				if iErr != nil {
+					return nil
+				}
 				snap[filepath.Clean(path)] = fileStamp{
 					modNano: info.ModTime().UnixNano(),
-					isDir:   true,
+					size:    info.Size(),
 				}
-			}
-			if shouldSkipWorkspaceDir(e.rootDir, name) || name == "vendor" {
-				return filepath.SkipDir
-			}
-			return nil
+				return nil
+			})
 		}
-		if name == ".DS_Store" {
-			return nil
-		}
-		info, iErr := d.Info()
-		if iErr != nil {
-			return nil
-		}
-		snap[filepath.Clean(path)] = fileStamp{
-			modNano: info.ModTime().UnixNano(),
-			size:    info.Size(),
-		}
-		return nil
-	})
 
-	// Track HEAD, index, and packed-refs (resolving linked git worktrees too).
-	var gitStamps [3]fileStamp
-	gitDir, commonDir, _ := resolveGitDirs(e.rootDir)
-	if gitDir != "" {
-		targets := [3]string{
-			filepath.Join(gitDir, "HEAD"),
-			filepath.Join(gitDir, "index"),
-			filepath.Join(commonDir, "packed-refs"),
-		}
-		for idx, p := range targets {
-			if info, err := os.Stat(p); err == nil {
-				gitStamps[idx] = fileStamp{modNano: info.ModTime().UnixNano(), size: info.Size()}
+		// Fold HEAD, index, and packed-refs stamps across all attached roots.
+		gitDir, commonDir, _ := resolveGitDirs(rootDir)
+		if gitDir != "" {
+			targets := [3]string{
+				filepath.Join(gitDir, "HEAD"),
+				filepath.Join(gitDir, "index"),
+				filepath.Join(commonDir, "packed-refs"),
+			}
+			for idx, p := range targets {
+				if info, err := os.Stat(p); err == nil {
+					gitStamps[idx].modNano ^= info.ModTime().UnixNano()
+					gitStamps[idx].size += info.Size()
+				}
 			}
 		}
 	}

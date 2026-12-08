@@ -123,6 +123,13 @@ func (a *AutoAttachService) detachOnConnErr(svc engine.Service, err error) {
 
 func (a *AutoAttachService) target() engine.Service { return a.probe(false) }
 
+func (a *AutoAttachService) ListWorkspaceRoots(ctx context.Context) ([]engine.WorkspaceRoot, error) {
+	s := a.target()
+	v, err := s.ListWorkspaceRoots(ctx)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
 func (a *AutoAttachService) ListFiles(ctx context.Context, pattern string) ([]engine.FileEntry, error) {
 	s := a.target()
 	v, err := s.ListFiles(ctx, pattern)
@@ -338,9 +345,9 @@ func (a *AutoAttachService) RunProfile(ctx context.Context, req gotools.ProfileR
 	return v, err
 }
 
-func (a *AutoAttachService) RunGoCheck(ctx context.Context, kind, pkg string) (*engine.GoCheckResult, error) {
+func (a *AutoAttachService) RunGoCheck(ctx context.Context, kind, pkg, root string) (*engine.GoCheckResult, error) {
 	s := a.target()
-	v, err := s.RunGoCheck(ctx, kind, pkg)
+	v, err := s.RunGoCheck(ctx, kind, pkg, root)
 	a.detachOnConnErr(s, err)
 	return v, err
 }
@@ -352,44 +359,51 @@ func (a *AutoAttachService) WorkspaceSearch(ctx context.Context, req engine.Sear
 	return v, err
 }
 
-func (a *AutoAttachService) GitStatus(ctx context.Context) (*git.StatusSnapshot, error) {
+func (a *AutoAttachService) GitStatus(ctx context.Context, root string) (*git.StatusSnapshot, error) {
 	s := a.target()
-	v, err := s.GitStatus(ctx)
+	v, err := s.GitStatus(ctx, root)
 	a.detachOnConnErr(s, err)
 	return v, err
 }
 
-func (a *AutoAttachService) GitDiff(ctx context.Context, relPath string, staged bool) (*git.FileDiffResult, error) {
+func (a *AutoAttachService) GitStatusAll(ctx context.Context) ([]engine.GitRootStatus, error) {
 	s := a.target()
-	v, err := s.GitDiff(ctx, relPath, staged)
+	v, err := s.GitStatusAll(ctx)
 	a.detachOnConnErr(s, err)
 	return v, err
 }
 
-func (a *AutoAttachService) GitLog(ctx context.Context, limit int, query string) ([]git.Commit, error) {
+func (a *AutoAttachService) GitDiff(ctx context.Context, relPath string, staged bool, root string) (*git.FileDiffResult, error) {
 	s := a.target()
-	v, err := s.GitLog(ctx, limit, query)
+	v, err := s.GitDiff(ctx, relPath, staged, root)
 	a.detachOnConnErr(s, err)
 	return v, err
 }
 
-func (a *AutoAttachService) GitBlame(ctx context.Context, relPath string) ([]git.BlameLine, error) {
+func (a *AutoAttachService) GitLog(ctx context.Context, limit int, query, root string) ([]git.Commit, error) {
 	s := a.target()
-	v, err := s.GitBlame(ctx, relPath)
+	v, err := s.GitLog(ctx, limit, query, root)
 	a.detachOnConnErr(s, err)
 	return v, err
 }
 
-func (a *AutoAttachService) GitStage(ctx context.Context, paths []string) error {
+func (a *AutoAttachService) GitBlame(ctx context.Context, relPath, root string) ([]git.BlameLine, error) {
 	s := a.target()
-	err := s.GitStage(ctx, paths)
+	v, err := s.GitBlame(ctx, relPath, root)
+	a.detachOnConnErr(s, err)
+	return v, err
+}
+
+func (a *AutoAttachService) GitStage(ctx context.Context, paths []string, root string) error {
+	s := a.target()
+	err := s.GitStage(ctx, paths, root)
 	a.detachOnConnErr(s, err)
 	return err
 }
 
-func (a *AutoAttachService) GitCommit(ctx context.Context, message string) error {
+func (a *AutoAttachService) GitCommit(ctx context.Context, message, root string) error {
 	s := a.target()
-	err := s.GitCommit(ctx, message)
+	err := s.GitCommit(ctx, message, root)
 	a.detachOnConnErr(s, err)
 	return err
 }

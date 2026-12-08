@@ -15,6 +15,7 @@ import (
 
 // TestRequest configures a structured `go test -json` run.
 type TestRequest struct {
+	Root        string       `json:"root,omitempty"`         // optional workspace root alias or path (multi-root)
 	Package     string       `json:"package,omitempty"`      // default "./..."
 	Run         string       `json:"run,omitempty"`          // -run regex
 	Race        bool         `json:"race,omitempty"`         // -race
@@ -247,6 +248,7 @@ func ParseCoverProfile(raw string) (map[string]map[int]bool, float64) {
 
 // ProfileRequest configures a CPU or Memory pprof capture.
 type ProfileRequest struct {
+	Root        string `json:"root,omitempty"`       // optional workspace root alias or path (multi-root)
 	Kind        string `json:"kind,omitempty"`       // "cpu" (default) or "mem"
 	Package     string `json:"package,omitempty"`    // Go package to benchmark, default "."
 	Bench       string `json:"bench,omitempty"`      // -bench regex, default "."

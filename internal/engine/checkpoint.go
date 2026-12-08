@@ -1,0 +1,663 @@
+package engine
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo/ui/editor"
+)
+
+const maxStoredCheckpoints = 60
+
+// FileSnapshot captures the exact pre-edit state of a file before an AI edit
+// touches it, preserving any unsaved user buffer edits.
+type FileSnapshot struct {
+	AbsPath       string    `json:"abs_path"`
+	RelPath       string    `json:"rel_path"`
+	ExistedOnDisk bool      `json:"existed_on_disk"`
+	HadOpenBuffer bool      `json:"had_open_buffer"`
+	WasModified   bool      `json:"was_modified"`
+	PreContent    string    `json:"pre_content"`
+	CapturedAt    time.Time `json:"captured_at"`
+}
+
+// TurnCheckpoint groups all pre-edit file snapshots taken during one AI turn,
+// enabling Cursor-style "Restore Checkpoint" without clobbering user edits.
+type TurnCheckpoint struct {
+	ID        string                   `json:"id"`
+	SessionID string                   `json:"session_id,omitempty"`
+	Label     string                   `json:"label,omitempty"`
+	CreatedAt time.Time                `json:"created_at"`
+	Files     map[string]*FileSnapshot `json:"files"` // clean absPath -> first pre-edit snapshot
+}
+
+// AgentHunk represents one contiguous changed block between the pre-AI snapshot
+// baseline and the current live buffer, supporting per-hunk Accept (✓) / Reject (✕).
+type AgentHunk struct {
+	Index    int      `json:"index"`
+	OldStart int      `json:"old_start"` // 0-based line index in baseline
+	OldCount int      `json:"old_count"`
+	NewStart int      `json:"new_start"` // 0-based line index in current buffer
+	NewCount int      `json:"new_count"`
+	OldLines []string `json:"old_lines,omitempty"`
+	NewLines []string `json:"new_lines,omitempty"`
+}
+
+// AgentFileReview summarizes one AI-edited file for the Review Tray and Editor Hunk UI.
+type AgentFileReview struct {
+	AbsPath string      `json:"abs_path"`
+	RelPath string      `json:"rel_path"`
+	Added   int         `json:"added"`
+	Deleted int         `json:"deleted"`
+	Created bool        `json:"created,omitempty"`
+	Hunks   []AgentHunk `json:"hunks,omitempty"`
+}
+
+// BeginCheckpointTurn starts a new Pre-Turn Checkpoint scope so every subsequent
+// AI file mutation captures its pre-turn buffer/disk state before editing.
+func (e *Engine) BeginCheckpointTurn(sessionID, turnID, label string) string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if strings.TrimSpace(turnID) == "" {
+		e.checkpointSeq++
+		turnID = fmt.Sprintf("cp-%d-%d", time.Now().UnixMilli(), e.checkpointSeq)
+	}
+	cp := &TurnCheckpoint{
+		ID:        turnID,
+		SessionID: sessionID,
+		Label:     strings.TrimSpace(label),
+		CreatedAt: time.Now(),
+		Files:     make(map[string]*FileSnapshot),
+	}
+	e.checkpoints = append(e.checkpoints, cp)
+	if len(e.checkpoints) > maxStoredCheckpoints {
+		e.checkpoints = e.checkpoints[len(e.checkpoints)-maxStoredCheckpoints:]
+	}
+	e.activeTurnID = turnID
+	return turnID
+}
+
+// EndCheckpointTurn closes the active turn scope while retaining recorded snapshots
+// so the user can restore to this checkpoint later.
+func (e *Engine) EndCheckpointTurn(turnID string) {
+	e.mu.Lock()
+	if turnID == "" || e.activeTurnID == turnID {
+		e.activeTurnID = ""
+	}
+	e.mu.Unlock()
+}
+
+// ActiveCheckpointTurnID returns the currently active checkpoint turn ID, if any.
+func (e *Engine) ActiveCheckpointTurnID() string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.activeTurnID
+}
+
+// ListCheckpoints returns copies of recorded turn checkpoints (optionally filtered
+// by sessionID when non-empty), in chronological order.
+func (e *Engine) ListCheckpoints(sessionID string) []TurnCheckpoint {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	out := make([]TurnCheckpoint, 0, len(e.checkpoints))
+	for _, cp := range e.checkpoints {
+		if sessionID != "" && cp.SessionID != sessionID {
+			continue
+		}
+		files := make(map[string]*FileSnapshot, len(cp.Files))
+		for k, v := range cp.Files {
+			vc := *v
+			files[k] = &vc
+		}
+		out = append(out, TurnCheckpoint{
+			ID:        cp.ID,
+			SessionID: cp.SessionID,
+			Label:     cp.Label,
+			CreatedAt: cp.CreatedAt,
+			Files:     files,
+		})
+	}
+	return out
+}
+
+// HasCheckpoint reports whether checkpointID exists and has at least one
+// captured file snapshot at or after that turn in the same session.
+func (e *Engine) HasCheckpoint(checkpointID string) bool {
+	if checkpointID == "" {
+		return false
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	idx := -1
+	sessID := ""
+	for i, cp := range e.checkpoints {
+		if cp.ID == checkpointID {
+			idx = i
+			sessID = cp.SessionID
+			break
+		}
+	}
+	if idx < 0 {
+		return false
+	}
+	for i := idx; i < len(e.checkpoints); i++ {
+		cp := e.checkpoints[i]
+		if sessID != "" && cp.SessionID != sessID {
+			continue
+		}
+		if len(cp.Files) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// CapturePreEditSnapshot records the exact pre-AI state of absPath before an AI
+// tool mutates it. It populates both the current review baseline (if not already
+// captured) and the active TurnCheckpoint (if a turn is in progress).
+// Calling this multiple times for the same file in one turn is a no-op so the
+// original pre-turn content (including user's unsaved edits) is preserved intact.
+func (e *Engine) CapturePreEditSnapshot(absPath string) {
+	clean := filepath.Clean(absPath)
+	if clean == "" {
+		return
+	}
+
+	// Fast check under read lock: do we need to capture for either baseline or active turn?
+	e.mu.RLock()
+	hasBaseline := e.aiBaselines[clean] != nil
+	var activeCP *TurnCheckpoint
+	if e.activeTurnID != "" {
+		for i := len(e.checkpoints) - 1; i >= 0; i-- {
+			if e.checkpoints[i].ID == e.activeTurnID {
+				activeCP = e.checkpoints[i]
+				break
+			}
+		}
+	}
+	hasTurnSnap := activeCP == nil || activeCP.Files[clean] != nil
+	doc := e.docs[clean]
+	e.mu.RUnlock()
+
+	if hasBaseline && hasTurnSnap {
+		return
+	}
+
+	snap := FileSnapshot{
+		AbsPath:    clean,
+		RelPath:    e.VirtualRelPath(clean),
+		CapturedAt: time.Now(),
+	}
+	if info, err := os.Stat(clean); err == nil && !info.IsDir() {
+		snap.ExistedOnDisk = true
+	}
+	if doc != nil {
+		snap.HadOpenBuffer = true
+		snap.WasModified = doc.Buffer.Modified()
+		snap.PreContent = doc.Buffer.String()
+	} else if snap.ExistedOnDisk {
+		if data, err := os.ReadFile(clean); err == nil {
+			snap.PreContent = string(data)
+		}
+	}
+
+	e.mu.Lock()
+	if e.aiBaselines == nil {
+		e.aiBaselines = make(map[string]*FileSnapshot)
+	}
+	if e.aiBaselines[clean] == nil {
+		bCopy := snap
+		e.aiBaselines[clean] = &bCopy
+	}
+	if e.activeTurnID != "" {
+		for i := len(e.checkpoints) - 1; i >= 0; i-- {
+			if e.checkpoints[i].ID == e.activeTurnID {
+				if e.checkpoints[i].Files[clean] == nil {
+					tCopy := snap
+					e.checkpoints[i].Files[clean] = &tCopy
+				}
+				break
+			}
+		}
+	}
+	e.mu.Unlock()
+}
+
+// restoreFileSnapshot restores a single file to snap (preserving pre-AI unsaved
+// buffer state, removing newly created files, or recreating deleted files).
+func (e *Engine) restoreFileSnapshot(snap *FileSnapshot) error {
+	if snap == nil {
+		return nil
+	}
+	clean := filepath.Clean(snap.AbsPath)
+
+	// Case 1: File did not exist before AI created it -> remove from disk & close open doc.
+	if !snap.ExistedOnDisk && !snap.HadOpenBuffer {
+		e.CloseDocument(clean)
+		if err := os.Remove(clean); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove AI-created file %s: %w", snap.RelPath, err)
+		}
+		e.clearAgentFileState(clean)
+		return nil
+	}
+
+	// Case 2: File existed on disk (or was open in editor) -> restore exact PreContent.
+	e.mu.RLock()
+	doc, open := e.docs[clean]
+	e.mu.RUnlock()
+
+	if snap.ExistedOnDisk {
+		if _, err := os.Stat(clean); errors.Is(err, os.ErrNotExist) {
+			// AI deleted this file on disk -> recreate parent dirs & file.
+			if err := os.MkdirAll(filepath.Dir(clean), 0o755); err != nil {
+				return fmt.Errorf("restore dir %s: %w", snap.RelPath, err)
+			}
+			if err := os.WriteFile(clean, []byte(snap.PreContent), 0o644); err != nil {
+				return fmt.Errorf("restore file %s: %w", snap.RelPath, err)
+			}
+		} else if !open || !snap.WasModified {
+			// If AI saved changes to disk (or file wasn't open), restore disk file as well
+			// when the user didn't have unsaved buffer-only edits before AI ran.
+			if err := os.WriteFile(clean, []byte(snap.PreContent), 0o644); err != nil {
+				return fmt.Errorf("restore disk file %s: %w", snap.RelPath, err)
+			}
+		}
+	}
+
+	if open && doc != nil {
+		doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: snap.PreContent})
+		if !snap.WasModified {
+			if doc.Original != nil && doc.Original.String() != snap.PreContent && snap.ExistedOnDisk {
+				doc.Original.Reset(snap.PreContent)
+			}
+			if doc.Original != nil && doc.Buffer.String() == doc.Original.String() {
+				doc.Buffer.MarkSaved()
+			}
+		}
+		e.syncDocToLSP(doc)
+	}
+	e.clearAgentFileState(clean)
+	return nil
+}
+
+func (e *Engine) clearAgentFileState(cleanAbs string) {
+	e.mu.Lock()
+	delete(e.aiEdited, cleanAbs)
+	delete(e.aiBaselines, cleanAbs)
+	e.mu.Unlock()
+}
+
+// RestoreToCheckpoint rewinds all files modified in checkpointID and any subsequent
+// turns in the same session back to their exact pre-turn snapshots.
+// Returns the sorted list of virtual relative paths that were restored.
+func (e *Engine) RestoreToCheckpoint(checkpointID string) ([]string, error) {
+	checkpointID = strings.TrimSpace(checkpointID)
+	if checkpointID == "" {
+		return nil, errors.New("checkpoint id is required")
+	}
+
+	e.mu.Lock()
+	idx := -1
+	var targetSession string
+	for i, cp := range e.checkpoints {
+		if cp.ID == checkpointID {
+			idx = i
+			targetSession = cp.SessionID
+			break
+		}
+	}
+	if idx < 0 {
+		e.mu.Unlock()
+		return nil, fmt.Errorf("checkpoint %q not found", checkpointID)
+	}
+
+	// Walk backwards from newest to idx (within same session when scoped) so the
+	// earliest pre-turn snapshot wins for any file touched across multiple turns.
+	merged := make(map[string]*FileSnapshot)
+	kept := make([]*TurnCheckpoint, 0, idx)
+	for i := 0; i < len(e.checkpoints); i++ {
+		cp := e.checkpoints[i]
+		inScope := i >= idx && (targetSession == "" || cp.SessionID == targetSession)
+		if !inScope {
+			kept = append(kept, cp)
+		}
+	}
+	for i := len(e.checkpoints) - 1; i >= idx; i-- {
+		cp := e.checkpoints[i]
+		if targetSession != "" && cp.SessionID != targetSession {
+			continue
+		}
+		for abs, snap := range cp.Files {
+			sc := *snap
+			merged[abs] = &sc
+		}
+	}
+	e.checkpoints = kept
+	if e.activeTurnID != "" {
+		stillActive := false
+		for _, cp := range kept {
+			if cp.ID == e.activeTurnID {
+				stillActive = true
+				break
+			}
+		}
+		if !stillActive {
+			e.activeTurnID = ""
+		}
+	}
+	e.mu.Unlock()
+
+	absList := make([]string, 0, len(merged))
+	for abs := range merged {
+		absList = append(absList, abs)
+	}
+	sort.Strings(absList)
+
+	restored := make([]string, 0, len(absList))
+	var firstErr error
+	for _, abs := range absList {
+		snap := merged[abs]
+		if err := e.restoreFileSnapshot(snap); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		restored = append(restored, snap.RelPath)
+	}
+	e.notifyChange()
+	return restored, firstErr
+}
+
+// AgentBaselineContent returns the pre-AI baseline text for absPath (preferring
+// the captured Pre-Edit Snapshot over doc.Original so user unsaved edits stay isolated).
+func (e *Engine) AgentBaselineContent(absPath string) (string, bool) {
+	clean := filepath.Clean(absPath)
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if snap := e.aiBaselines[clean]; snap != nil {
+		return snap.PreContent, true
+	}
+	if doc := e.docs[clean]; doc != nil && doc.Original != nil {
+		return doc.Original.String(), true
+	}
+	return "", false
+}
+
+// AgentFileHunks computes ordered diff hunks between the pre-AI snapshot baseline
+// and the current content of absPath.
+func (e *Engine) AgentFileHunks(absPath string) []AgentHunk {
+	clean := filepath.Clean(absPath)
+	e.mu.RLock()
+	if !e.aiEdited[clean] {
+		e.mu.RUnlock()
+		return nil
+	}
+	snap := e.aiBaselines[clean]
+	doc := e.docs[clean]
+	e.mu.RUnlock()
+
+	var oldText, newText string
+	if snap != nil {
+		oldText = snap.PreContent
+	} else if doc != nil && doc.Original != nil {
+		oldText = doc.Original.String()
+	} else {
+		return nil
+	}
+
+	if doc != nil {
+		newText = doc.Buffer.String()
+	} else if data, err := os.ReadFile(clean); err == nil {
+		newText = string(data)
+	} else {
+		return nil
+	}
+	return computeAgentHunks(oldText, newText)
+}
+
+// AgentEditedReviews returns rich review summaries (with +N/-M line counts and hunks)
+// for every file currently awaiting AI review.
+func (e *Engine) AgentEditedReviews() []AgentFileReview {
+	files := e.AgentEditedFiles()
+	out := make([]AgentFileReview, 0, len(files))
+	for _, abs := range files {
+		clean := filepath.Clean(abs)
+		e.mu.RLock()
+		snap := e.aiBaselines[clean]
+		e.mu.RUnlock()
+		hunks := e.AgentFileHunks(clean)
+		added, deleted := 0, 0
+		for _, h := range hunks {
+			added += h.NewCount
+			deleted += h.OldCount
+		}
+		created := snap != nil && !snap.ExistedOnDisk && !snap.HadOpenBuffer
+		out = append(out, AgentFileReview{
+			AbsPath: clean,
+			RelPath: e.VirtualRelPath(clean),
+			Added:   added,
+			Deleted: deleted,
+			Created: created,
+			Hunks:   hunks,
+		})
+	}
+	return out
+}
+
+// AcceptAgentHunk accepts a single hunk (0-based index) by advancing the file's
+// pre-AI review baseline to include that hunk while keeping remaining hunks pending.
+// When the last remaining hunk is accepted, the file's AI review badge clears.
+func (e *Engine) AcceptAgentHunk(absPath string, hunkIndex int) error {
+	clean := filepath.Clean(absPath)
+	hunks := e.AgentFileHunks(clean)
+	if hunkIndex < 0 || hunkIndex >= len(hunks) {
+		return fmt.Errorf("hunk index %d out of range (have %d)", hunkIndex, len(hunks))
+	}
+	h := hunks[hunkIndex]
+
+	oldText, ok := e.AgentBaselineContent(clean)
+	if !ok {
+		return errors.New("baseline not found")
+	}
+	oldLines := splitLinesPreserveEmpty(oldText)
+	updatedOld := replaceLineSlice(oldLines, h.OldStart, h.OldCount, h.NewLines)
+	newBaseline := strings.Join(updatedOld, "\n")
+
+	e.mu.Lock()
+	if e.aiBaselines == nil {
+		e.aiBaselines = make(map[string]*FileSnapshot)
+	}
+	if snap := e.aiBaselines[clean]; snap != nil {
+		snap.PreContent = newBaseline
+	} else {
+		e.aiBaselines[clean] = &FileSnapshot{
+			AbsPath:       clean,
+			RelPath:       e.VirtualRelPath(clean),
+			ExistedOnDisk: true,
+			PreContent:    newBaseline,
+			CapturedAt:    time.Now(),
+		}
+	}
+	e.mu.Unlock()
+
+	if len(e.AgentFileHunks(clean)) == 0 {
+		e.ClearAgentEdited(clean)
+	} else {
+		e.notifyChange()
+	}
+	return nil
+}
+
+// RejectAgentHunk reverts a single hunk (0-based index) in the live buffer back
+// to its pre-AI OldLines while preserving all other hunks and user edits.
+func (e *Engine) RejectAgentHunk(absPath string, hunkIndex int) error {
+	clean := filepath.Clean(absPath)
+	hunks := e.AgentFileHunks(clean)
+	if hunkIndex < 0 || hunkIndex >= len(hunks) {
+		return fmt.Errorf("hunk index %d out of range (have %d)", hunkIndex, len(hunks))
+	}
+	h := hunks[hunkIndex]
+
+	doc, err := e.GetOrOpenDocument(clean)
+	if err != nil {
+		return err
+	}
+	curLines := splitLinesPreserveEmpty(doc.Buffer.String())
+	updatedCur := replaceLineSlice(curLines, h.NewStart, h.NewCount, h.OldLines)
+	newBufText := strings.Join(updatedCur, "\n")
+
+	doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: newBufText})
+	if doc.Original != nil && doc.Buffer.String() == doc.Original.String() {
+		doc.Buffer.MarkSaved()
+	}
+	e.syncDocToLSP(doc)
+
+	if len(e.AgentFileHunks(clean)) == 0 {
+		e.ClearAgentEdited(clean)
+	} else {
+		e.notifyChange()
+	}
+	return nil
+}
+
+func splitLinesPreserveEmpty(text string) []string {
+	if text == "" {
+		return nil
+	}
+	return strings.Split(text, "\n")
+}
+
+func replaceLineSlice(lines []string, start, count int, replacement []string) []string {
+	if start < 0 {
+		start = 0
+	}
+	if start > len(lines) {
+		start = len(lines)
+	}
+	end := start + count
+	if end > len(lines) {
+		end = len(lines)
+	}
+	out := make([]string, 0, len(lines)-count+len(replacement))
+	out = append(out, lines[:start]...)
+	out = append(out, replacement...)
+	out = append(out, lines[end:]...)
+	return out
+}
+
+// computeAgentHunks computes minimal contiguous diff hunks between oldText and newText.
+func computeAgentHunks(oldText, newText string) []AgentHunk {
+	if oldText == newText {
+		return nil
+	}
+	oldLines := splitLinesPreserveEmpty(oldText)
+	newLines := splitLinesPreserveEmpty(newText)
+
+	pre := 0
+	for pre < len(oldLines) && pre < len(newLines) && oldLines[pre] == newLines[pre] {
+		pre++
+	}
+	suf := 0
+	for suf < len(oldLines)-pre && suf < len(newLines)-pre &&
+		oldLines[len(oldLines)-1-suf] == newLines[len(newLines)-1-suf] {
+		suf++
+	}
+	oldMid := oldLines[pre : len(oldLines)-suf]
+	newMid := newLines[pre : len(newLines)-suf]
+
+	if len(oldMid) == 0 && len(newMid) == 0 {
+		return nil
+	}
+	m, n := len(oldMid), len(newMid)
+	if m == 0 || n == 0 || m*n > 250_000 {
+		return []AgentHunk{{
+			Index:    0,
+			OldStart: pre,
+			OldCount: m,
+			NewStart: pre,
+			NewCount: n,
+			OldLines: append([]string(nil), oldMid...),
+			NewLines: append([]string(nil), newMid...),
+		}}
+	}
+
+	// Exact LCS to cleanly split scattered edits into independent hunks.
+	dp := make([]int, (m+1)*(n+1))
+	stride := n + 1
+	for i := m - 1; i >= 0; i-- {
+		for j := n - 1; j >= 0; j-- {
+			if oldMid[i] == newMid[j] {
+				dp[i*stride+j] = dp[(i+1)*stride+(j+1)] + 1
+			} else {
+				a, b := dp[(i+1)*stride+j], dp[i*stride+(j+1)]
+				if a >= b {
+					dp[i*stride+j] = a
+				} else {
+					dp[i*stride+j] = b
+				}
+			}
+		}
+	}
+
+	type editOp struct {
+		kind byte // '=' equal, '-' del, '+' add
+		oi   int
+		ni   int
+	}
+	var ops []editOp
+	i, j := 0, 0
+	for i < m && j < n {
+		if oldMid[i] == newMid[j] {
+			ops = append(ops, editOp{'=', pre + i, pre + j})
+			i++
+			j++
+		} else if dp[(i+1)*stride+j] >= dp[i*stride+(j+1)] {
+			ops = append(ops, editOp{'-', pre + i, pre + j})
+			i++
+		} else {
+			ops = append(ops, editOp{'+', pre + i, pre + j})
+			j++
+		}
+	}
+	for i < m {
+		ops = append(ops, editOp{'-', pre + i, pre + j})
+		i++
+	}
+	for j < n {
+		ops = append(ops, editOp{'+', pre + i, pre + j})
+		j++
+	}
+
+	var hunks []AgentHunk
+	k := 0
+	for k < len(ops) {
+		if ops[k].kind == '=' {
+			k++
+			continue
+		}
+		h := AgentHunk{
+			Index:    len(hunks),
+			OldStart: ops[k].oi,
+			NewStart: ops[k].ni,
+		}
+		for k < len(ops) && ops[k].kind != '=' {
+			switch ops[k].kind {
+			case '-':
+				h.OldLines = append(h.OldLines, oldLines[ops[k].oi])
+				h.OldCount++
+			case '+':
+				h.NewLines = append(h.NewLines, newLines[ops[k].ni])
+				h.NewCount++
+			}
+			k++
+		}
+		hunks = append(hunks, h)
+	}
+	return hunks
+}

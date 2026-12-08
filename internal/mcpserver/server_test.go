@@ -376,3 +376,249 @@ func hasDlvBinary() bool {
 	}
 	return false
 }
+
+func initGitRepoForTest(t *testing.T, dir, msg string) bool {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		return false
+	}
+	run := func(args ...string) error {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=GodeTest",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=GodeTest",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		return cmd.Run()
+	}
+	if err := run("init"); err != nil {
+		return false
+	}
+	if err := run("add", "."); err != nil {
+		return false
+	}
+	if err := run("commit", "-m", msg); err != nil {
+		return false
+	}
+	return true
+}
+
+func TestMCPMultiRootWorkspaceAndIPCBridge(t *testing.T) {
+	base := t.TempDir()
+	alphaDir := filepath.Join(base, "alpha")
+	betaDir := filepath.Join(base, "beta")
+
+	write := func(abs, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write(filepath.Join(alphaDir, "go.mod"), "module example.com/alpha\n\ngo 1.22\n")
+	write(filepath.Join(alphaDir, "alpha.go"), "package alpha\n\n// MULTI_TOKEN alpha\nfunc Add(a, b int) int { return a + b }\n")
+	write(filepath.Join(alphaDir, "alpha_test.go"), "package alpha\n\nimport \"testing\"\n\nfunc TestAlphaAdd(t *testing.T) {\n\tif Add(2, 3) != 5 { t.Fatal(\"bad\") }\n}\n")
+
+	write(filepath.Join(betaDir, "go.mod"), "module example.com/beta\n\ngo 1.22\n")
+	write(filepath.Join(betaDir, "beta.go"), "package beta\n\n// MULTI_TOKEN beta\nfunc Mul(a, b int) int {\n\treturn a * b\n}\n\nfunc Double(x int) int {\n\treturn Mul(x, 2)\n}\n")
+	write(filepath.Join(betaDir, "beta_test.go"), "package beta\n\nimport \"testing\"\n\nfunc TestBetaMul(t *testing.T) {\n\tif Mul(6, 7) != 42 { t.Fatal(\"bad\") }\n}\n")
+
+	hasGit := initGitRepoForTest(t, alphaDir, "init alpha") && initGitRepoForTest(t, betaDir, "init beta")
+
+	eng, err := engine.New(alphaDir, "gui")
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	defer eng.Close()
+
+	if _, added, err := eng.AddWorkspaceRoot(betaDir); err != nil || !added {
+		t.Fatalf("AddWorkspaceRoot(beta): added=%v err=%v", added, err)
+	}
+	eng.ConfigureLSPs([]lsp.ServerConfig{lsp.GoplsConfig()})
+	eng.SetAutoStartLSP(true)
+
+	ipcSrv, err := ipc.Listen(alphaDir, eng)
+	if err != nil {
+		t.Fatalf("ipc.Listen: %v", err)
+	}
+	defer ipcSrv.Close()
+
+	ipcCli, err := ipc.Dial(alphaDir)
+	if err != nil {
+		t.Fatalf("ipc.Dial: %v", err)
+	}
+	defer ipcCli.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	srv := mcpserver.New(ipcCli)
+	t1, t2 := mcp.NewInMemoryTransports()
+	srvSession, err := srv.Connect(ctx, t1, nil)
+	if err != nil {
+		t.Fatalf("srv.Connect: %v", err)
+	}
+	defer srvSession.Close()
+
+	cli := mcp.NewClient(&mcp.Implementation{Name: "multiroot-client", Version: "0.1.0"}, nil)
+	cliSession, err := cli.Connect(ctx, t2, nil)
+	if err != nil {
+		t.Fatalf("cli.Connect: %v", err)
+	}
+	defer cliSession.Close()
+
+	callRaw := func(name string, args map[string]any) (*mcp.CallToolResult, string) {
+		t.Helper()
+		res, err := cliSession.CallTool(ctx, &mcp.CallToolParams{Name: name, Arguments: args})
+		if err != nil {
+			t.Fatalf("CallTool(%s) transport error: %v", name, err)
+		}
+		var out strings.Builder
+		for _, c := range res.Content {
+			if tc, ok := c.(*mcp.TextContent); ok {
+				out.WriteString(tc.Text)
+			}
+		}
+		return res, out.String()
+	}
+	callTool := func(name string, args map[string]any) string {
+		t.Helper()
+		res, out := callRaw(name, args)
+		if res.IsError {
+			t.Fatalf("CallTool(%s) returned tool error: %s", name, out)
+		}
+		return out
+	}
+
+	// 1. workspace_roots & editor_context expose both mounted projects.
+	rootsOut := callTool("workspace_roots", nil)
+	if !strings.Contains(rootsOut, `"multi_root": true`) || !strings.Contains(rootsOut, `"name": "alpha"`) || !strings.Contains(rootsOut, `"name": "beta"`) {
+		t.Fatalf("unexpected workspace_roots output: %s", rootsOut)
+	}
+	ctxOut := callTool("editor_context", nil)
+	if !strings.Contains(ctxOut, `"multi_root": true`) || !strings.Contains(ctxOut, `"name": "beta"`) {
+		t.Fatalf("expected multi-root roots in editor_context, got: %s", ctxOut)
+	}
+
+	// 2. workspace_files lists both roots and supports root filtering + unknown root error.
+	allFiles := callTool("workspace_files", nil)
+	if !strings.Contains(allFiles, "alpha/alpha.go") || !strings.Contains(allFiles, "beta/beta.go") {
+		t.Fatalf("workspace_files missing expected multi-root entries: %s", allFiles)
+	}
+	betaFiles := callTool("workspace_files", map[string]any{"root": "beta"})
+	if !strings.Contains(betaFiles, "beta/beta.go") || strings.Contains(betaFiles, "alpha/alpha.go") {
+		t.Fatalf("workspace_files(root=beta) mismatch: %s", betaFiles)
+	}
+	if res, msg := callRaw("workspace_files", map[string]any{"root": "gamma"}); !res.IsError || !strings.Contains(msg, "beta") {
+		t.Fatalf("expected tool error listing available roots for unknown root, got isError=%v msg=%s", res.IsError, msg)
+	}
+
+	// 3. workspace_search spans all roots and supports root scoping.
+	searchAll := callTool("workspace_search", map[string]any{"query": "MULTI_TOKEN"})
+	if !strings.Contains(searchAll, "alpha/alpha.go") || !strings.Contains(searchAll, "beta/beta.go") {
+		t.Fatalf("workspace_search(all) missing hits across both roots: %s", searchAll)
+	}
+	searchBeta := callTool("workspace_search", map[string]any{"query": "MULTI_TOKEN", "root": "beta"})
+	if !strings.Contains(searchBeta, "beta/beta.go") || strings.Contains(searchBeta, "alpha/alpha.go") {
+		t.Fatalf("workspace_search(root=beta) mismatch: %s", searchBeta)
+	}
+
+	// 4. editor_open, editor_read, editor_edit on secondary root beta.
+	openOut := callTool("editor_open", map[string]any{"path": "beta/beta.go", "line": 4, "col": 6})
+	if !strings.Contains(openOut, "Opened beta/beta.go") {
+		t.Fatalf("unexpected editor_open output: %s", openOut)
+	}
+	readOut := callTool("editor_read", map[string]any{"path": "beta/beta.go"})
+	if !strings.Contains(readOut, "func Mul") {
+		t.Fatalf("unexpected editor_read output: %s", readOut)
+	}
+	editOut := callTool("editor_edit", map[string]any{
+		"path":     "beta/beta.go",
+		"old_text": "// MULTI_TOKEN beta",
+		"new_text": "// MULTI_TOKEN beta edited",
+		"save":     true,
+	})
+	if !strings.Contains(editOut, `"rel_path": "beta/beta.go"`) || !strings.Contains(editOut, `"saved": true`) {
+		t.Fatalf("unexpected editor_edit output: %s", editOut)
+	}
+
+	// 5. File CRUD in secondary root returns virtual paths (not ../beta/...) and protects root dir.
+	createOut := callTool("workspace_create_file", map[string]any{"path": "beta/tmp.go", "content": "package beta\n"})
+	if !strings.Contains(createOut, `"created": "beta/tmp.go"`) {
+		t.Fatalf("expected virtual rel path from workspace_create_file, got: %s", createOut)
+	}
+	renameOut := callTool("workspace_rename_path", map[string]any{"old_path": "beta/tmp.go", "new_path": "beta/tmp2.go"})
+	if !strings.Contains(renameOut, `"renamed": "beta/tmp2.go"`) {
+		t.Fatalf("expected virtual rel path from workspace_rename_path, got: %s", renameOut)
+	}
+	callTool("workspace_delete_path", map[string]any{"path": "beta/tmp2.go"})
+	if res, _ := callRaw("workspace_delete_path", map[string]any{"path": "beta"}); !res.IsError {
+		t.Fatalf("expected workspace_delete_path('beta') to reject deleting a workspace root")
+	}
+
+	// 6. Go toolchain (go_test_run, go_build, go_vet) works on secondary root via root arg AND package prefix.
+	testExplicit := callTool("go_test_run", map[string]any{"root": "beta", "package": "."})
+	if !strings.Contains(testExplicit, `"passed": 1`) || !strings.Contains(testExplicit, `"TestBetaMul"`) {
+		t.Fatalf("go_test_run(root=beta) mismatch: %s", testExplicit)
+	}
+	testInferred := callTool("go_test_run", map[string]any{"package": "./beta/..."})
+	if !strings.Contains(testInferred, `"passed": 1`) || !strings.Contains(testInferred, `"TestBetaMul"`) {
+		t.Fatalf("go_test_run(package=./beta/...) mismatch: %s", testInferred)
+	}
+	buildBeta := callTool("go_build", map[string]any{"root": "beta", "package": "./..."})
+	if !strings.Contains(buildBeta, `"ok": true`) || !strings.Contains(buildBeta, `"root": "beta"`) {
+		t.Fatalf("go_build(root=beta) mismatch: %s", buildBeta)
+	}
+	vetBeta := callTool("go_vet", map[string]any{"package": "./beta/..."})
+	if !strings.Contains(vetBeta, `"ok": true`) || !strings.Contains(vetBeta, `"root": "beta"`) {
+		t.Fatalf("go_vet(package=./beta/...) mismatch: %s", vetBeta)
+	}
+
+	// 7. Multi-root Git tools (git_status all/targeted, auto-routed git_diff/git_blame/git_stage, targeted git_commit/git_log).
+	if hasGit {
+		statusAll := callTool("git_status", nil)
+		if !strings.Contains(statusAll, `"multi_root": true`) || !strings.Contains(statusAll, `"name": "alpha"`) || !strings.Contains(statusAll, `"name": "beta"`) || !strings.Contains(statusAll, "beta.go") {
+			t.Fatalf("git_status(all) mismatch: %s", statusAll)
+		}
+		statusBeta := callTool("git_status", map[string]any{"root": "beta"})
+		if !strings.Contains(statusBeta, `"IsRepo": true`) || !strings.Contains(statusBeta, "beta.go") {
+			t.Fatalf("git_status(root=beta) mismatch: %s", statusBeta)
+		}
+		diffBeta := callTool("git_diff", map[string]any{"path": "beta/beta.go"})
+		if !strings.Contains(diffBeta, "MULTI_TOKEN beta edited") {
+			t.Fatalf("git_diff(beta/beta.go) mismatch: %s", diffBeta)
+		}
+		blameBeta := callTool("git_blame", map[string]any{"path": "beta/beta.go"})
+		if !strings.Contains(blameBeta, "GodeTest") {
+			t.Fatalf("git_blame(beta/beta.go) mismatch: %s", blameBeta)
+		}
+		callTool("git_stage", map[string]any{"paths": []string{"beta/beta.go"}})
+		callTool("git_commit", map[string]any{"root": "beta", "message": "update beta via mcp"})
+
+		logBeta := callTool("git_log", map[string]any{"root": "beta", "limit": 5})
+		if !strings.Contains(logBeta, "update beta via mcp") {
+			t.Fatalf("git_log(root=beta) missing new commit: %s", logBeta)
+		}
+		logAlpha := callTool("git_log", map[string]any{"root": "alpha", "limit": 5})
+		if strings.Contains(logAlpha, "update beta via mcp") || !strings.Contains(logAlpha, "init alpha") {
+			t.Fatalf("git_log(root=alpha) unexpectedly mixed with beta commits: %s", logAlpha)
+		}
+	}
+
+	// 8. Per-root gopls via MCP on attached secondary module beta (skip if gopls unavailable).
+	if lsp.ResolveBinary("gopls") != "" {
+		symsBeta := callTool("lsp_symbols", map[string]any{"path": "beta/beta.go"})
+		if !strings.Contains(symsBeta, "Mul") || !strings.Contains(symsBeta, "Double") {
+			t.Fatalf("lsp_symbols(beta/beta.go) mismatch: %s", symsBeta)
+		}
+		defBeta := callTool("lsp_definition", map[string]any{"path": "beta/beta.go", "line": 9, "col": 9})
+		if !strings.Contains(defBeta, `"rel_path": "beta/beta.go"`) {
+			t.Fatalf("lsp_definition(beta/beta.go) expected virtual rel_path 'beta/beta.go', got: %s", defBeta)
+		}
+	}
+}
