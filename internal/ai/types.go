@@ -53,28 +53,59 @@ func IsFastServiceTier(tier string) bool {
 	return t != "" && t != "default" && t != "standard" && t != "flex"
 }
 
-// ContextAttachment represents one @-attached IDE context chip on a user prompt.
+// ContextAttachment represents one @-attached IDE context chip (or image/screenshot)
+// on a user prompt.
 type ContextAttachment struct {
-	Kind      string `json:"kind"`                 // "file", "selection", "diagnostics", "git_diff", "debug_state", "test_failure", "root_scope"
-	Label     string `json:"label"`                // compact UI chip label, e.g. "beta/beta.go:L5-L14"
-	Path      string `json:"path,omitempty"`       // virtual or absolute path
-	StartLine int    `json:"start_line,omitempty"` // 1-based
-	EndLine   int    `json:"end_line,omitempty"`   // 1-based
-	Content   string `json:"content,omitempty"`    // resolved text snippet injected into prompt
+	Kind       string `json:"kind"`                  // "file", "selection", "diagnostics", "git_diff", "debug_state", "test_failure", "root_scope", "image"
+	Label      string `json:"label"`                 // compact UI chip label, e.g. "beta/beta.go:L5-L14" or "截图 1 (PNG)"
+	Path       string `json:"path,omitempty"`        // virtual or absolute path
+	StartLine  int    `json:"start_line,omitempty"`  // 1-based
+	EndLine    int    `json:"end_line,omitempty"`    // 1-based
+	Content    string `json:"content,omitempty"`     // resolved text snippet injected into prompt
+	MimeType   string `json:"mime_type,omitempty"`   // for Kind == "image", e.g. "image/png", "image/jpeg"
+	ImagePath  string `json:"image_path,omitempty"`  // local temp/disk path to image bytes
+	DataBase64 string `json:"data_base64,omitempty"` // optional inline base64 payload (omitted when backed by ImagePath)
+}
+
+// PlanStep represents one structured step reported by an AI Agent (via ACP `plan`,
+// Claude `TodoWrite`, or direct `update_plan` tool).
+type PlanStep struct {
+	Title  string `json:"title"`
+	Status string `json:"status"` // "pending", "in_progress", "done", "failed"
+}
+
+// QuestionOption is one clickable choice in an interactive AI follow-up question card.
+type QuestionOption struct {
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+}
+
+// PendingQuestion describes an interactive question posed by an AI Agent waiting
+// for the user to choose an option or enter a custom answer.
+type PendingQuestion struct {
+	ID          string           `json:"id"`
+	SessionID   string           `json:"session_id"`
+	Header      string           `json:"header,omitempty"`
+	Question    string           `json:"question"`
+	Options     []QuestionOption `json:"options,omitempty"`
+	AllowMulti  bool             `json:"allow_multi,omitempty"`
+	RequestedAt time.Time        `json:"requested_at"`
 }
 
 // EventKind identifies one streaming UI event emitted during an Agent turn.
 type EventKind string
 
 const (
-	EventSessionInit   EventKind = "session_init"
-	EventThinkingDelta EventKind = "thinking_delta"
-	EventTextDelta     EventKind = "text_delta"
-	EventToolStart     EventKind = "tool_start"
-	EventToolDone      EventKind = "tool_done"
-	EventUsage         EventKind = "usage"
-	EventError         EventKind = "error"
-	EventDone          EventKind = "done"
+	EventSessionInit      EventKind = "session_init"
+	EventThinkingDelta    EventKind = "thinking_delta"
+	EventTextDelta        EventKind = "text_delta"
+	EventToolStart        EventKind = "tool_start"
+	EventToolDone         EventKind = "tool_done"
+	EventPlanUpdate       EventKind = "plan_update"
+	EventPromptSuggestion EventKind = "prompt_suggestion"
+	EventUsage            EventKind = "usage"
+	EventError            EventKind = "error"
+	EventDone             EventKind = "done"
 )
 
 // Event is the unified streaming event emitted by every AI backend (Claude CLI,
@@ -106,11 +137,16 @@ type Event struct {
 	AddedLines   int    `json:"added_lines,omitempty"`
 	DeletedLines int    `json:"deleted_lines,omitempty"`
 
-	// Usage
-	InputTokens  int     `json:"input_tokens,omitempty"`
-	OutputTokens int     `json:"output_tokens,omitempty"`
-	CostUSD      float64 `json:"cost_usd,omitempty"`
-	ManagedByCLI bool    `json:"managed_by_cli,omitempty"`
+	// PlanUpdate
+	PlanSteps []PlanStep `json:"plan_steps,omitempty"`
+
+	// Usage & Context Window
+	InputTokens   int     `json:"input_tokens,omitempty"`
+	OutputTokens  int     `json:"output_tokens,omitempty"`
+	ContextUsed   int     `json:"context_used,omitempty"`
+	ContextWindow int     `json:"context_window,omitempty"`
+	CostUSD       float64 `json:"cost_usd,omitempty"`
+	ManagedByCLI  bool    `json:"managed_by_cli,omitempty"`
 
 	// Done
 	StopReason string `json:"stop_reason,omitempty"`

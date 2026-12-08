@@ -144,6 +144,8 @@ type AIAgentSettings struct {
 	Presets                 []AIProviderPreset `json:"presets,omitempty"`
 	DisabledCLIs            map[string]bool    `json:"disabled_clis,omitempty"` // local CLI backend IDs explicitly disabled by user ("claude_cli" or "acp:<id>")
 	CustomACPs              []CustomACPConfig  `json:"custom_acps,omitempty"`   // user-added ACP CLI commands
+	FIMEnabled              bool               `json:"fim_enabled,omitempty"`   // editor AI ghost-text inline completion (uses direct API/Ollama preset)
+	FIMPresetID             string             `json:"fim_preset_id,omitempty"` // optional preset ID for FIM (empty = first available direct preset)
 }
 
 // DefaultAISettings returns sensible defaults for the built-in AI Agent sidebar:

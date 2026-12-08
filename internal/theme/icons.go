@@ -323,6 +323,11 @@ var (
 		Weight:   sfsymbols.Regular,
 		Fallback: svg24(`<rect width="18" height="18" x="3" y="3" rx="2.5"/><path d="M15 3v18"/><path d="M6.5 8h5.5"/><path d="M6.5 12h4"/><path d="M6.5 16h5.5"/><path d="M17.5 8h1"/><path d="M17.5 11.5h1"/><path d="M17.5 15h1"/>`),
 	}
+	IconPhoto = IconSpec{
+		SFName:   "photo",
+		Weight:   sfsymbols.Regular,
+		Fallback: svg24(`<rect width="18" height="18" x="3" y="3" rx="2.5"/><circle cx="9" cy="9" r="1.8"/><path d="m21 15-4.5-4.5a2 2 0 0 0-2.83 0L6 18.2"/>`),
+	}
 )
 
 // DrawIcon draws ic via MyGo's pixel-snapped vector SVG glyph renderer (`ui.Icon`),

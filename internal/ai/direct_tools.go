@@ -145,6 +145,45 @@ func buildDirectToolDefs(mode AgentMode) []openAIToolDef {
 			nil, nil),
 	}
 
+	if mode != ModeAsk {
+		tools = append(tools,
+			def("update_plan",
+				"Report or update the structured step-by-step checklist shown in the user's IDE sidebar.",
+				map[string]any{
+					"steps": map[string]any{
+						"type":        "array",
+						"description": "Ordered list of task steps with status (pending, in_progress, done, failed)",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"title":  strProp("Short imperative step title"),
+								"status": strProp("One of: pending, in_progress, done, failed"),
+							},
+							"required": []string{"title", "status"},
+						},
+					},
+				}, []string{"steps"}),
+			def("ask_user_question",
+				"Ask the user a structured clarifying question with selectable options and wait for their reply before proceeding.",
+				map[string]any{
+					"header":   strProp("Short title for the question card"),
+					"question": strProp("Clear question to ask the user"),
+					"options": map[string]any{
+						"type":        "array",
+						"description": "Optional clickable choices for the user",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"label":       strProp("Concise option label"),
+								"description": strProp("Optional brief detail"),
+							},
+							"required": []string{"label"},
+						},
+					},
+				}, []string{"question"}),
+		)
+	}
+
 	if mode == ModePlan || mode == ModeAsk {
 		return tools
 	}
@@ -256,10 +295,47 @@ func executeDirectTool(
 	name string,
 	argsJSON string,
 ) (output string, isErr bool, added, deleted int) {
+	meta := ClassifyTool(name, argsJSON)
+
+	// Handle UI-coordinated meta tools that do not depend on engine.Service.
+	switch meta.CanonicalName {
+	case "update_plan", "TodoWrite", "update_steps":
+		steps, ok := ParsePlanStepsFromJSON([]byte(argsJSON))
+		if !ok {
+			return "invalid plan steps payload", true, 0, 0
+		}
+		return fmt.Sprintf("Plan updated (%d steps).", len(steps)), false, 0, 0
+	case "ask_user_question", "AskUserQuestion":
+		if broker == nil {
+			return "interactive question broker is not available", true, 0, 0
+		}
+		var qPayload struct {
+			Header   string           `json:"header"`
+			Question string           `json:"question"`
+			Options  []QuestionOption `json:"options"`
+		}
+		if err := json.Unmarshal([]byte(argsJSON), &qPayload); err != nil {
+			return fmt.Sprintf("invalid ask_user_question JSON: %v", err), true, 0, 0
+		}
+		qText := strings.TrimSpace(qPayload.Question)
+		if qText == "" {
+			return "question cannot be empty", true, 0, 0
+		}
+		ans, err := broker.RequestQuestion(ctx, PendingQuestion{
+			SessionID: req.SessionID,
+			Header:    strings.TrimSpace(qPayload.Header),
+			Question:  qText,
+			Options:   qPayload.Options,
+		})
+		if err != nil {
+			return err.Error(), true, 0, 0
+		}
+		return "User answered: " + ans, false, 0, 0
+	}
+
 	if svc == nil {
 		return "workspace engine is not available", true, 0, 0
 	}
-	meta := ClassifyTool(name, argsJSON)
 	if (req.Mode == ModePlan || req.Mode == ModeAsk) && !meta.ReadOnly {
 		return fmt.Sprintf("tool %q is disabled in %s mode (read-only)", meta.CanonicalName, req.Mode), true, 0, 0
 	}

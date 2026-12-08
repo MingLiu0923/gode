@@ -16,6 +16,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
+	"gode/internal/ai"
 	"gode/internal/buildinfo"
 	"gode/internal/config"
 	"gode/internal/dap"
@@ -357,25 +358,30 @@ type App struct {
 	permTickID         string
 
 	// Phase 3: Full Git engine, Branch Tree, Branch/Worktree Picker, Bezier Diff, Blame & IDEA 3-Way Merge
-	gitRepo               *git.Repo
-	activeGitRoot         string
-	gitStatusByRoot       map[string]git.StatusSnapshot
-	gitStatus             git.StatusSnapshot
-	gitLocalBranches      []git.BranchInfo
-	gitRemoteBranches     []git.BranchInfo
-	gitTags               []string
-	gitWorktrees          []git.WorktreeInfo
-	gitCommits            []git.Commit
-	gitSelectedSHA        string
-	gitSelectedFiles      []git.CommitFile
-	gitBranchFilter       string
-	gitLogQuery           string
-	gitLogAuthorFilter    string
-	gitLogDateFilter      string
-	gitLogPathFilter      string
-	gitLogAuthors         []string
-	gitNumStatStaged      map[string]git.LineStat
-	gitNumStatUnstaged    map[string]git.LineStat
+	gitRepo            *git.Repo
+	activeGitRoot      string
+	gitStatusByRoot    map[string]git.StatusSnapshot
+	gitStatus          git.StatusSnapshot
+	gitLocalBranches   []git.BranchInfo
+	gitRemoteBranches  []git.BranchInfo
+	gitTags            []string
+	gitWorktrees       []git.WorktreeInfo
+	gitCommits         []git.Commit
+	gitSelectedSHA     string
+	gitSelectedFiles   []git.CommitFile
+	gitBranchFilter    string
+	gitLogQuery        string
+	gitLogAuthorFilter string
+	gitLogDateFilter   string
+	gitLogPathFilter   string
+	gitLogAuthors      []string
+	gitNumStatStaged   map[string]git.LineStat
+	gitNumStatUnstaged map[string]git.LineStat
+	gitAIGenRunning    bool
+
+	// Inline AI Edit (⌥⌘K) & Opt-in FIM Ghost Completion
+	inlineAI              inlineAIState
+	fim                   fimGhostState
 	gitWorktreesExpanded  bool
 	gitStashesExpanded    bool
 	gitCommitMsg          string
@@ -1293,6 +1299,9 @@ func (a *App) bindEditorCallbacksForState(tab *editorTab, st *editor.State) {
 
 	st.ContextMenu = func(m *ui.Menu) {
 		m.Separator()
+		if m.Item("✨ AI 内联编辑").Trailing(a.shortcutHint(keymap.ActionInlineAIEdit)).Chosen() {
+			a.openInlineAIEdit(nil)
+		}
 		if m.Item("✨ 发送选区到 AI 侧栏").Trailing(a.shortcutHint(keymap.ActionSendSelectionToAI)).Chosen() {
 			a.sendSelectionToAI(nil)
 		}
@@ -2648,12 +2657,15 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	if c.Shortcut(ui.Cmd, ui.KeyBackslash) {
 		a.toggleSplitPane()
 	}
-	// Built-in AI Agent Sidebar (⌘I) & Send Selection to AI (⇧⌘L)
+	// Built-in AI Agent Sidebar (⌘I), Send Selection to AI (⇧⌘L), & Inline AI Edit (⌥⌘K)
 	if triggered(keymap.ActionToggleAI) {
 		a.toggleAISidebar(c)
 	}
 	if triggered(keymap.ActionSendSelectionToAI) {
 		a.sendSelectionToAI(c)
+	}
+	if triggered(keymap.ActionInlineAIEdit) {
+		a.openInlineAIEdit(c)
 	}
 	if triggered(keymap.ActionGotoLine) && tab != nil {
 		a.gotoLineOpen = true
@@ -2914,6 +2926,7 @@ func (a *App) handleDroppedFiles(paths []string) {
 		return
 	}
 	var openedFiles int
+	var attachedImages int
 	for _, raw := range paths {
 		p := filepath.Clean(raw)
 		info, err := os.Stat(p)
@@ -2929,8 +2942,21 @@ func (a *App) handleDroppedFiles(paths []string) {
 			a.openWorkspaceInNewWindow(p)
 			continue
 		}
+		if a.ai.show && ai.IsSupportedImagePath(p) {
+			if a.attachAIImageFile(p) {
+				attachedImages++
+				continue
+			}
+		}
 		a.openFileTab(p)
 		openedFiles++
+	}
+	if attachedImages > 0 {
+		a.notifyToast(
+			a.tr("已附加图片到 AI 对话", "Attached Images to AI Chat"),
+			fmt.Sprintf(a.tr("已附加 %d 张图片", "Attached %d image(s)"), attachedImages),
+			"info",
+		)
 	}
 	if openedFiles > 0 {
 		a.notifyToast(

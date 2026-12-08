@@ -232,12 +232,35 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 	} else {
 		promptReq.CLISessionID = ""
 	}
-	promptText := buildPromptWithAttachments(promptReq)
+	// Build multimodal ACP prompt content blocks (text + any attached screenshots/images).
+	textReq := promptReq
+	textReq.Attachments = nil
+	var imageBlocks []map[string]any
+	for _, att := range req.Attachments {
+		if att.Kind == "image" {
+			if mime, b64, err := LoadImageAttachmentBase64(att); err == nil && b64 != "" {
+				imageBlocks = append(imageBlocks, map[string]any{
+					"type":     "image",
+					"data":     b64,
+					"mimeType": mime,
+				})
+			}
+		} else {
+			textReq.Attachments = append(textReq.Attachments, att)
+		}
+	}
+	promptText := buildPromptWithAttachments(textReq)
 	if !reusedSession {
 		if sys := buildGodeSystemPrompt(req); sys != "" {
 			promptText = "<ide_instructions>\n" + sys + "\n</ide_instructions>\n\n" + promptText
 		}
 	}
+	promptBlocks := make([]map[string]any, 0, 1+len(imageBlocks))
+	promptBlocks = append(promptBlocks, map[string]any{
+		"type": "text",
+		"text": promptText,
+	})
+	promptBlocks = append(promptBlocks, imageBlocks...)
 
 	turn := &acpTurnState{
 		ctx:       ctx,
@@ -262,12 +285,7 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 
 	callErr := proc.client.call(ctx, "session/prompt", map[string]any{
 		"sessionId": proc.acpSessionID,
-		"prompt": []map[string]any{
-			{
-				"type": "text",
-				"text": promptText,
-			},
-		},
+		"prompt":    promptBlocks,
 	}, &promptResult)
 
 	if callErr != nil {
@@ -699,7 +717,7 @@ func (b *ACPBackend) ingestSessionMetadata(proc *acpSessionProc, res acpSessionC
 				if lbl == "" {
 					lbl = id
 				}
-				models = append(models, ModelOption{ID: id, Label: lbl})
+				models = append(models, ModelOption{ID: id, Label: lbl, ResolvedID: id})
 			}
 		}
 	}
@@ -719,7 +737,7 @@ func (b *ACPBackend) ingestSessionMetadata(proc *acpSessionProc, res acpSessionC
 			if lbl == "" {
 				lbl = id
 			}
-			models = append(models, ModelOption{ID: id, Label: lbl})
+			models = append(models, ModelOption{ID: id, Label: lbl, ResolvedID: id})
 		}
 	}
 
@@ -1027,19 +1045,38 @@ func (t *acpTurnState) handleUpdate(kind string, raw json.RawMessage) {
 	case "tool_call", "tool_call_update":
 		t.handleToolUpdate(raw)
 
+	case "plan":
+		if steps, ok := ParsePlanStepsFromJSON(raw); ok {
+			t.emit(Event{Kind: EventPlanUpdate, PlanSteps: steps})
+		}
+
 	case "usage_update":
 		var u struct {
+			Used         int     `json:"used"`
+			Size         int     `json:"size"`
 			InputTokens  int     `json:"inputTokens"`
 			OutputTokens int     `json:"outputTokens"`
 			CostUSD      float64 `json:"costUsd"`
+			Cost         *struct {
+				Amount   float64 `json:"amount"`
+				Currency string  `json:"currency"`
+			} `json:"cost"`
 		}
-		if json.Unmarshal(raw, &u) == nil && (u.InputTokens > 0 || u.OutputTokens > 0 || u.CostUSD > 0) {
-			t.emit(Event{
-				Kind:         EventUsage,
-				InputTokens:  u.InputTokens,
-				OutputTokens: u.OutputTokens,
-				CostUSD:      u.CostUSD,
-			})
+		if json.Unmarshal(raw, &u) == nil {
+			costUSD := u.CostUSD
+			if costUSD == 0 && u.Cost != nil && u.Cost.Amount > 0 {
+				costUSD = u.Cost.Amount
+			}
+			if u.Used > 0 || u.Size > 0 || u.InputTokens > 0 || u.OutputTokens > 0 || costUSD > 0 {
+				t.emit(Event{
+					Kind:          EventUsage,
+					InputTokens:   u.InputTokens,
+					OutputTokens:  u.OutputTokens,
+					ContextUsed:   u.Used,
+					ContextWindow: u.Size,
+					CostUSD:       costUSD,
+				})
+			}
 		}
 	}
 }
@@ -1134,6 +1171,11 @@ func (t *acpTurnState) handleToolUpdate(raw json.RawMessage) {
 	}
 	if doneEv != nil {
 		t.emit(*doneEv)
+	}
+	if IsPlanToolName(toolName) && tr.inputJSON != "" {
+		if steps, ok := ParsePlanStepsFromJSON([]byte(tr.inputJSON)); ok {
+			t.emit(Event{Kind: EventPlanUpdate, PlanSteps: steps})
+		}
 	}
 }
 

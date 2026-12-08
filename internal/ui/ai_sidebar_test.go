@@ -1,8 +1,13 @@
 package ui
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"io"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,6 +17,7 @@ import (
 	"github.com/egoist/mygo/ui/editor"
 
 	"gode/internal/ai"
+	"gode/internal/config"
 	"gode/internal/engine"
 	"gode/internal/gotools"
 	"gode/internal/keymap"
@@ -567,6 +573,24 @@ func TestAISidebarACPBackendDiscoveryAndSettings(t *testing.T) {
 	tt.Advance(300 * time.Millisecond)
 	tt.Frame()
 
+	// 0. When ClaudeCLIBackend has probed live models, Session Settings shows exact versions & resolved IDs!
+	if cb, ok := app.ai.mgr.Backend("claude_cli").(*ai.ClaudeCLIBackend); ok {
+		cb.SetProbedModels([]ai.ModelOption{
+			{ID: "opus", Label: "Opus 5.5", ResolvedID: "claude-opus-5-5", Badge: "默认", Efforts: []string{"low", "medium", "high", "xhigh", "max"}, FastTier: "fast"},
+			{ID: "sonnet", Label: "Sonnet 5.5", ResolvedID: "claude-sonnet-5-5", Efforts: []string{"low", "medium", "high", "xhigh", "max"}},
+		}, "claude-opus-5-5")
+	}
+	tt.Frame()
+	if err := tt.Click("缓冲审阅"); err != nil {
+		t.Fatalf("open Session Settings on probed Claude backend: %v; texts=%v", err, tt.Texts())
+	}
+	tt.Frame()
+	if !tt.HasText("Opus 5.5") || !tt.HasText("claude-opus-5-5") || !tt.HasText("Sonnet 5.5") || !tt.HasText("claude-sonnet-5-5") {
+		t.Fatalf("expected exact Claude model versions & resolved IDs in Session Settings; texts=%v", tt.Texts())
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+
 	// 1. Open top-right Backend Popover -> verify Claude Code, Antigravity & Cursor Agent appear in one unified CLI list!
 	if err := tt.Click("Claude"); err != nil {
 		t.Fatalf("click top-right Backend pill: %v; texts=%v", err, tt.Texts())
@@ -706,5 +730,371 @@ func TestAISidebarImportProjectHistoryModal(t *testing.T) {
 	}
 	if !tt.HasText("建议增加 LRU 缓存层") && !tt.HasText("已添加全部 Codex 测试") {
 		t.Fatalf("expected imported conversation content rendered in AI sidebar; texts=%v", tt.Texts())
+	}
+}
+
+type scriptedCapBackend struct {
+	id         string
+	prompts    []string
+	onTurn     func(req ai.TurnRequest, emit func(ai.Event))
+	staticText string
+}
+
+func (b *scriptedCapBackend) ID() string           { return b.id }
+func (b *scriptedCapBackend) Name() string         { return "Scripted AI" }
+func (b *scriptedCapBackend) Kind() ai.BackendKind { return ai.BackendOpenAICompat }
+func (b *scriptedCapBackend) Capabilities() ai.BackendCapabilities {
+	return ai.BackendCapabilities{SupportsTokenCount: true}
+}
+func (b *scriptedCapBackend) RunTurn(_ context.Context, req ai.TurnRequest, emit func(ai.Event)) error {
+	b.prompts = append(b.prompts, req.Prompt)
+	if b.onTurn != nil {
+		b.onTurn(req, emit)
+		return nil
+	}
+	emit(ai.Event{Kind: ai.EventTextDelta, Text: b.staticText})
+	emit(ai.Event{Kind: ai.EventDone, StopReason: "stop"})
+	return nil
+}
+
+type uiRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f uiRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestAISidebarSuggestionsPlanQuestionContextAndImage(t *testing.T) {
+	ws := t.TempDir()
+	_ = os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module demo\n\ngo 1.24\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\n\nfunc main() {}\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(ws, "AGENTS.md"), []byte("Always run unit tests."), 0o644)
+
+	eng, err := engine.New(ws, "test")
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	defer eng.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "settings.json")
+	app := NewApp(eng, "MCP", cfgPath)
+	cleanupTestApp(t, app)
+	app.ai.show = true
+
+	mock := &scriptedCapBackend{
+		id: "cap-mock",
+		onTurn: func(req ai.TurnRequest, emit func(ai.Event)) {
+			emit(ai.Event{
+				Kind: ai.EventPlanUpdate,
+				PlanSteps: []ai.PlanStep{
+					{Title: "Analyze module layout", Status: "done"},
+					{Title: "Add caching layer", Status: "in_progress"},
+				},
+			})
+			emit(ai.Event{Kind: ai.EventTextDelta, Text: "Plan step 1 complete."})
+			emit(ai.Event{
+				Kind:          ai.EventUsage,
+				InputTokens:   2000,
+				OutputTokens:  500,
+				ContextUsed:   160000,
+				ContextWindow: 200000,
+			})
+			emit(ai.Event{Kind: ai.EventPromptSuggestion, Text: "Run race tests for cache"})
+			emit(ai.Event{Kind: ai.EventDone, StopReason: "stop"})
+		},
+	}
+	app.ai.mgr.RegisterBackend(mock)
+	sess := app.ensureActiveAISession()
+	app.ai.mgr.UpdateSession(sess.ID, func(s *ai.Session) {
+		s.BackendID = mock.id
+		s.BackendKind = ai.BackendOpenAICompat
+	})
+
+	tt := ui.NewTester(app.view, 1480, 900)
+	tt.Frame()
+	tt.Advance(300 * time.Millisecond)
+	tt.Frame()
+
+	// 1. Send initial prompt -> emits PlanSteps, 80% Context Meter, and Native Next-Turn Suggestion!
+	app.ai.input = "Audit cache"
+	app.submitAIComposer()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if !app.ai.mgr.IsRunning(sess.ID) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	tt.Frame()
+
+	// Plan Steps progress strip (collapsed 1/2 -> click expands full checklist)
+	if !tt.HasText("计划 1/2") || !tt.HasText("Add caching layer") {
+		t.Fatalf("expected PlanSteps 1/2 summary bar; texts=%v", tt.Texts())
+	}
+	if err := tt.Click("计划 1/2"); err != nil {
+		t.Fatalf("click plan steps toggle: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("Analyze module layout") {
+		t.Fatalf("expected expanded PlanSteps list; texts=%v", tt.Texts())
+	}
+
+	// Context Window Usage Meter (80% >= 75% shows 1-click Compact pill!)
+	if !tt.HasText("80%") || !tt.HasText("压缩") {
+		t.Fatalf("expected 80%% context meter & Compact button; texts=%v", tt.Texts())
+	}
+
+	// Next-Turn Prompt Suggestion chip visible -> Tab fills composer input, and clicking sends immediately!
+	if !tt.HasText("Run race tests for cache") {
+		t.Fatalf("expected native follow-up suggestion chip; texts=%v", tt.Texts())
+	}
+	// Focus empty composer and press Tab -> fills suggestion without sending yet!
+	app.ai.composer.Focus()
+	tt.Frame()
+	tt.Key(0, ui.KeyTab)
+	tt.Frame()
+	if app.ai.input != "Run race tests for cache" {
+		t.Fatalf("expected Tab in empty composer to fill suggestion, got %q", app.ai.input)
+	}
+	app.ai.input = ""
+	app.ai.lastObservedInput = ""
+	tt.Frame()
+	if err := tt.Click("Run race tests for cache"); err != nil {
+		t.Fatalf("click follow-up suggestion chip: %v", err)
+	}
+	for time.Now().Before(time.Now().Add(3 * time.Second)) {
+		if !app.ai.mgr.IsRunning(sess.ID) && len(mock.prompts) >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if len(mock.prompts) < 2 || mock.prompts[1] != "Run race tests for cache" {
+		t.Fatalf("expected clicking follow-up chip to send prompt, got prompts=%v", mock.prompts)
+	}
+
+	// 2. Interactive AskUserQuestion Card -> clicking option delivers answer to waiting goroutine!
+	ansCh := make(chan string, 1)
+	go func() {
+		ans, _ := app.ai.mgr.Broker().RequestQuestion(context.Background(), ai.PendingQuestion{
+			SessionID: sess.ID,
+			Header:    "存储选型",
+			Question:  "持久化层选用哪种数据库？",
+			Options: []ai.QuestionOption{
+				{Label: "SQLite", Description: "嵌入式单文件"},
+				{Label: "Postgres", Description: "生产关系型"},
+			},
+		})
+		ansCh <- ans
+	}()
+	for time.Now().Before(time.Now().Add(2 * time.Second)) {
+		if app.ai.mgr.PendingQuestion(sess.ID) != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	tt.Frame()
+	if !tt.HasText("存储选型") || !tt.HasText("持久化层选用哪种数据库？") || !tt.HasText("Postgres") {
+		t.Fatalf("expected interactive question card with options; texts=%v", tt.Texts())
+	}
+	if err := tt.Click("Postgres"); err != nil {
+		t.Fatalf("click question option Postgres: %v", err)
+	}
+	tt.Frame()
+	select {
+	case gotAns := <-ansCh:
+		if gotAns != "Postgres" {
+			t.Fatalf("got question answer %q, want Postgres", gotAns)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for AskUserQuestion resolution")
+	}
+
+	// 3. Multimodal Image Attachment via clipboard screenshot reader -> renders image chip!
+	tinyPNG := []byte{
+		0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a,
+		0x00, 0x00, 0x00, 0x0d, 'I', 'H', 'D', 'R',
+		0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+		0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde,
+	}
+	app.ai.clipboardImageReader = func() ([]byte, string, error) {
+		return tinyPNG, "image/png", nil
+	}
+	if !app.pasteAIImageFromClipboard() {
+		t.Fatal("expected pasteAIImageFromClipboard to attach PNG")
+	}
+	defer func() {
+		for _, att := range app.ai.attachments {
+			if att.ImagePath != "" {
+				_ = os.Remove(att.ImagePath)
+			}
+		}
+	}()
+	tt.Frame()
+	if !tt.HasText("截图") {
+		t.Fatalf("expected attached screenshot chip label starting with 截图; texts=%v", tt.Texts())
+	}
+
+	// 4. Settings -> AI & MCP displays FIM toggle & auto-loaded AGENTS.md project rules badge!
+	app.openSettings("mcp")
+	tt.Frame()
+	tt.Advance(300 * time.Millisecond)
+	tt.Frame()
+	if !tt.HasText("编辑器 AI 幽灵补全 (FIM)") || !tt.HasText("项目 AI 规则自动加载") || !tt.HasText("AGENTS.md") {
+		t.Fatalf("expected FIM toggle and AGENTS.md project rules badge in Settings; texts=%v", tt.Texts())
+	}
+}
+
+func TestEditorInlineAIEditFIMAndGitAICommit(t *testing.T) {
+	ws := t.TempDir()
+	_ = os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module demo\n\ngo 1.24\n"), 0o644)
+	mainPath := filepath.Join(ws, "main.go")
+	origSrc := "package main\n\nfunc greet() string {\n\treturn \"hi\"\n}\n"
+	_ = os.WriteFile(mainPath, []byte(origSrc), 0o644)
+
+	// Initialize a real temporary Git repository so Git Sidebar AI Commit Message has real diff!
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = ws
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Tester",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Tester",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v (%s)", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("add", "go.mod", "main.go")
+	runGit("commit", "-m", "chore: init")
+
+	eng, err := engine.New(ws, "test")
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	defer eng.Close()
+
+	cfgPath := filepath.Join(t.TempDir(), "settings.json")
+	app := NewApp(eng, "MCP", cfgPath)
+	cleanupTestApp(t, app)
+	app.openFileTab(mainPath)
+
+	mock := &scriptedCapBackend{
+		id: "util-mock",
+		onTurn: func(req ai.TurnRequest, emit func(ai.Event)) {
+			if strings.Contains(req.Prompt, "<git_diff>") {
+				emit(ai.Event{Kind: ai.EventTextDelta, Text: "feat(main): improve greeting message"})
+			} else {
+				emit(ai.Event{Kind: ai.EventTextDelta, Text: "```go\n\treturn \"hello, world!\"\n```"})
+			}
+			emit(ai.Event{Kind: ai.EventDone, StopReason: "stop"})
+		},
+	}
+	app.ai.mgr.RegisterBackend(mock)
+	sess := app.ensureActiveAISession()
+	app.ai.mgr.UpdateSession(sess.ID, func(s *ai.Session) {
+		s.BackendID = mock.id
+		s.BackendKind = ai.BackendOpenAICompat
+	})
+
+	tt := ui.NewTester(app.view, 1480, 900)
+	tt.Frame()
+	tt.Advance(300 * time.Millisecond)
+	tt.Frame()
+
+	// 1. Editor Inline AI Edit via ActionInlineAIEdit shortcut (⌥⌘K / Ctrl+Alt+K / Ctrl+K)
+	tab := app.currentTab()
+	if tab == nil {
+		t.Fatal("expected active tab")
+	}
+	// Move cursor onto line 4 (`\treturn "hi"`).
+	tab.editor.GoTo(editor.Pos{Line: 3, Col: 1})
+	tt.Frame()
+
+	ieMods, ieKey := testActionStroke(t, app, keymap.ActionInlineAIEdit)
+	tt.Key(ieMods, ieKey)
+	tt.Frame()
+	if !app.inlineAI.open || !tt.HasText("AI 内联编辑") {
+		t.Fatalf("expected ActionInlineAIEdit to open floating inline AI bar; open=%v texts=%v", app.inlineAI.open, tt.Texts())
+	}
+
+	app.inlineAI.input = "改成 hello, world!"
+	if err := tt.Click("生成"); err != nil {
+		t.Fatalf("click Generate on inline AI bar: %v", err)
+	}
+	tt.Frame()
+	if app.inlineAI.open {
+		t.Fatalf("expected inline AI bar to close after applying edit; err=%q", app.inlineAI.errMsg)
+	}
+	if !strings.Contains(tab.doc.Buffer.String(), `return "hello, world!"`) {
+		t.Fatalf("expected buffer updated by inline AI edit, got:\n%s", tab.doc.Buffer.String())
+	}
+	if !app.eng.IsAgentEdited(mainPath) {
+		t.Fatal("expected inline AI edit to mark file as AgentEdited for inline ✓/✕ hunk review")
+	}
+
+	// 2. Opt-in Editor FIM Ghost Code Completion (in-memory HTTP mock -> inlay + Tab/click accept!)
+	app.cfg.AI.FIMEnabled = true
+	app.cfg.AI.Presets = []config.AIProviderPreset{{
+		ID:      "fim-test",
+		Name:    "FIM Mock",
+		BaseURL: "https://mock.local/v1",
+		Model:   "qwen2.5-coder",
+	}}
+	app.fim.httpClient = &http.Client{
+		Transport: uiRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			raw, _ := json.Marshal(map[string]any{
+				"choices": []map[string]any{
+					{"message": map[string]string{"content": " // greeted"}},
+				},
+			})
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": []string{"application/json"}},
+				Body:       io.NopCloser(bytes.NewReader(raw)),
+			}, nil
+		}),
+	}
+	endOfReturnLine := tab.doc.Buffer.Offset(editor.Pos{Line: 3, Col: 1 << 20})
+	tab.editor.GoTo(tab.doc.Buffer.Pos(endOfReturnLine))
+	app.triggerAIFIMNow(tab)
+	tt.Frame()
+	if !app.hasActiveFIMGhost(tab) || app.activeFIMGhostInlay(tab) == nil {
+		t.Fatalf("expected active FIM ghost completion inlay, got active=%v text=%q", app.fim.active, app.fim.text)
+	}
+	if !tt.HasText("AI 补全") || !tt.HasText("采纳") {
+		t.Fatalf("expected FIM ghost hint pill; texts=%v", tt.Texts())
+	}
+	if err := tt.Click("采纳"); err != nil {
+		t.Fatalf("click Accept FIM ghost completion: %v", err)
+	}
+	tt.Frame()
+	if !strings.Contains(tab.doc.Buffer.String(), "// greeted") {
+		t.Fatalf("expected FIM ghost text inserted into buffer, got:\n%s", tab.doc.Buffer.String())
+	}
+	if app.hasActiveFIMGhost(tab) {
+		t.Fatal("expected FIM ghost state cleared after accept")
+	}
+
+	// 3. Git Sidebar "✨ AI 生成" Commit Message button!
+	if err := eng.SaveFile(context.Background(), mainPath); err != nil {
+		t.Fatalf("SaveFile: %v", err)
+	}
+	app.showSidebar = true
+	app.sidebarTab = 2 // Git sidebar
+	if app.gitRepo != nil {
+		app.gitStatus = app.gitRepo.Status(context.Background())
+	}
+	tt.Frame()
+	tt.Advance(300 * time.Millisecond)
+	tt.Frame()
+	if !tt.HasText("AI 生成") {
+		t.Fatalf("expected AI Commit Message generator button in Git sidebar; texts=%v", tt.Texts())
+	}
+	if err := tt.Click("AI 生成"); err != nil {
+		t.Fatalf("click AI Generate commit message: %v", err)
+	}
+	tt.Frame()
+	if app.gitCommitMsg != "feat(main): improve greeting message" {
+		t.Fatalf("expected AI-generated commit message, got %q (status=%q)", app.gitCommitMsg, app.statusMsg)
 	}
 }

@@ -1,6 +1,7 @@
 package ai
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -362,5 +363,52 @@ func TestResolveAPIKeyEnvAndKeyless(t *testing.T) {
 	}
 	if ref := KeychainRef("openai"); ref != "keychain:openai" {
 		t.Fatalf("KeychainRef = %q", ref)
+	}
+}
+
+func TestClaudeCLIBackendProbeCapabilities(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake claude probe test runs on Unix")
+	}
+
+	fakeBin := filepath.Join(t.TempDir(), "fake-claude-init")
+	script := `#!/bin/sh
+read line
+echo '{"type":"control_response","response":{"subtype":"success","request_id":"gode_probe_init_1","response":{"commands":[{"name":"compact"},{"name":"my-skill"}],"models":[{"value":"default","resolvedModel":"claude-opus-5-5","displayName":"Default"},{"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus 5.5","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"],"supportsFastMode":true},{"value":"sonnet","resolvedModel":"claude-sonnet-5-5","displayName":"Sonnet 5.5","supportsEffort":true,"supportedEffortLevels":["low","medium","high","xhigh","max"],"supportsFastMode":false},{"value":"claude-haiku-4-5-20251001","resolvedModel":"claude-haiku-4-5-20251001","displayName":"Haiku 4.5","supportsEffort":false}]}}}'
+`
+	if err := os.WriteFile(fakeBin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	b := &ClaudeCLIBackend{BinaryPath: fakeBin}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := b.ProbeCapabilities(ctx); err != nil {
+		t.Fatalf("ProbeCapabilities failed: %v", err)
+	}
+
+	if b.CurrentModel() != "claude-opus-5-5" {
+		t.Fatalf("CurrentModel = %q, want claude-opus-5-5", b.CurrentModel())
+	}
+	avail := b.AvailableModels()
+	if len(avail) != 3 {
+		t.Fatalf("expected 3 non-default models, got %+v", avail)
+	}
+	if avail[0].ID != "opus" || avail[0].Label != "Opus 5.5" || avail[0].ResolvedID != "claude-opus-5-5" || avail[0].Badge != "默认" || avail[0].FastTier != "fast" || len(avail[0].Efforts) != 5 {
+		t.Fatalf("unexpected opus model: %+v", avail[0])
+	}
+	if avail[1].ID != "sonnet" || avail[1].Label != "Sonnet 5.5" || avail[1].FastTier != "" {
+		t.Fatalf("unexpected sonnet model: %+v", avail[1])
+	}
+	if avail[2].ID != "claude-haiku-4-5-20251001" || len(avail[2].Efforts) != 0 {
+		t.Fatalf("unexpected haiku 4.5 model: %+v", avail[2])
+	}
+
+	rec := RecommendedModelsForBackend(b, nil, nil)
+	if len(rec) != 4 || rec[0].Label != "默认 (Opus 5.5)" || rec[0].ResolvedID != "claude-opus-5-5" {
+		t.Fatalf("RecommendedModelsForBackend = %+v", rec)
+	}
+	if cmds := b.CachedSlashCommands(); len(cmds) != 2 || cmds[1] != "my-skill" {
+		t.Fatalf("CachedSlashCommands = %v", cmds)
 	}
 }

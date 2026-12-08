@@ -1745,15 +1745,20 @@ func (a *App) settingsMCPPage(c *ui.Context, p theme.Palette) {
 									ui.Text(c, a.tr("原生 · MCP", "Native · MCP")).FontSize(9).Bold().TextColor(p.AIViolet).SingleLine()
 								})
 								if claudeEnabled {
+									claudeModelCount := 0
+									if cb, ok := a.ai.mgr.Backend("claude_cli").(*ai.ClaudeCLIBackend); ok && cb != nil {
+										claudeModelCount = len(cb.AvailableModels())
+									}
 									badgeTxt := a.tr("未检测", "Unchecked")
 									badgeCol := p.TextDim
-									if a.ai.claudeChecking {
+									if a.ai.claudeChecking || a.ai.claudeModelsProbing {
 										badgeTxt = a.tr("检测中…", "Checking…")
 										badgeCol = p.Accent
 									} else if a.ai.claudeStatus.Installed {
-										badgeTxt = a.tr("已安装", "Installed")
-										if a.ai.claudeStatus.Version != "" {
-											badgeTxt += " · " + a.ai.claudeStatus.Version
+										if claudeModelCount > 0 {
+											badgeTxt = fmt.Sprintf(a.tr("已安装 · %d 模型", "Installed · %d models"), claudeModelCount)
+										} else {
+											badgeTxt = a.tr("已安装", "Installed")
 										}
 										badgeCol = p.Success
 									} else if a.ai.claudeChecked {
@@ -1772,18 +1777,22 @@ func (a *App) settingsMCPPage(c *ui.Context, p theme.Palette) {
 							})
 							sub := a.tr("自动挂载 Gode 多根目录 MCP，文件改动路由至编辑缓冲区并建快照", "Mounts Gode MCP tools; routes edits to live editor buffers with checkpoints")
 							if a.ai.claudeStatus.Path != "" {
-								sub = a.ai.claudeStatus.Path + " · " + a.tr("原生驱动（支持缓冲区逐块审阅）", "Native driver")
+								sub = a.ai.claudeStatus.Path
+								if a.ai.claudeStatus.Version != "" {
+									sub = a.ai.claudeStatus.Version + " · " + sub
+								}
 							}
 							ui.Text(c, sub).FontSize(10).TextColor(p.TextDim).SingleLine().Ellipsis("…")
 						})
 
 						if claudeEnabled {
 							testLbl := a.tr("测试连接", "Test")
-							if a.ai.claudeChecking {
+							if a.ai.claudeChecking || a.ai.claudeModelsProbing {
 								testLbl = "…"
 							}
 							if wincPillBtn(c, p, "ai-cli-probe-claude", testLbl, false) {
 								a.probeClaudeCLIAsync(true)
+								a.probeClaudeModelsAsync(true)
 							}
 							if !isDefault {
 								if wincPillBtn(c, p, "ai-cli-def-claude", a.tr("设为默认", "Set Default"), false) {
@@ -2073,12 +2082,62 @@ func (a *App) settingsMCPPage(c *ui.Context, p theme.Palette) {
 			a.tr("小屏自动收起左侧文件树", "Auto-Collapse File Tree on Narrow Windows"),
 			a.tr("窗口宽度小于 1360px 且打开右侧 AI 侧栏时，自动收起文件树为代码区留出空间",
 				"Automatically collapse left file tree when opening AI sidebar on windows narrower than 1360px"),
-			&autoCol, true)
+			&autoCol, false)
 		if autoCol != prevAutoCol {
 			v := autoCol
 			a.cfg.AI.AutoCollapseTreeOnSmall = &v
 			a.persistSettings()
 		}
+
+		a.settingsSwitchRow(c, p, "ai-fim-enabled",
+			a.tr("编辑器 AI 幽灵补全 (FIM)", "Editor AI Ghost Completion (FIM)"),
+			a.tr("编码停顿 600ms 后自动在光标后渲染淡色补全建议（Tab 采纳 / Esc 取消），需配置至少一个直连 API / Ollama 预设",
+				"Show subtle trailing FIM ghost completions after 600ms idle (Tab to accept, Esc to dismiss); uses a Direct API / Ollama preset"),
+			&a.cfg.AI.FIMEnabled, false)
+
+		if a.cfg.AI.FIMEnabled && len(a.cfg.AI.Presets) > 0 {
+			fimID := strings.TrimSpace(a.cfg.AI.FIMPresetID)
+			if fimID == "" {
+				fimID = a.cfg.AI.Presets[0].ID
+			}
+			opts := make([]wincSegOption, 0, len(a.cfg.AI.Presets))
+			for _, pr := range a.cfg.AI.Presets {
+				opts = append(opts, wincSegOption{Value: pr.ID, Label: pr.Name})
+			}
+			a.settingsSegRow(c, p, "ai-fim-preset",
+				a.tr("FIM 补全预设", "FIM Completion Preset"),
+				a.tr("建议选择本地 Ollama (如 qwen2.5-coder) 或低延迟 DeepSeek / OpenAI 模型以获得最快响应",
+					"Pick a fast local Ollama or low-latency API preset for ghost code completion"),
+				fimID,
+				opts,
+				false,
+				func(v string) {
+					a.cfg.AI.FIMPresetID = v
+					a.persistSettings()
+				},
+			)
+		}
+
+		// Auto-discovered project rules status row
+		ruleFiles := a.projectRuleFiles()
+		ui.Row(c.Key("ai-project-rules-badge")).FillWidth().Padding(10, 14).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+				ui.Text(c, a.tr("项目 AI 规则自动加载", "Project Rules Auto-Loading")).FontSize(12.5).TextColor(p.Text)
+				if len(ruleFiles) > 0 {
+					ui.Textf(c, a.tr("当前工作区已自动加载：%s", "Loaded for this workspace: %s"), strings.Join(ruleFiles, ", ")).
+						FontSize(11).TextColor(p.Success)
+				} else {
+					ui.Text(c, a.tr("自动读取工作区中的 AGENTS.md、CLAUDE.md、.cursorrules 与 .github/copilot-instructions.md",
+						"Automatically loads AGENTS.md, CLAUDE.md, .cursorrules, and .github/copilot-instructions.md when present")).
+						FontSize(11).TextColor(p.TextMuted)
+				}
+			})
+			if len(ruleFiles) > 0 {
+				ui.Row(c).Height(18).Padding(0, 7).Center().Radius(9).Background(p.Success.Alpha(0.15)).Children(func() {
+					ui.Textf(c, a.tr("%d 份规则", "%d file(s)"), len(ruleFiles)).FontSize(10).Bold().TextColor(p.Success).SingleLine()
+				})
+			}
+		})
 	})
 
 	// 4. External Passenger MCP Gateway (Kept 100% Independent!)

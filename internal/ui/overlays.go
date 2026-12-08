@@ -231,6 +231,7 @@ func computeFindMatches(text, query string, caseSens, useRegex bool) ([]findMatc
 }
 
 func (a *App) openFindBar(withReplace bool) {
+	a.closeInlineAIEdit()
 	a.findBarOpen = true
 	a.findReplaceOpen = withReplace
 	a.findMatchIdx = 0
@@ -572,6 +573,11 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 			ID: "ai-send-selection", Category: "AI / MCP", Title: "发送当前选区到 AI Agent 侧栏",
 			Shortcut: a.shortcutHint(keymap.ActionSendSelectionToAI),
 			Run:      func() { a.sendSelectionToAI(nil) },
+		},
+		{
+			ID: "ai-inline-edit", Category: "AI / MCP", Title: "编辑器内联 AI 编辑 (Inline AI Edit)",
+			Shortcut: a.shortcutHint(keymap.ActionInlineAIEdit),
+			Run:      func() { a.openInlineAIEdit(nil) },
 		},
 		{
 			ID: "ai-review-queue", Category: "AI / MCP", Title: "打开多文件 AI 改动审阅队列",

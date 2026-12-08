@@ -36,7 +36,10 @@ type Session struct {
 	ExternalID    string         `json:"external_id,omitempty"`   // original external session UUID for idempotent re-import
 	InputTokens   int            `json:"input_tokens,omitempty"`
 	OutputTokens  int            `json:"output_tokens,omitempty"`
+	ContextUsed   int            `json:"context_used,omitempty"`
+	ContextWindow int            `json:"context_window,omitempty"`
 	CostUSD       float64        `json:"cost_usd,omitempty"`
+	PlanSteps     []PlanStep     `json:"plan_steps,omitempty"`
 	CreatedAt     time.Time      `json:"created_at"`
 	UpdatedAt     time.Time      `json:"updated_at"`
 	Messages      []Message      `json:"messages"`

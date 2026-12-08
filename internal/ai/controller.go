@@ -17,6 +17,7 @@ type SessionRuntime struct {
 	Running         bool
 	PendingApproval bool
 	QueuedPrompts   []string
+	SuggestedPrompt string
 	cancel          context.CancelFunc
 	thinkStart      time.Time
 }
@@ -82,6 +83,36 @@ func (m *Manager) ResolveApproval(sessionID string, dec ApprovalDecision) bool {
 		return false
 	}
 	return m.broker.Resolve(sessionID, dec)
+}
+
+// PendingQuestion returns the active interactive question waiting on user input for sessionID.
+func (m *Manager) PendingQuestion(sessionID string) *PendingQuestion {
+	if m == nil || m.broker == nil {
+		return nil
+	}
+	return m.broker.PendingQuestion(sessionID)
+}
+
+// ResolveQuestion delivers the user's answer to an interactive AskUserQuestion card.
+func (m *Manager) ResolveQuestion(sessionID, answer string) bool {
+	if m == nil || m.broker == nil {
+		return false
+	}
+	return m.broker.ResolveQuestion(sessionID, answer)
+}
+
+// SuggestedPrompt returns the latest native CLI next-turn prompt suggestion for sessionID.
+func (m *Manager) SuggestedPrompt(sessionID string) string {
+	if m == nil || sessionID == "" {
+		return ""
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	rt := m.sessions[sessionID]
+	if rt == nil {
+		return ""
+	}
+	return rt.SuggestedPrompt
 }
 
 // RegisterBackend registers or replaces a Backend by its ID.
@@ -204,10 +235,16 @@ func (m *Manager) rebuildBackendsLocked() []*ACPBackend {
 
 	if m.hasCfg {
 		if !m.lastCfg.DisabledCLIs["claude_cli"] {
-			add(&ClaudeCLIBackend{
-				GodeBinaryPath: m.lastGodeBin,
-				DefaultModel:   m.lastCfg.BackendModels["claude_cli"],
-			})
+			if prev, ok := m.backends["claude_cli"].(*ClaudeCLIBackend); ok && prev != nil {
+				prev.GodeBinaryPath = m.lastGodeBin
+				prev.DefaultModel = m.lastCfg.BackendModels["claude_cli"]
+				add(prev)
+			} else {
+				add(&ClaudeCLIBackend{
+					GodeBinaryPath: m.lastGodeBin,
+					DefaultModel:   m.lastCfg.BackendModels["claude_cli"],
+				})
+			}
 		}
 	} else if claude, ok := m.backends["claude_cli"]; ok {
 		add(claude)
@@ -426,11 +463,13 @@ func (m *Manager) Cancel(sessionID string) {
 	var cancel context.CancelFunc
 	if rt != nil {
 		rt.QueuedPrompts = nil
+		rt.SuggestedPrompt = ""
 		cancel = rt.cancel
 	}
 	m.mu.Unlock()
 	if m.broker != nil {
 		m.broker.Resolve(sessionID, DecisionDeny)
+		m.broker.ResolveQuestion(sessionID, "")
 	}
 	if cancel != nil {
 		cancel()
@@ -517,6 +556,7 @@ func (m *Manager) SendPrompt(session *Session, backendID, prompt string, attachm
 
 	ctx, cancel := context.WithCancel(context.Background())
 	rt.Running = true
+	rt.SuggestedPrompt = ""
 	rt.cancel = cancel
 	rt.thinkStart = time.Time{}
 
@@ -691,6 +731,18 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event) {
 		s.InputTokens += ev.InputTokens
 		s.OutputTokens += ev.OutputTokens
 		s.CostUSD += ev.CostUSD
+		if ev.ContextUsed > 0 {
+			s.ContextUsed = ev.ContextUsed
+		}
+		if ev.ContextWindow > 0 {
+			s.ContextWindow = ev.ContextWindow
+		}
+
+	case EventPlanUpdate:
+		s.PlanSteps = append([]PlanStep(nil), ev.PlanSteps...)
+
+	case EventPromptSuggestion:
+		rt.SuggestedPrompt = strings.TrimSpace(ev.Text)
 
 	case EventError:
 		msg.Error = ev.Err
@@ -940,6 +992,9 @@ func ExportMarkdown(s *Session) string {
 
 func cloneSession(s *Session) Session {
 	cp := *s
+	if len(s.PlanSteps) > 0 {
+		cp.PlanSteps = append([]PlanStep(nil), s.PlanSteps...)
+	}
 	if len(s.Messages) > 0 {
 		cp.Messages = make([]Message, len(s.Messages))
 		for i, msg := range s.Messages {

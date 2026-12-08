@@ -11,11 +11,12 @@ import (
 
 // ModelOption describes one selectable model inside the AI Sidebar Session Settings Popover.
 type ModelOption struct {
-	ID       string
-	Label    string
-	Badge    string
-	Efforts  []string // supported reasoning effort levels for this model (empty = no effort control)
-	FastTier string   // non-empty ("fast" / "priority") when this model supports Fast Mode
+	ID         string
+	Label      string
+	ResolvedID string // exact backing version/model ID (e.g. "claude-opus-5-5", "gpt-6.2-astra")
+	Badge      string
+	Efforts    []string // supported reasoning effort levels for this model (empty = no effort control)
+	FastTier   string   // non-empty ("fast" / "priority") when this model supports Fast Mode
 }
 
 var (
@@ -123,8 +124,38 @@ func RecommendedModels(backendID string, kind BackendKind, preset *config.AIProv
 }
 
 // RecommendedModelsForBackend enriches RecommendedModels with any live model
-// catalog discovered dynamically by an ACPBackend during probe or session init.
+// catalog discovered dynamically by a ClaudeCLIBackend or ACPBackend during
+// probe or session initialization.
 func RecommendedModelsForBackend(b Backend, preset *config.AIProviderPreset, liveFetched []string) []ModelOption {
+	if cb, ok := b.(*ClaudeCLIBackend); ok {
+		dyn := cb.AvailableModels()
+		if len(dyn) > 0 {
+			defLabel := "默认 (CLI 托管)"
+			defResolved := ""
+			defEfforts := claudeEfforts
+			defFast := "fast"
+			cur := strings.TrimSpace(cb.CurrentModel())
+			for _, m := range dyn {
+				if (cur != "" && (strings.EqualFold(m.ResolvedID, cur) || strings.EqualFold(m.ID, cur))) || m.Badge == "默认" {
+					defLabel = "默认 (" + m.Label + ")"
+					defResolved = m.ResolvedID
+					defEfforts = m.Efforts
+					defFast = m.FastTier
+					break
+				}
+			}
+			out := make([]ModelOption, 0, len(dyn)+1)
+			out = append(out, ModelOption{
+				ID:         "",
+				Label:      defLabel,
+				ResolvedID: defResolved,
+				Efforts:    defEfforts,
+				FastTier:   defFast,
+			})
+			out = append(out, dyn...)
+			return out
+		}
+	}
 	if ab, ok := b.(*ACPBackend); ok {
 		dyn := ab.AvailableModels()
 		if len(dyn) > 0 {
@@ -133,7 +164,9 @@ func RecommendedModelsForBackend(b Backend, preset *config.AIProviderPreset, liv
 				defaultEfforts = dyn[0].Efforts
 			}
 			defLabel := "默认 (ACP 托管)"
+			defResolved := ""
 			if cur := strings.TrimSpace(ab.CurrentModel()); cur != "" {
+				defResolved = cur
 				for _, m := range dyn {
 					if strings.EqualFold(m.ID, cur) && m.Label != "" {
 						defLabel = "默认 (" + m.Label + ")"
@@ -143,10 +176,11 @@ func RecommendedModelsForBackend(b Backend, preset *config.AIProviderPreset, liv
 			}
 			out := make([]ModelOption, 0, len(dyn)+1)
 			out = append(out, ModelOption{
-				ID:       "",
-				Label:    defLabel,
-				Efforts:  defaultEfforts,
-				FastTier: dyn[0].FastTier,
+				ID:         "",
+				Label:      defLabel,
+				ResolvedID: defResolved,
+				Efforts:    defaultEfforts,
+				FastTier:   dyn[0].FastTier,
 			})
 			out = append(out, dyn...)
 			return out

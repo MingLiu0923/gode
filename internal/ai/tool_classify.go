@@ -112,6 +112,10 @@ func ClassifyTool(rawName, inputJSON string) ToolMeta {
 		return ToolMeta{CanonicalName: canon, Category: "git_read", Verb: "查看 Blame", Target: path, FilePath: path, ReadOnly: true}
 	case "debug_list_breakpoints", "debug_state":
 		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "查看调试状态", ReadOnly: true}
+	case "update_plan", "TodoWrite", "update_steps":
+		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "更新任务计划", ReadOnly: true}
+	case "ask_user_question", "AskUserQuestion":
+		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "等待用户回答", Target: strArg("header", "question"), ReadOnly: true}
 
 	// --- Side-effect / Mutating tools (dedicated cards in UI!) ---
 	case "editor_edit", "Edit":

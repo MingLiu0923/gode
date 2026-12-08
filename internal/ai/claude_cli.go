@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -83,11 +84,308 @@ type ClaudeCLIBackend struct {
 	BinaryPath     string // optional override; auto-detected when empty
 	GodeBinaryPath string // optional override for `gode --mcp`; defaults to os.Executable()
 	DefaultModel   string // optional model alias/ID override
+
+	mu                  sync.Mutex
+	cachedModels        []ModelOption
+	currentModel        string
+	cachedSlashCommands []string
+	probed              bool
+	probeErr            string
 }
 
 func (b *ClaudeCLIBackend) ID() string        { return "claude_cli" }
 func (b *ClaudeCLIBackend) Name() string      { return "Claude Code" }
 func (b *ClaudeCLIBackend) Kind() BackendKind { return BackendClaudeCLI }
+
+// AvailableModels returns the live model catalog (with exact versions, effort
+// levels, and Fast Mode support) reported by Claude Code's initialize handshake.
+func (b *ClaudeCLIBackend) AvailableModels() []ModelOption {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.cachedModels) == 0 {
+		return nil
+	}
+	out := make([]ModelOption, len(b.cachedModels))
+	copy(out, b.cachedModels)
+	return out
+}
+
+// CurrentModel returns the concrete resolved model ID behind Claude CLI's "default".
+func (b *ClaudeCLIBackend) CurrentModel() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.currentModel
+}
+
+// CachedSlashCommands returns any commands/skills reported by Claude CLI initialize.
+func (b *ClaudeCLIBackend) CachedSlashCommands() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]string(nil), b.cachedSlashCommands...)
+}
+
+// Probed reports whether ProbeCapabilities has completed at least once.
+func (b *ClaudeCLIBackend) Probed() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.probed
+}
+
+// ProbeError returns the last error from ProbeCapabilities, if any.
+func (b *ClaudeCLIBackend) ProbeError() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.probeErr
+}
+
+// SetProbedModels populates cached models directly (useful for deterministic UI tests).
+func (b *ClaudeCLIBackend) SetProbedModels(models []ModelOption, currentModel string) {
+	b.mu.Lock()
+	b.cachedModels = append([]ModelOption(nil), models...)
+	b.currentModel = currentModel
+	b.probed = true
+	b.probeErr = ""
+	b.mu.Unlock()
+}
+
+// ProbeCapabilities queries the local `claude` CLI via its stream-json control
+// protocol (`initialize` with `--strict-mcp-config` in a temp dir) to obtain
+// exact available model versions (e.g. "Opus 5.5" / "claude-opus-5-5"),
+// per-model supportedEffortLevels, supportsFastMode, and live slash commands.
+func (b *ClaudeCLIBackend) ProbeCapabilities(ctx context.Context) error {
+	bin := resolveClaudeBinary(b.BinaryPath)
+	if bin == "" {
+		err := errors.New("未在 PATH 或 ~/.local/bin 中检测到 claude 命令")
+		b.mu.Lock()
+		b.probed = true
+		b.probeErr = err.Error()
+		b.mu.Unlock()
+		return err
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+
+	cmd := exec.Command(bin,
+		"-p",
+		"--input-format", "stream-json",
+		"--output-format", "stream-json",
+		"--verbose",
+		"--strict-mcp-config",
+	)
+	cmd.Dir = os.TempDir()
+	configureChildProcGroup(cmd)
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		return err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		b.mu.Lock()
+		b.probed = true
+		b.probeErr = err.Error()
+		b.mu.Unlock()
+		return err
+	}
+
+	doneWatch := make(chan struct{})
+	go func() {
+		select {
+		case <-probeCtx.Done():
+			killChildProcGroup(cmd)
+		case <-doneWatch:
+		}
+	}()
+
+	cleanup := func() {
+		close(doneWatch)
+		_ = stdin.Close()
+		killChildProcGroup(cmd)
+		_ = cmd.Wait()
+	}
+
+	const reqID = "gode_probe_init_1"
+	reqLine, _ := json.Marshal(map[string]any{
+		"type":       "control_request",
+		"request_id": reqID,
+		"request": map[string]any{
+			"subtype": "initialize",
+			"hooks":   nil,
+		},
+	})
+	if _, err := stdin.Write(append(reqLine, '\n')); err != nil {
+		cleanup()
+		b.mu.Lock()
+		b.probed = true
+		b.probeErr = err.Error()
+		b.mu.Unlock()
+		return err
+	}
+
+	br := bufio.NewReaderSize(stdout, 64*1024)
+	var models []ModelOption
+	var curModel string
+	var cmds []string
+	var foundResp bool
+
+	for {
+		line, readErr := br.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			var env struct {
+				Type     string `json:"type"`
+				Response *struct {
+					Subtype   string          `json:"subtype"`
+					RequestID string          `json:"request_id"`
+					Error     string          `json:"error"`
+					Response  json.RawMessage `json:"response"`
+				} `json:"response"`
+			}
+			if json.Unmarshal(trimmed, &env) == nil && env.Type == "control_response" && env.Response != nil && env.Response.RequestID == reqID {
+				foundResp = true
+				if env.Response.Subtype == "error" || env.Response.Error != "" {
+					cleanup()
+					e := fmt.Errorf("claude initialize error: %s", env.Response.Error)
+					b.mu.Lock()
+					b.probed = true
+					b.probeErr = e.Error()
+					b.mu.Unlock()
+					return e
+				}
+				models, curModel, cmds = parseClaudeInitPayload(env.Response.Response)
+				break
+			}
+		}
+		if readErr != nil {
+			break
+		}
+	}
+
+	cleanup()
+
+	if !foundResp {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			if probeCtx.Err() != nil {
+				msg = "拉取 Claude 模型列表超时"
+			} else {
+				msg = "Claude CLI 未返回模型列表"
+			}
+		}
+		err := errors.New(msg)
+		b.mu.Lock()
+		b.probed = true
+		b.probeErr = err.Error()
+		b.mu.Unlock()
+		return err
+	}
+
+	b.mu.Lock()
+	if len(models) > 0 {
+		b.cachedModels = models
+	}
+	if curModel != "" {
+		b.currentModel = curModel
+	}
+	if len(cmds) > 0 {
+		b.cachedSlashCommands = cmds
+	}
+	b.probed = true
+	b.probeErr = ""
+	b.mu.Unlock()
+	return nil
+}
+
+func parseClaudeInitPayload(raw json.RawMessage) ([]ModelOption, string, []string) {
+	var payload struct {
+		Models []struct {
+			Value                 string   `json:"value"`
+			DisplayName           string   `json:"displayName"`
+			ResolvedModel         string   `json:"resolvedModel"`
+			SupportsEffort        bool     `json:"supportsEffort"`
+			SupportedEffortLevels []string `json:"supportedEffortLevels"`
+			SupportsFastMode      bool     `json:"supportsFastMode"`
+		} `json:"models"`
+		Commands []struct {
+			Name string `json:"name"`
+		} `json:"commands"`
+	}
+	if json.Unmarshal(raw, &payload) != nil {
+		return nil, "", nil
+	}
+
+	defaultResolved := ""
+	for _, m := range payload.Models {
+		if strings.EqualFold(strings.TrimSpace(m.Value), "default") {
+			defaultResolved = strings.TrimSpace(m.ResolvedModel)
+			break
+		}
+	}
+
+	seen := make(map[string]bool)
+	var models []ModelOption
+	markedDefault := false
+	for _, m := range payload.Models {
+		val := strings.TrimSpace(m.Value)
+		if val == "" || strings.EqualFold(val, "default") || seen[val] {
+			continue
+		}
+		seen[val] = true
+		lbl := strings.TrimSpace(m.DisplayName)
+		if lbl == "" {
+			lbl = val
+		}
+		resolved := strings.TrimSpace(m.ResolvedModel)
+		if resolved == "" {
+			resolved = val
+		}
+		var efforts []string
+		if m.SupportsEffort {
+			for _, ef := range m.SupportedEffortLevels {
+				if ef = strings.TrimSpace(ef); ef != "" {
+					efforts = append(efforts, ef)
+				}
+			}
+		}
+		fastTier := ""
+		if m.SupportsFastMode {
+			fastTier = "fast"
+		}
+		badge := ""
+		if !markedDefault && defaultResolved != "" && strings.EqualFold(resolved, defaultResolved) {
+			badge = "默认"
+			markedDefault = true
+		}
+		models = append(models, ModelOption{
+			ID:         val,
+			Label:      lbl,
+			ResolvedID: resolved,
+			Badge:      badge,
+			Efforts:    efforts,
+			FastTier:   fastTier,
+		})
+	}
+
+	var cmds []string
+	seenCmd := make(map[string]bool)
+	for _, c := range payload.Commands {
+		name := strings.TrimPrefix(strings.TrimSpace(c.Name), "/")
+		if name != "" && !seenCmd[name] {
+			seenCmd[name] = true
+			cmds = append(cmds, name)
+		}
+	}
+	return models, defaultResolved, cmds
+}
 
 func (b *ClaudeCLIBackend) Capabilities() BackendCapabilities {
 	return BackendCapabilities{
@@ -108,6 +406,12 @@ func BuildClaudeArgs(req TurnRequest, mcpConfigPath, defaultModel string) []stri
 		"--output-format", "stream-json",
 		"--verbose",
 		"--include-partial-messages",
+	}
+	if req.Mode != ModeAsk {
+		args = append(args, "--prompt-suggestions", "true")
+	}
+	if hasImageAttachments(req.Attachments) {
+		args = append(args, "--input-format", "stream-json")
 	}
 
 	if mcpConfigPath != "" {
@@ -211,6 +515,55 @@ func buildGodeSystemPrompt(req TurnRequest) string {
 		sb.WriteString("Always prefer mcp__gode__editor_edit and mcp__gode__workspace_create_file for file changes (do NOT use shell redirection to edit source files) so edits appear live in the editor with checkpoint undo and hunk review. Use mcp__gode__lsp_* for Go type/reference lookups and mcp__gode__go_test_run to verify tests.\n")
 	}
 	return strings.TrimSpace(sb.String())
+}
+
+func hasImageAttachments(atts []ContextAttachment) bool {
+	for _, a := range atts {
+		if a.Kind == "image" {
+			return true
+		}
+	}
+	return false
+}
+
+func buildClaudeStreamJSONUserInput(req TurnRequest) string {
+	var blocks []map[string]any
+	for _, att := range req.Attachments {
+		if att.Kind != "image" {
+			continue
+		}
+		mime, b64, err := LoadImageAttachmentBase64(att)
+		if err != nil || b64 == "" {
+			continue
+		}
+		blocks = append(blocks, map[string]any{
+			"type": "image",
+			"source": map[string]any{
+				"type":       "base64",
+				"media_type": mime,
+				"data":       b64,
+			},
+		})
+	}
+	textReq := req
+	textReq.Attachments = nil
+	for _, att := range req.Attachments {
+		if att.Kind != "image" {
+			textReq.Attachments = append(textReq.Attachments, att)
+		}
+	}
+	blocks = append(blocks, map[string]any{
+		"type": "text",
+		"text": buildPromptWithAttachments(textReq),
+	})
+	raw, _ := json.Marshal(map[string]any{
+		"type": "user",
+		"message": map[string]any{
+			"role":    "user",
+			"content": blocks,
+		},
+	})
+	return string(raw) + "\n"
 }
 
 func buildPromptWithAttachments(req TurnRequest) string {
@@ -325,7 +678,11 @@ func (b *ClaudeCLIBackend) RunTurn(ctx context.Context, req TurnRequest, emit fu
 	}
 	cmd.Env = os.Environ()
 	configureChildProcGroup(cmd)
-	cmd.Stdin = strings.NewReader(buildPromptWithAttachments(req))
+	if hasImageAttachments(req.Attachments) {
+		cmd.Stdin = strings.NewReader(buildClaudeStreamJSONUserInput(req))
+	} else {
+		cmd.Stdin = strings.NewReader(buildPromptWithAttachments(req))
+	}
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -406,6 +763,7 @@ type claudeStreamParser struct {
 	// Tool call start timestamps and metadata for duration + result matching.
 	startedTools map[string]claudeToolState
 	emittedTools map[string]bool
+	lastModel    string
 
 	sawDone  bool
 	sawError bool
@@ -439,13 +797,17 @@ func (p *claudeStreamParser) FeedLine(line string) {
 		Skills        []string        `json:"skills"`
 		IsError       bool            `json:"is_error"`
 		Result        string          `json:"result"`
+		Suggestion    string          `json:"suggestion"`
+		Text          string          `json:"text"`
 		TotalCost     float64         `json:"total_cost_usd"`
 		StopReason    string          `json:"stop_reason"`
 		Event         json.RawMessage `json:"event"`
 		Message       json.RawMessage `json:"message"`
 		Usage         struct {
-			InputTokens  int `json:"input_tokens"`
-			OutputTokens int `json:"output_tokens"`
+			InputTokens              int `json:"input_tokens"`
+			OutputTokens             int `json:"output_tokens"`
+			CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+			CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal([]byte(line), &env); err != nil {
@@ -454,6 +816,9 @@ func (p *claudeStreamParser) FeedLine(line string) {
 
 	switch env.Type {
 	case "system":
+		if env.Model != "" {
+			p.lastModel = env.Model
+		}
 		if env.Subtype == "init" || env.SessionID != "" {
 			p.emit(Event{
 				Kind:          EventSessionInit,
@@ -462,6 +827,15 @@ func (p *claudeStreamParser) FeedLine(line string) {
 				SlashCommands: env.SlashCommands,
 				Skills:        env.Skills,
 			})
+		}
+
+	case "prompt_suggestion":
+		s := strings.TrimSpace(env.Suggestion)
+		if s == "" {
+			s = strings.TrimSpace(env.Text)
+		}
+		if s != "" {
+			p.emit(Event{Kind: EventPromptSuggestion, Text: s})
 		}
 
 	case "stream_event":
@@ -477,13 +851,16 @@ func (p *claudeStreamParser) FeedLine(line string) {
 		if env.SessionID != "" {
 			p.emit(Event{Kind: EventSessionInit, CLISessionID: env.SessionID})
 		}
-		if env.Usage.InputTokens > 0 || env.Usage.OutputTokens > 0 || env.TotalCost > 0 {
+		ctxUsed := env.Usage.InputTokens + env.Usage.CacheReadInputTokens + env.Usage.CacheCreationInputTokens
+		if env.Usage.InputTokens > 0 || env.Usage.OutputTokens > 0 || ctxUsed > 0 || env.TotalCost > 0 {
 			p.emit(Event{
-				Kind:         EventUsage,
-				InputTokens:  env.Usage.InputTokens,
-				OutputTokens: env.Usage.OutputTokens,
-				CostUSD:      env.TotalCost,
-				ManagedByCLI: true,
+				Kind:          EventUsage,
+				InputTokens:   env.Usage.InputTokens,
+				OutputTokens:  env.Usage.OutputTokens,
+				ContextUsed:   ctxUsed,
+				ContextWindow: EstimateContextWindow(p.lastModel),
+				CostUSD:       env.TotalCost,
+				ManagedByCLI:  true,
 			})
 		}
 		if env.IsError {
@@ -638,6 +1015,11 @@ func (p *claudeStreamParser) emitToolStartOnce(id, name, inputJSON string) {
 		ReadOnly:    meta.ReadOnly,
 		FilePath:    meta.FilePath,
 	})
+	if IsPlanToolName(name) {
+		if steps, ok := ParsePlanStepsFromJSON([]byte(inputJSON)); ok {
+			p.emit(Event{Kind: EventPlanUpdate, PlanSteps: steps})
+		}
+	}
 }
 
 func (p *claudeStreamParser) handleUserToolResults(raw json.RawMessage) {

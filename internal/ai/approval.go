@@ -39,12 +39,18 @@ type approvalWaiter struct {
 	ch  chan ApprovalDecision
 }
 
-// ApprovalBroker coordinates built-in Agent tool approvals independently from
-// external Passenger MCP clients.
+type questionWaiter struct {
+	req PendingQuestion
+	ch  chan string
+}
+
+// ApprovalBroker coordinates built-in Agent tool approvals and interactive
+// agent questions independently from external Passenger MCP clients.
 type ApprovalBroker struct {
 	mu              sync.Mutex
 	seq             uint64
 	pendingBySess   map[string]*approvalWaiter
+	questionsBySess map[string]*questionWaiter
 	sessionApproved map[string]map[string]bool // sessionID -> category -> auto-allowed
 	onChange        func()
 }
@@ -53,6 +59,7 @@ type ApprovalBroker struct {
 func NewApprovalBroker(onChange func()) *ApprovalBroker {
 	return &ApprovalBroker{
 		pendingBySess:   make(map[string]*approvalWaiter),
+		questionsBySess: make(map[string]*questionWaiter),
 		sessionApproved: make(map[string]map[string]bool),
 		onChange:        onChange,
 	}
@@ -168,7 +175,8 @@ func (b *ApprovalBroker) Resolve(sessionID string, dec ApprovalDecision) bool {
 	}
 }
 
-// ClearSession removes any session-scoped approval grants when a session is deleted.
+// ClearSession removes any session-scoped approval grants and cancels pending
+// approvals or interactive questions when a session is deleted.
 func (b *ApprovalBroker) ClearSession(sessionID string) {
 	if b == nil {
 		return
@@ -181,9 +189,95 @@ func (b *ApprovalBroker) ClearSession(sessionID string) {
 		}
 		delete(b.pendingBySess, sessionID)
 	}
+	if qw := b.questionsBySess[sessionID]; qw != nil {
+		select {
+		case qw.ch <- "":
+		default:
+		}
+		delete(b.questionsBySess, sessionID)
+	}
 	delete(b.sessionApproved, sessionID)
 	b.mu.Unlock()
 	b.notify()
+}
+
+// PendingQuestion returns a copy of the pending interactive question for sessionID, if any.
+func (b *ApprovalBroker) PendingQuestion(sessionID string) *PendingQuestion {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	qw := b.questionsBySess[sessionID]
+	if qw == nil {
+		return nil
+	}
+	cp := qw.req
+	cp.Options = append([]QuestionOption(nil), qw.req.Options...)
+	return &cp
+}
+
+// RequestQuestion blocks until the user answers the interactive question card
+// for sessionID or ctx cancels.
+func (b *ApprovalBroker) RequestQuestion(ctx context.Context, req PendingQuestion) (string, error) {
+	if b == nil {
+		return "", errors.New("交互式追问服务未初始化")
+	}
+	b.mu.Lock()
+	if b.questionsBySess == nil {
+		b.questionsBySess = make(map[string]*questionWaiter)
+	}
+	b.seq++
+	req.ID = fmt.Sprintf("q-%d", b.seq)
+	req.RequestedAt = time.Now()
+	qw := &questionWaiter{
+		req: req,
+		ch:  make(chan string, 1),
+	}
+	b.questionsBySess[req.SessionID] = qw
+	b.mu.Unlock()
+
+	b.notify()
+
+	defer func() {
+		b.mu.Lock()
+		if b.questionsBySess[req.SessionID] == qw {
+			delete(b.questionsBySess, req.SessionID)
+		}
+		b.mu.Unlock()
+		b.notify()
+	}()
+
+	select {
+	case ans := <-qw.ch:
+		ans = strings.TrimSpace(ans)
+		if ans == "" {
+			return "", errors.New("用户跳过了追问")
+		}
+		return ans, nil
+	case <-ctx.Done():
+		return "", errors.New("操作已取消")
+	}
+}
+
+// ResolveQuestion delivers the user's selected option or custom answer to a
+// blocked interactive question card for sessionID.
+func (b *ApprovalBroker) ResolveQuestion(sessionID, answer string) bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	qw := b.questionsBySess[sessionID]
+	b.mu.Unlock()
+	if qw == nil {
+		return false
+	}
+	select {
+	case qw.ch <- answer:
+		return true
+	default:
+		return false
+	}
 }
 
 func (b *ApprovalBroker) notify() {

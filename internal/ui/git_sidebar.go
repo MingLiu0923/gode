@@ -8,8 +8,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/egoist/mygo/plugins/loading"
 	"github.com/egoist/mygo/ui"
 
+	"gode/internal/ai"
 	"gode/internal/git"
 	"gode/internal/keymap"
 	"gode/internal/theme"
@@ -1571,6 +1573,38 @@ func (a *App) gitSidebarCommitComposer(c *ui.Context, p theme.Palette, st git.St
 
 				ui.Box(c).Grow(1)
 
+				// One-click AI Commit Message generator
+				hasChanges := len(st.Staged)+len(st.Unstaged)+len(st.Conflicts) > 0
+				aiBtn := ui.Row(c.Key("git-ai-commit-msg")).Height(18).Padding(0, 6).Gap(3).AlignItems(ui.Center).
+					Radius(9).Cursor(ui.CursorPointer).
+					Tooltip(a.tr("根据已暂存（或工作区）Diff 自动生成规范的提交说明", "Generate a Conventional Commit message from staged or working-tree diff"))
+				if a.gitAIGenRunning {
+					aiBtn.Background(p.AIViolet.Alpha(0.18))
+				} else if hasChanges {
+					aiBtn.Background(p.AIViolet.Alpha(0.12)).BorderWidth(1).BorderColor(p.AIViolet.Alpha(0.32))
+					if aiBtn.Hovered() {
+						aiBtn.Background(p.AIViolet.Alpha(0.22))
+					}
+				} else {
+					aiBtn.Background(p.Hover)
+				}
+				aiBtn.Children(func() {
+					col := p.AIViolet
+					if !hasChanges && !a.gitAIGenRunning {
+						col = p.TextDim
+					}
+					if a.gitAIGenRunning {
+						loading.Arc(c, loading.Options{Size: 9.5, Color: p.AIViolet})
+						ui.Text(c, a.tr("生成中…", "Generating…")).FontSize(9.5).Bold().TextColor(p.AIViolet).SingleLine()
+					} else {
+						theme.DrawIcon(c, theme.IconAI, 9.5, col)
+						ui.Text(c, a.tr("AI 生成", "AI Msg")).FontSize(9.5).Bold().TextColor(col).SingleLine()
+					}
+				})
+				if aiBtn.Clicked() && hasChanges && !a.gitAIGenRunning {
+					a.generateGitAICommitMessage()
+				}
+
 				if len(st.Staged) > 0 {
 					ui.Row(c).Height(16).Padding(0, 6).Center().Radius(8).
 						Background(p.Accent.Alpha(0.14)).Children(func() {
@@ -1674,4 +1708,55 @@ func (a *App) gitSidebarCommitComposer(c *ui.Context, p theme.Palette, st git.St
 			})
 		})
 	})
+}
+
+func (a *App) generateGitAICommitMessage() {
+	if a.gitAIGenRunning || a.gitRepo == nil {
+		return
+	}
+	if a.ai.mgr == nil {
+		a.initAI()
+	}
+	repo := a.gitRepo
+	repoDir := a.activeGitRootDir()
+	mgr := a.ai.mgr
+	backendID := a.activeUtilityAIBackendID()
+	a.gitAIGenRunning = true
+	a.statusMsg = a.tr("正在使用 AI 分析 Diff 并生成提交说明…", "Generating AI commit message from diff…")
+
+	run := func() (string, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 35*time.Second)
+		defer cancel()
+		diffText, err := repo.RawDiff(ctx, true)
+		if err != nil || strings.TrimSpace(diffText) == "" {
+			diffText, err = repo.RawDiff(ctx, false)
+		}
+		if err != nil {
+			return "", err
+		}
+		return ai.GenerateCommitMessage(ctx, mgr, backendID, repoDir, diffText)
+	}
+
+	apply := func(msg string, err error) {
+		a.gitAIGenRunning = false
+		if err != nil {
+			a.notifyToast(a.tr("AI 生成提交说明失败", "AI Commit Message Failed"), err.Error(), "error")
+			a.statusMsg = err.Error()
+			return
+		}
+		a.gitCommitMsg = msg
+		a.statusMsg = a.tr("已生成 AI 提交说明，可检查后直接提交", "Generated AI commit message")
+	}
+
+	if a.win == nil {
+		msg, err := run()
+		apply(msg, err)
+		return
+	}
+	go func() {
+		msg, err := run()
+		a.win.Update(func() {
+			apply(msg, err)
+		})
+	}()
 }

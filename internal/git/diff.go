@@ -257,6 +257,51 @@ func (r *Repo) FileDiffWithOptions(ctx context.Context, relPath string, staged b
 	return res, nil
 }
 
+// RawDiff returns the raw unified Git diff text for staged or unstaged working-tree
+// changes (falling back to short status + untracked file summaries when untracked
+// files are the only working-tree changes), useful for AI Commit Message generation.
+func (r *Repo) RawDiff(ctx context.Context, staged bool) (string, error) {
+	args := []string{"-c", "core.quotepath=false", "diff", "-U3", "--no-color"}
+	if staged {
+		args = append(args, "--cached")
+	}
+	out, err := r.run(ctx, args...)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(out) != "" || staged {
+		return out, nil
+	}
+	// Include untracked files when unstaged diff is empty.
+	lsOut, lErr := r.run(ctx, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z")
+	if lErr != nil || lsOut == "" {
+		return out, nil
+	}
+	var sb strings.Builder
+	count := 0
+	for _, raw := range strings.Split(lsOut, "\x00") {
+		if raw == "" {
+			continue
+		}
+		if count >= 12 || sb.Len() > 10*1024 {
+			break
+		}
+		count++
+		rel := filepath.ToSlash(raw)
+		fmt.Fprintf(&sb, "diff --git a/%s b/%s\nnew file\n--- /dev/null\n+++ b/%s\n", rel, rel, rel)
+		if data, rErr := os.ReadFile(filepath.Join(r.root, filepath.FromSlash(rel))); rErr == nil {
+			preview := string(data)
+			if len(preview) > 1500 {
+				preview = preview[:1500] + "\n..."
+			}
+			for _, ln := range strings.Split(preview, "\n") {
+				sb.WriteString("+" + ln + "\n")
+			}
+		}
+	}
+	return sb.String(), nil
+}
+
 // AllChangesDiff returns parsed per-file diffs for all staged or unstaged changes
 // (including untracked files when staged == false), suitable for unified multi-file diff tabs.
 func (r *Repo) AllChangesDiff(ctx context.Context, staged bool, ignoreWS bool) ([]FileDiffData, error) {

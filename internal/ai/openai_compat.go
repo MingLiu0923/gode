@@ -165,6 +165,11 @@ func (b *OpenAICompatBackend) RunTurn(ctx context.Context, req TurnRequest, emit
 				ReadOnly:    meta.ReadOnly,
 				FilePath:    meta.FilePath,
 			})
+			if IsPlanToolName(tc.Function.Name) {
+				if steps, ok := ParsePlanStepsFromJSON([]byte(tc.Function.Arguments)); ok {
+					emit(Event{Kind: EventPlanUpdate, PlanSteps: steps})
+				}
+			}
 
 			start := time.Now()
 			out, isErr, added, deleted := executeDirectTool(ctx, b.Service, b.Broker, req, tc.Function.Name, tc.Function.Arguments)
@@ -217,14 +222,44 @@ func (b *OpenAICompatBackend) buildInitialMessages(req TurnRequest) []chatMsg {
 		}
 		msgs = append(msgs, chatMsg{Role: role, Content: txt})
 	}
-	// Current user message with any attached @ context snippets.
+	// Current user message with any attached @ context snippets and/or multimodal images.
 	userReq := req
 	userReq.History = nil
 	userReq.CLISessionID = "omit" // avoid duplicate prior_conversation block
-	msgs = append(msgs, chatMsg{
-		Role:    "user",
-		Content: buildPromptWithAttachments(userReq),
-	})
+	if hasImageAttachments(req.Attachments) {
+		userReq.Attachments = nil
+		for _, att := range req.Attachments {
+			if att.Kind != "image" {
+				userReq.Attachments = append(userReq.Attachments, att)
+			}
+		}
+		promptText := buildPromptWithAttachments(userReq)
+		parts := []map[string]any{
+			{"type": "text", "text": promptText},
+		}
+		for _, att := range req.Attachments {
+			if att.Kind != "image" {
+				continue
+			}
+			if mime, b64, err := LoadImageAttachmentBase64(att); err == nil && b64 != "" {
+				parts = append(parts, map[string]any{
+					"type": "image_url",
+					"image_url": map[string]string{
+						"url": fmt.Sprintf("data:%s;base64,%s", mime, b64),
+					},
+				})
+			}
+		}
+		msgs = append(msgs, chatMsg{
+			Role:    "user",
+			Content: parts,
+		})
+	} else {
+		msgs = append(msgs, chatMsg{
+			Role:    "user",
+			Content: buildPromptWithAttachments(userReq),
+		})
+	}
 	return msgs
 }
 
@@ -251,11 +286,26 @@ func buildDirectSystemPrompt(req TurnRequest) string {
 	}
 	switch req.Mode {
 	case ModePlan:
-		sb.WriteString("MODE=PLAN: Read-only exploration only. Produce a clear, concrete step-by-step plan without editing files.\n")
+		sb.WriteString("MODE=PLAN: Read-only exploration only. Produce a clear, concrete step-by-step plan without editing files. Use update_plan to publish structured steps and ask_user_question if critical requirements are ambiguous.\n")
 	case ModeAsk:
 		sb.WriteString("MODE=ASK: Answer concisely using read-only workspace inspection without editing files.\n")
 	default:
-		sb.WriteString("MODE=AGENT: Prefer editing live buffers via editor_edit (with save=false so user can review hunks), verify with lsp_diagnostics and go_test_run, and cite exact `path:line` references in Markdown.\n")
+		sb.WriteString("MODE=AGENT: Prefer editing live buffers via editor_edit (with save=false so user can review hunks), verify with lsp_diagnostics and go_test_run, report multi-step progress with update_plan, and cite exact `path:line` references in Markdown.\n")
+	}
+
+	var rootDirs []string
+	for _, r := range req.WorkspaceRoots {
+		if strings.TrimSpace(r.Dir) != "" {
+			rootDirs = append(rootDirs, r.Dir)
+		}
+	}
+	if len(rootDirs) == 0 && strings.TrimSpace(req.PrimaryRoot) != "" {
+		rootDirs = []string{req.PrimaryRoot}
+	}
+	if rulesText, _ := LoadProjectRules(rootDirs); rulesText != "" {
+		sb.WriteString("\n<project_rules>\n")
+		sb.WriteString(rulesText)
+		sb.WriteString("\n</project_rules>\n")
 	}
 	return strings.TrimSpace(sb.String())
 }
@@ -380,10 +430,12 @@ func (b *OpenAICompatBackend) streamOneCompletion(
 		}
 		if chunk.Usage != nil && (chunk.Usage.PromptTokens > 0 || chunk.Usage.CompletionTokens > 0) {
 			emit(Event{
-				Kind:         EventUsage,
-				InputTokens:  chunk.Usage.PromptTokens,
-				OutputTokens: chunk.Usage.CompletionTokens,
-				ManagedByCLI: false,
+				Kind:          EventUsage,
+				InputTokens:   chunk.Usage.PromptTokens,
+				OutputTokens:  chunk.Usage.CompletionTokens,
+				ContextUsed:   chunk.Usage.PromptTokens,
+				ContextWindow: EstimateContextWindow(model),
+				ManagedByCLI:  false,
 			})
 		}
 		for _, ch := range chunk.Choices {

@@ -106,6 +106,7 @@ const (
 	// AI Agent
 	ActionToggleAI          ActionID = "ToggleAIAgent"
 	ActionSendSelectionToAI ActionID = "SendSelectionToAI"
+	ActionInlineAIEdit      ActionID = "InlineAIEdit"
 )
 
 // Binding describes a single shortcut entry shown in Settings → Keymap.
@@ -247,6 +248,7 @@ func baseBindingsForPlatform(preset string, ctrlIsCmd bool) []Binding {
 			// AI Agent
 			{ID: ActionToggleAI, Label: "展开/收起 AI Agent 侧栏", Category: "AI", Stroke: "⌘I"},
 			{ID: ActionSendSelectionToAI, Label: "发送当前选区到 AI 侧栏", Category: "AI", Stroke: "⇧⌘L"},
+			{ID: ActionInlineAIEdit, Label: "编辑器内联 AI 编辑 (Inline AI Edit)", Category: "AI", Stroke: "⌥⌘K"},
 		}
 	case "vscode":
 		list = []Binding{
@@ -343,6 +345,7 @@ func baseBindingsForPlatform(preset string, ctrlIsCmd bool) []Binding {
 			// AI Agent
 			{ID: ActionToggleAI, Label: "展开/收起 AI Agent 侧栏", Category: "AI", Stroke: "⌘I"},
 			{ID: ActionSendSelectionToAI, Label: "发送当前选区到 AI 侧栏", Category: "AI", Stroke: "⇧⌘L"},
+			{ID: ActionInlineAIEdit, Label: "编辑器内联 AI 编辑 (Inline AI Edit)", Category: "AI", Stroke: "⌥⌘K"},
 		}
 	default: // "idea" (GoLand / IntelliJ IDEA macOS)
 		list = []Binding{
@@ -439,6 +442,7 @@ func baseBindingsForPlatform(preset string, ctrlIsCmd bool) []Binding {
 			// AI Agent
 			{ID: ActionToggleAI, Label: "展开/收起 AI Agent 侧栏 (AI Agent)", Category: "AI", Stroke: "⌘I"},
 			{ID: ActionSendSelectionToAI, Label: "发送当前选区到 AI 侧栏", Category: "AI", Stroke: "⇧⌘L"},
+			{ID: ActionInlineAIEdit, Label: "编辑器内联 AI 编辑 (Inline AI Edit)", Category: "AI", Stroke: "⌥⌘K"},
 		}
 	}
 	if ctrlIsCmd {
@@ -486,6 +490,7 @@ func pcOverrides(preset string) map[ActionID]string {
 			ActionToggleBookmark:  "⌃⌥K", // VS Code Bookmarks extension; F3 is Find Next
 			ActionJoinLines:       "⌥⇧J",
 			ActionGitLog:          "⌥⇧G",
+			ActionInlineAIEdit:    "⌘K", // Cursor / Copilot standard Ctrl+K on Linux/Windows VS Code
 		}
 	default: // "idea"
 		return map[ActionID]string{

@@ -633,6 +633,13 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 			}
 		}
 	}
+	if a.fim.active && !a.hasActiveFIMGhost(tab) {
+		a.fim.active = false
+		a.fim.text = ""
+	}
+	if fimInlay := a.activeFIMGhostInlay(tab); fimInlay != nil {
+		inlays = append(inlays, *fimInlay)
+	}
 	st.SetInlays(inlays)
 
 	// Signature Help bar when editing inside a Go function call (...)
@@ -648,6 +655,14 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 			a.editorGutterBlameView(c, p, tab, st, blames)
 		}
 		ui.Box(c).Grow(1).MinWidth(0).FillHeight().Children(func() {
+			// Intercept Tab / Esc BEFORE editor.View when an opt-in AI FIM ghost suggestion is visible.
+			if a.hasActiveFIMGhost(tab) && !tab.compOpen && !a.inlineAI.open && st.Focused() {
+				if c.Shortcut(0, ui.KeyTab) {
+					a.acceptFIMGhostCompletion(tab)
+				} else if c.Shortcut(0, ui.KeyEscape) {
+					a.clearFIMGhost()
+				}
+			}
 			edEl := editor.View(c.Key(tab.doc.AbsPath), st).Fill()
 			if a.pendingFocusEditorAbs == tab.doc.AbsPath {
 				edEl.Focus(ui.FocusOptions{PreventScroll: true})
@@ -667,6 +682,12 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 			if a.findBarOpen {
 				a.editorFindBar(c, p, tab)
 			}
+			if a.inlineAI.open && a.inlineAI.absPath == tab.doc.AbsPath {
+				a.inlineAIEditBar(c, p, tab)
+			}
+			if a.hasActiveFIMGhost(tab) {
+				a.fimGhostHintPill(c, p, tab)
+			}
 		})
 		// GPU Syntax-Colored Interactive Minimap (72px docked right strip)
 		if showMinimap {
@@ -679,7 +700,11 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 		if a.provisionalAbs == tab.doc.AbsPath {
 			a.provisionalAbs = ""
 		}
+		if a.fim.active {
+			a.clearFIMGhost()
+		}
 		a.scheduleLSPSync(tab.doc)
+		a.scheduleAIFIM(tab)
 		// If completion popup just closed due to an edit, resolve & apply auto-import edits!
 		if tab.compOpen && !tab.compSeenThisTick && tab.compSelLabel != "" {
 			lbl, det := tab.compSelLabel, tab.compSelDetail
