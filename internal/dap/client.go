@@ -277,22 +277,7 @@ func Start(ctx context.Context, rootDir string, cfg LaunchConfig, breakpoints ma
 		tempBin = filepath.Join(os.TempDir(), fmt.Sprintf("gode-dlv-%d-%d", os.Getpid(), time.Now().UnixNano()))
 	}
 
-	c := &Client{
-		rootDir:       absRoot,
-		tempBin:       tempBin,
-		cmd:           cmd,
-		conn:          conn,
-		reader:        bufio.NewReaderSize(conn, 64*1024),
-		pending:       make(map[int]chan pendingResp),
-		initializedCh: make(chan struct{}),
-		onChange:      onChange,
-		done:          make(chan struct{}),
-		snap: Snapshot{
-			State:   "running",
-			Mode:    cfg.Mode,
-			Program: cfg.Program,
-		},
-	}
+	c := newClient(absRoot, cfg, cmd, conn, tempBin, onChange)
 
 	// Attach live client so subsequent dlv/target stdout & stderr stream into Snapshot.Output.
 	clientMu.Lock()
@@ -411,6 +396,7 @@ func Start(ctx context.Context, rootDir string, cfg LaunchConfig, breakpoints ma
 		_ = c.Close()
 		return nil, errOut
 	}
+	c.markLaunched()
 
 	// 6. await launch confirmation (only if it did not already finish in step 3)
 	if !launchCompleted {
@@ -431,6 +417,38 @@ func Start(ctx context.Context, rootDir string, cfg LaunchConfig, breakpoints ma
 
 	c.emitChange()
 	return c, nil
+}
+
+// newClient wires a Client to an established DAP connection (dlv's TCP socket in
+// production, an in-memory pipe in tests). The caller starts readLoop.
+func newClient(absRoot string, cfg LaunchConfig, cmd *exec.Cmd, conn net.Conn, tempBin string, onChange func(Snapshot)) *Client {
+	return &Client{
+		rootDir:       absRoot,
+		tempBin:       tempBin,
+		cmd:           cmd,
+		conn:          conn,
+		reader:        bufio.NewReaderSize(conn, 64*1024),
+		pending:       make(map[int]chan pendingResp),
+		initializedCh: make(chan struct{}),
+		onChange:      onChange,
+		done:          make(chan struct{}),
+		// "starting" until Delve has built the program and let it run (markLaunched).
+		snap: Snapshot{
+			State:   "starting",
+			Mode:    cfg.Mode,
+			Program: cfg.Program,
+		},
+	}
+}
+
+// markLaunched moves a session still "starting" to "running" once configurationDone
+// let the debuggee run; a stop or exit that already landed is kept as is.
+func (c *Client) markLaunched() {
+	c.stateMu.Lock()
+	if c.snap.State == "starting" {
+		c.snap.State = "running"
+	}
+	c.stateMu.Unlock()
 }
 
 func normalizeProgram(absRoot, program string) string {
@@ -943,14 +961,14 @@ func (c *Client) resume(ctx context.Context, command string, args map[string]any
 	return nil
 }
 
-// WaitUntilStopped blocks until the debuggee is no longer running (paused at a new
-// location or exited), the session closes, or ctx is done, and returns the latest snapshot.
+// WaitUntilStopped blocks until the debuggee is no longer starting or running (paused at
+// a new location or exited), the session closes, or ctx is done, and returns the latest snapshot.
 func (c *Client) WaitUntilStopped(ctx context.Context) Snapshot {
 	ticker := time.NewTicker(20 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		snap := c.Snapshot()
-		if snap.State != "running" && snap.State != "" {
+		if snap.State != "running" && snap.State != "starting" && snap.State != "" {
 			return snap
 		}
 		select {
