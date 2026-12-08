@@ -2511,21 +2511,7 @@ func (e *Engine) DebugLaunch(ctx context.Context, cfg dap.LaunchConfig) (*dap.Sn
 			collectedOutput = append([]string(nil), snap.Output...)
 		}
 		collectedMu.Unlock()
-
-		e.dapMu.Lock()
-		if e.dapLaunchSeq != mySeq {
-			e.dapMu.Unlock()
-			return
-		}
-		prevLine := e.lastDebug.CurrentLine
-		prevPath := e.lastDebug.CurrentPath
-		e.lastDebug = snap
-		e.dapMu.Unlock()
-
-		if snap.State == "paused" && snap.CurrentPath != "" && (snap.CurrentPath != prevPath || snap.CurrentLine != prevLine) {
-			e.notifyNavigate(snap.CurrentPath, snap.CurrentLine, 1)
-		}
-		e.notifyChange()
+		e.applyDebugSnapshot(mySeq, snap)
 	})
 	if err != nil {
 		launchCancel()
@@ -2583,6 +2569,26 @@ func (e *Engine) DebugLaunch(ctx context.Context, cfg dap.LaunchConfig) (*dap.Sn
 	return &snap, nil
 }
 
+// applyDebugSnapshot publishes a snapshot emitted by the session started as launch
+// seq. Snapshots from a session that was since superseded, stopped or cleared (its
+// seq is no longer current) are dropped so they cannot clobber the shared state.
+func (e *Engine) applyDebugSnapshot(seq uint64, snap dap.Snapshot) {
+	e.dapMu.Lock()
+	if e.dapLaunchSeq != seq {
+		e.dapMu.Unlock()
+		return
+	}
+	prevLine := e.lastDebug.CurrentLine
+	prevPath := e.lastDebug.CurrentPath
+	e.lastDebug = snap
+	e.dapMu.Unlock()
+
+	if snap.State == "paused" && snap.CurrentPath != "" && (snap.CurrentPath != prevPath || snap.CurrentLine != prevLine) {
+		e.notifyNavigate(snap.CurrentPath, snap.CurrentLine, 1)
+	}
+	e.notifyChange()
+}
+
 // DebugClear resets an idle/exited/errored debug snapshot back to the clean idle state.
 func (e *Engine) DebugClear() {
 	var stale *dap.Client
@@ -2630,13 +2636,26 @@ func (e *Engine) DebugControl(ctx context.Context, action string) (*dap.Snapshot
 		cancelLaunch := e.dapLaunchCancel
 		e.dapClient = nil
 		e.dapLaunchCancel = nil
-		if cancelLaunch != nil {
+		if cancelLaunch != nil || dc != nil {
+			// Retire the session: snapshots it still emits (a late paused-state
+			// refresh, exit events) must not overwrite the state published here.
 			e.dapLaunchSeq++
+		}
+		stopSeq := e.dapLaunchSeq
+		if cancelLaunch != nil {
 			e.lastDebug = dap.Snapshot{State: "idle"}
+		} else if dc != nil {
+			// Show the session as ended right away; Close below may take a moment.
+			ended := e.lastDebug
+			ended.State = "exited"
+			ended.CurrentPath, ended.CurrentRelPath, ended.CurrentLine = "", "", 0
+			e.lastDebug = ended
 		}
 		e.dapMu.Unlock()
 		if cancelLaunch != nil {
 			cancelLaunch()
+		}
+		if cancelLaunch != nil || dc != nil {
 			e.notifyChange()
 		}
 		if dc != nil {
@@ -2644,6 +2663,12 @@ func (e *Engine) DebugControl(ctx context.Context, action string) (*dap.Snapshot
 				return nil, err
 			}
 			snap := dc.Snapshot()
+			e.dapMu.Lock()
+			if e.dapLaunchSeq == stopSeq {
+				e.lastDebug = snap
+			}
+			e.dapMu.Unlock()
+			e.notifyChange()
 			return &snap, nil
 		}
 		if cancelLaunch != nil {

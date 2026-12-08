@@ -189,3 +189,86 @@ func TestWaitUntilStoppedKeepsWaitingWhileStarting(t *testing.T) {
 		t.Fatalf("WaitUntilStopped returned after %v with state %q; it must wait while starting", elapsed, snap.State)
 	}
 }
+
+// stateRecorder collects every snapshot state a Client emits.
+type stateRecorder struct {
+	mu     sync.Mutex
+	states []string
+}
+
+func (r *stateRecorder) record(s Snapshot) {
+	r.mu.Lock()
+	r.states = append(r.states, s.State)
+	r.mu.Unlock()
+}
+
+func (r *stateRecorder) since(n int) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.states[n:]...)
+}
+
+func (r *stateRecorder) len() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.states)
+}
+
+// TestPausedRefreshInFlightDuringCloseIsDiscarded: a stop event's paused-state refresh
+// that is still waiting on Delve when the user presses Stop must not land afterwards
+// and flip the closed session back to "paused" (observed as exited → exited → paused).
+func TestPausedRefreshInFlightDuringCloseIsDiscarded(t *testing.T) {
+	gate := make(chan struct{})
+	rec := &stateRecorder{}
+	c, f := newFakeClient(t, LaunchConfig{Mode: "debug", Program: "."}, true, rec.record, func(f *fakeDAP, req dapMessage) {
+		if req.Command == "threads" {
+			go func() {
+				<-gate
+				f.reply(req, true, map[string]any{"threads": []map[string]any{{"id": 1, "name": "main"}}})
+			}()
+			return
+		}
+		f.reply(req, true, nil)
+	})
+	refreshed := make(chan struct{})
+	go func() {
+		c.refreshPausedState(1, "breakpoint")
+		close(refreshed)
+	}()
+	f.waitRequest("threads", 2*time.Second)
+
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	afterClose := rec.len()
+	close(gate)
+	select {
+	case <-refreshed:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("paused-state refresh never finished")
+	}
+	if st := c.Snapshot().State; st != "exited" {
+		t.Fatalf("state after Stop = %q, want \"exited\"", st)
+	}
+	if late := rec.since(afterClose); len(late) > 0 {
+		t.Fatalf("closed session emitted %v after Close returned", late)
+	}
+}
+
+// TestStopEventAfterCloseIsIgnored: a "stopped" event processed after Close (the
+// refresh starts once the session is already closing) must not resurrect it either.
+func TestStopEventAfterCloseIsIgnored(t *testing.T) {
+	rec := &stateRecorder{}
+	c, _ := newFakeClient(t, LaunchConfig{Mode: "debug", Program: "."}, false, rec.record, nil)
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	afterClose := rec.len()
+	c.refreshPausedState(1, "breakpoint")
+	if st := c.Snapshot().State; st != "exited" {
+		t.Fatalf("state after a late stop event = %q, want \"exited\"", st)
+	}
+	if late := rec.since(afterClose); len(late) > 0 {
+		t.Fatalf("closed session emitted %v after Close returned", late)
+	}
+}

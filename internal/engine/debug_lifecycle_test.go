@@ -108,3 +108,43 @@ func TestDebugStateStaysStartingWhileBuilding(t *testing.T) {
 		}
 	}
 }
+
+// TestStopDropsLateSnapshotsFromStoppedSession: after Stop, a snapshot still emitted
+// by the stopped client (e.g. a paused-state refresh that was in flight) must not
+// reach the shared state; otherwise the UI sits on a fake "paused" whose buttons all
+// fail with "no active debug session".
+func TestStopDropsLateSnapshotsFromStoppedSession(t *testing.T) {
+	eng, root := newDebugWorkspace(t, map[string]string{
+		"go.mod":  "module example.com/stoplate\n\ngo 1.24\n",
+		"main.go": "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tx := 41\n\ty := x + 1\n\tfmt.Println(\"result:\", y)\n}\n",
+	})
+	mainPath := filepath.Join(root, "main.go")
+	if _, err := eng.ToggleBreakpoint(context.Background(), mainPath, 7, "", "user"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := eng.DebugLaunch(context.Background(), dap.LaunchConfig{Mode: "debug", Program: "."}); err != nil {
+		t.Skipf("Delve unavailable: %v", err)
+	}
+	paused := waitDebugState(t, eng, 30*time.Second, func(s *dap.Snapshot) bool {
+		return s.State == "paused" || s.State == "exited"
+	})
+	if paused.State != "paused" || paused.CurrentLine != 7 {
+		t.Fatalf("expected pause at line 7, got %+v", paused)
+	}
+
+	eng.dapMu.RLock()
+	sessionSeq := eng.dapLaunchSeq
+	eng.dapMu.RUnlock()
+	if _, err := eng.DebugControl(context.Background(), "stop"); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	eng.applyDebugSnapshot(sessionSeq, *paused)
+
+	snap, _ := eng.DebugState(context.Background())
+	if snap.State != "exited" {
+		t.Fatalf("DebugState after stop = %q, want \"exited\" (a late snapshot from the stopped session must be dropped)", snap.State)
+	}
+	if _, err := eng.DebugControl(context.Background(), "continue"); err == nil {
+		t.Fatalf("expected continue after stop to report no active session")
+	}
+}

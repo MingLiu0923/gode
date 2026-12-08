@@ -903,6 +903,11 @@ func (c *Client) Close() error {
 	if !c.closing.CompareAndSwap(false, true) {
 		return nil
 	}
+	// Invalidate any paused-state refresh still in flight so it cannot land after
+	// the session ended (refreshPausedState also checks closing for later ones).
+	c.stateMu.Lock()
+	c.resumeSeq++
+	c.stateMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 	_, _ = c.request(ctx, "disconnect", map[string]any{"terminateDebuggee": !c.attached})
 	cancel()
@@ -1213,8 +1218,9 @@ func (c *Client) refreshPausedState(threadID int, reason string) {
 	}
 
 	c.stateMu.Lock()
-	if c.resumeSeq != gen {
-		// Execution resumed while this refresh was in flight; its data is stale.
+	if c.resumeSeq != gen || c.closing.Load() || c.snap.State == "exited" {
+		// Execution resumed, or the session ended, while this refresh was in
+		// flight; its data is stale and must not resurrect a "paused" state.
 		c.stateMu.Unlock()
 		return
 	}
