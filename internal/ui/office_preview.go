@@ -1,7 +1,9 @@
 package ui
 
 import (
+	"errors"
 	"fmt"
+	"image"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,10 +11,31 @@ import (
 	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/markdown"
 
 	"gode/internal/docfmt"
 	"gode/internal/theme"
 )
+
+// Parsers behind the background preview loaders; tests swap them to exercise failures.
+var (
+	previewParseXLSX  = docfmt.ParseXLSX
+	previewParseDOCX  = docfmt.ParseDOCX
+	previewInspectPDF = docfmt.InspectPDF
+	previewParseJSONL = docfmt.ParseJSONL
+)
+
+// recoverPreview runs a preview loader, turning a panic in a parser of an
+// untrusted file into an error the preview shows, rather than a crash of the IDE.
+func recoverPreview[T any](load func() (T, error)) (out T, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			var zero T
+			out, err = zero, fmt.Errorf("preview parser crashed: %v", r)
+		}
+	}()
+	return load()
+}
 
 func isXLSXFile(path string) bool {
 	switch strings.ToLower(filepath.Ext(path)) {
@@ -77,12 +100,22 @@ type docxViewerState struct {
 	fileSize    int64
 	loadErr     string
 	doc         *docfmt.DocxDocument
+
+	// mdOpts renders this document's Markdown: never loading images and only
+	// following web links, since the text comes from an untrusted file.
+	mdOpts      *markdown.Options
+	mdPaletteID theme.ID
+	mdDark      bool
+	mdFontSize  float32
 }
 
 type pdfPageKey struct {
 	page  int
 	scale int // scale * 100
 }
+
+// maxCachedPDFPages caps the rendered PDF pages kept in RAM per file.
+const maxCachedPDFPages = 6
 
 type pdfViewerState struct {
 	mu          sync.Mutex
@@ -97,10 +130,13 @@ type pdfViewerState struct {
 	zoom        float32
 	fitMode     bool
 
+	// gen counts file versions; renders of an older one are discarded.
+	gen       uint64
 	rendering map[pdfPageKey]bool
 	pages     map[pdfPageKey]*ui.Bitmap
 	pageOrder []pdfPageKey
-	pageErr   string
+	// pageErrs keeps failed renders of this file version, shown until the file changes.
+	pageErrs map[pdfPageKey]string
 }
 
 func fileModSig(absPath string) (int64, int64) {
@@ -120,11 +156,11 @@ func buildSheetUI(sh *docfmt.SpreadsheetSheet) *xlsxSheetUI {
 		return su
 	}
 	nCols := len(sh.Headers)
+	// Rows share the parsed (sparse) cells: the table reads missing trailing
+	// cells as empty, so nothing is copied or padded here.
 	su.rawRows = make([]csvRow, 0, len(sh.Rows))
 	for i, r := range sh.Rows {
-		cells := make([]string, nCols)
-		copy(cells, r)
-		su.rawRows = append(su.rawRows, csvRow{origIdx: i + 1, cells: cells})
+		su.rawRows = append(su.rawRows, csvRow{origIdx: i + 1, cells: r})
 	}
 	su.colWidths = make([]float32, nCols)
 	su.colNumeric = make([]bool, nCols)
@@ -133,7 +169,10 @@ func buildSheetUI(sh *docfmt.SpreadsheetSheet) *xlsxSheetUI {
 		maxRunes := utf8.RuneCountInString(sh.Headers[col])
 		numCount, nonEmpty := 0, 0
 		for rIdx := 0; rIdx < sampleLimit; rIdx++ {
-			cell := su.rawRows[rIdx].cells[col]
+			var cell string
+			if cells := su.rawRows[rIdx].cells; col < len(cells) {
+				cell = cells[col]
+			}
 			if rc := utf8.RuneCountInString(cell); rc > maxRunes {
 				maxRunes = rc
 			}
@@ -211,13 +250,19 @@ func (a *App) ensureXLSXState(absPath string) *xlsxViewerState {
 
 	if needLoad {
 		loadFn := func() {
-			wb, err := docfmt.ParseXLSX(absPath)
 			var sheetsUI []*xlsxSheetUI
-			if err == nil && wb != nil {
-				sheetsUI = make([]*xlsxSheetUI, len(wb.Sheets))
-				for i, sh := range wb.Sheets {
-					sheetsUI[i] = buildSheetUI(sh)
+			wb, err := recoverPreview(func() (*docfmt.SpreadsheetWorkbook, error) {
+				wb, err := previewParseXLSX(absPath)
+				if err == nil && wb != nil {
+					sheetsUI = make([]*xlsxSheetUI, len(wb.Sheets))
+					for i, sh := range wb.Sheets {
+						sheetsUI[i] = buildSheetUI(sh)
+					}
 				}
+				return wb, err
+			})
+			if err == nil && wb == nil {
+				err = fmt.Errorf("no readable worksheets found in workbook")
 			}
 			st.mu.Lock()
 			st.loading = false
@@ -285,7 +330,11 @@ func (a *App) xlsxPreviewPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 					ui.Text(c, badge).FontSize(11).TextColor(p.TextMuted).FontFeatures("tnum").SingleLine()
 				})
 				if curSheet.Truncated {
-					ui.Text(c, a.tr("已显示前 50,000 行", "Showing first 50,000 rows")).FontSize(10.5).TextColor(p.Warning).SingleLine()
+					notice := fmt.Sprintf(a.tr("已截断 · 显示 %d 行", "Truncated · showing %d rows"), len(curSheet.Rows))
+					ui.Text(c, notice).FontSize(10.5).TextColor(p.Warning).SingleLine().Tooltip(curSheet.Notice)
+				}
+				if wb.Notice != "" {
+					ui.Text(c, a.tr("部分工作表未显示", "Some sheets omitted")).FontSize(10.5).TextColor(p.Warning).SingleLine().Tooltip(wb.Notice)
 				}
 			} else if fileSize > 0 {
 				ui.Text(c, formatBytes(fileSize)).FontSize(11).TextColor(p.TextDim).SingleLine()
@@ -344,6 +393,9 @@ func (a *App) xlsxPreviewPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 		if len(sheet.Headers) == 0 {
 			ui.Column(c).Grow(1).FillWidth().Center().Gap(6).Children(func() {
 				ui.Text(c, a.tr("当前工作表为空", "This worksheet is empty")).FontSize(13).Bold().TextColor(p.Text)
+				if sheet.Notice != "" {
+					ui.Text(c, sheet.Notice).FontSize(11.5).TextColor(p.Warning)
+				}
 			})
 		} else {
 			cols := make([]ui.TableColumn, 0, len(sheet.Headers)+1)
@@ -526,7 +578,10 @@ func (a *App) ensureDOCXState(absPath string) *docxViewerState {
 
 	if needLoad {
 		loadFn := func() {
-			doc, err := docfmt.ParseDOCX(absPath)
+			doc, err := recoverPreview(func() (*docfmt.DocxDocument, error) { return previewParseDOCX(absPath) })
+			if err == nil && doc == nil {
+				err = fmt.Errorf("empty docx document")
+			}
 			st.mu.Lock()
 			st.loading = false
 			st.loaded = true
@@ -572,11 +627,14 @@ func (a *App) docxPreviewPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 			if doc != nil {
 				meta := fmt.Sprintf(a.tr("%d 段 · %d 表格 · %s", "%d paragraphs · %d tables · %s"), doc.Paragraphs, doc.Tables, formatBytes(fileSize))
 				ui.Text(c, meta).FontSize(11).TextColor(p.TextMuted).SingleLine()
+				if doc.Truncated {
+					ui.Text(c, a.tr("文档过长，已截断显示", "Long document truncated")).FontSize(10.5).TextColor(p.Warning).SingleLine()
+				}
 			}
 			ui.Box(c).Grow(1)
-			if doc != nil && doc.Markdown != "" {
+			if doc != nil && doc.Text != "" {
 				if wincPillBtn(c, p, "docx-copy", a.tr("复制正文", "Copy Text"), false) {
-					c.WriteClipboard(doc.Markdown)
+					c.WriteClipboard(doc.Text)
 					a.notifyToast(a.tr("已复制文档内容", "Document Text Copied"), filepath.Base(absPath), "info")
 				}
 			}
@@ -610,8 +668,51 @@ func (a *App) docxPreviewPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 			})
 			return
 		}
-		a.markdownPreviewView(c, p, doc.Markdown, absPath)
+		a.docxMarkdownView(c, p, st, doc.Markdown, absPath)
 	})
+}
+
+// docxMarkdownView shows a DOCX's Markdown with options of its own: unlike a
+// Markdown file's, they load no images (a //host/share path would make Windows
+// connect to that host) and follow web links only, never local files.
+func (a *App) docxMarkdownView(c *ui.Context, p theme.Palette, st *docxViewerState, md, absPath string) {
+	opts := a.ensureDOCXMarkdownOptions(c.Services(), p, st)
+	ui.Scroll(c.Key("docx-md-scroll:" + absPath)).Grow(1).MinWidth(0).MinHeight(0).FillWidth().Clip().Children(func() {
+		ui.Row(c).FillWidth().Justify(ui.Center).Padding(22, 28).Children(func() {
+			ui.Column(c).Grow(1).MaxWidth(780).MinWidth(0).Children(func() {
+				markdown.View(c.Key("docx-md-view:"+absPath), md, opts).FillWidth()
+			})
+		})
+	})
+}
+
+func (a *App) ensureDOCXMarkdownOptions(services ui.Services, p theme.Palette, st *docxViewerState) *markdown.Options {
+	bodySize := float32(a.cfg.FontSize)
+	if bodySize <= 0 {
+		bodySize = 13.5
+	}
+	if st.mdOpts == nil {
+		st.mdOpts = &markdown.Options{} // LoadImage stays nil: images show as their descriptions.
+	}
+	opts := st.mdOpts
+	if opts.Theme == nil || st.mdPaletteID != p.ID || st.mdDark != p.Dark || st.mdFontSize != bodySize {
+		opts.Theme = buildMarkdownTheme(p, bodySize)
+		st.mdPaletteID = p.ID
+		st.mdDark = p.Dark
+		st.mdFontSize = bodySize
+	}
+	opts.OnLink = func(rawURL string) {
+		dest := strings.TrimSpace(rawURL)
+		lower := strings.ToLower(dest)
+		switch {
+		case strings.HasPrefix(dest, "#"):
+			opts.Anchor = dest
+			opts.AnchorVersion++
+		case strings.HasPrefix(lower, "http://"), strings.HasPrefix(lower, "https://"), strings.HasPrefix(lower, "mailto:"):
+			services.OpenURL(dest)
+		}
+	}
+	return opts
 }
 
 // --- Native PDF Viewer (HiDPI CoreGraphics on macOS, Metadata Fallback Elsewhere) ---
@@ -629,6 +730,7 @@ func (a *App) ensurePDFState(absPath string) *pdfViewerState {
 			fitMode:     true,
 			rendering:   make(map[pdfPageKey]bool),
 			pages:       make(map[pdfPageKey]*ui.Bitmap),
+			pageErrs:    make(map[pdfPageKey]string),
 		}
 		ms.pdfDocs[absPath] = st
 	}
@@ -637,17 +739,21 @@ func (a *App) ensurePDFState(absPath string) *pdfViewerState {
 	st.mu.Lock()
 	needInfo := !st.loadingInfo && (!st.loadedInfo || st.modUnixNano != modNano || st.fileSize != sz)
 	if needInfo {
+		// A new file version: forget its pages, failures and renders in flight.
 		st.loadingInfo = true
 		st.modUnixNano = modNano
 		st.fileSize = sz
+		st.gen++
 		st.pages = make(map[pdfPageKey]*ui.Bitmap)
 		st.pageOrder = nil
+		st.pageErrs = make(map[pdfPageKey]string)
+		st.rendering = make(map[pdfPageKey]bool)
 	}
 	st.mu.Unlock()
 
 	if needInfo {
 		loadFn := func() {
-			info, err := docfmt.InspectPDF(absPath)
+			info, err := recoverPreview(func() (docfmt.PDFInfo, error) { return previewInspectPDF(absPath) })
 			st.mu.Lock()
 			st.loadingInfo = false
 			st.loadedInfo = true
@@ -677,6 +783,19 @@ func (a *App) ensurePDFState(absPath string) *pdfViewerState {
 	return st
 }
 
+// pdfRenderer returns the App's single PDF page renderer, shared by all PDF tabs
+// so that paging through several files never renders more than one page at once.
+func (a *App) pdfRenderer() *docfmt.PDFRenderer {
+	ms := a.mediaState()
+	if ms.pdfRender == nil {
+		ms.pdfRender = docfmt.NewPDFRenderer(nil)
+	}
+	return ms.pdfRender
+}
+
+// ensurePDFPageBitmap returns the page's bitmap, whether it is still being
+// rendered, and the error of a failed render. A failure is kept for this
+// version of the file: frames show it instead of rendering the page again.
 func (a *App) ensurePDFPageBitmap(absPath string, st *pdfViewerState, page int, scale float64) (*ui.Bitmap, bool, string) {
 	key := pdfPageKey{page: page, scale: int(scale * 100)}
 	st.mu.Lock()
@@ -684,48 +803,59 @@ func (a *App) ensurePDFPageBitmap(absPath string, st *pdfViewerState, page int, 
 		st.mu.Unlock()
 		return bm, false, ""
 	}
-	inFlight := st.rendering[key]
-	if !inFlight {
-		st.rendering[key] = true
+	if msg, failed := st.pageErrs[key]; failed {
+		st.mu.Unlock()
+		return nil, false, msg
 	}
-	pErr := st.pageErr
-	st.mu.Unlock()
-
-	if !inFlight {
-		renderFn := func() {
-			img, err := docfmt.RenderPDFPage(absPath, page, scale)
-			st.mu.Lock()
-			delete(st.rendering, key)
-			if err != nil {
-				st.pageErr = err.Error()
-			} else if img != nil {
-				st.pageErr = ""
-				st.pages[key] = ui.NewBitmap(img)
-				st.pageOrder = append(st.pageOrder, key)
-				// Keep at most 6 rendered PDF pages in RAM per file.
-				for len(st.pageOrder) > 6 {
-					evict := st.pageOrder[0]
-					st.pageOrder = st.pageOrder[1:]
-					delete(st.pages, evict)
-				}
-			}
-			st.mu.Unlock()
-			if a.win != nil {
-				a.win.Update(func() {})
-			}
-		}
-		if a.win == nil {
-			renderFn()
-			st.mu.Lock()
-			bm := st.pages[key]
-			pErr = st.pageErr
-			st.mu.Unlock()
-			return bm, false, pErr
-		}
-		go renderFn()
+	if st.rendering[key] {
+		st.mu.Unlock()
 		return nil, true, ""
 	}
-	return nil, true, pErr
+	st.rendering[key] = true
+	gen := st.gen
+	req := docfmt.PDFRenderRequest{Path: absPath, ModUnixNano: st.modUnixNano, Size: st.fileSize, Page: page, Scale: scale}
+	st.mu.Unlock()
+
+	req.Done = func(img *image.RGBA, err error) {
+		st.storePDFPage(gen, key, img, err)
+		if a.win != nil {
+			a.win.Update(func() {})
+		}
+	}
+	if a.win == nil {
+		a.pdfRenderer().Render(req)
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		return st.pages[key], false, st.pageErrs[key]
+	}
+	a.pdfRenderer().Submit(req)
+	return nil, true, ""
+}
+
+// storePDFPage records a render of file version gen, dropping it if the file changed since.
+func (st *pdfViewerState) storePDFPage(gen uint64, key pdfPageKey, img *image.RGBA, err error) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if gen != st.gen {
+		return
+	}
+	delete(st.rendering, key)
+	switch {
+	case errors.Is(err, docfmt.ErrPDFRenderDropped):
+		// A newer page was asked for first; this one is asked for again if still shown.
+	case err != nil:
+		st.pageErrs[key] = err.Error()
+	case img == nil:
+		st.pageErrs[key] = "PDF rendering is not available on this platform"
+	default:
+		st.pages[key] = ui.NewBitmap(img)
+		st.pageOrder = append(st.pageOrder, key)
+		for len(st.pageOrder) > maxCachedPDFPages {
+			evict := st.pageOrder[0]
+			st.pageOrder = st.pageOrder[1:]
+			delete(st.pages, evict)
+		}
+	}
 }
 
 func (a *App) pdfPreviewPane(c *ui.Context, p theme.Palette, tab *editorTab) {

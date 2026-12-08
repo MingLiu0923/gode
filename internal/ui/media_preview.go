@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+	"weak"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
@@ -51,6 +52,7 @@ type mediaPreviewState struct {
 	xlsxDocs  map[string]*xlsxViewerState
 	docxDocs  map[string]*docxViewerState
 	pdfDocs   map[string]*pdfViewerState
+	pdfRender *docfmt.PDFRenderer // one serialized page renderer for all PDF tabs
 }
 
 type csvRow struct {
@@ -80,6 +82,13 @@ type csvTableState struct {
 	sortedRows  []csvRow
 	sortedOrder ui.SortOrder
 	sortedDirty bool
+
+	// JSONL parses off the UI thread, once per buffer version (main thread only).
+	jsonlBuf       weak.Pointer[editor.Buffer]
+	jsonlVer       uint64
+	jsonlReady     bool
+	jsonlLoading   bool
+	jsonlTruncated bool
 }
 
 var imageZoomLevels = []float32{0.25, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0}
@@ -450,8 +459,14 @@ func (a *App) csvPreviewPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 		ms.csvTables[absPath] = st
 	}
 
-	rawText := tab.doc.Buffer.String()
-	st.ensureParsed(absPath, rawText)
+	if isJSONLFile(absPath) {
+		// While the source is being edited, parse once the table is shown again.
+		if !st.rawSource || !st.jsonlReady {
+			a.ensureJSONLParsed(st, tab.doc.Buffer)
+		}
+	} else {
+		st.ensureParsed(absPath, tab.doc.Buffer.String())
+	}
 
 	formatTag := "CSV"
 	if st.isJSONL {
@@ -472,7 +487,9 @@ func (a *App) csvPreviewPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 			ui.Row(c).Height(20).Padding(0, 8).Shrink(0).Center().Radius(4).Background(p.Hover).Children(func() {
 				ui.Text(c, badge).FontSize(10.5).TextColor(p.TextMuted).FontFeatures("tnum").SingleLine()
 			})
-			if st.parseWarn != "" {
+			if st.isJSONL && st.jsonlTruncated {
+				ui.Text(c, a.tr("已截断", "Truncated")).FontSize(10.5).TextColor(p.Warning).Tooltip(st.parseWarn).SingleLine()
+			} else if st.parseWarn != "" {
 				ui.Text(c, a.tr("部分行已容错解析", "Parsed with recovery")).FontSize(10.5).TextColor(p.Warning).Tooltip(st.parseWarn).SingleLine()
 			}
 			ui.Box(c).Grow(1)
@@ -495,7 +512,15 @@ func (a *App) csvPreviewPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 
 		if len(st.headers) == 0 {
 			ui.Column(c).Grow(1).Center().Gap(6).Children(func() {
+				if st.isJSONL && st.jsonlLoading {
+					wincSpinner(c, 22, p.Accent)
+					ui.Text(c, a.tr("正在解析 JSONL…", "Parsing JSONL…")).FontSize(12.5).TextColor(p.TextMuted)
+					return
+				}
 				ui.Text(c, a.tr("空表格文件", "Empty table file")).FontSize(13).Bold().TextColor(p.Text)
+				if st.parseWarn != "" {
+					ui.Text(c, st.parseWarn).FontSize(11.5).TextColor(p.Error)
+				}
 				ui.Text(c, a.tr("切换到「源码」视图可编辑内容。", "Switch to Source view to edit this file.")).
 					FontSize(11.5).TextColor(p.TextMuted)
 			})
@@ -760,24 +785,82 @@ func (st *csvTableState) ensureParsed(path, text string) {
 	if st.cachedLen == len(text) && st.cachedHash == h && (len(st.headers) > 0 || len(text) == 0) {
 		return
 	}
-	if isJSONLFile(path) {
-		st.isJSONL = true
-		st.delim = ','
-		sh, warn := docfmt.ParseJSONL(text)
-		st.headers = sh.Headers
-		st.parseWarn = warn
-		su := buildSheetUI(sh)
-		st.rawRows = su.rawRows
-		st.colWidths = su.colWidths
-		st.colNumeric = su.colNumeric
-	} else {
-		st.isJSONL = false
-		st.delim, st.headers, st.rawRows, st.colWidths, st.colNumeric, st.parseWarn = parseCSVRecords(path, text)
-	}
+	st.isJSONL = false
+	st.delim, st.headers, st.rawRows, st.colWidths, st.colNumeric, st.parseWarn = parseCSVRecords(path, text)
 	st.cachedHash = h
 	st.cachedLen = len(text)
 	st.filteredRows = nil
 	st.sortedDirty = true
+}
+
+// jsonlPreview is a JSONL buffer parsed into table rows.
+type jsonlPreview struct {
+	headers    []string
+	rows       []csvRow
+	colWidths  []float32
+	colNumeric []bool
+	warn       string
+	truncated  bool
+}
+
+func parseJSONLPreview(text string) jsonlPreview {
+	res, err := recoverPreview(func() (jsonlPreview, error) {
+		sh, warn := previewParseJSONL(text)
+		if sh == nil {
+			return jsonlPreview{warn: warn}, nil
+		}
+		su := buildSheetUI(sh)
+		return jsonlPreview{
+			headers:    sh.Headers,
+			rows:       su.rawRows,
+			colWidths:  su.colWidths,
+			colNumeric: su.colNumeric,
+			warn:       warn,
+			truncated:  sh.Truncated,
+		}, nil
+	})
+	if err != nil {
+		return jsonlPreview{warn: err.Error()}
+	}
+	return res
+}
+
+// ensureJSONLParsed parses a JSONL tab's buffer on a goroutine, once per
+// version of the buffer: a frame costs a version check, not a hash of the
+// whole text, and an empty or unparsable buffer is not parsed again each frame.
+// The previous rows stay on screen while a newer version parses.
+func (a *App) ensureJSONLParsed(st *csvTableState, buf *editor.Buffer) {
+	st.isJSONL = true
+	st.delim = ','
+	key := weak.Make(buf)
+	if st.jsonlLoading || (st.jsonlReady && st.jsonlBuf == key && st.jsonlVer == buf.Version()) {
+		return
+	}
+	st.jsonlLoading = true
+	snap := buf.Snapshot()
+	load := func() {
+		res := parseJSONLPreview(snap.String())
+		apply := func() {
+			st.jsonlLoading = false
+			st.jsonlReady = true
+			st.jsonlBuf, st.jsonlVer = key, snap.Version()
+			st.headers, st.rawRows = res.headers, res.rows
+			st.colWidths, st.colNumeric = res.colWidths, res.colNumeric
+			st.parseWarn, st.jsonlTruncated = res.warn, res.truncated
+			st.filteredRows = nil
+			st.sortedDirty = true
+		}
+		if a.win == nil {
+			apply()
+			return
+		}
+		a.win.Update(apply)
+	}
+	if a.win == nil {
+		load()
+		return
+	}
+	go load()
 }
 
 func (st *csvTableState) ensureSorted() {
