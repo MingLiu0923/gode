@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -97,6 +98,9 @@ type pendingResp struct {
 // Client manages a single Delve DAP debug session over TCP.
 type Client struct {
 	rootDir string
+	// tempDir is this session's private directory holding the built debug binary
+	// (tempBin); Close removes it wholesale.
+	tempDir string
 	tempBin string
 	cmd     *exec.Cmd
 	conn    net.Conn
@@ -159,6 +163,7 @@ func Start(ctx context.Context, rootDir string, cfg LaunchConfig, breakpoints ma
 		extraPathDirs = append(extraPathDirs, filepath.Dir(goBin))
 	}
 	cmd.Env = ensurePathInEnv(os.Environ(), extraPathDirs...)
+	startInOwnProcessGroup(cmd)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -254,14 +259,14 @@ func Start(ctx context.Context, rootDir string, cfg LaunchConfig, breakpoints ma
 	select {
 	case addr = <-addrCh:
 	case e := <-errCh:
-		_ = cmd.Process.Kill()
+		killProcessGroup(cmd)
 		_ = cmd.Wait()
 		if tail := getStderrTail(); tail != "" {
 			return nil, fmt.Errorf("%w: %s", e, tail)
 		}
 		return nil, e
 	case <-ctx.Done():
-		_ = cmd.Process.Kill()
+		killProcessGroup(cmd)
 		_ = cmd.Wait()
 		if tail := getStderrTail(); tail != "" {
 			return nil, fmt.Errorf("%w (%s)", ctx.Err(), tail)
@@ -271,17 +276,25 @@ func Start(ctx context.Context, rootDir string, cfg LaunchConfig, breakpoints ma
 
 	conn, err := net.DialTimeout("tcp", addr, 5*time.Second)
 	if err != nil {
-		_ = cmd.Process.Kill()
+		killProcessGroup(cmd)
 		_ = cmd.Wait()
 		return nil, fmt.Errorf("dial dlv dap %s: %w", addr, err)
 	}
 
-	var tempBin string
+	// Build into a per-session directory: Close removes it wholesale, so nothing is
+	// left behind whatever dlv or its `go build` managed to write before being stopped.
+	var tempDir string
 	if cfg.Mode != "attach" && cfg.ProcessID <= 0 {
-		tempBin = filepath.Join(os.TempDir(), fmt.Sprintf("gode-dlv-%d-%d", os.Getpid(), time.Now().UnixNano()))
+		tempDir, err = os.MkdirTemp("", "gode-dlv-*")
+		if err != nil {
+			_ = conn.Close()
+			killProcessGroup(cmd)
+			_ = cmd.Wait()
+			return nil, fmt.Errorf("create debug build dir: %w", err)
+		}
 	}
 
-	c := newClient(absRoot, cfg, cmd, conn, tempBin, onChange)
+	c := newClient(absRoot, cfg, cmd, conn, tempDir, onChange)
 
 	// Attach live client so subsequent dlv/target stdout & stderr stream into Snapshot.Output.
 	clientMu.Lock()
@@ -327,8 +340,8 @@ func Start(ctx context.Context, rootDir string, cfg LaunchConfig, breakpoints ma
 		"cwd":         cwd,
 		"stopOnEntry": cfg.StopOnEntry,
 	}
-	if tempBin != "" {
-		launchArgs["output"] = tempBin
+	if c.tempBin != "" {
+		launchArgs["output"] = c.tempBin
 	}
 	if cfg.Mode == "attach" || cfg.ProcessID > 0 {
 		reqCmd = "attach"
@@ -424,10 +437,19 @@ func Start(ctx context.Context, rootDir string, cfg LaunchConfig, breakpoints ma
 }
 
 // newClient wires a Client to an established DAP connection (dlv's TCP socket in
-// production, an in-memory pipe in tests). The caller starts readLoop.
-func newClient(absRoot string, cfg LaunchConfig, cmd *exec.Cmd, conn net.Conn, tempBin string, onChange func(Snapshot)) *Client {
+// production, an in-memory pipe in tests). The caller starts readLoop. A non-empty
+// tempDir is the session's private build directory for the debug binary.
+func newClient(absRoot string, cfg LaunchConfig, cmd *exec.Cmd, conn net.Conn, tempDir string, onChange func(Snapshot)) *Client {
+	var tempBin string
+	if tempDir != "" {
+		tempBin = filepath.Join(tempDir, "__debug_bin")
+		if runtime.GOOS == "windows" {
+			tempBin += ".exe"
+		}
+	}
 	return &Client{
 		rootDir:       absRoot,
+		tempDir:       tempDir,
 		tempBin:       tempBin,
 		cmd:           cmd,
 		conn:          conn,
@@ -923,13 +945,16 @@ func (c *Client) Close() error {
 		}()
 		select {
 		case <-waitCh:
+			// dlv is gone, but children it started (e.g. a `go build` cancelled
+			// mid-compile) may still be running in its process group.
+			killProcessGroup(c.cmd)
 		case <-time.After(500 * time.Millisecond):
-			_ = c.cmd.Process.Kill()
+			killProcessGroup(c.cmd)
 			<-waitCh
 		}
 	}
-	if c.tempBin != "" {
-		_ = os.Remove(c.tempBin)
+	if c.tempDir != "" {
+		_ = os.RemoveAll(c.tempDir)
 	}
 	c.stateMu.Lock()
 	c.snap.State = "exited"

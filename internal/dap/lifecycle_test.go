@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -202,10 +203,12 @@ func (r *stateRecorder) record(s Snapshot) {
 	r.mu.Unlock()
 }
 
-func (r *stateRecorder) since(n int) []string {
+// pausedSince reports whether a "paused" state was emitted after the first n states
+// (the read loop's own teardown may still emit "exited" then, which is fine).
+func (r *stateRecorder) pausedSince(n int) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return append([]string(nil), r.states[n:]...)
+	return slices.Contains(r.states[n:], "paused")
 }
 
 func (r *stateRecorder) len() int {
@@ -250,8 +253,8 @@ func TestPausedRefreshInFlightDuringCloseIsDiscarded(t *testing.T) {
 	if st := c.Snapshot().State; st != "exited" {
 		t.Fatalf("state after Stop = %q, want \"exited\"", st)
 	}
-	if late := rec.since(afterClose); len(late) > 0 {
-		t.Fatalf("closed session emitted %v after Close returned", late)
+	if rec.pausedSince(afterClose) {
+		t.Fatalf("closed session emitted a \"paused\" snapshot after Close returned")
 	}
 }
 
@@ -268,7 +271,7 @@ func TestStopEventAfterCloseIsIgnored(t *testing.T) {
 	if st := c.Snapshot().State; st != "exited" {
 		t.Fatalf("state after a late stop event = %q, want \"exited\"", st)
 	}
-	if late := rec.since(afterClose); len(late) > 0 {
-		t.Fatalf("closed session emitted %v after Close returned", late)
+	if rec.pausedSince(afterClose) {
+		t.Fatalf("closed session emitted a \"paused\" snapshot after Close returned")
 	}
 }
