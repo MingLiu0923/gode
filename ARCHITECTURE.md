@@ -1,4 +1,4 @@
-# Gode — AI-Native Go IDE (MyGo + gopls + MCP)
+# Gode — AI-Native Go IDE (MyGo + gopls + Delve + MCP)
 
 **Gode** combines two core ideas:
 1. **Winc-style native speed**: Pure Go, zero-CGo, GPU-accelerated native desktop UI powered by [`egoist/mygo`](https://github.com/egoist/mygo) (`ui/editor` + `DiffView`).
@@ -13,27 +13,30 @@
                         │ MCP (stdio JSON-RPC)
                         ▼
                gode --mcp <workspace>
-                ├── GUI running? ──▶ Unix Socket IPC Proxy (/tmp/gode-<hash>.sock)
-                └── No GUI?      ──▶ Standalone Headless Engine
+                ├── GUI running? ──▶ Unix Socket IPC Proxy (gode-<hash>.sock in the temp dir)
+                └── No GUI?      ──▶ Standalone Headless Engine (late-attaches if a GUI opens later)
                                               │
                                               ▼
 ┌──────────────────────────────────────────────────────────────────────┐
 │                   Core Engine (internal/engine)                      │
-│  • Shared live editor.Buffer + Original disk baseline (for DiffView) │
+│  • Shared live editor.Buffer + on-disk baseline (for DiffView)       │
 │  • Active context (active file, cursor, open files)                  │
 │  • Shared breakpoints (user = red gutter dot, AI = violet gutter dot)│
-│  • LSP Hub (internal/lsp) ──▶ gopls (extensible via ServerConfig)    │
-│  • [M2] DAP Hub (internal/dap) ──▶ dlv dap                           │
-│  • [M2] Test & Profiler Hub ──▶ go test -json / pprof                │
+│  • LSP hub (internal/lsp): gopls + TS/JS, Python, Rust, Java, custom │
+│    servers, lazy start and idle reap                                 │
+│  • DAP hub (internal/dap): dlv dap launch/attach, steps, eval        │
+│  • Go tools (internal/gotools): go test -json, pprof, build, vet     │
+│  • Git (internal/git), file watcher, workspace search, refactors     │
+│  • Passenger permission broker + MCP activity log                    │
 └──────────────────────────────────▲───────────────────────────────────┘
                                    │ Direct in-process calls + Window.Update
                                    ▼
 ┌──────────────────────────────────────────────────────────────────────┐
 │                MyGo Native GUI (internal/ui)                         │
-│  • Workspace file sidebar (modified dot + diagnostic error count)    │
-│  • ui/editor.View (completions, hover, Cmd+Click def, gutter BPs)    │
-│  • ui/editor.DiffView (Split / Unified live review of AI edits)      │
-│  • [M2] plugins/terminal (Ghostty core) + Debug/Goroutine panel      │
+│  • File tree, tabs, split editor, minimap, diff / 3-way merge        │
+│  • Terminal (Ghostty), Debug / Tests / Profiler / Problems / MCP     │
+│  • Markdown, CSV, image, Office (xlsx/docx), PDF and JSONL previews  │
+│  • Settings, themes, keymaps (IDEA / Winc / VS Code presets)         │
 └──────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -43,60 +46,56 @@
 
 ```text
 gode/
-├── ARCHITECTURE.md            # This document
-├── go.mod / go.sum
-├── cmd/
-│   └── gode/
-│       └── main.go            # Single binary: GUI mode vs --mcp (bridge or headless)
+├── main.go                    # Entry point: embeds mygo.json + CHANGELOG.md, calls cli.Run()
+├── cmd/gode/main.go           # Thin alias of the root entry point
+├── mygo.json                  # App manifest (version, identifier, file associations)
+├── scripts/                   # release.sh, macOS packaging, icon generation
 └── internal/
-    ├── lsp/
-    │   ├── types.go           # LSP 3.17 protocol types + ServerConfig (GoplsConfig)
-    │   └── client.go          # JSON-RPC 2.0 stdio LSP client
-    ├── engine/
-    │   ├── types.go           # engine.Service interface & shared DTOs
-    │   └── engine.go          # Workspace engine, shared editor.Buffer, LSP sync, breakpoints
-    ├── ipc/
-    │   └── ipc.go             # Local Unix Socket HTTP+JSON bridge (Server + Client proxy)
-    ├── mcpserver/
-    │   └── server.go          # MCP Server (official Go SDK) exposing 15 IDE tools
-    └── ui/
-        └── app.go             # MyGo native GUI (sidebar, ui/editor, DiffView, status bar)
+    ├── buildinfo/             # Version + VCS metadata, update checker, self-updater
+    ├── cli/                   # Flag parsing, GUI vs --mcp modes, gode:// URLs, --install-cli
+    ├── config/                # Settings, run configurations, per-workspace session state
+    ├── dap/                   # Delve DAP client (launch/attach, steps, stack, variables, eval)
+    ├── docfmt/                # XLSX / DOCX / JSONL parsers, PDF rendering (CoreGraphics on macOS)
+    ├── engine/                # Workspace engine: buffers, LSP/DAP hubs, search, fs ops, watcher
+    ├── git/                   # Status, diff, blame, log graph, branches, merge, undoable diff ops
+    ├── gotools/               # go test -json runner, pprof profiling, build/vet checks
+    ├── ipc/                   # Unix-socket bridge between --mcp and a live GUI (auto-attach)
+    ├── keymap/                # Shortcut presets, platform translation, IDEA XML import
+    ├── lsp/                   # JSON-RPC LSP client, server presets, protocol types
+    ├── mcpserver/             # MCP server exposing 39 IDE tools behind the permission guard
+    ├── theme/                 # Palettes, custom/VS Code themes, icons, metrics
+    └── ui/                    # MyGo GUI (all panels, dialogs and previews)
 ```
 
 ---
 
-## Implemented MCP Tools (MVP v0.1)
+## MCP Tools (39)
 
-| Category | Tool | Description |
-|---|---|---|
-| Workspace & Buffer | `workspace_files` | List workspace files with dirty & diagnostic counts |
-| Workspace & Buffer | `editor_context` | Active file, cursor `Ln/Col`, open files, `gopls` status, breakpoints |
-| Workspace & Buffer | `editor_open` | Open file in IDE (and jump GUI viewport to `line:col`) |
-| Workspace & Buffer | `editor_read` | Read live buffer content (including unsaved GUI edits) |
-| Workspace & Buffer | `editor_edit` | Apply edit directly to live buffer (visible in GUI + DiffView) |
-| Workspace & Buffer | `editor_save` | Flush live buffer to disk and notify `gopls` |
-| Go LSP (`gopls`) | `lsp_diagnostics` | Compiler errors and analyzer warnings for file or workspace |
-| Go LSP (`gopls`) | `lsp_hover` | Type signature and doc comment at `file:line:col` |
-| Go LSP (`gopls`) | `lsp_definition` | Jump to symbol definition |
-| Go LSP (`gopls`) | `lsp_references` | Find all references |
-| Go LSP (`gopls`) | `lsp_implementations` | Find Go interface implementations |
-| Go LSP (`gopls`) | `lsp_symbols` | Structured document symbol outline |
-| Go LSP (`gopls`) | `lsp_format` | Format Go buffer via `gopls` |
-| Shared Debug State | `debug_toggle_breakpoint` | Toggle AI-marked breakpoint (violet dot in GUI gutter) |
-| Shared Debug State | `debug_list_breakpoints` | List all user + AI breakpoints |
+Tools marked **write**, **debug** or **exec** go through the Passenger permission broker: the GUI shows an approval dialog (120 s timeout, per-tool session approval), while a standalone headless engine auto-allows them. The rest are read-only.
+
+| Category | Tools |
+|---|---|
+| Workspace & buffers | `workspace_files`, `workspace_search`, `editor_context`, `editor_open`, `editor_read`, `editor_edit` (write), `editor_save` (write) |
+| Workspace files | `workspace_create_file` (write), `workspace_rename_path` (write), `workspace_delete_path` (write) |
+| Language server | `lsp_diagnostics`, `lsp_hover`, `lsp_definition`, `lsp_type_definition`, `lsp_references`, `lsp_implementations`, `lsp_symbols`, `lsp_workspace_symbols`, `lsp_code_actions`, `lsp_apply_code_action` (write), `lsp_rename` (write), `lsp_format` (write) |
+| Debugger (Delve) | `debug_toggle_breakpoint` (debug), `debug_list_breakpoints`, `debug_launch` (debug), `debug_state`, `debug_control` (debug), `debug_eval` (debug), `debug_select_frame` |
+| Go toolchain | `go_test_run` (exec), `go_profile` (exec), `go_build` (exec), `go_vet` (exec) |
+| Git | `git_status`, `git_diff`, `git_log`, `git_blame`, `git_stage` (write), `git_commit` (write) |
+
+Step-style debug actions (`step_over`, `step_in`, `step_out`, `pause`) wait for Delve to stop again and return the new paused location, so an agent can issue the next command right away.
 
 ---
 
 ## Build & Run
 
 ```bash
-go build -o bin/gode ./cmd/gode
+go build -o bin/gode .
 
-# 1. Launch native MyGo IDE window (also opens Unix Socket IPC for MCP)
+# 1. Launch the native IDE window (also opens the Unix-socket IPC for MCP)
 ./bin/gode /path/to/your/go-project
 
 # 2. Connect Claude Code / Codex / Antigravity as an MCP server
-# (Auto-attaches to the running GUI if open, or runs headless if not)
+# (auto-attaches to the running GUI if open, otherwise runs headless)
 ./bin/gode --mcp /path/to/your/go-project
 ```
 
@@ -105,21 +104,11 @@ Example MCP client config:
 {
   "mcpServers": {
     "gode": {
-      "command": "/Users/zhangchuan/GolandProjects/gode/bin/gode",
+      "command": "/path/to/gode/bin/gode",
       "args": ["--mcp", "/path/to/your/go-project"]
     }
   }
 }
 ```
 
----
-
-## Roadmap
-
-- **Milestone 2 (Native Go Debugging & Terminal)**:
-  - `internal/dap`: `google/go-dap` client driving `dlv dap` (launch/attach, step in/over/out, goroutines, stack frames, locals, eval)
-  - GUI debug panel + `LineBackgrounds` execution-line highlight + `mygo/plugins/terminal`
-  - Session-level permission approval dialog for write/exec MCP tools
-- **Milestone 3 (Go Profiling & Multi-Language)**:
-  - `internal/testrunner` (`go test -json`) & `internal/profiler` (`pprof` CPU/heap/goroutine top-N + flamegraph view)
-  - Language profiles for Rust (`rust-analyzer`), Python (`pyright`), TypeScript (`typescript-language-server`)
+See `AGENTS.md` for the verification checklist and the tag-driven release pipeline.

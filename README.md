@@ -9,7 +9,7 @@ Pure-Go AI-Native Go IDE built on [MyGo](https://github.com/egoist/mygo), unitin
   - `workspace/applyEdit` refactors, selection-aware Quick Fixes (`⌥Enter`), auto-import on completion accept, Signature Help, Inlay Hints, Workspace Symbols (`⌘⌥O`), Type Definition (`⇧⌘B`), Smart Interface → Implementation Jump (`⌘B`), Cross-File Rename (`⇧F6`).
   - Native interactive `▶ Run` / `Debug` / `⚡ Profile Bench` CodeLens blocks above every Go test & benchmark, streaming `go test` with `-coverprofile` editor line coverage, and `pprof` CPU/Heap/Goroutine profiling with click-to-source.
   - Shared Delve DAP debugger with Goroutine switching, expandable struct/map/slice variable tree, frame-scoped Eval REPL, `⇧F7` Smart Step Into (`stepInTargets`), and `dlv attach`.
-- **Passenger AI-Native MCP Gateway (38 Tools)**:
+- **Passenger AI-Native MCP Gateway (39 Tools)**:
   - Unified local Unix Socket IPC (`gode --mcp <dir>`) with transparent Late-Attach when the GUI opens later.
   - Permission Broker with 120s approval modal, red/green Diff preview for `editor_edit`, per-tool session approval, Multi-File AI Review Queue, and 1-click Claude Code / Cursor registration.
 
