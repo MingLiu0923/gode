@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -25,6 +26,16 @@ import (
 )
 
 type engineDiagnostic = engine.DiagnosticInfo
+
+const (
+	lspNavTimeout             = 45 * time.Second
+	lspUsagesTimeout          = 45 * time.Second
+	lspPeekTimeout            = 30 * time.Second
+	lspWorkspaceSymbolTimeout = 20 * time.Second
+	lspPrepareTimeout         = 20 * time.Second
+	lspRefactorTimeout        = 45 * time.Second
+	lspFormatTimeout          = 15 * time.Second
+)
 
 type editorTab struct {
 	doc              *engine.Document
@@ -84,6 +95,7 @@ type diffTab struct {
 	SelectedLines map[string]map[int]bool
 	Loading       bool
 	Err           string
+	loadSeq       uint64
 }
 
 // App drives the Winc-Island MyGo native GUI backed by a live engine.Engine.
@@ -225,6 +237,8 @@ type App struct {
 	peekDefLine       int
 	peekDefLines      []string
 	peekDefErr        string
+	peekDefSeq        uint64
+	peekDefCancel     context.CancelFunc
 	searchDialogOpen  bool
 	searchReplaceOpen bool
 	searchQuery       string
@@ -247,6 +261,8 @@ type App struct {
 	usagesSelIdx      int
 	usagesFilter      string
 	usagesErr         string
+	usagesSeq         uint64
+	usagesCancel      context.CancelFunc
 	tabSwitcherOpen   bool
 	tabSwitchIdx      int
 	settingsOpen      bool
@@ -284,6 +300,8 @@ type App struct {
 	navBack           []navEntry
 	navForward        []navEntry
 	navigatingHistory bool
+	navSeq            uint64
+	navCancel         context.CancelFunc
 	lastEditLoc       *navEntry
 	zenHidden         bool
 	zenPrevSidebar    bool
@@ -1389,18 +1407,92 @@ func (a *App) bindEditorCallbacksForState(tab *editorTab, st *editor.State) {
 	}
 }
 
+func (a *App) cancelPendingNav() {
+	a.navSeq++
+	if a.navCancel != nil {
+		a.navCancel()
+		a.navCancel = nil
+	}
+}
+
+func (a *App) beginNavRequest(doc *engine.Document, actionZh, actionEn string) (context.Context, context.CancelFunc, uint64) {
+	a.cancelPendingNav()
+	seq := a.navSeq
+	ctx, cancel := context.WithTimeout(context.Background(), lspNavTimeout)
+	a.navCancel = cancel
+	if doc != nil {
+		lspName, lspStat := a.eng.LSPStatusForDoc(doc)
+		progress := a.eng.LSPProgressForDoc(doc)
+		if progress != "" {
+			if lspName == "" {
+				lspName = "LSP"
+			}
+			a.statusMsg = a.tr(
+				fmt.Sprintf("正在等待 %s 索引（%s）并%s...", lspName, progress, actionZh),
+				fmt.Sprintf("Waiting for %s indexing (%s) to %s...", lspName, progress, actionEn),
+			)
+		} else if strings.Contains(lspStat, "start") || lspStat == "idle" {
+			if lspName == "" {
+				lspName = "LSP"
+			}
+			a.statusMsg = a.tr(
+				fmt.Sprintf("正在启动 %s 并%s...", lspName, actionZh),
+				fmt.Sprintf("Starting %s to %s...", lspName, actionEn),
+			)
+		} else {
+			a.statusMsg = a.tr("正在"+actionZh+"...", "Looking up "+actionEn+"...")
+		}
+	}
+	return ctx, cancel, seq
+}
+
+func (a *App) formatNavError(doc *engine.Document, err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		lspName := "LSP"
+		progress := ""
+		if doc != nil {
+			if name, _ := a.eng.LSPStatusForDoc(doc); name != "" {
+				lspName = name
+			}
+			progress = a.eng.LSPProgressForDoc(doc)
+		}
+		if progress != "" {
+			return a.tr(
+				fmt.Sprintf("%s 仍在索引大项目（%s），跳转超时，请稍后重试", lspName, progress),
+				fmt.Sprintf("%s is still indexing (%s); navigation timed out, please retry", lspName, progress),
+			)
+		}
+		return a.tr(
+			fmt.Sprintf("%s 加载大项目耗时较长，跳转超时，请稍后重试", lspName),
+			fmt.Sprintf("%s is taking longer to index the workspace; navigation timed out, please retry", lspName),
+		)
+	}
+	return err.Error()
+}
+
 func (a *App) smartJump(doc *engine.Document, offset int) {
+	if doc == nil {
+		return
+	}
+	ctx, cancel, seq := a.beginNavRequest(doc, "查找定义", "definition")
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		res, err := a.eng.SmartDefinitionAtOffset(ctx, doc, offset)
 		if a.win == nil {
 			return
 		}
 		a.win.Update(func() {
+			if seq != a.navSeq {
+				return
+			}
+			a.navCancel = nil
 			if err != nil {
-				a.statusMsg = "Jump failed: " + err.Error()
-				a.notifyToast(a.tr("跳转失败", "Navigation Failed"), err.Error(), "warning")
+				if errors.Is(err, context.Canceled) {
+					return
+				}
+				msg := a.formatNavError(doc, err)
+				a.statusMsg = "Jump failed: " + msg
+				a.notifyToast(a.tr("跳转失败", "Navigation Failed"), msg, "warning")
 				return
 			}
 			if res.IsSelfDeclaration {
@@ -1431,17 +1523,28 @@ func (a *App) smartJump(doc *engine.Document, offset int) {
 }
 
 func (a *App) jumpImplementations(doc *engine.Document, offset int) {
+	if doc == nil {
+		return
+	}
+	ctx, cancel, seq := a.beginNavRequest(doc, "查找实现", "implementations")
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		locs, err := a.eng.ImplementationsAtOffset(ctx, doc, offset)
 		if a.win == nil {
 			return
 		}
 		a.win.Update(func() {
+			if seq != a.navSeq {
+				return
+			}
+			a.navCancel = nil
 			if err != nil {
-				a.statusMsg = "Implementation: " + err.Error()
-				a.notifyToast(a.tr("查找实现失败", "Implementation Lookup Failed"), err.Error(), "warning")
+				if errors.Is(err, context.Canceled) {
+					return
+				}
+				msg := a.formatNavError(doc, err)
+				a.statusMsg = "Implementation: " + msg
+				a.notifyToast(a.tr("查找实现失败", "Implementation Lookup Failed"), msg, "warning")
 				return
 			}
 			if len(locs) == 0 {
@@ -1467,17 +1570,28 @@ func (a *App) jumpImplementations(doc *engine.Document, offset int) {
 }
 
 func (a *App) jumpRawDefinition(doc *engine.Document, offset int) {
+	if doc == nil {
+		return
+	}
+	ctx, cancel, seq := a.beginNavRequest(doc, "查找声明", "declaration")
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		locs, err := a.eng.DefinitionAtOffset(ctx, doc, offset)
 		if a.win == nil {
 			return
 		}
 		a.win.Update(func() {
+			if seq != a.navSeq {
+				return
+			}
+			a.navCancel = nil
 			if err != nil {
-				a.statusMsg = "Definition: " + err.Error()
-				a.notifyToast(a.tr("跳转定义失败", "Definition Lookup Failed"), err.Error(), "warning")
+				if errors.Is(err, context.Canceled) {
+					return
+				}
+				msg := a.formatNavError(doc, err)
+				a.statusMsg = "Definition: " + msg
+				a.notifyToast(a.tr("跳转定义失败", "Definition Lookup Failed"), msg, "warning")
 				return
 			}
 			if len(locs) == 0 {
@@ -1599,6 +1713,22 @@ func (a *App) scheduleLSPSync(doc *engine.Document) {
 }
 
 func (a *App) stopAllTimers() {
+	a.cancelPendingNav()
+	a.usagesSeq++
+	if a.usagesCancel != nil {
+		a.usagesCancel()
+		a.usagesCancel = nil
+	}
+	a.peekDefSeq++
+	if a.peekDefCancel != nil {
+		a.peekDefCancel()
+		a.peekDefCancel = nil
+	}
+	a.searchSeq++
+	if a.searchCancel != nil {
+		a.searchCancel()
+		a.searchCancel = nil
+	}
 	a.syncMu.Lock()
 	for k, t := range a.syncTimers {
 		t.Stop()
@@ -1945,11 +2075,17 @@ func (a *App) loadGitDiffIntoTab(dt *diffTab) {
 	if dt == nil || a.gitRepo == nil {
 		return
 	}
+	dt.loadSeq++
+	seq := dt.loadSeq
 	dt.Loading = true
 	dt.Err = ""
 	ignoreWS := a.cfg.DiffIgnoreWhitespace
+	timeout := 10 * time.Second
+	if dt.Kind == diffTabAllChanges || dt.Kind == diffTabStash {
+		timeout = 20 * time.Second
+	}
 	run := func() (*git.FileDiffResult, []git.FileDiffData, []git.BlameLine, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		switch dt.Kind {
 		case diffTabAllChanges:
@@ -1992,6 +2128,9 @@ func (a *App) loadGitDiffIntoTab(dt *diffTab) {
 			return
 		}
 		a.win.Update(func() {
+			if dt.loadSeq != seq {
+				return
+			}
 			dt.Loading = false
 			if err != nil {
 				dt.Err = err.Error()
@@ -2732,17 +2871,25 @@ func (a *App) jumpTypeDefinition(doc *engine.Document, offset int) {
 	if doc == nil {
 		return
 	}
+	ctx, cancel, seq := a.beginNavRequest(doc, "查找类型定义", "type definition")
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
 		locs, err := a.eng.TypeDefinitionAtOffset(ctx, doc, offset)
 		if a.win == nil {
 			return
 		}
 		a.win.Update(func() {
+			if seq != a.navSeq {
+				return
+			}
+			a.navCancel = nil
 			if err != nil {
-				a.statusMsg = "Type definition: " + err.Error()
-				a.notifyToast(a.tr("跳转类型定义失败", "Type Definition Failed"), err.Error(), "warning")
+				if errors.Is(err, context.Canceled) {
+					return
+				}
+				msg := a.formatNavError(doc, err)
+				a.statusMsg = "Type definition: " + msg
+				a.notifyToast(a.tr("跳转类型定义失败", "Type Definition Failed"), msg, "warning")
 				return
 			}
 			if len(locs) == 0 {
@@ -3197,7 +3344,7 @@ func (a *App) workspaceColumn(c *ui.Context, p theme.Palette, tab *editorTab) {
 }
 
 func (a *App) formatTab(tab *editorTab) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), lspFormatTimeout)
 	defer cancel()
 	res, err := a.eng.FormatFile(ctx, tab.doc.AbsPath)
 	if a.win == nil {
@@ -3216,7 +3363,7 @@ func (a *App) formatTab(tab *editorTab) {
 }
 
 func (a *App) formatAndSaveTab(tab *editorTab) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), lspFormatTimeout)
 	defer cancel()
 	res, fmtErr := a.eng.FormatFile(ctx, tab.doc.AbsPath)
 	saveErr := a.eng.SaveFile(ctx, tab.doc.AbsPath)

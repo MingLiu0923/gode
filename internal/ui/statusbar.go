@@ -413,13 +413,16 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 			if a.cfg.ModuleEnabled("lsp") {
 				lspName := ""
 				lspStat := ""
+				lspProgress := ""
 				if tab != nil && tab.doc != nil {
 					lspName, lspStat = a.eng.LSPStatusForDoc(tab.doc)
+					lspProgress = a.eng.LSPProgressForDoc(tab.doc)
 				} else {
 					lspName, lspStat = a.eng.LSPStatusForLanguage("go")
+					lspProgress = a.eng.LSPProgressForLanguage("go")
 				}
 				if lspName != "" && lspStat != "" && lspStat != "idle" {
-					lspBusy := strings.Contains(lspStat, "start") || strings.Contains(lspStat, "index")
+					lspBusy := strings.Contains(lspStat, "start") || strings.Contains(lspStat, "index") || lspProgress != ""
 					lspDot := p.TextDim
 					if strings.Contains(lspStat, "ready") || strings.Contains(lspStat, "connected") {
 						lspDot = p.Success
@@ -428,9 +431,13 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					} else if strings.Contains(lspStat, "err") || strings.Contains(lspStat, "fail") || strings.Contains(lspStat, "unavailable") || strings.Contains(lspStat, "not installed") {
 						lspDot = p.Error
 					}
+					lspTip := fmt.Sprintf("%s · %s", lspName, lspStat)
+					if lspProgress != "" {
+						lspTip = fmt.Sprintf("%s · %s (%s)", lspName, lspStat, lspProgress)
+					}
 					lspBtn := ui.Row(c.Key("sb-lsp")).Height(26).Padding(0, 7).Gap(6).AlignItems(ui.Center).
 						Shrink(0).Radius(5).Cursor(ui.CursorPointer).Transition(theme.HoverTransition()).
-						Tooltip(fmt.Sprintf("%s · %s", lspName, lspStat))
+						Tooltip(lspTip)
 					if lspBtn.Hovered() {
 						lspBtn.Background(p.Hover)
 					}

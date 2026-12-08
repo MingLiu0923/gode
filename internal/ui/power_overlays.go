@@ -2,12 +2,12 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -130,7 +130,7 @@ func (a *App) queryWorkspaceSymbols(query string) {
 	a.wsSymbolsLoading = true
 	a.wsSymbolsErr = ""
 	if a.win == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), lspWorkspaceSymbolTimeout)
 		defer cancel()
 		items, err := a.eng.WorkspaceSymbols(ctx, query)
 		a.wsSymbolsLoading = false
@@ -142,7 +142,7 @@ func (a *App) queryWorkspaceSymbols(query string) {
 		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), lspWorkspaceSymbolTimeout)
 		defer cancel()
 		items, err := a.eng.WorkspaceSymbols(ctx, query)
 		if a.win == nil {
@@ -360,6 +360,13 @@ func (a *App) openQuickDefinitionPeek(doc *engine.Document, offset int) {
 	if doc == nil {
 		return
 	}
+	a.peekDefSeq++
+	seq := a.peekDefSeq
+	if a.peekDefCancel != nil {
+		a.peekDefCancel()
+		a.peekDefCancel = nil
+	}
+
 	a.peekDefOpen = true
 	a.peekDefLoading = true
 	a.peekDefErr = ""
@@ -371,7 +378,10 @@ func (a *App) openQuickDefinitionPeek(doc *engine.Document, offset int) {
 	applyResult := func(res *engine.SmartNavResult, err error) {
 		a.peekDefLoading = false
 		if err != nil {
-			a.peekDefErr = err.Error()
+			if errors.Is(err, context.Canceled) {
+				return
+			}
+			a.peekDefErr = a.formatNavError(doc, err)
 			return
 		}
 		var target *engine.LocationInfo
@@ -392,20 +402,25 @@ func (a *App) openQuickDefinitionPeek(doc *engine.Document, offset int) {
 	}
 
 	if a.win == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), lspPeekTimeout)
 		defer cancel()
 		res, err := a.eng.SmartDefinitionAtOffset(ctx, doc, offset)
 		applyResult(res, err)
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), lspPeekTimeout)
+	a.peekDefCancel = cancel
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		res, err := a.eng.SmartDefinitionAtOffset(ctx, doc, offset)
 		if a.win == nil {
 			return
 		}
 		a.win.Update(func() {
+			if seq != a.peekDefSeq {
+				return
+			}
+			a.peekDefCancel = nil
 			applyResult(res, err)
 		})
 	}()

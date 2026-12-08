@@ -1390,7 +1390,7 @@ func (a *App) settingsGoLSPPage(c *ui.Context, p theme.Palette) {
 					if wincPillBtn(c, p, "lsp-start:"+it.key, a.tr("启动", "Start"), false) {
 						key := it.key
 						go func() {
-							ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+							ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 							defer cancel()
 							err := a.eng.StartLSPByKey(ctx, key)
 							if a.win != nil {

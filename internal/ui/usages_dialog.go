@@ -2,10 +2,10 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -19,26 +19,41 @@ func (a *App) findUsages(doc *engine.Document, offset int) {
 	if doc == nil {
 		return
 	}
+	a.usagesSeq++
+	seq := a.usagesSeq
+	if a.usagesCancel != nil {
+		a.usagesCancel()
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), lspUsagesTimeout)
+	a.usagesCancel = cancel
+
 	a.usagesOpen = true
 	a.usagesLoading = true
 	a.usagesErr = ""
 	a.usagesSelIdx = 0
 	a.usagesFilter = "all"
-	a.statusMsg = "正在通过 gopls 查找用法..."
+	a.statusMsg = a.tr("正在通过语言服务器查找用法...", "Finding usages via LSP...")
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		res, err := a.eng.ReferencesAtOffset(ctx, doc, offset, true)
 		if a.win == nil {
 			return
 		}
 		a.win.Update(func() {
+			if seq != a.usagesSeq {
+				return
+			}
+			a.usagesCancel = nil
 			a.usagesLoading = false
 			if err != nil {
-				a.usagesErr = err.Error()
+				if errors.Is(err, context.Canceled) {
+					return
+				}
+				msg := a.formatNavError(doc, err)
+				a.usagesErr = msg
 				a.usagesItems = nil
-				a.statusMsg = "Find Usages 失败: " + err.Error()
+				a.statusMsg = "Find Usages 失败: " + msg
 				return
 			}
 			a.usagesSymbol = res.Symbol

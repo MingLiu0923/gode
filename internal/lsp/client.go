@@ -104,11 +104,34 @@ type Client struct {
 	applyMu       sync.RWMutex
 	onApplyEdit   func(edit WorkspaceEdit) error
 
+	progressMu    sync.RWMutex
+	progressOrder []string
+	progressItems map[string]progressEntry
+	progressLast  string
+	onProgress    func(summary string)
+
 	closing     atomic.Bool
 	closed      atomic.Bool
 	done        chan struct{}
 	buildFlags  []string
 	readyStatus string
+}
+
+type progressEntry struct {
+	title   string
+	message string
+}
+
+const defaultGoplsMemLimit = "2GiB"
+
+func applyGoplsMemoryEnv(env []string) []string {
+	// Keep Go's default GOGC for gopls so large workspaces don't thrash GC
+	// during initial package loading and cross-workspace symbol/method indexing,
+	// while still bounding runaway heap growth with a generous soft GOMEMLIMIT.
+	if os.Getenv("GOMEMLIMIT") == "" {
+		env = appendOrReplaceEnv(env, "GOMEMLIMIT", defaultGoplsMemLimit)
+	}
+	return env
 }
 
 // Start spawns the configured LSP server and completes the initialize handshake.
@@ -172,14 +195,9 @@ func Start(ctx context.Context, cfg ServerConfig, rootDir string, onDiag func(ur
 		if goBin := ResolveBinary("go"); goBin != "" {
 			env = ensureEnvPathDir(env, filepath.Dir(goBin))
 		}
-		if os.Getenv("GOGC") == "" {
-			env = appendOrReplaceEnv(env, "GOGC", "50")
-		}
-		if os.Getenv("GOMEMLIMIT") == "" {
-			env = appendOrReplaceEnv(env, "GOMEMLIMIT", "300MiB")
-		}
+		env = applyGoplsMemoryEnv(env)
 	}
-	if cfg.LanguageID == "go" && !cfg.DisableAutoModReadonly && hasInconsistentVendor(absRoot) {
+	if cfg.LanguageID == "go" && !cfg.DisableAutoModReadonly && hasInconsistentVendorCtx(ctx, absRoot) {
 		initBuildFlags = []string{"-mod=readonly"}
 		env = appendOrReplaceEnv(env, "GOFLAGS", appendModReadonly(os.Getenv("GOFLAGS")))
 		readyStatus = "ready (-mod=readonly)"
@@ -203,6 +221,7 @@ func Start(ctx context.Context, cfg ServerConfig, rootDir string, onDiag func(ur
 		stdout:        bufio.NewReaderSize(stdout, 64*1024),
 		stderr:        boundedBuffer{max: maxStderrBytes},
 		pending:       make(map[int64]chan pendingResponse),
+		progressItems: make(map[string]progressEntry),
 		onDiagnostics: onDiag,
 		onStatus:      onStatus,
 		done:          make(chan struct{}),
@@ -243,16 +262,32 @@ func (c *Client) SetApplyEditHandler(fn func(edit WorkspaceEdit) error) {
 	c.applyMu.Unlock()
 }
 
+// SetProgressHandler registers a callback invoked whenever the server's active
+// $/progress work-done summary changes (non-empty while indexing/loading, empty when idle).
+func (c *Client) SetProgressHandler(fn func(summary string)) {
+	c.progressMu.Lock()
+	c.onProgress = fn
+	c.progressMu.Unlock()
+}
+
+// ProgressStatus returns the current active LSP work-done progress label
+// (e.g. "Loading packages..."), or "" when the server is idle.
+func (c *Client) ProgressStatus() string {
+	c.progressMu.RLock()
+	defer c.progressMu.RUnlock()
+	return c.progressSummaryLocked()
+}
+
 // HasInconsistentVendor reports whether rootDir has a stale vendor/ directory
 // that causes `go` commands to fail with "inconsistent vendoring" unless
 // `-mod=readonly` is passed.
 func HasInconsistentVendor(rootDir string) bool {
-	return hasInconsistentVendor(rootDir)
+	return hasInconsistentVendorCtx(context.Background(), rootDir)
 }
 
-// hasInconsistentVendor checks whether a Go module contains a vendor directory
+// hasInconsistentVendorCtx checks whether a Go module contains a vendor directory
 // that causes `go list` to fail with inconsistent vendoring.
-func hasInconsistentVendor(rootDir string) bool {
+func hasInconsistentVendorCtx(ctx context.Context, rootDir string) bool {
 	if _, err := os.Stat(filepath.Join(rootDir, "vendor", "modules.txt")); err != nil {
 		return false
 	}
@@ -263,7 +298,12 @@ func hasInconsistentVendor(rootDir string) bool {
 	if goBin == "" {
 		goBin = "go"
 	}
-	cmd := exec.Command(goBin, "list", "-e", ".")
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(checkCtx, goBin, "list", "-e", ".")
 	cmd.Dir = rootDir
 	if filepath.IsAbs(goBin) {
 		cmd.Env = ensureEnvPathDir(os.Environ(), filepath.Dir(goBin))
@@ -440,6 +480,9 @@ func (c *Client) initialize(ctx context.Context) error {
 					},
 				},
 			},
+			"window": map[string]any{
+				"workDoneProgress": true,
+			},
 			"workspace": map[string]any{
 				"applyEdit":        true,
 				"workspaceFolders": true,
@@ -520,6 +563,9 @@ func (c *Client) Call(ctx context.Context, method string, params any, out any) e
 	if c.closed.Load() {
 		return errors.New("lsp client closed")
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	id := c.nextID.Add(1)
 	rawID := json.RawMessage(strconv.FormatInt(id, 10))
@@ -565,6 +611,11 @@ func (c *Client) Call(ctx context.Context, method string, params any, out any) e
 		c.pendingMu.Lock()
 		delete(c.pending, id)
 		c.pendingMu.Unlock()
+		if !c.closing.Load() && !c.closed.Load() {
+			go func(cancelID int64) {
+				_ = c.Notify("$/cancelRequest", map[string]any{"id": cancelID})
+			}(id)
+		}
 		return ctx.Err()
 	case <-c.done:
 		return errors.New("lsp server exited")
@@ -610,6 +661,7 @@ func (c *Client) writeMessage(msg any) error {
 func (c *Client) readLoop() {
 	defer func() {
 		close(c.done)
+		c.clearProgress()
 		c.failAllPending(errors.New("lsp server closed"))
 		if c.onStatus != nil {
 			c.onStatus("disconnected")
@@ -776,6 +828,8 @@ func (c *Client) handleNotification(msg rpcMessage) {
 		if err := json.Unmarshal(msg.Params, &p); err == nil && c.onDiagnostics != nil {
 			c.onDiagnostics(p.URI, p.Diagnostics)
 		}
+	case "$/progress":
+		c.handleProgress(msg.Params)
 	case "window/showMessage":
 		var p struct {
 			Type    int    `json:"type"`
@@ -788,6 +842,106 @@ func (c *Client) handleNotification(msg rpcMessage) {
 			}
 		}
 	}
+}
+
+func (c *Client) handleProgress(raw json.RawMessage) {
+	var p struct {
+		Token json.RawMessage `json:"token"`
+		Value struct {
+			Kind    string `json:"kind"`
+			Title   string `json:"title"`
+			Message string `json:"message"`
+		} `json:"value"`
+	}
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return
+	}
+	token := strings.TrimSpace(string(p.Token))
+	if token == "" {
+		return
+	}
+
+	c.progressMu.Lock()
+	if c.progressItems == nil {
+		c.progressItems = make(map[string]progressEntry)
+	}
+	switch p.Value.Kind {
+	case "begin":
+		if _, exists := c.progressItems[token]; !exists {
+			c.progressOrder = append(c.progressOrder, token)
+		}
+		c.progressItems[token] = progressEntry{
+			title:   strings.TrimSpace(p.Value.Title),
+			message: strings.TrimSpace(p.Value.Message),
+		}
+	case "report":
+		cur, exists := c.progressItems[token]
+		if !exists {
+			c.progressOrder = append(c.progressOrder, token)
+		}
+		if t := strings.TrimSpace(p.Value.Title); t != "" {
+			cur.title = t
+		}
+		if m := strings.TrimSpace(p.Value.Message); m != "" {
+			cur.message = m
+		}
+		c.progressItems[token] = cur
+	case "end":
+		delete(c.progressItems, token)
+		for i, tok := range c.progressOrder {
+			if tok == token {
+				c.progressOrder = append(c.progressOrder[:i], c.progressOrder[i+1:]...)
+				break
+			}
+		}
+	default:
+		c.progressMu.Unlock()
+		return
+	}
+	summary := c.progressSummaryLocked()
+	changed := summary != c.progressLast
+	if changed {
+		c.progressLast = summary
+	}
+	fn := c.onProgress
+	c.progressMu.Unlock()
+
+	if changed && fn != nil {
+		fn(summary)
+	}
+}
+
+func (c *Client) clearProgress() {
+	c.progressMu.Lock()
+	c.progressOrder = nil
+	c.progressItems = nil
+	changed := c.progressLast != ""
+	c.progressLast = ""
+	fn := c.onProgress
+	c.progressMu.Unlock()
+	if changed && fn != nil {
+		fn("")
+	}
+}
+
+func (c *Client) progressSummaryLocked() string {
+	for i := len(c.progressOrder) - 1; i >= 0; i-- {
+		ent, ok := c.progressItems[c.progressOrder[i]]
+		if !ok {
+			continue
+		}
+		if ent.title != "" && ent.message != "" && !strings.EqualFold(ent.title, ent.message) {
+			return ent.title + ": " + ent.message
+		}
+		if ent.title != "" {
+			return ent.title
+		}
+		if ent.message != "" {
+			return ent.message
+		}
+		return "indexing"
+	}
+	return ""
 }
 
 func (c *Client) failAllPending(err error) {

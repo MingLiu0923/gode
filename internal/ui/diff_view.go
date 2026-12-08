@@ -47,12 +47,78 @@ func tokenizeLineCached(langName string, tok editor.Tokenizer, line string) []ed
 	toks, _ := tok.Tokenize(line, 0, nil)
 	cp := append([]editor.Token(nil), toks...)
 	diffTokenCacheMu.Lock()
-	if len(diffTokenCache) >= 2048 {
+	if len(diffTokenCache) >= 8192 {
 		clear(diffTokenCache)
 	}
 	diffTokenCache[key] = cp
 	diffTokenCacheMu.Unlock()
 	return cp
+}
+
+const (
+	diffDefaultViewportH float32 = 900
+	diffViewportOverscan float32 = 360
+)
+
+func diffScrollViewport(scrollEl ui.Element, scrollSt *ui.ScrollState) (visTop, visBottom float32) {
+	viewH := scrollEl.Bounds().H
+	if viewH <= 0 {
+		viewH = diffDefaultViewportH
+	}
+	var sy float32
+	if scrollSt != nil {
+		sy = scrollSt.Y
+	}
+	visTop = sy - diffViewportOverscan
+	if visTop < 0 {
+		visTop = 0
+	}
+	visBottom = sy + viewH + diffViewportOverscan
+	return visTop, visBottom
+}
+
+// visibleRowRange computes the half-open slice index range [start, end) of fixed-height
+// rows starting at baseY that intersect the viewport [visTop, visBottom).
+func visibleRowRange(baseY, rowH float32, count int, visTop, visBottom float32) (start, end int) {
+	if count <= 0 || rowH <= 0 {
+		return 0, 0
+	}
+	blockEnd := baseY + float32(count)*rowH
+	if blockEnd <= visTop || baseY >= visBottom {
+		return 0, 0
+	}
+	start = 0
+	if visTop > baseY {
+		start = int((visTop - baseY) / rowH)
+	}
+	end = count
+	if visBottom < blockEnd {
+		end = int((visBottom-baseY)/rowH) + 1
+	}
+	if start < 0 {
+		start = 0
+	}
+	if end > count {
+		end = count
+	}
+	if start >= end {
+		return 0, 0
+	}
+	return start, end
+}
+
+func lookupBlameLine(blames []git.BlameLine, lineNum int) *git.BlameLine {
+	if len(blames) == 0 || lineNum <= 0 {
+		return nil
+	}
+	if idx := lineNum - 1; idx >= 0 && idx < len(blames) && blames[idx].Line == lineNum {
+		return &blames[idx]
+	}
+	i := sort.Search(len(blames), func(i int) bool { return blames[i].Line >= lineNum })
+	if i < len(blames) && blames[i].Line == lineNum {
+		return &blames[i]
+	}
+	return nil
 }
 
 type diffScrollKey struct {
@@ -1040,11 +1106,12 @@ func (a *App) diffTabView(c *ui.Context, p theme.Palette, dt *diffTab) {
 	allExpanded := dt.ExpandedGaps["fold-all"]
 
 	// Precompute hunk Y anchors so Prev/Next hunk buttons & Right-Edge Overview Bar scroll accurately.
+	inlineMode := a.diffLayout == 1
 	var bands []diffRibbonBand
 	var totalH float32
 	var hunkLayouts []diffHunkPlan
 	if res != nil && len(res.Hunks) > 0 {
-		hunkLayouts, bands, totalH = a.planFileDiffLayout(dt, res, false)
+		hunkLayouts, bands, totalH = a.planFileDiffLayout(dt, res, false, inlineMode)
 	}
 
 	// Single clean 28px Winc Diff Sub-Header (matches winc_diff_view.png!)
@@ -1090,11 +1157,13 @@ func (a *App) diffTabView(c *ui.Context, p theme.Palette, dt *diffTab) {
 
 	// Main diff content + Right-Edge 8px Diff Overview Bar
 	ui.Row(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
-		ui.Scroll(c.Key("diff-scroll:" + dt.Key)).TrackScroll(scrollSt).Grow(1).MinWidth(0).FillHeight().Children(func() {
-			if a.diffLayout == 1 {
-				a.renderFileInlineDiff(c, p, dt, res, 0, hunkLayouts, false)
+		scrollEl := ui.Scroll(c.Key("diff-scroll:" + dt.Key)).TrackScroll(scrollSt).Grow(1).MinWidth(0).FillHeight()
+		visTop, visBottom := diffScrollViewport(scrollEl, scrollSt)
+		scrollEl.Children(func() {
+			if inlineMode {
+				a.renderFileInlineDiff(c, p, dt, res, 0, hunkLayouts, false, visTop, visBottom)
 			} else {
-				a.renderFileSplitBezierDiff(c, p, dt, res, 0, hunkLayouts, bands, totalH, false)
+				a.renderFileSplitBezierDiff(c, p, dt, res, 0, hunkLayouts, bands, totalH, false, visTop, visBottom)
 			}
 		})
 		a.renderDiffOverviewBar(c, p, "ov:"+dt.Key, bands, totalH, dt.FocusHunk, scrollSt)
@@ -1423,39 +1492,45 @@ func (a *App) renderMultiFileDiffTab(c *ui.Context, p theme.Palette, dt *diffTab
 		return
 	}
 
-	// Precompute aggregate overview bands across all expanded files.
+	// Precompute aggregate layout & overview bands across all files for O(visible) virtualization.
+	inlineMode := a.diffLayout == 1
 	type fileEntryPlan struct {
-		file      git.FileDiffData
+		file      *git.FileDiffData
 		collapsed bool
 		layouts   []diffHunkPlan
 		bands     []diffRibbonBand
-		height    float32
+		y0        float32
+		bodyY0    float32
+		bodyH     float32
+		entryH    float32
 	}
 	plans := make([]fileEntryPlan, len(files))
 	var aggBands []diffRibbonBand
 	var aggY float32
 	for fi := range files {
-		f := files[fi]
+		f := &files[fi]
 		collapseKey := "collapse-file:" + f.RelPath
 		collapsed := dt.ExpandedGaps[collapseKey]
-		aggY += 30 // collapsible file header bar
-		ep := fileEntryPlan{file: f, collapsed: collapsed}
+		y0 := aggY
+		bodyY0 := y0 + 30 // 30px collapsible file header bar
+		ep := fileEntryPlan{file: f, collapsed: collapsed, y0: y0, bodyY0: bodyY0}
 		if !collapsed && !f.Binary && len(f.Hunks) > 0 {
-			ep.layouts, ep.bands, ep.height = a.planFileDiffLayout(dt, &f, readOnly)
+			ep.layouts, ep.bands, ep.bodyH = a.planFileDiffLayout(dt, f, readOnly, inlineMode)
 			for _, b := range ep.bands {
 				aggBands = append(aggBands, diffRibbonBand{
 					hunkIdx: b.hunkIdx,
 					kind:    b.kind,
-					ly0:     aggY + b.ly0,
-					ly1:     aggY + b.ly1,
-					ry0:     aggY + b.ry0,
-					ry1:     aggY + b.ry1,
+					ly0:     bodyY0 + b.ly0,
+					ly1:     bodyY0 + b.ly1,
+					ry0:     bodyY0 + b.ry0,
+					ry1:     bodyY0 + b.ry1,
 				})
 			}
-			aggY += ep.height
-		} else if !collapsed {
-			aggY += 28
+		} else if !collapsed && f.Binary {
+			ep.bodyH = 28
 		}
+		ep.entryH = 30 + ep.bodyH
+		aggY = y0 + ep.entryH
 		plans[fi] = ep
 	}
 	if aggY < 40 {
@@ -1463,10 +1538,25 @@ func (a *App) renderMultiFileDiffTab(c *ui.Context, p theme.Palette, dt *diffTab
 	}
 
 	ui.Row(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
-		ui.Scroll(c.Key("diff-mscroll:" + dt.Key)).TrackScroll(scrollSt).Grow(1).MinWidth(0).FillHeight().Children(func() {
+		scrollEl := ui.Scroll(c.Key("diff-mscroll:" + dt.Key)).TrackScroll(scrollSt).Grow(1).MinWidth(0).FillHeight()
+		visTop, visBottom := diffScrollViewport(scrollEl, scrollSt)
+		scrollEl.Children(func() {
 			ui.Column(c).FillWidth().Padding(0, 0, 28, 0).Children(func() {
+				var pendingSpacer float32
+				flushSpacer := func() {
+					if pendingSpacer > 0 {
+						ui.Box(c).Height(pendingSpacer).FillWidth()
+						pendingSpacer = 0
+					}
+				}
 				for fi := range plans {
 					ep := plans[fi]
+					if ep.y0+ep.entryH <= visTop || ep.y0 >= visBottom {
+						pendingSpacer += ep.entryH
+						continue
+					}
+					flushSpacer()
+
 					f := ep.file
 					collapseKey := "collapse-file:" + f.RelPath
 
@@ -1540,13 +1630,19 @@ func (a *App) renderMultiFileDiffTab(c *ui.Context, p theme.Palette, dt *diffTab
 					if len(f.Hunks) == 0 {
 						continue
 					}
-					fCopy := f
-					if a.diffLayout == 1 {
-						a.renderFileInlineDiff(c, p, dt, &fCopy, fi, ep.layouts, readOnly)
+					localVisTop := visTop - ep.bodyY0
+					localVisBottom := visBottom - ep.bodyY0
+					if ep.bodyH <= localVisTop || 0 >= localVisBottom {
+						pendingSpacer += ep.bodyH
+						continue
+					}
+					if inlineMode {
+						a.renderFileInlineDiff(c, p, dt, f, fi, ep.layouts, readOnly, localVisTop, localVisBottom)
 					} else {
-						a.renderFileSplitBezierDiff(c, p, dt, &fCopy, fi, ep.layouts, ep.bands, ep.height, readOnly)
+						a.renderFileSplitBezierDiff(c, p, dt, f, fi, ep.layouts, ep.bands, ep.bodyH, readOnly, localVisTop, localVisBottom)
 					}
 				}
+				flushSpacer()
 			})
 		})
 		a.renderDiffOverviewBar(c, p, "ov:"+dt.Key, aggBands, aggY, -1, scrollSt)
@@ -1570,8 +1666,8 @@ type diffGapSpec struct {
 	oldFrom   int // 1-based inclusive
 	newFrom   int // 1-based inclusive
 	expanded  bool
-	oldLines  []string
-	newLines  []string
+	oldLines  []string // full file lines reference (indexed by oldFrom-1+i)
+	newLines  []string // full file lines reference (indexed by newFrom-1+i)
 	showLines int
 }
 
@@ -1580,20 +1676,33 @@ type diffHunkPlan struct {
 	selKey    string
 	selCount  int
 	selBarH   float32
+	leftY0    float32
+	leftH     float32
+	rightY0   float32
+	rightH    float32
+	inlineY0  float32
+	inlineH   float32
 }
 
-func (a *App) planFileDiffLayout(dt *diffTab, res *git.FileDiffResult, readOnly bool) ([]diffHunkPlan, []diffRibbonBand, float32) {
+func (a *App) planFileDiffLayout(dt *diffTab, res *git.FileDiffResult, readOnly bool, inlineMode bool) ([]diffHunkPlan, []diffRibbonBand, float32) {
 	const lh = theme.CodeLineHeight
 	const selBarH float32 = 28
+	const inlineHdrH float32 = 24
 
 	allExpanded := dt != nil && dt.ExpandedGaps["fold-all"]
-	oldFileLines, newFileLines, linesLoaded := a.peekDiffFileLines(res.RelPath, res.Staged)
+	var oldFileLines, newFileLines []string
+	var linesLoaded bool
+	if dt != nil && len(dt.ExpandedGaps) > 0 {
+		oldFileLines, newFileLines, linesLoaded = a.peekDiffFileLines(res.RelPath, res.Staged)
+	}
 
 	plans := make([]diffHunkPlan, len(res.Hunks))
 	bands := make([]diffRibbonBand, 0, len(res.Hunks))
-	var lY, rY float32
+	var lY, rY, inY float32
 
 	for hi, h := range res.Hunks {
+		hLeftY0, hRightY0, hInY0 := lY, rY, inY
+
 		curOldStart := h.OldStart - len(h.CtxBefore)
 		curNewStart := h.NewStart - len(h.CtxBefore)
 		if curOldStart < 1 {
@@ -1637,21 +1746,29 @@ func (a *App) planFileDiffLayout(dt *diffTab, res *git.FileDiffResult, readOnly 
 			if isExp && linesLoaded {
 				show := min(gap.count, 500) // safety cap for huge files
 				gap.showLines = show
-				gap.oldLines = sliceLinesRange(oldFileLines, gap.oldFrom, show)
-				gap.newLines = sliceLinesRange(newFileLines, gap.newFrom, show)
+				gap.oldLines = gapLineSubslice(oldFileLines, gap.oldFrom, show)
+				gap.newLines = gapLineSubslice(newFileLines, gap.newFrom, show)
 				// 1 collapse header row + expanded unchanged lines
-				lY += lh + float32(show)*lh
-				rY += lh + float32(show)*lh
+				gapH := lh + float32(show)*lh
+				lY += gapH
+				rY += gapH
+				inY += gapH
 			} else {
 				// Collapsed fold bar row (exact 1 row height)
 				lY += lh
 				rY += lh
+				inY += lh
 			}
+		}
+
+		if !readOnly {
+			inY += inlineHdrH
 		}
 
 		ctxBeforeH := float32(len(h.CtxBefore)) * lh
 		lY += ctxBeforeH
 		rY += ctxBeforeH
+		inY += ctxBeforeH
 
 		selKey := fmt.Sprintf("%s#%d", res.RelPath, hi)
 		selCount := 0
@@ -1670,50 +1787,65 @@ func (a *App) planFileDiffLayout(dt *diffTab, res *git.FileDiffResult, readOnly 
 		}
 
 		ly0, ry0 := lY, rY
+		inBandY0 := inY
 		if len(h.LeftLines) > 0 {
-			lY += float32(len(h.LeftLines)) * lh
+			lH := float32(len(h.LeftLines)) * lh
+			lY += lH
+			inY += lH
 		} else {
 			lY += 2
 		}
 		if len(h.RightLines) > 0 {
-			rY += float32(len(h.RightLines)) * lh
+			rH := float32(len(h.RightLines)) * lh
+			rY += rH
+			inY += rH
 		} else {
 			rY += 2
 		}
-		bands = append(bands, diffRibbonBand{
-			hunkIdx: hi,
-			kind:    h.Kind,
-			ly0:     ly0,
-			ly1:     lY,
-			ry0:     ry0,
-			ry1:     rY,
-		})
+		if inlineMode {
+			bands = append(bands, diffRibbonBand{
+				hunkIdx: hi,
+				kind:    h.Kind,
+				ly0:     inBandY0,
+				ly1:     inY,
+				ry0:     inBandY0,
+				ry1:     inY,
+			})
+		} else {
+			bands = append(bands, diffRibbonBand{
+				hunkIdx: hi,
+				kind:    h.Kind,
+				ly0:     ly0,
+				ly1:     lY,
+				ry0:     ry0,
+				ry1:     rY,
+			})
+		}
 
 		ctxAfterH := float32(len(h.CtxAfter)) * lh
 		lY += ctxAfterH
 		rY += ctxAfterH
+		inY += ctxAfterH
 
 		plans[hi] = diffHunkPlan{
 			gapBefore: gap,
 			selKey:    selKey,
 			selCount:  selCount,
 			selBarH:   barH,
+			leftY0:    hLeftY0,
+			leftH:     lY - hLeftY0,
+			rightY0:   hRightY0,
+			rightH:    rY - hRightY0,
+			inlineY0:  hInY0,
+			inlineH:   inY - hInY0,
 		}
 	}
 
+	if inlineMode {
+		return plans, bands, inY + 20
+	}
 	totalH := max(lY, rY) + 24
 	return plans, bands, totalH
-}
-
-func sliceLinesRange(lines []string, start1, count int) []string {
-	out := make([]string, count)
-	for i := 0; i < count; i++ {
-		idx := start1 - 1 + i
-		if idx >= 0 && idx < len(lines) {
-			out[i] = lines[idx]
-		}
-	}
-	return out
 }
 
 func (a *App) renderFileSplitBezierDiff(
@@ -1726,18 +1858,23 @@ func (a *App) renderFileSplitBezierDiff(
 	bands []diffRibbonBand,
 	totalH float32,
 	readOnly bool,
+	visTop float32,
+	visBottom float32,
 ) {
+	const lh = theme.CodeLineHeight
 	rel := res.RelPath
 	langName, tok := tokenizerForPath(rel)
 	font := a.diffCodeFont()
-	blames := a.gitBlameByFile[rel]
+	showBlame := a.cfg.GutterBlame
+	var blames []git.BlameLine
+	if showBlame {
+		blames = a.gitBlameByFile[rel]
+	}
 	blameAt := func(ln int) *git.BlameLine {
-		for i := range blames {
-			if blames[i].Line == ln {
-				return &blames[i]
-			}
+		if !showBlame || len(blames) == 0 {
+			return nil
 		}
-		return nil
+		return lookupBlameLine(blames, ln)
 	}
 
 	toggleGap := func(g diffGapSpec) {
@@ -1892,100 +2029,119 @@ func (a *App) renderFileSplitBezierDiff(
 		})
 	}
 
-	renderGapGutter := func(key string, g diffGapSpec, isLeft bool) {
-		bar := ui.Row(c.Key(key)).Height(theme.CodeLineHeight).FillWidth().Center().
-			Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Cursor(ui.CursorPointer)
-		if bar.Hovered() {
-			bar.Background(p.Hover)
-		}
-		bar.Children(func() {
-			ui.Text(c, "↕").FontSize(11).TextColor(p.TextDim).SingleLine()
+	renderGapGutter := func(vc *diffVirtualCol, key string, g diffGapSpec, isLeft bool) {
+		vc.emitBlock(c, lh, func() {
+			bar := ui.Row(c.Key(key)).Height(lh).FillWidth().Center().
+				Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Cursor(ui.CursorPointer)
+			if bar.Hovered() {
+				bar.Background(p.Hover)
+			}
+			bar.Children(func() {
+				ui.Text(c, "↕").FontSize(11).TextColor(p.TextDim).SingleLine()
+			})
+			if bar.Clicked() {
+				toggleGap(g)
+			}
 		})
-		if bar.Clicked() {
-			toggleGap(g)
-		}
 		if g.expanded && g.showLines > 0 {
 			startNum := g.newFrom
 			if isLeft {
 				startNum = g.oldFrom
 			}
-			for i := 0; i < g.showLines; i++ {
+			vc.emitRows(c, g.showLines, lh, func(i int) {
 				renderSplitGutterRow(fmt.Sprintf("%s-eg-%d", key, i), git.DiffLine{Num: startNum + i}, "", isLeft, false, false, nil)
-			}
+			})
 		}
 	}
 
-	renderGapCode := func(key string, g diffGapSpec, isLeft bool, minW float32) {
-		label := fmt.Sprintf("%d %s", g.count, a.tr("行未更改", "unchanged lines"))
-		if g.expanded {
-			label = a.tr("收起 ", "Collapse ") + label
-		}
-		bar := ui.Row(c.Key(key)).Height(theme.CodeLineHeight).MinWidth(minW).FillWidth().Padding(0, 10).Gap(6).
-			AlignItems(ui.Center).Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Cursor(ui.CursorPointer)
-		if bar.Hovered() {
-			bar.Background(p.Hover)
-		}
-		bar.Children(func() {
-			ui.Text(c, label).FontSize(10.5).TextColor(p.TextDim).SingleLine()
+	renderGapCode := func(vc *diffVirtualCol, key string, g diffGapSpec, isLeft bool, minW float32) {
+		vc.emitBlock(c, lh, func() {
+			label := fmt.Sprintf("%d %s", g.count, a.tr("行未更改", "unchanged lines"))
+			if g.expanded {
+				label = a.tr("收起 ", "Collapse ") + label
+			}
+			bar := ui.Row(c.Key(key)).Height(lh).MinWidth(minW).FillWidth().Padding(0, 10).Gap(6).
+				AlignItems(ui.Center).Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Cursor(ui.CursorPointer)
+			if bar.Hovered() {
+				bar.Background(p.Hover)
+			}
+			bar.Children(func() {
+				ui.Text(c, label).FontSize(10.5).TextColor(p.TextDim).SingleLine()
+			})
+			if bar.Clicked() {
+				toggleGap(g)
+			}
 		})
-		if bar.Clicked() {
-			toggleGap(g)
-		}
 		if g.expanded && g.showLines > 0 {
 			lines := g.newLines
 			if isLeft {
 				lines = g.oldLines
 			}
-			for i := 0; i < g.showLines; i++ {
+			vc.emitRows(c, g.showLines, lh, func(i int) {
 				txt := ""
 				if i < len(lines) {
 					txt = lines[i]
 				}
 				renderSplitCodeRow(fmt.Sprintf("%s-ec-%d", key, i), git.DiffLine{Text: txt}, "", false, minW)
-			}
+			})
 		}
 	}
 
-	renderGapBlame := func(key string, g diffGapSpec) {
-		ui.Box(c.Key(key)).Height(theme.CodeLineHeight).FillWidth().Background(p.GroupBg).
-			BorderWidth(0, 1, 1, 0).BorderColor(p.Border)
+	renderGapBlame := func(vc *diffVirtualCol, key string, g diffGapSpec) {
+		vc.emitBlock(c, lh, func() {
+			ui.Box(c.Key(key)).Height(lh).FillWidth().Background(p.GroupBg).
+				BorderWidth(0, 1, 1, 0).BorderColor(p.Border)
+		})
 		if g.expanded && g.showLines > 0 {
-			for i := 0; i < g.showLines; i++ {
+			vc.emitRows(c, g.showLines, lh, func(i int) {
 				renderSplitBlameRow(fmt.Sprintf("%s-eb-%d", key, i), blameAt(g.oldFrom+i), "", false)
-			}
+			})
 		}
 	}
 
 	ui.Row(c.Key(prefix + "split-row")).FillWidth().AlignItems(ui.Start).Children(func() {
-		// LEFT PANE (HEAD / Old): optional pinned Blame + horizontally scrollable Code + right-pinned Gutter!
+		// LEFT PANE (HEAD / Old): optional pinned Blame + horizontally scrollable Code + right-pinned Gutter (all virtualized)!
 		ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Start).Children(func() {
-			if a.cfg.GutterBlame {
+			if showBlame {
 				ui.Column(c).Width(112).Shrink(0).Children(func() {
+					vc := newDiffVirtualCol(visTop, visBottom, 0)
 					for hi, h := range res.Hunks {
 						pl := plans[hi]
+						if pl.leftY0+pl.leftH <= visTop || pl.leftY0 >= visBottom {
+							vc.skip(pl.leftH)
+							continue
+						}
 						if pl.gapBefore.count > 0 {
-							renderGapBlame(fmt.Sprintf("%slgb-%d", prefix, hi), pl.gapBefore)
+							renderGapBlame(vc, fmt.Sprintf("%slgb-%d", prefix, hi), pl.gapBefore)
 						}
 						oldCtxStart := max(1, h.OldStart-len(h.CtxBefore))
-						for ci := range h.CtxBefore {
+						vc.emitRows(c, len(h.CtxBefore), lh, func(ci int) {
 							renderSplitBlameRow(fmt.Sprintf("%slbb-%d-%d", prefix, hi, ci), blameAt(oldCtxStart+ci), "", false)
-						}
+						})
 						if pl.selCount > 0 {
-							ui.Box(c).Height(28).FillWidth().Background(p.Accent.Alpha(0.10)).
-								BorderWidth(1, 1, 1, 0).BorderColor(p.Accent.Alpha(0.26))
+							vc.emitBlock(c, pl.selBarH, func() {
+								ui.Box(c).Height(28).FillWidth().Background(p.Accent.Alpha(0.10)).
+									BorderWidth(1, 1, 1, 0).BorderColor(p.Accent.Alpha(0.26))
+							})
 						}
 						if len(h.LeftLines) > 0 {
-							for li, ll := range h.LeftLines {
-								renderSplitBlameRow(fmt.Sprintf("%slbl-%d-%d", prefix, hi, li), blameAt(ll.Num), h.Kind, isLineSelected(pl.selKey, li))
-							}
+							leftLines := h.LeftLines
+							hKind := h.Kind
+							selKey := pl.selKey
+							vc.emitRows(c, len(leftLines), lh, func(li int) {
+								renderSplitBlameRow(fmt.Sprintf("%slbl-%d-%d", prefix, hi, li), blameAt(leftLines[li].Num), hKind, isLineSelected(selKey, li))
+							})
 						} else {
-							ui.Box(c).Height(2).FillWidth().Background(p.DiffAddEdge)
+							vc.emitBlock(c, 2, func() {
+								ui.Box(c).Height(2).FillWidth().Background(p.DiffAddEdge)
+							})
 						}
 						oldAfterStart := h.OldStart + len(h.LeftLines)
-						for ci := range h.CtxAfter {
+						vc.emitRows(c, len(h.CtxAfter), lh, func(ci int) {
 							renderSplitBlameRow(fmt.Sprintf("%slba-%d-%d", prefix, hi, ci), blameAt(oldAfterStart+ci), "", false)
-						}
+						})
 					}
+					vc.flush(c)
 				})
 			}
 
@@ -1993,74 +2149,106 @@ func (a *App) renderFileSplitBezierDiff(
 			leftColW := max(leftMinW, hxL.Bounds().W)
 			hxL.Children(func() {
 				ui.Column(c).MinWidth(leftColW).Children(func() {
+					vc := newDiffVirtualCol(visTop, visBottom, leftColW)
 					for hi, h := range res.Hunks {
 						pl := plans[hi]
+						if pl.leftY0+pl.leftH <= visTop || pl.leftY0 >= visBottom {
+							vc.skip(pl.leftH)
+							continue
+						}
 						if pl.gapBefore.count > 0 {
-							renderGapCode(fmt.Sprintf("%slgapc-%d", prefix, hi), pl.gapBefore, true, leftColW)
+							renderGapCode(vc, fmt.Sprintf("%slgapc-%d", prefix, hi), pl.gapBefore, true, leftColW)
 						}
-						for ci, cl := range h.CtxBefore {
-							renderSplitCodeRow(fmt.Sprintf("%slcb-%d-%d", prefix, hi, ci), cl, "", false, leftColW)
-						}
+						vc.emitRows(c, len(h.CtxBefore), lh, func(ci int) {
+							renderSplitCodeRow(fmt.Sprintf("%slcb-%d-%d", prefix, hi, ci), h.CtxBefore[ci], "", false, leftColW)
+						})
 						if pl.selCount > 0 {
-							a.renderDiffSelectionBarLeft(c, p, fmt.Sprintf("%slsel-%d", prefix, hi), dt, pl.selKey, h, pl.selCount, leftColW)
+							hCopy := h
+							vc.emitBlock(c, pl.selBarH, func() {
+								a.renderDiffSelectionBarLeft(c, p, fmt.Sprintf("%slsel-%d", prefix, hi), dt, pl.selKey, hCopy, pl.selCount, leftColW)
+							})
 						}
 						if len(h.LeftLines) > 0 {
-							for li, ll := range h.LeftLines {
-								renderSplitCodeRow(fmt.Sprintf("%sll-%d-%d", prefix, hi, li), ll, h.Kind, isLineSelected(pl.selKey, li), leftColW)
-							}
+							leftLines := h.LeftLines
+							hKind := h.Kind
+							selKey := pl.selKey
+							vc.emitRows(c, len(leftLines), lh, func(li int) {
+								renderSplitCodeRow(fmt.Sprintf("%sll-%d-%d", prefix, hi, li), leftLines[li], hKind, isLineSelected(selKey, li), leftColW)
+							})
 						} else {
-							ui.Box(c).Height(2).MinWidth(leftColW).FillWidth().Background(p.DiffAddEdge)
+							vc.emitBlock(c, 2, func() {
+								ui.Box(c).Height(2).MinWidth(leftColW).FillWidth().Background(p.DiffAddEdge)
+							})
 						}
-						for ci, cl := range h.CtxAfter {
-							renderSplitCodeRow(fmt.Sprintf("%slca-%d-%d", prefix, hi, ci), cl, "", false, leftColW)
-						}
+						vc.emitRows(c, len(h.CtxAfter), lh, func(ci int) {
+							renderSplitCodeRow(fmt.Sprintf("%slca-%d-%d", prefix, hi, ci), h.CtxAfter[ci], "", false, leftColW)
+						})
 					}
+					vc.flush(c)
 				})
 			})
 
 			ui.Column(c).Width(52).Shrink(0).BorderWidth(0, 0, 0, 1).BorderColor(p.Border.Alpha(0.45)).Children(func() {
+				vc := newDiffVirtualCol(visTop, visBottom, 0)
 				for hi, h := range res.Hunks {
 					pl := plans[hi]
+					if pl.leftY0+pl.leftH <= visTop || pl.leftY0 >= visBottom {
+						vc.skip(pl.leftH)
+						continue
+					}
 					if pl.gapBefore.count > 0 {
-						renderGapGutter(fmt.Sprintf("%slgapg-%d", prefix, hi), pl.gapBefore, true)
+						renderGapGutter(vc, fmt.Sprintf("%slgapg-%d", prefix, hi), pl.gapBefore, true)
 					}
 					oldCtxStart := max(1, h.OldStart-len(h.CtxBefore))
-					for ci, cl := range h.CtxBefore {
-						dl := cl
+					vc.emitRows(c, len(h.CtxBefore), lh, func(ci int) {
+						dl := h.CtxBefore[ci]
 						dl.Num = oldCtxStart + ci
 						renderSplitGutterRow(fmt.Sprintf("%slgcb-%d-%d", prefix, hi, ci), dl, "", true, false, false, nil)
-					}
+					})
 					if pl.selCount > 0 {
-						ui.Box(c).Height(28).FillWidth().Background(p.Accent.Alpha(0.10)).
-							BorderWidth(1, 0, 1, 0).BorderColor(p.Accent.Alpha(0.26))
+						vc.emitBlock(c, pl.selBarH, func() {
+							ui.Box(c).Height(28).FillWidth().Background(p.Accent.Alpha(0.10)).
+								BorderWidth(1, 0, 1, 0).BorderColor(p.Accent.Alpha(0.26))
+						})
 					}
 					if len(h.LeftLines) > 0 {
-						for li, ll := range h.LeftLines {
+						leftLines := h.LeftLines
+						hKind := h.Kind
+						selKey := pl.selKey
+						vc.emitRows(c, len(leftLines), lh, func(li int) {
 							lineIdx := li
-							selKey := pl.selKey
 							checked := isLineSelected(selKey, lineIdx)
-							renderSplitGutterRow(fmt.Sprintf("%slgl-%d-%d", prefix, hi, li), ll, h.Kind, true, !readOnly, checked, func() { toggleLineSel(selKey, lineIdx) })
-						}
+							renderSplitGutterRow(fmt.Sprintf("%slgl-%d-%d", prefix, hi, li), leftLines[li], hKind, true, !readOnly, checked, func() { toggleLineSel(selKey, lineIdx) })
+						})
 					} else {
-						ui.Box(c).Height(2).FillWidth().Background(p.DiffAddEdge)
+						vc.emitBlock(c, 2, func() {
+							ui.Box(c).Height(2).FillWidth().Background(p.DiffAddEdge)
+						})
 					}
 					oldAfterStart := h.OldStart + len(h.LeftLines)
-					for ci, cl := range h.CtxAfter {
-						dl := cl
+					vc.emitRows(c, len(h.CtxAfter), lh, func(ci int) {
+						dl := h.CtxAfter[ci]
 						dl.Num = oldAfterStart + ci
 						renderSplitGutterRow(fmt.Sprintf("%slgca-%d-%d", prefix, hi, ci), dl, "", true, false, false, nil)
-					}
+					})
 				}
+				vc.flush(c)
 			})
 		})
 
 		// CENTER GPU BEZIER RIBBON (52px wide) + » Revert & □/☑ Stage/Unstage Hunk controls!
 		ui.Box(c.Key(prefix+"ribbon")).Width(centerW).Height(totalH).Shrink(0).Background(p.CardBg).
 			BorderWidth(0, 1, 0, 1).BorderColor(p.Border).Children(func() {
-			bandsCopy := append([]diffRibbonBand(nil), bands...)
+			visBands := make([]diffRibbonBand, 0, min(len(bands), 32))
+			for _, b := range bands {
+				if max(b.ly1, b.ry1) < visTop || min(b.ly0, b.ry0) > visBottom {
+					continue
+				}
+				visBands = append(visBands, b)
+			}
 			canvas := ui.Box(c).Fill()
 			canvas.Draw(func(pt *ui.Painter, r ui.Rect) {
-				for _, b := range bandsCopy {
+				for _, b := range visBands {
 					fill, edge := diffKindColors(b.kind, p)
 					path := &ui.Path{}
 					ly1 := max(b.ly1, b.ly0+2)
@@ -2076,7 +2264,7 @@ func (a *App) renderFileSplitBezierDiff(
 			})
 
 			if !readOnly {
-				for _, b := range bands {
+				for _, b := range visBands {
 					h := res.Hunks[b.hunkIdx]
 					hIdx := b.hunkIdx
 					cy := (b.ly0+b.ly1+b.ry0+b.ry1)/4 - 9
@@ -2144,74 +2332,185 @@ func (a *App) renderFileSplitBezierDiff(
 			}
 		})
 
-		// RIGHT PANE (Working Tree / New): left-pinned Gutter + horizontally scrollable Code!
+		// RIGHT PANE (Working Tree / New): left-pinned Gutter + horizontally scrollable Code (both virtualized)!
 		ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Start).Children(func() {
 			ui.Column(c).Width(52).Shrink(0).BorderWidth(0, 1, 0, 0).BorderColor(p.Border.Alpha(0.45)).Children(func() {
+				vc := newDiffVirtualCol(visTop, visBottom, 0)
 				for hi, h := range res.Hunks {
 					pl := plans[hi]
+					if pl.rightY0+pl.rightH <= visTop || pl.rightY0 >= visBottom {
+						vc.skip(pl.rightH)
+						continue
+					}
 					if pl.gapBefore.count > 0 {
-						renderGapGutter(fmt.Sprintf("%srgapg-%d", prefix, hi), pl.gapBefore, false)
+						renderGapGutter(vc, fmt.Sprintf("%srgapg-%d", prefix, hi), pl.gapBefore, false)
 					}
 					newCtxStart := max(1, h.NewStart-len(h.CtxBefore))
-					for ci, cl := range h.CtxBefore {
-						dl := cl
+					vc.emitRows(c, len(h.CtxBefore), lh, func(ci int) {
+						dl := h.CtxBefore[ci]
 						dl.Num = newCtxStart + ci
 						renderSplitGutterRow(fmt.Sprintf("%srgcb-%d-%d", prefix, hi, ci), dl, "", false, false, false, nil)
-					}
+					})
 					if pl.selCount > 0 {
-						ui.Box(c).Height(28).FillWidth().Background(p.Accent.Alpha(0.10)).
-							BorderWidth(1, 0, 1, 0).BorderColor(p.Accent.Alpha(0.26))
+						vc.emitBlock(c, pl.selBarH, func() {
+							ui.Box(c).Height(28).FillWidth().Background(p.Accent.Alpha(0.10)).
+								BorderWidth(1, 0, 1, 0).BorderColor(p.Accent.Alpha(0.26))
+						})
 					}
 					if len(h.RightLines) > 0 {
-						for ri, rl := range h.RightLines {
-							lineIdx := len(h.LeftLines) + ri
-							selKey := pl.selKey
+						rightLines := h.RightLines
+						leftLen := len(h.LeftLines)
+						hKind := h.Kind
+						selKey := pl.selKey
+						vc.emitRows(c, len(rightLines), lh, func(ri int) {
+							lineIdx := leftLen + ri
 							checked := isLineSelected(selKey, lineIdx)
-							renderSplitGutterRow(fmt.Sprintf("%srgl-%d-%d", prefix, hi, ri), rl, h.Kind, false, !readOnly, checked, func() { toggleLineSel(selKey, lineIdx) })
-						}
+							renderSplitGutterRow(fmt.Sprintf("%srgl-%d-%d", prefix, hi, ri), rightLines[ri], hKind, false, !readOnly, checked, func() { toggleLineSel(selKey, lineIdx) })
+						})
 					} else {
-						ui.Box(c).Height(2).FillWidth().Background(p.DiffDelEdge)
+						vc.emitBlock(c, 2, func() {
+							ui.Box(c).Height(2).FillWidth().Background(p.DiffDelEdge)
+						})
 					}
 					newAfterStart := h.NewStart + len(h.RightLines)
-					for ci, cl := range h.CtxAfter {
-						dl := cl
+					vc.emitRows(c, len(h.CtxAfter), lh, func(ci int) {
+						dl := h.CtxAfter[ci]
 						dl.Num = newAfterStart + ci
 						renderSplitGutterRow(fmt.Sprintf("%srgca-%d-%d", prefix, hi, ci), dl, "", false, false, false, nil)
-					}
+					})
 				}
+				vc.flush(c)
 			})
 
 			hxR := ui.ScrollHorizontal(c.Key(tabKey + ":" + prefix + "hx-r")).Grow(1).MinWidth(0)
 			rightColW := max(rightMinW, hxR.Bounds().W)
 			hxR.Children(func() {
 				ui.Column(c).MinWidth(rightColW).Children(func() {
+					vc := newDiffVirtualCol(visTop, visBottom, rightColW)
 					for hi, h := range res.Hunks {
 						pl := plans[hi]
+						if pl.rightY0+pl.rightH <= visTop || pl.rightY0 >= visBottom {
+							vc.skip(pl.rightH)
+							continue
+						}
 						if pl.gapBefore.count > 0 {
-							renderGapCode(fmt.Sprintf("%srgapc-%d", prefix, hi), pl.gapBefore, false, rightColW)
+							renderGapCode(vc, fmt.Sprintf("%srgapc-%d", prefix, hi), pl.gapBefore, false, rightColW)
 						}
-						for ci, cl := range h.CtxBefore {
-							renderSplitCodeRow(fmt.Sprintf("%srcb-%d-%d", prefix, hi, ci), cl, "", false, rightColW)
-						}
+						vc.emitRows(c, len(h.CtxBefore), lh, func(ci int) {
+							renderSplitCodeRow(fmt.Sprintf("%srcb-%d-%d", prefix, hi, ci), h.CtxBefore[ci], "", false, rightColW)
+						})
 						if pl.selCount > 0 {
-							a.renderDiffSelectionBarRight(c, p, fmt.Sprintf("%srsel-%d", prefix, hi), dt, rel, hi, res.Staged, pl.selKey, pl.selCount, selectedSorted, rightColW)
+							hIdx := hi
+							vc.emitBlock(c, pl.selBarH, func() {
+								a.renderDiffSelectionBarRight(c, p, fmt.Sprintf("%srsel-%d", prefix, hIdx), dt, rel, hIdx, res.Staged, pl.selKey, pl.selCount, selectedSorted, rightColW)
+							})
 						}
 						if len(h.RightLines) > 0 {
-							for ri, rl := range h.RightLines {
-								lineIdx := len(h.LeftLines) + ri
-								renderSplitCodeRow(fmt.Sprintf("%srl-%d-%d", prefix, hi, ri), rl, h.Kind, isLineSelected(pl.selKey, lineIdx), rightColW)
-							}
+							rightLines := h.RightLines
+							leftLen := len(h.LeftLines)
+							hKind := h.Kind
+							selKey := pl.selKey
+							vc.emitRows(c, len(rightLines), lh, func(ri int) {
+								lineIdx := leftLen + ri
+								renderSplitCodeRow(fmt.Sprintf("%srl-%d-%d", prefix, hi, ri), rightLines[ri], hKind, isLineSelected(selKey, lineIdx), rightColW)
+							})
 						} else {
-							ui.Box(c).Height(2).MinWidth(rightColW).FillWidth().Background(p.DiffDelEdge)
+							vc.emitBlock(c, 2, func() {
+								ui.Box(c).Height(2).MinWidth(rightColW).FillWidth().Background(p.DiffDelEdge)
+							})
 						}
-						for ci, cl := range h.CtxAfter {
-							renderSplitCodeRow(fmt.Sprintf("%srca-%d-%d", prefix, hi, ci), cl, "", false, rightColW)
-						}
+						vc.emitRows(c, len(h.CtxAfter), lh, func(ci int) {
+							renderSplitCodeRow(fmt.Sprintf("%srca-%d-%d", prefix, hi, ci), h.CtxAfter[ci], "", false, rightColW)
+						})
 					}
+					vc.flush(c)
 				})
 			})
 		})
 	})
+}
+
+type diffVirtualCol struct {
+	visTop        float32
+	visBottom     float32
+	minW          float32
+	curY          float32
+	pendingSpacer float32
+}
+
+func newDiffVirtualCol(visTop, visBottom, minW float32) *diffVirtualCol {
+	return &diffVirtualCol{visTop: visTop, visBottom: visBottom, minW: minW}
+}
+
+func (vc *diffVirtualCol) flush(c *ui.Context) {
+	if vc.pendingSpacer > 0 {
+		box := ui.Box(c).Height(vc.pendingSpacer).FillWidth()
+		if vc.minW > 0 {
+			box.MinWidth(vc.minW)
+		}
+		vc.pendingSpacer = 0
+	}
+}
+
+func (vc *diffVirtualCol) skip(h float32) {
+	if h <= 0 {
+		return
+	}
+	vc.pendingSpacer += h
+	vc.curY += h
+}
+
+func (vc *diffVirtualCol) emitBlock(c *ui.Context, h float32, draw func()) {
+	if h <= 0 {
+		return
+	}
+	if vc.curY+h <= vc.visTop || vc.curY >= vc.visBottom {
+		vc.pendingSpacer += h
+		vc.curY += h
+		return
+	}
+	vc.flush(c)
+	draw()
+	vc.curY += h
+}
+
+func (vc *diffVirtualCol) emitRows(c *ui.Context, count int, rowH float32, draw func(idx int)) {
+	if count <= 0 || rowH <= 0 {
+		return
+	}
+	blockH := float32(count) * rowH
+	s, e := visibleRowRange(vc.curY, rowH, count, vc.visTop, vc.visBottom)
+	if s >= e {
+		vc.pendingSpacer += blockH
+		vc.curY += blockH
+		return
+	}
+	if s > 0 {
+		vc.pendingSpacer += float32(s) * rowH
+	}
+	vc.flush(c)
+	for i := s; i < e; i++ {
+		draw(i)
+	}
+	if e < count {
+		vc.pendingSpacer += float32(count-e) * rowH
+	}
+	vc.curY += blockH
+}
+
+func gapLineSubslice(lines []string, start1, count int) []string {
+	if count <= 0 || len(lines) == 0 {
+		return nil
+	}
+	start := start1 - 1
+	if start < 0 {
+		start = 0
+	}
+	if start >= len(lines) {
+		return nil
+	}
+	end := min(len(lines), start+count)
+	return lines[start:end]
 }
 
 func diffRowColors(kind string, checked bool, p theme.Palette) (bg, wordBg ui.Color) {
@@ -2333,7 +2632,7 @@ func (a *App) renderDiffSelectionBarRight(
 }
 
 // renderFileInlineDiff renders syntax-highlighted inline (unified) diff with expandable gaps
-// and line-level & hunk-level staging/revert controls.
+// and line-level & hunk-level staging/revert controls, virtualized per hunk and per line.
 func (a *App) renderFileInlineDiff(
 	c *ui.Context,
 	p theme.Palette,
@@ -2342,7 +2641,11 @@ func (a *App) renderFileInlineDiff(
 	fileIdx int,
 	plans []diffHunkPlan,
 	readOnly bool,
+	visTop float32,
+	visBottom float32,
 ) {
+	const lh = theme.CodeLineHeight
+	const inlineHdrH float32 = 24
 	rel := res.RelPath
 	langName, tok := tokenizerForPath(rel)
 	font := a.diffCodeFont()
@@ -2460,47 +2763,65 @@ func (a *App) renderFileInlineDiff(
 	}
 
 	ui.Column(c.Key(prefix+"col")).FillWidth().Padding(0, 0, 20, 0).Children(func() {
+		vc := newDiffVirtualCol(visTop, visBottom, 0)
+
 		for hi, h := range res.Hunks {
 			pl := plans[hi]
+			if pl.inlineY0+pl.inlineH <= visTop || pl.inlineY0 >= visBottom {
+				vc.skip(pl.inlineH)
+				continue
+			}
 			if pl.gapBefore.count > 0 {
 				g := pl.gapBefore
-				label := fmt.Sprintf("%d %s", g.count, a.tr("行未更改", "unchanged lines"))
-				if g.expanded {
-					label = a.tr("收起 ", "Collapse ") + label
-				}
-				bar := ui.Row(c.Key(fmt.Sprintf("%sgap-%d", prefix, hi))).
-					Height(theme.CodeLineHeight).FillWidth().Padding(0, 10).Gap(6).AlignItems(ui.Center).
-					Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).
-					Cursor(ui.CursorPointer)
-				if bar.Hovered() {
-					bar.Background(p.Hover)
-				}
-				bar.Children(func() {
-					ui.Text(c, "↕").FontSize(11).TextColor(p.TextDim).SingleLine()
-					ui.Text(c, label).FontSize(10.5).TextColor(p.TextDim).Grow(1).SingleLine()
+				vc.emitBlock(c, lh, func() {
+					label := fmt.Sprintf("%d %s", g.count, a.tr("行未更改", "unchanged lines"))
+					if g.expanded {
+						label = a.tr("收起 ", "Collapse ") + label
+					}
+					bar := ui.Row(c.Key(fmt.Sprintf("%sgap-%d", prefix, hi))).
+						Height(lh).FillWidth().Padding(0, 10).Gap(6).AlignItems(ui.Center).
+						Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).
+						Cursor(ui.CursorPointer)
+					if bar.Hovered() {
+						bar.Background(p.Hover)
+					}
+					bar.Children(func() {
+						ui.Text(c, "↕").FontSize(11).TextColor(p.TextDim).SingleLine()
+						ui.Text(c, label).FontSize(10.5).TextColor(p.TextDim).Grow(1).SingleLine()
+					})
+					if bar.Clicked() {
+						toggleGap(g)
+					}
 				})
-				if bar.Clicked() {
-					toggleGap(g)
-				}
 				if g.expanded && g.showLines > 0 {
-					gapMinW := estimateCodeWidth(g.newLines, charW) + 24
-					ui.Row(c).FillWidth().AlignItems(ui.Start).Children(func() {
-						ui.Column(c).Width(52).Shrink(0).BorderWidth(0, 1, 0, 0).BorderColor(p.Border.Alpha(0.45)).Children(func() {
-							for i := 0; i < g.showLines; i++ {
-								renderInlineGutter(fmt.Sprintf("%sgapg-%d-%d", prefix, hi, i), git.DiffLine{Num: g.newFrom + i}, "", false, false, nil)
-							}
-						})
-						hxG := ui.ScrollHorizontal(c.Key(fmt.Sprintf("%s:%sgaphx-%d", tabKey, prefix, hi))).Grow(1).MinWidth(0)
-						gapColW := max(gapMinW, hxG.Bounds().W)
-						hxG.Children(func() {
-							ui.Column(c).MinWidth(gapColW).Children(func() {
-								for i := 0; i < g.showLines; i++ {
-									txt := ""
-									if i < len(g.newLines) {
-										txt = g.newLines[i]
-									}
-									renderInlineCode(fmt.Sprintf("%sgapc-%d-%d", prefix, hi, i), git.DiffLine{Text: txt}, "", false, gapColW)
-								}
+					gapBodyY0 := vc.curY
+					gapBodyH := float32(g.showLines) * lh
+					vc.emitBlock(c, gapBodyH, func() {
+						gapTop := visTop - gapBodyY0
+						gapBottom := visBottom - gapBodyY0
+						gapMinW := estimateCodeWidth(g.newLines, charW) + 24
+						ui.Row(c).FillWidth().AlignItems(ui.Start).Children(func() {
+							ui.Column(c).Width(52).Shrink(0).BorderWidth(0, 1, 0, 0).BorderColor(p.Border.Alpha(0.45)).Children(func() {
+								gvc := newDiffVirtualCol(gapTop, gapBottom, 0)
+								gvc.emitRows(c, g.showLines, lh, func(i int) {
+									renderInlineGutter(fmt.Sprintf("%sgapg-%d-%d", prefix, hi, i), git.DiffLine{Num: g.newFrom + i}, "", false, false, nil)
+								})
+								gvc.flush(c)
+							})
+							hxG := ui.ScrollHorizontal(c.Key(fmt.Sprintf("%s:%sgaphx-%d", tabKey, prefix, hi))).Grow(1).MinWidth(0)
+							gapColW := max(gapMinW, hxG.Bounds().W)
+							hxG.Children(func() {
+								ui.Column(c).MinWidth(gapColW).Children(func() {
+									cvc := newDiffVirtualCol(gapTop, gapBottom, gapColW)
+									cvc.emitRows(c, g.showLines, lh, func(i int) {
+										txt := ""
+										if i < len(g.newLines) {
+											txt = g.newLines[i]
+										}
+										renderInlineCode(fmt.Sprintf("%sgapc-%d-%d", prefix, hi, i), git.DiffLine{Text: txt}, "", false, gapColW)
+									})
+									cvc.flush(c)
+								})
 							})
 						})
 					})
@@ -2508,110 +2829,125 @@ func (a *App) renderFileInlineDiff(
 			}
 			// Compact inline hunk header with hunk-level actions
 			if !readOnly {
-				ui.Row(c.Key(fmt.Sprintf("%shhdr-%d", prefix, hi))).Height(24).FillWidth().
-					Padding(0, 10).Gap(6).AlignItems(ui.Center).Background(p.GroupBg).
-					BorderWidth(1, 0, 1, 0).BorderColor(p.Border).Children(func() {
-					hdrTxt := h.Header
-					if hdrTxt == "" {
-						hdrTxt = fmt.Sprintf("@@ -%d,%d +%d,%d @@", h.OldStart, h.OldCount, h.NewStart, h.NewCount)
-					}
-					ui.Text(c, hdrTxt).FontSize(10.5).TextColor(p.TextDim).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-					if pl.selCount > 0 {
+				hCopy := h
+				hIdx := hi
+				vc.emitBlock(c, inlineHdrH, func() {
+					ui.Row(c.Key(fmt.Sprintf("%shhdr-%d", prefix, hIdx))).Height(inlineHdrH).FillWidth().
+						Padding(0, 10).Gap(6).AlignItems(ui.Center).Background(p.GroupBg).
+						BorderWidth(1, 0, 1, 0).BorderColor(p.Border).Children(func() {
+						hdrTxt := hCopy.Header
+						if hdrTxt == "" {
+							hdrTxt = fmt.Sprintf("@@ -%d,%d +%d,%d @@", hCopy.OldStart, hCopy.OldCount, hCopy.NewStart, hCopy.NewCount)
+						}
+						ui.Text(c, hdrTxt).FontSize(10.5).TextColor(p.TextDim).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+						if pl.selCount > 0 {
+							if res.Staged {
+								if diffMicroAccentBtn(c, p, fmt.Sprintf("%sustgsel-%d", prefix, hIdx), fmt.Sprintf("%s (%d)", a.tr("取消暂存选中", "Unstage Selected"), pl.selCount), "") {
+									idxs := selectedSorted(pl.selKey)
+									a.runDiffGitOp(opTab, rel, a.tr("取消暂存选中行", "Unstage selected lines"), func(ctx context.Context) error {
+										return a.gitRepo.UnstageLines(ctx, rel, hIdx, idxs)
+									})
+								}
+							} else {
+								if diffMicroAccentBtn(c, p, fmt.Sprintf("%sstgsel-%d", prefix, hIdx), fmt.Sprintf("%s (%d)", a.tr("暂存选中", "Stage Selected"), pl.selCount), "") {
+									idxs := selectedSorted(pl.selKey)
+									a.runDiffGitOp(opTab, rel, a.tr("暂存选中行", "Stage selected lines"), func(ctx context.Context) error {
+										return a.gitRepo.StageLines(ctx, rel, hIdx, idxs)
+									})
+								}
+								if diffMicroDangerBtn(c, p, fmt.Sprintf("%srevsel-%d", prefix, hIdx), a.tr("回退选中", "Revert Selected")) {
+									idxs := selectedSorted(pl.selKey)
+									a.runDiffGitOp(opTab, rel, a.tr("回退选中行", "Revert selected lines"), func(ctx context.Context) error {
+										return a.gitRepo.RevertLines(ctx, rel, hIdx, idxs)
+									})
+								}
+							}
+						}
 						if res.Staged {
-							if diffMicroAccentBtn(c, p, fmt.Sprintf("%sustgsel-%d", prefix, hi), fmt.Sprintf("%s (%d)", a.tr("取消暂存选中", "Unstage Selected"), pl.selCount), "") {
-								idxs := selectedSorted(pl.selKey)
-								hIdx := hi
-								a.runDiffGitOp(opTab, rel, a.tr("取消暂存选中行", "Unstage selected lines"), func(ctx context.Context) error {
-									return a.gitRepo.UnstageLines(ctx, rel, hIdx, idxs)
+							if diffMicroTextBtn(c, p, fmt.Sprintf("%suh-%d", prefix, hIdx), a.tr("取消暂存块", "Unstage Hunk"), false, "") {
+								a.runDiffGitOp(opTab, rel, a.tr("取消暂存改动块", "Unstage hunk"), func(ctx context.Context) error {
+									return a.gitRepo.UnstageHunk(ctx, rel, hIdx)
 								})
 							}
 						} else {
-							if diffMicroAccentBtn(c, p, fmt.Sprintf("%sstgsel-%d", prefix, hi), fmt.Sprintf("%s (%d)", a.tr("暂存选中", "Stage Selected"), pl.selCount), "") {
-								idxs := selectedSorted(pl.selKey)
-								hIdx := hi
-								a.runDiffGitOp(opTab, rel, a.tr("暂存选中行", "Stage selected lines"), func(ctx context.Context) error {
-									return a.gitRepo.StageLines(ctx, rel, hIdx, idxs)
+							if diffMicroTextBtn(c, p, fmt.Sprintf("%srh-%d", prefix, hIdx), "» "+a.tr("还原块", "Revert"), false, "") {
+								a.runDiffGitOp(opTab, rel, a.tr("还原改动块", "Revert hunk"), func(ctx context.Context) error {
+									return a.gitRepo.RevertHunk(ctx, rel, hCopy)
 								})
 							}
-							if diffMicroDangerBtn(c, p, fmt.Sprintf("%srevsel-%d", prefix, hi), a.tr("回退选中", "Revert Selected")) {
-								idxs := selectedSorted(pl.selKey)
-								hIdx := hi
-								a.runDiffGitOp(opTab, rel, a.tr("回退选中行", "Revert selected lines"), func(ctx context.Context) error {
-									return a.gitRepo.RevertLines(ctx, rel, hIdx, idxs)
+							if diffMicroTextBtn(c, p, fmt.Sprintf("%ssh-%d", prefix, hIdx), "+ "+a.tr("暂存块", "Stage"), false, "") {
+								a.runDiffGitOp(opTab, rel, a.tr("暂存改动块", "Stage hunk"), func(ctx context.Context) error {
+									return a.gitRepo.StageHunk(ctx, rel, hCopy)
 								})
 							}
-						}
-					}
-					if res.Staged {
-						if diffMicroTextBtn(c, p, fmt.Sprintf("%suh-%d", prefix, hi), a.tr("取消暂存块", "Unstage Hunk"), false, "") {
-							hIdx := hi
-							a.runDiffGitOp(opTab, rel, a.tr("取消暂存改动块", "Unstage hunk"), func(ctx context.Context) error {
-								return a.gitRepo.UnstageHunk(ctx, rel, hIdx)
-							})
-						}
-					} else {
-						if diffMicroTextBtn(c, p, fmt.Sprintf("%srh-%d", prefix, hi), "» "+a.tr("还原块", "Revert"), false, "") {
-							hCopy := h
-							a.runDiffGitOp(opTab, rel, a.tr("还原改动块", "Revert hunk"), func(ctx context.Context) error {
-								return a.gitRepo.RevertHunk(ctx, rel, hCopy)
-							})
-						}
-						if diffMicroTextBtn(c, p, fmt.Sprintf("%ssh-%d", prefix, hi), "+ "+a.tr("暂存块", "Stage"), false, "") {
-							hCopy := h
-							a.runDiffGitOp(opTab, rel, a.tr("暂存改动块", "Stage hunk"), func(ctx context.Context) error {
-								return a.gitRepo.StageHunk(ctx, rel, hCopy)
-							})
-						}
-					}
-				})
-			}
-
-			hunkMinW := estimateHunkInlineWidth(h, charW)
-			ui.Row(c).FillWidth().AlignItems(ui.Start).Children(func() {
-				ui.Column(c).Width(52).Shrink(0).BorderWidth(0, 1, 0, 0).BorderColor(p.Border.Alpha(0.45)).Children(func() {
-					for ci, cl := range h.CtxBefore {
-						renderInlineGutter(fmt.Sprintf("%sugcb-%d-%d", prefix, hi, ci), cl, "", false, false, nil)
-					}
-					for li, ll := range h.LeftLines {
-						lineIdx := li
-						selKey := pl.selKey
-						checked := dt != nil && dt.SelectedLines != nil && dt.SelectedLines[selKey][lineIdx]
-						renderInlineGutter(fmt.Sprintf("%sugl-%d-%d", prefix, hi, li), ll, "del", !readOnly, checked, func() { toggleLineSel(selKey, lineIdx) })
-					}
-					for ri, rl := range h.RightLines {
-						lineIdx := len(h.LeftLines) + ri
-						selKey := pl.selKey
-						checked := dt != nil && dt.SelectedLines != nil && dt.SelectedLines[selKey][lineIdx]
-						renderInlineGutter(fmt.Sprintf("%sugr-%d-%d", prefix, hi, ri), rl, "add", !readOnly, checked, func() { toggleLineSel(selKey, lineIdx) })
-					}
-					for ci, cl := range h.CtxAfter {
-						renderInlineGutter(fmt.Sprintf("%sugca-%d-%d", prefix, hi, ci), cl, "", false, false, nil)
-					}
-				})
-
-				hxU := ui.ScrollHorizontal(c.Key(fmt.Sprintf("%s:%shx-%d", tabKey, prefix, hi))).Grow(1).MinWidth(0)
-				hunkColW := max(hunkMinW, hxU.Bounds().W)
-				hxU.Children(func() {
-					ui.Column(c).MinWidth(hunkColW).Children(func() {
-						for ci, cl := range h.CtxBefore {
-							renderInlineCode(fmt.Sprintf("%sucb-%d-%d", prefix, hi, ci), cl, "", false, hunkColW)
-						}
-						for li, ll := range h.LeftLines {
-							checked := dt != nil && dt.SelectedLines != nil && dt.SelectedLines[pl.selKey][li]
-							renderInlineCode(fmt.Sprintf("%sul-%d-%d", prefix, hi, li), ll, "del", checked, hunkColW)
-						}
-						for ri, rl := range h.RightLines {
-							lineIdx := len(h.LeftLines) + ri
-							checked := dt != nil && dt.SelectedLines != nil && dt.SelectedLines[pl.selKey][lineIdx]
-							renderInlineCode(fmt.Sprintf("%sur-%d-%d", prefix, hi, ri), rl, "add", checked, hunkColW)
-						}
-						for ci, cl := range h.CtxAfter {
-							renderInlineCode(fmt.Sprintf("%suca-%d-%d", prefix, hi, ci), cl, "", false, hunkColW)
 						}
 					})
 				})
-			})
+			}
+
+			bodyLines := len(h.CtxBefore) + len(h.LeftLines) + len(h.RightLines) + len(h.CtxAfter)
+			if bodyLines > 0 {
+				bodyY0 := vc.curY
+				bodyH := float32(bodyLines) * lh
+				hCopy := h
+				hIdx := hi
+				selKey := pl.selKey
+				vc.emitBlock(c, bodyH, func() {
+					localTop := visTop - bodyY0
+					localBottom := visBottom - bodyY0
+					hunkMinW := estimateHunkInlineWidth(hCopy, charW)
+					ui.Row(c).FillWidth().AlignItems(ui.Start).Children(func() {
+						ui.Column(c).Width(52).Shrink(0).BorderWidth(0, 1, 0, 0).BorderColor(p.Border.Alpha(0.45)).Children(func() {
+							gvc := newDiffVirtualCol(localTop, localBottom, 0)
+							gvc.emitRows(c, len(hCopy.CtxBefore), lh, func(ci int) {
+								renderInlineGutter(fmt.Sprintf("%sugcb-%d-%d", prefix, hIdx, ci), hCopy.CtxBefore[ci], "", false, false, nil)
+							})
+							gvc.emitRows(c, len(hCopy.LeftLines), lh, func(li int) {
+								lineIdx := li
+								checked := dt != nil && dt.SelectedLines != nil && dt.SelectedLines[selKey][lineIdx]
+								renderInlineGutter(fmt.Sprintf("%sugl-%d-%d", prefix, hIdx, li), hCopy.LeftLines[li], "del", !readOnly, checked, func() { toggleLineSel(selKey, lineIdx) })
+							})
+							leftLen := len(hCopy.LeftLines)
+							gvc.emitRows(c, len(hCopy.RightLines), lh, func(ri int) {
+								lineIdx := leftLen + ri
+								checked := dt != nil && dt.SelectedLines != nil && dt.SelectedLines[selKey][lineIdx]
+								renderInlineGutter(fmt.Sprintf("%sugr-%d-%d", prefix, hIdx, ri), hCopy.RightLines[ri], "add", !readOnly, checked, func() { toggleLineSel(selKey, lineIdx) })
+							})
+							gvc.emitRows(c, len(hCopy.CtxAfter), lh, func(ci int) {
+								renderInlineGutter(fmt.Sprintf("%sugca-%d-%d", prefix, hIdx, ci), hCopy.CtxAfter[ci], "", false, false, nil)
+							})
+							gvc.flush(c)
+						})
+
+						hxU := ui.ScrollHorizontal(c.Key(fmt.Sprintf("%s:%shx-%d", tabKey, prefix, hIdx))).Grow(1).MinWidth(0)
+						hunkColW := max(hunkMinW, hxU.Bounds().W)
+						hxU.Children(func() {
+							ui.Column(c).MinWidth(hunkColW).Children(func() {
+								cvc := newDiffVirtualCol(localTop, localBottom, hunkColW)
+								cvc.emitRows(c, len(hCopy.CtxBefore), lh, func(ci int) {
+									renderInlineCode(fmt.Sprintf("%sucb-%d-%d", prefix, hIdx, ci), hCopy.CtxBefore[ci], "", false, hunkColW)
+								})
+								cvc.emitRows(c, len(hCopy.LeftLines), lh, func(li int) {
+									checked := dt != nil && dt.SelectedLines != nil && dt.SelectedLines[selKey][li]
+									renderInlineCode(fmt.Sprintf("%sul-%d-%d", prefix, hIdx, li), hCopy.LeftLines[li], "del", checked, hunkColW)
+								})
+								leftLen := len(hCopy.LeftLines)
+								cvc.emitRows(c, len(hCopy.RightLines), lh, func(ri int) {
+									lineIdx := leftLen + ri
+									checked := dt != nil && dt.SelectedLines != nil && dt.SelectedLines[selKey][lineIdx]
+									renderInlineCode(fmt.Sprintf("%sur-%d-%d", prefix, hIdx, ri), hCopy.RightLines[ri], "add", checked, hunkColW)
+								})
+								cvc.emitRows(c, len(hCopy.CtxAfter), lh, func(ci int) {
+									renderInlineCode(fmt.Sprintf("%suca-%d-%d", prefix, hIdx, ci), hCopy.CtxAfter[ci], "", false, hunkColW)
+								})
+								cvc.flush(c)
+							})
+						})
+					})
+				})
+			}
 		}
+		vc.flush(c)
 	})
 }
 
@@ -2693,12 +3029,20 @@ func (a *App) renderDiffOverviewBar(
 		if r.H <= 0 || len(ticks) == 0 {
 			return
 		}
+		lastBucket := -1
+		var lastCol ui.Color
 		for _, tk := range ticks {
 			ty := r.Y + tk.y0*r.H
 			th := max(float32(4), (tk.y1-tk.y0)*r.H)
 			if ty+th > r.Y+r.H {
 				th = max(2, r.Y+r.H-ty)
 			}
+			bucket := int((ty - r.Y) * 0.5)
+			if !tk.bold && th <= 4.5 && bucket == lastBucket && tk.col == lastCol {
+				continue
+			}
+			lastBucket = bucket
+			lastCol = tk.col
 			cDraw := tk.col.Alpha(0.78)
 			w := float32(3)
 			x := r.X + 2.5

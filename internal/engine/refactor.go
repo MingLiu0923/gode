@@ -463,6 +463,9 @@ func (e *Engine) TypeDefinitionAtOffset(ctx context.Context, doc *Document, offs
 	}
 	client := e.waitForLSP(ctx, doc)
 	if client == nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return nil, ctx.Err()
+		}
 		return nil, e.lspNotReadyError(doc)
 	}
 	e.syncDocToLSP(doc)
@@ -472,6 +475,7 @@ func (e *Engine) TypeDefinitionAtOffset(ctx context.Context, doc *Document, offs
 		return nil, err
 	}
 	out := make([]LocationInfo, 0, len(locs))
+	fileLines := make(map[string][]string)
 	for _, l := range locs {
 		p := filepath.Clean(lsp.URIToPath(l.URI))
 		out = append(out, LocationInfo{
@@ -479,7 +483,7 @@ func (e *Engine) TypeDefinitionAtOffset(ctx context.Context, doc *Document, offs
 			RelPath: e.VirtualRelPath(p),
 			Line:    l.Range.Start.Line + 1,
 			Col:     l.Range.Start.Character + 1,
-			Preview: readLinePreview(p, l.Range.Start.Line),
+			Preview: readLinePreviewCached(fileLines, p, l.Range.Start.Line),
 		})
 	}
 	return out, nil

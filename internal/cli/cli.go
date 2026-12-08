@@ -705,13 +705,13 @@ func runMCP(rootDir string, forceHeadless bool) {
 		} else {
 			log.Printf("gode MCP running headless for %s (will auto-attach when GUI opens)", rootDir)
 			go func() {
-				lspCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+				lspCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 				defer cancel()
 				eng.StartWorkspaceLSPs(lspCtx)
 			}()
 		}
 	} else {
-		lspCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+		lspCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 		eng.StartWorkspaceLSPs(lspCtx)
 		cancel()
 		log.Printf("gode MCP running forced headless for %s", rootDir)

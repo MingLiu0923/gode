@@ -510,6 +510,14 @@ func (e *Engine) StartLSPInRoot(ctx context.Context, cfg lsp.ServerConfig, rootD
 		}
 		return applyErr
 	})
+	client.SetProgressHandler(func(_ string) {
+		e.lspMu.RLock()
+		active := e.lspEntries[entryKey] == ent && ent.gen == gen
+		e.lspMu.RUnlock()
+		if active {
+			e.notifyChange()
+		}
+	})
 
 	e.lspMu.Lock()
 	if cur := e.lspEntries[entryKey]; cur == ent && cur.gen == gen {
@@ -722,7 +730,7 @@ func (e *Engine) ensureLSPForLangInRoot(langID, rootDir string) {
 	e.notifyChange()
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		_ = e.StartLSPInRoot(ctx, cfg, rootDir)
 	}()
@@ -862,6 +870,26 @@ func (e *Engine) lspStatusForLangInRoot(langID, rootDir string) (name, status st
 		}
 	}
 	return name, "idle"
+}
+
+// LSPProgressForLanguage returns the active $/progress work-done summary for the
+// language server handling langID (e.g. "Loading packages..."), or "" when idle.
+func (e *Engine) LSPProgressForLanguage(langID string) string {
+	client := e.getLSPForLang(langID)
+	if client == nil {
+		return ""
+	}
+	return client.ProgressStatus()
+}
+
+// LSPProgressForDoc returns the active $/progress work-done summary for doc's
+// language server, or "" when idle.
+func (e *Engine) LSPProgressForDoc(doc *Document) string {
+	client := e.getLSPForDoc(doc)
+	if client == nil {
+		return ""
+	}
+	return client.ProgressStatus()
 }
 
 // LSPServerStates returns all configured language servers in display order along
@@ -1460,6 +1488,9 @@ func (e *Engine) SmartDefinitionAtOffset(ctx context.Context, doc *Document, off
 	}
 
 	impls, implErr := e.Implementations(ctx, doc.AbsPath, line, col)
+	if errors.Is(implErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		return nil, context.Canceled
+	}
 	if implErr != nil || len(impls) == 0 {
 		return &SmartNavResult{Direct: &def, IsSelfDeclaration: isSelfDef}, nil
 	}
@@ -2027,6 +2058,9 @@ func (e *Engine) queryLocations(ctx context.Context, path string, line, col int,
 	}
 	client := e.waitForLSP(ctx, doc)
 	if client == nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return nil, ctx.Err()
+		}
 		return nil, e.lspNotReadyError(doc)
 	}
 	e.syncDocToLSP(doc)
@@ -2036,6 +2070,7 @@ func (e *Engine) queryLocations(ctx context.Context, path string, line, col int,
 		return nil, err
 	}
 	out := make([]LocationInfo, 0, len(locs))
+	fileLines := make(map[string][]string)
 	for _, l := range locs {
 		abs := filepath.Clean(lsp.URIToPath(l.URI))
 		out = append(out, LocationInfo{
@@ -2043,7 +2078,7 @@ func (e *Engine) queryLocations(ctx context.Context, path string, line, col int,
 			RelPath: e.VirtualRelPath(abs),
 			Line:    l.Range.Start.Line + 1,
 			Col:     l.Range.Start.Character + 1,
-			Preview: readLinePreview(abs, l.Range.Start.Line),
+			Preview: readLinePreviewCached(fileLines, abs, l.Range.Start.Line),
 		})
 	}
 	return out, nil
@@ -3135,6 +3170,26 @@ func readLinePreview(absPath string, zeroLine int) string {
 	}
 	lines := strings.Split(string(data), "\n")
 	if zeroLine < 0 || zeroLine >= len(lines) {
+		return ""
+	}
+	return strings.TrimSpace(lines[zeroLine])
+}
+
+func readLinePreviewCached(cache map[string][]string, absPath string, zeroLine int) string {
+	if zeroLine < 0 {
+		return ""
+	}
+	lines, ok := cache[absPath]
+	if !ok {
+		data, err := os.ReadFile(absPath)
+		if err != nil {
+			cache[absPath] = nil
+			return ""
+		}
+		lines = strings.Split(string(data), "\n")
+		cache[absPath] = lines
+	}
+	if zeroLine >= len(lines) {
 		return ""
 	}
 	return strings.TrimSpace(lines[zeroLine])

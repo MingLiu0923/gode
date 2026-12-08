@@ -1092,7 +1092,7 @@ parseHunks:
 	}
 
 	if !res.Binary {
-		hunks := parseUnifiedDiff(strings.Join(sec, "\n"))
+		hunks := parseUnifiedDiffLines(sec)
 		for i := range hunks {
 			res.Added += len(hunks[i].RightLines)
 			res.Deleted += len(hunks[i].LeftLines)
@@ -1141,7 +1141,10 @@ func cleanDiffPath(p string) string {
 }
 
 func parseUnifiedDiff(diffText string) []DiffHunk {
-	rawLines := strings.Split(diffText, "\n")
+	return parseUnifiedDiffLines(strings.Split(diffText, "\n"))
+}
+
+func parseUnifiedDiffLines(rawLines []string) []DiffHunk {
 	var hunks []DiffHunk
 	id := 0
 	i := 0

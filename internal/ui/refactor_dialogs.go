@@ -34,7 +34,7 @@ func (a *App) openRenameSymbol(doc *engine.Document, offset int) {
 	a.renameNewName = ""
 
 	if a.win == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), lspPrepareTimeout)
 		defer cancel()
 		name, err := a.eng.PrepareRenameAtOffset(ctx, doc, offset)
 		a.renameLoading = false
@@ -48,7 +48,7 @@ func (a *App) openRenameSymbol(doc *engine.Document, offset int) {
 	}
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), lspPrepareTimeout)
 		defer cancel()
 		name, err := a.eng.PrepareRenameAtOffset(ctx, doc, offset)
 		if a.win == nil {
@@ -88,7 +88,7 @@ func (a *App) commitRenameSymbol() {
 	a.renameErr = ""
 
 	if a.win == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), lspRefactorTimeout)
 		defer cancel()
 		files, err := a.eng.RenameAtOffset(ctx, doc, offset, newName)
 		a.renameLoading = false
@@ -104,7 +104,7 @@ func (a *App) commitRenameSymbol() {
 	}
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), lspRefactorTimeout)
 		defer cancel()
 		files, err := a.eng.RenameAtOffset(ctx, doc, offset, newName)
 		if a.win == nil {
@@ -187,7 +187,7 @@ func (a *App) openQuickFixRange(doc *engine.Document, startOffset, endOffset int
 	a.quickFixSelIdx = 0
 
 	if a.win == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), lspPrepareTimeout)
 		defer cancel()
 		items, err := a.eng.CodeActionsForRange(ctx, doc, startOffset, endOffset)
 		a.quickFixLoading = false
@@ -200,7 +200,7 @@ func (a *App) openQuickFixRange(doc *engine.Document, startOffset, endOffset int
 	}
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), lspPrepareTimeout)
 		defer cancel()
 		items, err := a.eng.CodeActionsForRange(ctx, doc, startOffset, endOffset)
 		if a.win == nil {
@@ -222,7 +222,7 @@ func (a *App) applyQuickFixItem(act engine.CodeActionInfo) {
 	a.quickFixOpen = false
 	a.statusMsg = "正在应用: " + act.Title
 	if a.win == nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), lspRefactorTimeout)
 		defer cancel()
 		if _, err := a.eng.ApplyCodeAction(ctx, act); err != nil {
 			a.statusMsg = "修复失败: " + err.Error()
@@ -232,7 +232,7 @@ func (a *App) applyQuickFixItem(act engine.CodeActionInfo) {
 		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), lspRefactorTimeout)
 		defer cancel()
 		_, err := a.eng.ApplyCodeAction(ctx, act)
 		if a.win == nil {

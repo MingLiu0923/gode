@@ -528,7 +528,7 @@ func TestDiffViewLongLinesHorizontalScrollSplitAndInline(t *testing.T) {
 	app.activeDiffKey = dt.Key
 	app.page = 0
 
-	plans, _, _ := app.planFileDiffLayout(dt, res, false)
+	plans, _, _ := app.planFileDiffLayout(dt, res, false, false)
 	leftW, rightW := estimateDiffPaneWidths(res, plans, 8.0)
 	if leftW < 650 {
 		t.Fatalf("expected generous horizontal width for long CJK left line, got %.1f", leftW)
