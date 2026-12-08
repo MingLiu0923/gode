@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.6.3 (2026-12-08)
+
+- **AI Composer `Enter` to Send & `Shift+Enter` for Newline**: Switched the AI Agent sidebar composer to native `TextArea.OnTextKey` handling so `Enter` sends messages immediately (and executes highlighted `/` slash commands) while `Shift+Enter` (`⇧↵`) inserts newlines, keeping `⌘↵` compatibility, `Tab` ghost-suggestion fill / slash completion, and `⇧Tab` Plan Mode toggle.
+
 ## v0.6.2 (2026-12-08)
 
 - **Next-Turn Prompt Suggestions & Live Claude Model Version Probing**: Added native `--prompt-suggestions` streaming for Claude Code alongside IDE context-aware follow-up suggestions (Plan-to-Agent implementation, failing tests, LSP errors, pending AI reviews, paused Delve stack, Git diff) with empty-composer `Tab` ghost fill and clickable follow-up chips; added background Claude CLI `stream-json` `initialize` capability probing to display exact live model versions (e.g. `claude-opus-5-5`, per-model efforts, Fast Mode support) in the model picker and Settings.
