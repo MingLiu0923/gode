@@ -392,18 +392,25 @@ func (a *App) editorBindings() []editor.Binding {
 		add(ui.Cmd, ui.KeyBracketRight, editor.NoCommand) // Forward alias (⌘])
 		add(ui.Cmd, ui.Key2, editor.NoCommand)            // Bookmarks (⌘2)
 	}
-	add(ui.Cmd, ui.KeyP, editor.NoCommand)            // Quick Open
-	add(ui.Cmd, ui.KeyO, editor.NoCommand)            // Open Folder
-	add(ui.Cmd, ui.KeyE, editor.NoCommand)            // Recent Files
-	add(ui.Cmd|ui.Shift, ui.KeyE, editor.NoCommand)   // Recent Locations
-	add(ui.Cmd|ui.Alt, ui.KeyF, editor.NoCommand)     // Replace Bar fallback
-	add(ui.Cmd|ui.Shift, ui.KeyP, editor.NoCommand)   // Command Palette
-	add(ui.Cmd|ui.Shift, ui.KeyA, editor.NoCommand)   // Find Action
-	add(ui.Cmd|ui.Shift, ui.KeyR, editor.NoCommand)   // Replace in Files
-	add(ui.Cmd, ui.KeyMinus, editor.NoCommand)        // Fold current block
-	add(ui.Cmd, ui.KeyEqual, editor.NoCommand)        // Unfold current block
-	add(ui.Ctrl, ui.KeyG, editor.SelectNext)          // Multi-cursor SelectNext (when not VS Code GoToLine)
-	add(ui.Ctrl|ui.Cmd, ui.KeyG, editor.SelectAllMatches)
+	add(ui.Cmd, ui.KeyP, editor.NoCommand)          // Quick Open
+	add(ui.Cmd, ui.KeyO, editor.NoCommand)          // Open Folder
+	add(ui.Cmd, ui.KeyE, editor.NoCommand)          // Recent Files
+	add(ui.Cmd|ui.Shift, ui.KeyE, editor.NoCommand) // Recent Locations
+	add(ui.Cmd|ui.Alt, ui.KeyF, editor.NoCommand)   // Replace Bar fallback
+	add(ui.Cmd|ui.Shift, ui.KeyP, editor.NoCommand) // Command Palette
+	add(ui.Cmd|ui.Shift, ui.KeyA, editor.NoCommand) // Find Action
+	add(ui.Cmd|ui.Shift, ui.KeyR, editor.NoCommand) // Replace in Files
+	add(ui.Cmd, ui.KeyMinus, editor.NoCommand)      // Fold current block
+	add(ui.Cmd, ui.KeyEqual, editor.NoCommand)      // Unfold current block
+	// Multi-cursor Select Next / Select All Occurrences: ⌃G / ⌃⌘G on macOS (unless VS Code's
+	// GoToLine took ⌃G), Alt+J / Ctrl+Alt+Shift+J on Linux/Windows.
+	nextStroke, allStroke := keymap.OccurrenceSelectionStrokes()
+	if mods, key, ok := keymap.ParseStroke(nextStroke); ok {
+		add(mods, key, editor.SelectNext)
+	}
+	if mods, key, ok := keymap.ParseStroke(allStroke); ok {
+		add(mods, key, editor.SelectAllMatches)
+	}
 
 	a.editorBindingsSig = sig
 	a.cachedEditorBindings = out

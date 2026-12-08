@@ -1295,7 +1295,7 @@ func (a *App) terminalHeaderView(c *ui.Context, p theme.Palette, diags []engineD
 			}
 
 			// Collapse ⌄
-			if wincIconBtn(c, p, "term-panel-collapse", theme.IconChevD, 22, false, false, a.tr("折叠终端面板 (⌘J)", "Collapse Panel (⌘J)")) {
+			if wincIconBtn(c, p, "term-panel-collapse", theme.IconChevD, 22, false, false, a.withShortcutHint(a.tr("折叠终端面板", "Collapse Panel"), keymap.ActionToggleBottomPanel)) {
 				a.showBottom = false
 				a.panelMax = false
 			}
@@ -1469,7 +1469,7 @@ func (a *App) toolDrawerHeaderView(c *ui.Context, p theme.Palette, diags []engin
 			if wincIconBtn(c, p, "panel-max", theme.IconMax, 22, a.panelMax, false, a.tr("最大化 / 还原面板", "Maximize / Restore Panel")) {
 				a.panelMax = !a.panelMax
 			}
-			if wincIconBtn(c, p, "panel-collapse", theme.IconChevD, 22, false, false, a.tr("折叠面板 (⌘J)", "Collapse Panel (⌘J)")) {
+			if wincIconBtn(c, p, "panel-collapse", theme.IconChevD, 22, false, false, a.withShortcutHint(a.tr("折叠面板", "Collapse Panel"), keymap.ActionToggleBottomPanel)) {
 				a.showBottom = false
 				a.panelMax = false
 			}

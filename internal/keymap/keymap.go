@@ -2,6 +2,7 @@ package keymap
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -35,6 +36,8 @@ const (
 	ActionPrevTab             ActionID = "PreviousTab"
 	ActionNextTab             ActionID = "NextTab"
 	ActionMoveToBracket       ActionID = "EditorMatchBrace"
+	ActionToggleBookmark      ActionID = "ToggleBookmark"
+	ActionShowBookmarks       ActionID = "ShowBookmarks"
 
 	// Search & Replace
 	ActionFind          ActionID = "Find"
@@ -139,10 +142,9 @@ func BaseBindings(preset string) []Binding {
 	return baseBindingsForPlatform(preset, ui.Cmd == ui.Ctrl)
 }
 
-// baseBindingsForPlatform resolves preset defaults while avoiding ⌘/⌃ modifier
-// collisions on Linux/Windows where ui.Cmd == ui.Ctrl (e.g. IDEA's macOS ⌃R/⌃D
-// would otherwise collide with ⌘R Replace / ⌘D Duplicate Line, so Linux/Windows
-// use standard JetBrains ⇧F10 / ⇧F9).
+// baseBindingsForPlatform resolves preset defaults; on Linux/Windows
+// (ctrlIsCmd, where ui.Cmd == ui.Ctrl) pcOverrides replaces the macOS strokes
+// that would collide there.
 func baseBindingsForPlatform(preset string, ctrlIsCmd bool) []Binding {
 	var list []Binding
 	switch preset {
@@ -171,6 +173,8 @@ func baseBindingsForPlatform(preset string, ctrlIsCmd bool) []Binding {
 			{ID: ActionPrevTab, Label: "切换到左侧标签页", Category: "导航", Stroke: "⌃←"},
 			{ID: ActionNextTab, Label: "切换到右侧标签页", Category: "导航", Stroke: "⌃→"},
 			{ID: ActionMoveToBracket, Label: "跳转到匹配括号", Category: "导航", Stroke: "⌃M"},
+			{ID: ActionToggleBookmark, Label: "添加 / 移除书签", Category: "导航", Stroke: "F3"},
+			{ID: ActionShowBookmarks, Label: "显示全部书签", Category: "导航", Stroke: "⌘F3"},
 
 			// 搜索
 			{ID: ActionFind, Label: "文件内查找", Category: "搜索", Stroke: "⌘F"},
@@ -261,6 +265,8 @@ func baseBindingsForPlatform(preset string, ctrlIsCmd bool) []Binding {
 			{ID: ActionPrevTab, Label: "切换到左侧标签页", Category: "导航", Stroke: "⌥⌘←"},
 			{ID: ActionNextTab, Label: "切换到右侧标签页", Category: "导航", Stroke: "⌥⌘→"},
 			{ID: ActionMoveToBracket, Label: "跳转到匹配括号", Category: "导航", Stroke: "⇧⌘\\"},
+			{ID: ActionToggleBookmark, Label: "添加 / 移除书签", Category: "导航", Stroke: "F3"},
+			{ID: ActionShowBookmarks, Label: "显示全部书签", Category: "导航", Stroke: "⌘F3"},
 
 			// 搜索
 			{ID: ActionFind, Label: "文件内查找", Category: "搜索", Stroke: "⌘F"},
@@ -351,6 +357,8 @@ func baseBindingsForPlatform(preset string, ctrlIsCmd bool) []Binding {
 			{ID: ActionPrevTab, Label: "切换到左侧标签页", Category: "导航", Stroke: "⌃←"},
 			{ID: ActionNextTab, Label: "切换到右侧标签页", Category: "导航", Stroke: "⌃→"},
 			{ID: ActionMoveToBracket, Label: "跳转到匹配括号", Category: "导航", Stroke: "⌃M"},
+			{ID: ActionToggleBookmark, Label: "添加 / 移除书签 (Toggle Bookmark)", Category: "导航", Stroke: "F3"},
+			{ID: ActionShowBookmarks, Label: "显示全部书签 (Show Bookmarks)", Category: "导航", Stroke: "⌘F3"},
 
 			// 搜索
 			{ID: ActionFind, Label: "文件内查找 (Find)", Category: "搜索", Stroke: "⌘F"},
@@ -418,30 +426,7 @@ func baseBindingsForPlatform(preset string, ctrlIsCmd bool) []Binding {
 		}
 	}
 	if ctrlIsCmd {
-		overrides := map[ActionID]string{}
-		switch preset {
-		case "winc":
-			overrides = map[ActionID]string{
-				ActionRenameElement:   "⌥⌘R",
-				ActionRunProject:      "⇧F10",
-				ActionDebugProject:    "⇧F9",
-				ActionDeleteLine:      "⌥⇧K",
-				ActionJoinLines:       "⌥⇧J",
-				ActionOptimizeImports: "⌃⌥⇧O",
-			}
-		case "vscode":
-			overrides = map[ActionID]string{
-				ActionFindNext:  "F3",
-				ActionJoinLines: "⌥⇧J",
-				ActionGitLog:    "⌥⇧G",
-			}
-		default: // "idea"
-			overrides = map[ActionID]string{
-				ActionRunProject:      "⇧F10",
-				ActionDebugProject:    "⇧F9",
-				ActionOptimizeImports: "⌃⌥⇧O",
-			}
-		}
+		overrides := pcOverrides(preset)
 		for i := range list {
 			if st, ok := overrides[list[i].ID]; ok {
 				list[i].Stroke = st
@@ -449,6 +434,56 @@ func baseBindingsForPlatform(preset string, ctrlIsCmd bool) []Binding {
 		}
 	}
 	return list
+}
+
+// pcOverrides returns the Linux/Windows strokes of preset that replace its
+// macOS ones. There ⌘ becomes Ctrl, so a macOS ⌘X / ⌃X pair collapses into one
+// combo (IDEA's ⌃R Run vs ⌘R Replace), and macOS ⌃/⌘ keys can take the
+// platform's standard editing keys: Ctrl+←/→ word moves, Ctrl+Shift+←/→ word
+// selection, Ctrl+Backspace word deletion and Ctrl+Y redo. The replacements
+// are the keys JetBrains and VS Code ship on Linux/Windows where those are
+// free, and otherwise a free neighbour.
+func pcOverrides(preset string) map[ActionID]string {
+	switch preset {
+	case "winc":
+		return map[ActionID]string{
+			ActionPrevTab:         "⌥←", // JetBrains Select Previous / Next Tab
+			ActionNextTab:         "⌥→",
+			ActionToggleBookmark:  "F11", // JetBrains Toggle / Show Bookmarks
+			ActionShowBookmarks:   "⇧F11",
+			ActionRenameElement:   "⌥⌘R",
+			ActionRunProject:      "⇧F10",
+			ActionDebugProject:    "⇧F9",
+			ActionDeleteLine:      "⌥⇧K",
+			ActionJoinLines:       "⌥⇧J",
+			ActionOptimizeImports: "⌃⌥⇧O",
+		}
+	case "vscode":
+		return map[ActionID]string{
+			ActionFindNext:        "F3",
+			ActionBack:            "⌥←", // VS Code Windows Go Back / Forward; Ctrl+- folds
+			ActionForward:         "⌥→",
+			ActionPrevTab:         "⌃PgUp", // VS Code previous / next editor
+			ActionNextTab:         "⌃PgDn",
+			ActionExtendSelection: "⌥⇧→", // VS Code Expand / Shrink Selection
+			ActionShrinkSelection: "⌥⇧←",
+			ActionToggleBookmark:  "⌃⌥K", // VS Code Bookmarks extension; F3 is Find Next
+			ActionJoinLines:       "⌥⇧J",
+			ActionGitLog:          "⌥⇧G",
+		}
+	default: // "idea"
+		return map[ActionID]string{
+			ActionPrevTab:         "⌥←", // JetBrains Select Previous / Next Tab
+			ActionNextTab:         "⌥→",
+			ActionQuickDefinition: "⌃⇧I",   // JetBrains Quick Definition
+			ActionDeleteLine:      "⌃⇧Del", // JetBrains' Ctrl+Y would take Redo
+			ActionToggleBookmark:  "F11",   // JetBrains Toggle / Show Bookmarks
+			ActionShowBookmarks:   "⇧F11",
+			ActionRunProject:      "⇧F10",
+			ActionDebugProject:    "⇧F9",
+			ActionOptimizeImports: "⌃⌥⇧O",
+		}
+	}
 }
 
 // Resolve merges preset defaults with user/imported overrides.
@@ -462,22 +497,103 @@ func Resolve(preset string, overrides map[string]string) []Binding {
 	return list
 }
 
-// FindConflicts returns a map of normalized strokes that appear more than once.
+// FindConflicts reports bindings whose strokes press the same key combo on
+// this platform, keyed by each conflicting binding's own Stroke. Strokes are
+// compared as parsed (modifiers, key), so "⌘⇧F" matches "⇧⌘F" and, on
+// Linux/Windows where ⌘ is Ctrl, "⌃R" matches "⌘R".
 func FindConflicts(bindings []Binding) map[string][]ActionID {
-	byStroke := map[string][]ActionID{}
+	groups := map[string][]Binding{}
 	for _, b := range bindings {
-		if b.Stroke == "" {
+		s := strings.TrimSpace(b.Stroke)
+		if s == "" {
 			continue
 		}
-		byStroke[b.Stroke] = append(byStroke[b.Stroke], b.ID)
+		key := "raw:" + s
+		if mods, k, ok := ParseStroke(s); ok {
+			key = fmt.Sprintf("%d:%d", mods, k)
+		}
+		groups[key] = append(groups[key], b)
 	}
 	conflicts := map[string][]ActionID{}
-	for s, ids := range byStroke {
-		if len(ids) > 1 {
-			conflicts[s] = ids
+	for _, group := range groups {
+		if len(group) < 2 {
+			continue
+		}
+		ids := make([]ActionID, 0, len(group))
+		for _, b := range group {
+			ids = append(ids, b.ID)
+		}
+		for _, b := range group {
+			conflicts[b.Stroke] = slices.Clone(ids)
 		}
 	}
 	return conflicts
+}
+
+// DisplayStroke renders a stroke for shortcut hints on this platform: macOS
+// glyphs ("⇧⌘F8") on macOS, and "Ctrl+Shift+F8" text on Linux/Windows, where
+// ⌘ means Ctrl.
+func DisplayStroke(stroke string) string {
+	return displayStroke(stroke, ui.Cmd == ui.Ctrl)
+}
+
+func displayStroke(stroke string, ctrlIsCmd bool) string {
+	if !ctrlIsCmd {
+		return stroke
+	}
+	mods, key, ok := parseStroke(stroke, ui.Ctrl)
+	if !ok {
+		return stroke
+	}
+	var b strings.Builder
+	for _, m := range []struct {
+		bit  ui.Modifiers
+		name string
+	}{{ui.Ctrl, "Ctrl+"}, {ui.Alt, "Alt+"}, {ui.Shift, "Shift+"}, {ui.Super, "Super+"}} {
+		if mods&m.bit != 0 {
+			b.WriteString(m.name)
+		}
+	}
+	b.WriteString(pcKeyName(key))
+	return b.String()
+}
+
+// pcKeyName names key as Linux/Windows shortcut hints do.
+func pcKeyName(key ui.Key) string {
+	switch key {
+	case ui.KeyBackspace:
+		return "Backspace"
+	case ui.KeyDelete:
+		return "Delete"
+	case ui.KeyUp:
+		return "Up"
+	case ui.KeyDown:
+		return "Down"
+	case ui.KeyLeft:
+		return "Left"
+	case ui.KeyRight:
+		return "Right"
+	case ui.KeyPageUp:
+		return "PageUp"
+	case ui.KeyPageDown:
+		return "PageDown"
+	}
+	return keyToString(key)
+}
+
+// OccurrenceSelectionStrokes returns the multi-cursor Select Next Occurrence
+// and Select All Occurrences keys of this platform: JetBrains' ⌃G / ⌃⌘G on
+// macOS, and Alt+J / Ctrl+Alt+Shift+J on Linux/Windows, where ⌃G and ⌃⌘G would
+// both be Ctrl+G, which Find Next / Go to Line take.
+func OccurrenceSelectionStrokes() (next, all string) {
+	return occurrenceSelectionStrokes(ui.Cmd == ui.Ctrl)
+}
+
+func occurrenceSelectionStrokes(ctrlIsCmd bool) (next, all string) {
+	if ctrlIsCmd {
+		return "⌥J", "⌃⌥⇧J"
+	}
+	return "⌃G", "⌃⌘G"
 }
 
 // FormatStroke formats a MyGo (Modifiers, Key) pair into compact macOS glyph form (e.g. "⇧⌘F").
@@ -505,6 +621,11 @@ func FormatStroke(mods ui.Modifiers, key ui.Key) string {
 
 // ParseStroke parses a display stroke (e.g. "⇧⌘F", "⌘,", "⌥⌘[", "F8") into MyGo (Modifiers, Key).
 func ParseStroke(stroke string) (ui.Modifiers, ui.Key, bool) {
+	return parseStroke(stroke, ui.Cmd)
+}
+
+// parseStroke parses stroke with ⌘ meaning cmd (ui.Super on macOS, ui.Ctrl elsewhere).
+func parseStroke(stroke string, cmd ui.Modifiers) (ui.Modifiers, ui.Key, bool) {
 	s := strings.TrimSpace(stroke)
 	if s == "" {
 		return 0, ui.KeyUnknown, false
@@ -522,7 +643,7 @@ func ParseStroke(stroke string) (ui.Modifiers, ui.Key, bool) {
 			mods |= ui.Shift
 			s = strings.TrimPrefix(s, "⇧")
 		case strings.HasPrefix(s, "⌘"):
-			mods |= ui.Cmd
+			mods |= cmd
 			s = strings.TrimPrefix(s, "⌘")
 		default:
 			key := stringToKey(s)
@@ -557,6 +678,14 @@ func keyToString(k ui.Key) string {
 		return "←"
 	case ui.KeyRight:
 		return "→"
+	case ui.KeyPageUp:
+		return "PgUp"
+	case ui.KeyPageDown:
+		return "PgDn"
+	case ui.KeyHome:
+		return "Home"
+	case ui.KeyEnd:
+		return "End"
 	case ui.KeyMinus:
 		return "-"
 	case ui.KeyEqual:
@@ -613,6 +742,14 @@ func stringToKey(s string) ui.Key {
 		return ui.KeyLeft
 	case "RIGHT", "KP_RIGHT", "→":
 		return ui.KeyRight
+	case "PGUP", "PAGEUP", "PAGE_UP", "⇞":
+		return ui.KeyPageUp
+	case "PGDN", "PAGEDOWN", "PAGE_DOWN", "⇟":
+		return ui.KeyPageDown
+	case "HOME", "↖":
+		return ui.KeyHome
+	case "END", "↘":
+		return ui.KeyEnd
 	case "-", "MINUS", "SUBTRACT":
 		return ui.KeyMinus
 	case "=", "+", "EQUALS", "PLUS", "ADD":

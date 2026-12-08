@@ -83,6 +83,176 @@ func TestConflictDetection(t *testing.T) {
 	}
 }
 
+// TestFindConflictsComparesParsedCombos: strokes spelled differently but
+// pressing the same keys conflict — modifier order always, and ⌃X vs ⌘X on
+// Linux/Windows, where ⌘ is Ctrl (as overrides or IDEA XML imports of
+// "control"/"meta" produce).
+func TestFindConflictsComparesParsedCombos(t *testing.T) {
+	bindings := []Binding{
+		{ID: ActionRunProject, Stroke: "⌃R"},
+		{ID: ActionReplace, Stroke: "⌘R"},
+		{ID: ActionFindInPath, Stroke: "⌘⇧F"},
+		{ID: ActionReplaceInPath, Stroke: "⇧⌘F"},
+		{ID: ActionFind, Stroke: "⌘F"},
+		{ID: ActionGotoLine, Stroke: ""},
+		{ID: ActionGotoSymbol, Stroke: ""},
+	}
+	withCmd(ui.Ctrl, func() {
+		c := FindConflicts(bindings)
+		for _, s := range []string{"⌃R", "⌘R", "⌘⇧F", "⇧⌘F"} {
+			if len(c[s]) != 2 {
+				t.Errorf("Linux/Windows: conflicts[%q] = %v, want 2 actions", s, c[s])
+			}
+		}
+		if _, ok := c["⌘F"]; ok || len(c) != 4 {
+			t.Errorf("Linux/Windows: unexpected conflicts %v", c)
+		}
+		imported := Resolve("idea", map[string]string{string(ActionRunProject): "⌃F"})
+		if got := FindConflicts(imported)["⌃F"]; !slices.Contains(got, ActionFind) {
+			t.Errorf("Linux/Windows: imported Run ⌃F should conflict with Find ⌘F, got %v", got)
+		}
+	})
+	withCmd(ui.Super, func() {
+		c := FindConflicts(bindings)
+		if len(c["⌘⇧F"]) != 2 || len(c["⇧⌘F"]) != 2 {
+			t.Errorf("macOS: ⌘⇧F and ⇧⌘F should conflict, got %v", c)
+		}
+		if _, ok := c["⌃R"]; ok {
+			t.Errorf("macOS: ⌃R and ⌘R are different keys, got %v", c)
+		}
+	})
+}
+
+func TestDisplayStrokePerPlatform(t *testing.T) {
+	cases := []struct{ stroke, mac, pc string }{
+		{"⇧⌘F8", "⇧⌘F8", "Ctrl+Shift+F8"},
+		{"⌥⌘←", "⌥⌘←", "Ctrl+Alt+Left"},
+		{"⌘⌫", "⌘⌫", "Ctrl+Backspace"},
+		{"⌃⇧Del", "⌃⇧Del", "Ctrl+Shift+Delete"},
+		{"⌃PgDn", "⌃PgDn", "Ctrl+PageDown"},
+		{"⌃⌥⇧J", "⌃⌥⇧J", "Ctrl+Alt+Shift+J"},
+		{"⌘9", "⌘9", "Ctrl+9"},
+		{"F3", "F3", "F3"},
+		{"bogus", "bogus", "bogus"},
+	}
+	for _, tc := range cases {
+		if got := displayStroke(tc.stroke, false); got != tc.mac {
+			t.Errorf("macOS displayStroke(%q) = %q, want %q", tc.stroke, got, tc.mac)
+		}
+		if got := displayStroke(tc.stroke, true); got != tc.pc {
+			t.Errorf("Linux/Windows displayStroke(%q) = %q, want %q", tc.stroke, got, tc.pc)
+		}
+	}
+	withCmd(ui.Ctrl, func() {
+		if got := DisplayStroke("⌥⌘R"); got != "Ctrl+Alt+R" {
+			t.Errorf("DisplayStroke(⌥⌘R) with ui.Cmd == Ctrl = %q", got)
+		}
+	})
+}
+
+func TestNavigationKeysRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		stroke string
+		mods   ui.Modifiers
+		key    ui.Key
+		idea   string
+	}{
+		{"⌃PgUp", ui.Ctrl, ui.KeyPageUp, "control PAGE_UP"},
+		{"⌃PgDn", ui.Ctrl, ui.KeyPageDown, "control PAGE_DOWN"},
+		{"⇧Home", ui.Shift, ui.KeyHome, "shift HOME"},
+		{"⌥End", ui.Alt, ui.KeyEnd, "alt END"},
+	} {
+		mods, key, ok := ParseStroke(tc.stroke)
+		if !ok || mods != tc.mods || key != tc.key {
+			t.Errorf("ParseStroke(%q) = (%v, %v, %v)", tc.stroke, mods, key, ok)
+		}
+		if got := FormatStroke(tc.mods, tc.key); got != tc.stroke {
+			t.Errorf("FormatStroke = %q, want %q", got, tc.stroke)
+		}
+		if got := convertIdeaKeystroke(tc.idea); got != tc.stroke {
+			t.Errorf("convertIdeaKeystroke(%q) = %q, want %q", tc.idea, got, tc.stroke)
+		}
+	}
+}
+
+// TestIdeaAliasesAreReachable: ParseIdeaXML matches Gode's own action IDs
+// before aliases, so an alias keyed by one of them is dead code.
+func TestIdeaAliasesAreReachable(t *testing.T) {
+	for _, p := range Presets() {
+		for _, b := range BaseBindings(p.ID) {
+			if target, ok := ideaActionAliases[string(b.ID)]; ok {
+				t.Errorf("alias %q -> %q is unreachable: %q is already a Gode action ID", b.ID, target, b.ID)
+			}
+		}
+	}
+	res, err := ParseIdeaXML([]byte(`<keymap name="x">
+  <action id="ToggleLineBreakpoint"><keyboard-shortcut first-keystroke="meta F8"/></action>
+  <action id="ViewBreakpoints"><keyboard-shortcut first-keystroke="shift meta F8"/></action>
+  <action id="Vcs.Push"><keyboard-shortcut first-keystroke="shift meta K"/></action>
+  <action id="ToggleBookmark"><keyboard-shortcut first-keystroke="F11"/></action>
+  <action id="ShowBookmarks"><keyboard-shortcut first-keystroke="shift F11"/></action>
+</keymap>`), "x.xml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[ActionID]string{
+		ActionToggleBreakpoint: "⌘F8",
+		ActionViewBreakpoints:  "⇧⌘F8",
+		ActionVcsPush:          "⇧⌘K",
+		ActionToggleBookmark:   "F11",
+		ActionShowBookmarks:    "⇧F11",
+	}
+	for id, stroke := range want {
+		if got := res.Overrides[string(id)]; got != stroke {
+			t.Errorf("import %s = %q, want %q", id, got, stroke)
+		}
+	}
+}
+
+// TestPCOverridesUsePlatformKeys pins the Linux/Windows replacements of macOS
+// strokes that would take platform editing keys or collide there.
+func TestPCOverridesUsePlatformKeys(t *testing.T) {
+	want := map[string]map[ActionID]string{
+		"idea": {
+			ActionPrevTab: "⌥←", ActionNextTab: "⌥→", ActionQuickDefinition: "⌃⇧I",
+			ActionDeleteLine: "⌃⇧Del", ActionToggleBookmark: "F11", ActionShowBookmarks: "⇧F11",
+		},
+		"winc": {
+			ActionPrevTab: "⌥←", ActionNextTab: "⌥→", ActionToggleBookmark: "F11", ActionShowBookmarks: "⇧F11",
+		},
+		"vscode": {
+			ActionFindNext: "F3", ActionBack: "⌥←", ActionForward: "⌥→",
+			ActionPrevTab: "⌃PgUp", ActionNextTab: "⌃PgDn",
+			ActionExtendSelection: "⌥⇧→", ActionShrinkSelection: "⌥⇧←",
+			ActionToggleBookmark: "⌃⌥K", ActionShowBookmarks: "⌘F3",
+		},
+	}
+	for preset, strokes := range want {
+		pc := map[ActionID]string{}
+		for _, b := range baseBindingsForPlatform(preset, true) {
+			pc[b.ID] = b.Stroke
+		}
+		for id, stroke := range strokes {
+			if pc[id] != stroke {
+				t.Errorf("%s on Linux/Windows: %s = %q, want %q", preset, id, pc[id], stroke)
+			}
+		}
+	}
+	// macOS keeps the authentic macOS strokes.
+	mac := map[ActionID]string{}
+	for _, b := range baseBindingsForPlatform("idea", false) {
+		mac[b.ID] = b.Stroke
+	}
+	for id, stroke := range map[ActionID]string{
+		ActionPrevTab: "⌃←", ActionQuickDefinition: "⌘Y", ActionDeleteLine: "⌘⌫",
+		ActionToggleBookmark: "F3", ActionShowBookmarks: "⌘F3",
+	} {
+		if mac[id] != stroke {
+			t.Errorf("idea on macOS: %s = %q, want %q", id, mac[id], stroke)
+		}
+	}
+}
+
 func TestPresetsDifferentiatedAndConflictFree(t *testing.T) {
 	byPreset := map[string]map[ActionID]string{}
 	for _, p := range Presets() {

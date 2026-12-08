@@ -1139,7 +1139,7 @@ func (a *App) bindEditorCallbacksForState(tab *editorTab, st *editor.State) {
 		if m.Item("切换当前行断点").Trailing(a.shortcutHint(keymap.ActionToggleBreakpoint)).Chosen() {
 			_, _ = a.eng.ToggleBreakpoint(context.Background(), doc.AbsPath, pos.Line+1, "", "user")
 		}
-		if m.Item("添加 / 移除书签").Trailing("F3").Chosen() {
+		if m.Item("添加 / 移除书签").Trailing(a.shortcutHint(keymap.ActionToggleBookmark)).Chosen() {
 			a.toggleBookmark()
 		}
 		if doc.LanguageID == "go" {
@@ -2145,11 +2145,13 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 			a.openWorkspaceSymbols()
 		}
 	}
-	// Bookmarks: F3 toggle on current line, ⌘F3 or ⌘2 open Bookmarks picker
-	if c.Shortcut(0, ui.KeyF3) && tab != nil {
+	// Bookmarks: toggle on current line / open Bookmarks picker via the keymap (F3 / ⌘F3 on
+	// macOS; F11 / ⇧F11 or VS Code ⌃⌥K on Linux/Windows, where F3 is Find Next), plus IDEA's ⌘2
+	// alias
+	if triggered(keymap.ActionToggleBookmark) && tab != nil {
 		a.toggleBookmark()
 	}
-	if c.Shortcut(ui.Cmd, ui.KeyF3) || (isIdea && c.Shortcut(ui.Cmd, ui.Key2)) {
+	if triggered(keymap.ActionShowBookmarks) || (isIdea && c.Shortcut(ui.Cmd, ui.Key2)) {
 		a.bookmarksOpen = !a.bookmarksOpen
 	}
 	// Navigation Back / Forward (IDEA: ⌥⌘← / ⌥⌘→ plus ⌘[ / ⌘] secondary aliases!)

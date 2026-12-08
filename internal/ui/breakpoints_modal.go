@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"gode/internal/engine"
+	"gode/internal/keymap"
 	"gode/internal/theme"
 )
 
@@ -36,7 +37,7 @@ func (a *App) breakpointsModal(c *ui.Context, p theme.Palette) {
 			ui.Row(c).Height(42).Padding(0, 14).Gap(8).AlignItems(ui.Center).
 				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 				ui.Box(c).Width(9).Height(9).Radius(4.5).Background(p.Error)
-				ui.Text(c, a.tr("全部断点 (Breakpoints · ⇧⌘F8)", "Breakpoints (⇧⌘F8)")).FontSize(13).Bold().TextColor(p.Text)
+				ui.Text(c, fmt.Sprintf(a.tr("全部断点 (Breakpoints · %s)", "Breakpoints (%s)"), a.shortcutHint(keymap.ActionViewBreakpoints))).FontSize(13).Bold().TextColor(p.Text)
 				ui.Row(c).Height(18).Padding(0, 6).Center().Radius(9).Background(p.GroupBg).
 					BorderWidth(1).BorderColor(p.Border).Children(func() {
 					ui.Textf(c, "%d", len(bps)).FontSize(10.5).Bold().TextColor(p.TextMuted).FontFeatures("tnum")

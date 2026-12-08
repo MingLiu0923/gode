@@ -33,6 +33,31 @@ type ImportResult struct {
 	Overrides    map[string]string
 }
 
+// ideaActionAliases maps JetBrains action IDs that Gode has no action of its
+// own for (or that vary across versions) to Gode actions. IDs Gode's actions
+// already use (ToggleLineBreakpoint, ViewBreakpoints, Vcs.Push, ...) match
+// directly and must not be listed: ParseIdeaXML checks them first.
+var ideaActionAliases = map[string]ActionID{
+	"GotoFile":                   ActionSearchEverywhere,
+	"RecentFiles":                ActionSearchEverywhere,
+	"GotoAction":                 ActionCommandPalette,
+	"ShowUsages":                 ActionFindUsages,
+	"GotoClass":                  ActionGotoSymbol,
+	"QuickTypeDefinition":        ActionQuickDefinition,
+	"SelectIn":                   ActionSelectInTree,
+	"Vcs.Show.Log":               ActionGitLog,
+	"Vcs.ShowTabbedFileHistory":  ActionGitLog,
+	"ActivateProjectToolWindow":  ActionToggleSidebar,
+	"ActivateTerminalToolWindow": ActionToggleTerminal,
+	"Terminal.OpenInTerminal":    ActionToggleTerminal,
+	"CompareTwoFiles":            ActionToggleDiff,
+	"ChangesView.Diff":           ActionToggleDiff,
+	"EditorDuplicateLines":       ActionDuplicateLine,
+	"CollapseAll":                ActionCollapseAll,
+	"ExpandAll":                  ActionExpandAll,
+	"EditorCodeBlockStart":       ActionMoveToBracket,
+}
+
 // ParseIdeaXML parses a JetBrains IntelliJ IDEA / GoLand keymaps/*.xml payload
 // and returns mapped Gode action overrides.
 func ParseIdeaXML(data []byte, sourcePath string) (*ImportResult, error) {
@@ -44,32 +69,6 @@ func ParseIdeaXML(data []byte, sourcePath string) (*ImportResult, error) {
 	known := map[string]bool{}
 	for _, b := range BaseBindings("idea") {
 		known[string(b.ID)] = true
-	}
-
-	// Alias table for JetBrains IDs that vary slightly across versions.
-	aliases := map[string]ActionID{
-		"GotoFile":                   ActionSearchEverywhere,
-		"RecentFiles":                ActionSearchEverywhere,
-		"GotoAction":                 ActionCommandPalette,
-		"ShowUsages":                 ActionFindUsages,
-		"GotoClass":                  ActionGotoSymbol,
-		"QuickTypeDefinition":        ActionQuickDefinition,
-		"SelectIn":                   ActionSelectInTree,
-		"ToggleLineBreakpoint":       ActionToggleBreakpoint,
-		"ViewBreakpoints":            ActionViewBreakpoints,
-		"Vcs.Show.Log":               ActionGitLog,
-		"Vcs.ShowTabbedFileHistory":  ActionGitLog,
-		"Vcs.Push":                   ActionVcsPush,
-		"Vcs.UpdateProject":          ActionVcsPull,
-		"ActivateProjectToolWindow":  ActionToggleSidebar,
-		"ActivateTerminalToolWindow": ActionToggleTerminal,
-		"Terminal.OpenInTerminal":    ActionToggleTerminal,
-		"CompareTwoFiles":            ActionToggleDiff,
-		"ChangesView.Diff":           ActionToggleDiff,
-		"EditorDuplicateLines":       ActionDuplicateLine,
-		"CollapseAll":                ActionCollapseAll,
-		"ExpandAll":                  ActionExpandAll,
-		"EditorCodeBlockStart":       ActionMoveToBracket,
 	}
 
 	res := &ImportResult{
@@ -85,7 +84,7 @@ func ParseIdeaXML(data []byte, sourcePath string) (*ImportResult, error) {
 		}
 		targetID := act.ID
 		if !known[targetID] {
-			if mapped, ok := aliases[targetID]; ok {
+			if mapped, ok := ideaActionAliases[targetID]; ok {
 				targetID = string(mapped)
 			} else {
 				continue

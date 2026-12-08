@@ -551,13 +551,13 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 			// Winc Rightmost Quick Panel Icon Cluster: Git Log (🕒) / Terminal (>_) / Settings (⚙)
 			ui.Row(c.Key("sb-quick-cluster")).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
 				if a.cfg.ModuleEnabled("git") {
-					if wincIconBtn(c, p, "sb-btn-gitlog", theme.IconHistory, 28, a.showGitLog, false, a.tr("切换全宽 Git 提交历史 (⌘9)", "Toggle Full-Width Git Log (⌘9)")) {
+					if wincIconBtn(c, p, "sb-btn-gitlog", theme.IconHistory, 28, a.showGitLog, false, a.withShortcutHint(a.tr("切换全宽 Git 提交历史", "Toggle Full-Width Git Log"), keymap.ActionGitLog)) {
 						a.toggleGitLogPanel()
 					}
 				}
 				if a.cfg.ModuleEnabled("terminal") {
 					termOpen := a.showBottom && a.bottomTab == bottomTerminal
-					if wincIconBtn(c, p, "sb-btn-term", theme.IconTerm, 28, termOpen, false, a.tr("切换内置终端面板 (⌥F12)", "Toggle Embedded Terminal (⌥F12)")) {
+					if wincIconBtn(c, p, "sb-btn-term", theme.IconTerm, 28, termOpen, false, a.withShortcutHint(a.tr("切换内置终端面板", "Toggle Embedded Terminal"), keymap.ActionToggleTerminal)) {
 						if termOpen {
 							a.showBottom = false
 						} else {
@@ -565,7 +565,7 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 						}
 					}
 				}
-				if wincIconBtn(c, p, "sb-btn-settings", theme.IconGear, 28, a.settingsOpen, false, a.tr("打开设置与主题 (⌘,)", "Open Settings & Themes (⌘,)")) {
+				if wincIconBtn(c, p, "sb-btn-settings", theme.IconGear, 28, a.settingsOpen, false, a.withShortcutHint(a.tr("打开设置与主题", "Open Settings & Themes"), keymap.ActionShowSettings)) {
 					a.openSettings("appearance")
 				}
 			})
@@ -573,14 +573,23 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 	})
 }
 
-// shortcutHint returns the current formatted shortcut string for an action.
+// shortcutHint returns the active keymap's shortcut for an action as this platform
+// spells it ("⇧⌘F8" on macOS, "Ctrl+Shift+F8" on Linux/Windows).
 func (a *App) shortcutHint(id keymap.ActionID) string {
 	for _, b := range a.bindings {
 		if b.ID == id {
-			return b.Stroke
+			return keymap.DisplayStroke(b.Stroke)
 		}
 	}
 	return ""
+}
+
+// withShortcutHint appends the action's shortcutHint to label as " (hint)", if it has one.
+func (a *App) withShortcutHint(label string, id keymap.ActionID) string {
+	if hint := a.shortcutHint(id); hint != "" {
+		return label + " (" + hint + ")"
+	}
+	return label
 }
 
 // gotoLineModal renders a compact Winc floating Go-to-Line:Col card (⌘L or click Ln/Col).
