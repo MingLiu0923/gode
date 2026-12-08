@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -109,6 +110,24 @@ func TestCtrlDDebugsConfigChosenInRunPicker(t *testing.T) {
 	defer eng.Close()
 	stopDebug := func() { _, _ = eng.DebugControl(t.Context(), "stop") }
 	defer stopDebug()
+	// The shortcut launches Delve asynchronously; wait until the launch for program has
+	// finished starting before stopping it, so no session (and its temp build dir)
+	// outlives the test.
+	settleAndStopDebug := func(program string) {
+		t.Helper()
+		deadline := time.Now().Add(30 * time.Second)
+		for {
+			s, _ := eng.DebugState(t.Context())
+			if s != nil && s.Program == program && s.State != "starting" && s.State != "idle" {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("debug launch of %s never finished starting: %+v", program, s)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		stopDebug()
+	}
 
 	app := NewApp(eng, "MCP", filepath.Join(t.TempDir(), "settings.json"))
 	app.runConfigs.Configs = []config.RunConfig{
@@ -126,7 +145,7 @@ func TestCtrlDDebugsConfigChosenInRunPicker(t *testing.T) {
 	if app.lastDebugCfg == nil || app.lastDebugLabel != "worker" || app.lastDebugCfg.Program != "./cmd/worker" {
 		t.Fatalf("Debug shortcut should debug the picker's active config \"worker\", got label=%q cfg=%+v", app.lastDebugLabel, app.lastDebugCfg)
 	}
-	stopDebug()
+	settleAndStopDebug("./cmd/worker")
 
 	const multiPkgTests = "Go Test (./...)"
 	app.runConfigs.Active = multiPkgTests
@@ -139,4 +158,5 @@ func TestCtrlDDebugsConfigChosenInRunPicker(t *testing.T) {
 	if app.runConfigs.Active != multiPkgTests {
 		t.Fatalf("Debug shortcut fallback must not change the picker selection, Active=%q", app.runConfigs.Active)
 	}
+	settleAndStopDebug("./cmd/web")
 }
