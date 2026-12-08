@@ -2,14 +2,17 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
@@ -516,35 +519,201 @@ func (a *App) ensureBlameForFile(relPath string) []git.BlameLine {
 }
 
 type diffUndoEntry struct {
+	Seq     uint64
 	RelPath string
 	Label   string
 	Before  git.FileStateSnapshot
 	After   git.FileStateSnapshot
+	// IndexOnly marks stage/unstage records: undo/redo restore only the index
+	// and never rewrite the working tree.
+	IndexOnly bool
 }
 
-func (a *App) latestDiffUndoFor(relPath string) (diffUndoEntry, bool) {
-	if len(a.diffUndoStack) == 0 {
-		return diffUndoEntry{}, false
+const diffHistoryLimit = 50
+
+var diffUndoSeq atomic.Uint64
+
+// errDiffStateChanged means the file no longer matches the state an undo/redo
+// record expects, so restoring it would destroy later edits.
+var errDiffStateChanged = errors.New("file changed since the diff action")
+
+// diffOpBusyMap holds the Apps that have a diff op, undo or redo in flight so a
+// held or repeated ⌘Z can never run two restores concurrently. Entries only
+// live while an op runs.
+var (
+	diffOpBusyMu  sync.Mutex
+	diffOpBusyMap = make(map[*App]bool, 2)
+)
+
+// beginDiffOp marks a diff op as in flight; it returns false if one already is.
+func (a *App) beginDiffOp() bool {
+	diffOpBusyMu.Lock()
+	defer diffOpBusyMu.Unlock()
+	if diffOpBusyMap[a] {
+		return false
 	}
+	diffOpBusyMap[a] = true
+	return true
+}
+
+func (a *App) endDiffOp() {
+	diffOpBusyMu.Lock()
+	defer diffOpBusyMu.Unlock()
+	delete(diffOpBusyMap, a)
+}
+
+func (a *App) unsavedDiffTargetMsg() string {
+	return a.tr("文件有未保存的修改，请先保存或撤销后再操作", "The file has unsaved changes. Save or revert them first.")
+}
+
+// refuseDiffOp reports why a diff action was not run.
+func (a *App) refuseDiffOp(title, msg string) {
+	a.statusMsg = msg
+	a.notifyToast(title, msg, "warning")
+}
+
+// diffDirDiscardConfirm asks before a discard permanently deletes an untracked
+// directory (which cannot be snapshotted for undo); done runs on the UI thread.
+// Tests replace it.
+var diffDirDiscardConfirm = func(a *App, relPath string, done func(ok bool)) {
+	if a.win == nil {
+		done(false)
+		return
+	}
+	go func() {
+		res, err := mygo.Dialog.Message(mygo.MessageOptions{
+			Parent:  a.win,
+			Type:    mygo.MessageWarning,
+			Title:   a.tr("永久删除目录", "Permanently Delete Folder"),
+			Message: fmt.Sprintf(a.tr("确定要放弃「%s」中的全部更改吗？", "Discard all changes in %q?"), relPath),
+			Detail: a.tr("该目录及其中所有未跟踪的文件将被永久删除，此操作无法撤回。",
+				"The folder and every untracked file in it will be permanently deleted. This cannot be undone."),
+			Buttons:            []string{a.tr("永久删除", "Delete Permanently"), a.tr("取消", "Cancel")},
+			DefaultButton:      1,
+			CancelButton:       1,
+			DestructiveButtons: []int{0},
+		})
+		if a.win == nil {
+			return
+		}
+		ok := err == nil && res.Button == 0
+		a.win.Update(func() { done(ok) })
+	}()
+}
+
+// diffOpRewritesWorktree reports whether a diff action label rewrites the
+// working-tree file (revert/discard) rather than only the index.
+func diffOpRewritesWorktree(label string) bool {
+	lower := strings.ToLower(label)
+	return strings.Contains(label, "还原") || strings.Contains(label, "回退") || strings.Contains(label, "放弃") ||
+		strings.Contains(lower, "revert") || strings.Contains(lower, "discard")
+}
+
+// diffTargetAbsPaths returns the absolute paths relPath (relative to the Git
+// root) may be open under: the Git root can differ from the workspace root.
+func (a *App) diffTargetAbsPaths(relPath string) []string {
+	var out []string
+	if a.gitRepo != nil {
+		out = append(out, filepath.Clean(filepath.Join(a.gitRepo.Root(), filepath.FromSlash(relPath))))
+	}
+	if a.eng != nil {
+		out = append(out, filepath.Clean(filepath.Join(a.eng.RootDir(), filepath.FromSlash(relPath))))
+	}
+	return out
+}
+
+// diffTargetHasUnsavedBuffer reports whether relPath, or any file under it, is
+// open in an editor tab with unsaved edits.
+func (a *App) diffTargetHasUnsavedBuffer(relPath string) bool {
 	if relPath == "" {
-		return a.diffUndoStack[len(a.diffUndoStack)-1], true
+		return false
 	}
-	want := filepath.ToSlash(relPath)
-	for i := len(a.diffUndoStack) - 1; i >= 0; i-- {
-		if a.diffUndoStack[i].RelPath == want {
-			return a.diffUndoStack[i], true
+	for _, target := range a.diffTargetAbsPaths(relPath) {
+		prefix := target + string(filepath.Separator)
+		for abs, t := range a.tabs {
+			if t == nil || t.doc == nil || !t.doc.Buffer.Modified() {
+				continue
+			}
+			if abs == target || strings.HasPrefix(abs, prefix) {
+				return true
+			}
 		}
 	}
-	return a.diffUndoStack[len(a.diffUndoStack)-1], true
+	return false
 }
 
+func (a *App) diffTargetIsDir(relPath string) bool {
+	if relPath == "" || a.gitRepo == nil {
+		return false
+	}
+	info, err := os.Lstat(filepath.Join(a.gitRepo.Root(), filepath.FromSlash(relPath)))
+	return err == nil && info.IsDir()
+}
+
+// diffHistoryScope returns which records a diff context may undo/redo: every
+// file for the All Changes tab, otherwise only the focused file's records.
+func (a *App) diffHistoryScope(dt *diffTab) (all bool, rel string) {
+	switch {
+	case dt == nil:
+		if a.activeDiffKey == "" {
+			return false, filepath.ToSlash(a.gitDiffRelPath)
+		}
+		return false, ""
+	case dt.Kind == diffTabAllChanges:
+		return true, ""
+	case dt.Kind == diffTabFile:
+		return false, filepath.ToSlash(dt.RelPath)
+	}
+	return false, ""
+}
+
+// latestDiffHistory returns the newest record in stack that dt may act on.
+func (a *App) latestDiffHistory(stack []diffUndoEntry, dt *diffTab) (diffUndoEntry, bool) {
+	all, rel := a.diffHistoryScope(dt)
+	for i := len(stack) - 1; i >= 0; i-- {
+		if all || (rel != "" && stack[i].RelPath == rel) {
+			return stack[i], true
+		}
+	}
+	return diffUndoEntry{}, false
+}
+
+// latestDiffUndoFor returns the newest undo record for relPath only; it never
+// falls back to another file's record.
+func (a *App) latestDiffUndoFor(relPath string) (diffUndoEntry, bool) {
+	if relPath == "" {
+		return diffUndoEntry{}, false
+	}
+	return a.latestDiffHistory(a.diffUndoStack, &diffTab{Kind: diffTabFile, RelPath: relPath})
+}
+
+func withoutDiffEntry(stack []diffUndoEntry, seq uint64) []diffUndoEntry {
+	out := make([]diffUndoEntry, 0, len(stack))
+	for _, e := range stack {
+		if e.Seq != seq {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+func withDiffEntry(stack []diffUndoEntry, e diffUndoEntry) []diffUndoEntry {
+	out := append(append(make([]diffUndoEntry, 0, len(stack)+1), stack...), e)
+	if len(out) > diffHistoryLimit {
+		out = out[len(out)-diffHistoryLimit:]
+	}
+	return out
+}
+
+// syncOpenBufferFromDisk reloads an open, unmodified editor buffer from disk.
+// Buffers with unsaved edits are never touched (EditRemote bypasses undo).
 func (a *App) syncOpenBufferFromDisk(relPath string) {
 	if a.eng == nil || relPath == "" {
 		return
 	}
 	abs := filepath.Clean(filepath.Join(a.eng.RootDir(), filepath.FromSlash(relPath)))
 	t, ok := a.tabs[abs]
-	if !ok || t == nil || t.doc == nil || t.doc.BinaryFile {
+	if !ok || t == nil || t.doc == nil || t.doc.BinaryFile || t.doc.Buffer.Modified() {
 		return
 	}
 	if data, rErr := os.ReadFile(abs); rErr == nil {
@@ -584,54 +753,81 @@ func (a *App) reloadAllMatchingDiffTabs(dt *diffTab, relPath string) {
 	}
 }
 
-// undoDiffOp restores the previous file + index snapshot from a.diffUndoStack.
+// undoDiffOp restores the Before snapshot of the focused file's latest diff action.
 func (a *App) undoDiffOp(dt *diffTab) {
-	if a.gitRepo == nil || len(a.diffUndoStack) == 0 {
+	a.applyDiffHistory(dt, true)
+}
+
+// redoDiffOp re-applies the After snapshot of the focused file's latest undone action.
+func (a *App) redoDiffOp(dt *diffTab) {
+	a.applyDiffHistory(dt, false)
+}
+
+// undoDiffOpKey / redoDiffOpKey serve ⌘Z / ⇧⌘Z and ignore key auto-repeat.
+func (a *App) undoDiffOpKey(dt *diffTab, repeated bool) {
+	if !repeated {
+		a.undoDiffOp(dt)
+	}
+}
+
+func (a *App) redoDiffOpKey(dt *diffTab, repeated bool) {
+	if !repeated {
+		a.redoDiffOp(dt)
+	}
+}
+
+// applyDiffHistory undoes (or redoes) one record in scope of dt. The record is
+// only applied when the file still equals the state the record left behind
+// (entry.After for undo, entry.Before for redo), stage/unstage records restore
+// only the index, and the record leaves its stack only after a successful
+// restore.
+func (a *App) applyDiffHistory(dt *diffTab, undo bool) {
+	if a.gitRepo == nil {
 		return
 	}
-	// Prefer undoing the most recent operation for the currently focused Diff file;
-	// otherwise pop the global latest Diff operation.
-	idx := len(a.diffUndoStack) - 1
-	if dt != nil && dt.RelPath != "" {
-		want := filepath.ToSlash(dt.RelPath)
-		for i := len(a.diffUndoStack) - 1; i >= 0; i-- {
-			if a.diffUndoStack[i].RelPath == want {
-				idx = i
-				break
-			}
-		}
+	stack, title := a.diffRedoStack, a.tr("无法重做", "Cannot Redo")
+	if undo {
+		stack, title = a.diffUndoStack, a.tr("无法撤回", "Cannot Undo")
 	}
-	entry := a.diffUndoStack[idx]
-	a.diffUndoStack = append(a.diffUndoStack[:idx], a.diffUndoStack[idx+1:]...)
-
+	entry, ok := a.latestDiffHistory(stack, dt)
+	if !ok {
+		return
+	}
+	if !entry.IndexOnly && a.diffTargetHasUnsavedBuffer(entry.RelPath) {
+		a.refuseDiffOp(title, a.unsavedDiffTargetMsg())
+		return
+	}
+	if !a.beginDiffOp() {
+		a.statusMsg = a.tr("上一个差异操作仍在进行中，请稍候", "Another diff action is still running")
+		return
+	}
+	expect, target := entry.Before, entry.After
+	if undo {
+		expect, target = entry.After, entry.Before
+	}
 	repoRoot := a.gitRepo.Root()
 	execFn := func() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		return a.gitRepo.RestoreFileState(ctx, entry.Before)
+		cur, err := a.gitRepo.CaptureFileState(ctx, entry.RelPath)
+		if err != nil {
+			return err
+		}
+		if entry.IndexOnly {
+			if !cur.IndexEqual(expect) {
+				return errDiffStateChanged
+			}
+			return a.gitRepo.RestoreIndexState(ctx, target)
+		}
+		if !cur.Equal(expect) {
+			return errDiffStateChanged
+		}
+		return a.gitRepo.RestoreFileState(ctx, target)
 	}
 	afterDone := func(err error) {
-		if err != nil {
-			// Put entry back on failure so user does not lose the undo snapshot.
-			a.diffUndoStack = append(a.diffUndoStack, entry)
-			a.statusMsg = a.tr("撤回失败: ", "Undo failed: ") + err.Error()
-			a.notifyToast(a.tr("撤回失败", "Undo Failed"), err.Error(), "error")
-			return
-		}
-		a.diffRedoStack = append(a.diffRedoStack, entry)
-		if len(a.diffRedoStack) > 50 {
-			a.diffRedoStack = a.diffRedoStack[len(a.diffRedoStack)-50:]
-		}
-		invalidateDiffFileLines(repoRoot, entry.RelPath)
-		a.syncOpenBufferFromDisk(entry.RelPath)
-		a.reloadAllMatchingDiffTabs(dt, entry.RelPath)
-		a.refreshFiles()
-		a.refreshGit()
-		msg := fmt.Sprintf(a.tr("已撤回「%s」", "Undid %q"), entry.Label)
-		a.statusMsg = msg
-		a.notifyToast(a.tr("已撤回差异操作", "Diff Action Undone"), entry.Label+" · "+filepath.Base(entry.RelPath), "info")
+		a.endDiffOp()
+		a.finishDiffHistory(dt, entry, undo, repoRoot, err)
 	}
-
 	if a.win == nil {
 		afterDone(execFn())
 		return
@@ -639,6 +835,7 @@ func (a *App) undoDiffOp(dt *diffTab) {
 	go func() {
 		err := execFn()
 		if a.win == nil {
+			a.endDiffOp()
 			return
 		}
 		a.win.Update(func() {
@@ -647,127 +844,116 @@ func (a *App) undoDiffOp(dt *diffTab) {
 	}()
 }
 
-// redoDiffOp re-applies the last undone diff operation from a.diffRedoStack.
-func (a *App) redoDiffOp(dt *diffTab) {
-	if a.gitRepo == nil || len(a.diffRedoStack) == 0 {
+func (a *App) finishDiffHistory(dt *diffTab, entry diffUndoEntry, undo bool, repoRoot string, err error) {
+	switch {
+	case errors.Is(err, errDiffStateChanged) && undo:
+		a.refuseDiffOp(a.tr("无法撤回", "Cannot Undo"),
+			fmt.Sprintf(a.tr("「%s」之后文件已被修改，无法撤回", "The file changed after %q; cannot undo"), entry.Label))
+		return
+	case errors.Is(err, errDiffStateChanged):
+		a.refuseDiffOp(a.tr("无法重做", "Cannot Redo"),
+			fmt.Sprintf(a.tr("撤回之后文件已被修改，无法重做「%s」", "The file changed since the undo; cannot redo %q"), entry.Label))
+		return
+	case err != nil && undo:
+		a.statusMsg = a.tr("撤回失败: ", "Undo failed: ") + err.Error()
+		a.notifyToast(a.tr("撤回失败", "Undo Failed"), err.Error(), "error")
+		return
+	case err != nil:
+		a.statusMsg = a.tr("重做失败: ", "Redo failed: ") + err.Error()
+		a.notifyToast(a.tr("重做失败", "Redo Failed"), err.Error(), "error")
 		return
 	}
-	idx := len(a.diffRedoStack) - 1
-	if dt != nil && dt.RelPath != "" {
-		want := filepath.ToSlash(dt.RelPath)
-		for i := len(a.diffRedoStack) - 1; i >= 0; i-- {
-			if a.diffRedoStack[i].RelPath == want {
-				idx = i
-				break
-			}
-		}
+	if undo {
+		a.diffUndoStack = withoutDiffEntry(a.diffUndoStack, entry.Seq)
+		a.diffRedoStack = withDiffEntry(a.diffRedoStack, entry)
+	} else {
+		a.diffRedoStack = withoutDiffEntry(a.diffRedoStack, entry.Seq)
+		a.diffUndoStack = withDiffEntry(a.diffUndoStack, entry)
 	}
-	entry := a.diffRedoStack[idx]
-	a.diffRedoStack = append(a.diffRedoStack[:idx], a.diffRedoStack[idx+1:]...)
-
-	repoRoot := a.gitRepo.Root()
-	execFn := func() error {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		return a.gitRepo.RestoreFileState(ctx, entry.After)
-	}
-	afterDone := func(err error) {
-		if err != nil {
-			a.diffRedoStack = append(a.diffRedoStack, entry)
-			a.statusMsg = a.tr("重做失败: ", "Redo failed: ") + err.Error()
-			a.notifyToast(a.tr("重做失败", "Redo Failed"), err.Error(), "error")
-			return
-		}
-		a.diffUndoStack = append(a.diffUndoStack, entry)
-		if len(a.diffUndoStack) > 50 {
-			a.diffUndoStack = a.diffUndoStack[len(a.diffUndoStack)-50:]
-		}
-		invalidateDiffFileLines(repoRoot, entry.RelPath)
-		a.syncOpenBufferFromDisk(entry.RelPath)
-		a.reloadAllMatchingDiffTabs(dt, entry.RelPath)
-		a.refreshFiles()
-		a.refreshGit()
-		msg := fmt.Sprintf(a.tr("已重做「%s」", "Redid %q"), entry.Label)
-		a.statusMsg = msg
-		a.notifyToast(a.tr("已重做差异操作", "Diff Action Redone"), entry.Label+" · "+filepath.Base(entry.RelPath), "info")
-	}
-
-	if a.win == nil {
-		afterDone(execFn())
+	invalidateDiffFileLines(repoRoot, entry.RelPath)
+	a.syncOpenBufferFromDisk(entry.RelPath)
+	a.reloadAllMatchingDiffTabs(dt, entry.RelPath)
+	a.refreshFiles()
+	a.refreshGit()
+	detail := entry.Label + " · " + filepath.Base(entry.RelPath)
+	if undo {
+		a.statusMsg = fmt.Sprintf(a.tr("已撤回「%s」", "Undid %q"), entry.Label)
+		a.notifyToast(a.tr("已撤回差异操作", "Diff Action Undone"), detail, "info")
 		return
 	}
-	go func() {
-		err := execFn()
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
-			afterDone(err)
-		})
-	}()
+	a.statusMsg = fmt.Sprintf(a.tr("已重做「%s」", "Redid %q"), entry.Label)
+	a.notifyToast(a.tr("已重做差异操作", "Diff Action Redone"), detail, "info")
 }
 
 // runDiffGitOp executes a hunk/line/file git operation off the UI thread, records a
 // lossless before/after file+index snapshot for multi-step Undo/Redo (⌘Z / ⇧⌘Z),
 // refreshes git status, reloads the active diffTab, and clears stale line selections.
+//
+// Revert/discard actions are refused while the file has unsaved editor edits,
+// and discarding a directory (which cannot be snapshotted, so is never undoable)
+// first asks for explicit confirmation.
 func (a *App) runDiffGitOp(dt *diffTab, relPath string, label string, fn func(ctx context.Context) error) {
 	if a.gitRepo == nil {
 		return
 	}
+	relSlash := filepath.ToSlash(relPath)
+	if diffOpRewritesWorktree(label) && a.diffTargetIsDir(relSlash) {
+		diffDirDiscardConfirm(a, relSlash, func(ok bool) {
+			if !ok {
+				a.statusMsg = label + a.tr("已取消", " cancelled")
+				return
+			}
+			a.startDiffGitOp(dt, relSlash, label, fn)
+		})
+		return
+	}
+	a.startDiffGitOp(dt, relSlash, label, fn)
+}
+
+func (a *App) startDiffGitOp(dt *diffTab, relSlash string, label string, fn func(ctx context.Context) error) {
+	rewrites := diffOpRewritesWorktree(label)
+	if rewrites && a.diffTargetHasUnsavedBuffer(relSlash) {
+		a.refuseDiffOp(label+a.tr("未执行", " not run"), a.unsavedDiffTargetMsg())
+		return
+	}
+	if !a.beginDiffOp() {
+		a.statusMsg = a.tr("上一个差异操作仍在进行中，请稍候", "Another diff action is still running")
+		return
+	}
 	a.statusMsg = label + "..."
 	repoRoot := a.gitRepo.Root()
-	relSlash := filepath.ToSlash(relPath)
 	execFn := func() (*diffUndoEntry, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
+		// Only paths CaptureFileState can snapshot faithfully get an undo record.
 		var before git.FileStateSnapshot
-		var capturedBefore bool
+		canUndo := false
 		if relSlash != "" {
-			if snap, err := a.gitRepo.CaptureFileState(ctx, relSlash); err == nil {
-				before = snap
-				capturedBefore = true
-			}
+			snap, err := a.gitRepo.CaptureFileState(ctx, relSlash)
+			before, canUndo = snap, err == nil
 		}
 		if err := fn(ctx); err != nil {
 			return nil, err
 		}
-		if capturedBefore {
-			if after, err := a.gitRepo.CaptureFileState(ctx, relSlash); err == nil {
-				return &diffUndoEntry{
-					RelPath: relSlash,
-					Label:   label,
-					Before:  before,
-					After:   after,
-				}, nil
-			}
+		if !canUndo {
+			return nil, nil
 		}
-		return nil, nil
+		after, err := a.gitRepo.CaptureFileState(ctx, relSlash)
+		if err != nil || after.Equal(before) {
+			return nil, nil
+		}
+		return &diffUndoEntry{
+			Seq:       diffUndoSeq.Add(1),
+			RelPath:   relSlash,
+			Label:     label,
+			Before:    before,
+			After:     after,
+			IndexOnly: !rewrites,
+		}, nil
 	}
 	afterDone := func(undoRec *diffUndoEntry, err error) {
-		if err != nil {
-			a.statusMsg = label + a.tr("失败: ", " failed: ") + err.Error()
-			a.notifyToast(label+a.tr("失败", " failed"), err.Error(), "error")
-			return
-		}
-		if undoRec != nil {
-			a.diffUndoStack = append(a.diffUndoStack, *undoRec)
-			if len(a.diffUndoStack) > 50 {
-				a.diffUndoStack = a.diffUndoStack[len(a.diffUndoStack)-50:]
-			}
-			a.diffRedoStack = nil
-		}
-		a.statusMsg = label + a.tr("完成", " complete")
-		if relSlash != "" {
-			invalidateDiffFileLines(repoRoot, relSlash)
-			a.syncOpenBufferFromDisk(relSlash)
-		}
-		a.reloadAllMatchingDiffTabs(dt, relSlash)
-		a.refreshFiles()
-		a.refreshGit()
-		if undoRec != nil && (strings.Contains(label, "还原") || strings.Contains(label, "回退") || strings.Contains(label, "放弃") ||
-			strings.Contains(strings.ToLower(label), "revert") || strings.Contains(strings.ToLower(label), "discard")) {
-			a.notifyToast(label+a.tr("完成", " complete"), a.tr("按 ⌘Z 或点击 Diff 栏「撤回」可恢复更改", "Press ⌘Z or click Undo in Diff bar to restore"), "info")
-		}
+		a.endDiffOp()
+		a.finishDiffGitOp(dt, relSlash, label, repoRoot, undoRec, err)
 	}
 
 	if a.win == nil {
@@ -778,12 +964,41 @@ func (a *App) runDiffGitOp(dt *diffTab, relPath string, label string, fn func(ct
 	go func() {
 		rec, err := execFn()
 		if a.win == nil {
+			a.endDiffOp()
 			return
 		}
 		a.win.Update(func() {
 			afterDone(rec, err)
 		})
 	}()
+}
+
+func (a *App) finishDiffGitOp(dt *diffTab, relSlash, label, repoRoot string, undoRec *diffUndoEntry, err error) {
+	if err != nil {
+		a.statusMsg = label + a.tr("失败: ", " failed: ") + err.Error()
+		a.notifyToast(label+a.tr("失败", " failed"), err.Error(), "error")
+		return
+	}
+	if undoRec != nil {
+		a.diffUndoStack = withDiffEntry(a.diffUndoStack, *undoRec)
+		a.diffRedoStack = nil
+	}
+	a.statusMsg = label + a.tr("完成", " complete")
+	if relSlash != "" {
+		invalidateDiffFileLines(repoRoot, relSlash)
+		a.syncOpenBufferFromDisk(relSlash)
+	}
+	a.reloadAllMatchingDiffTabs(dt, relSlash)
+	a.refreshFiles()
+	a.refreshGit()
+	if !diffOpRewritesWorktree(label) || relSlash == "" {
+		return
+	}
+	if undoRec == nil {
+		a.statusMsg = label + a.tr("完成（无法撤回）", " complete (cannot be undone)")
+		return
+	}
+	a.notifyToast(label+a.tr("完成", " complete"), a.tr("按 ⌘Z 或点击 Diff 栏「撤回」可恢复更改", "Press ⌘Z or click Undo in Diff bar to restore"), "info")
 }
 
 // --- Independent Diff Tab View (Single-File, All Changes, Stash) ---
@@ -955,7 +1170,7 @@ func (a *App) renderDiffSubHeader(
 					a.undoDiffOp(dt)
 				}
 			}
-			if len(a.diffRedoStack) > 0 {
+			if _, ok := a.latestDiffHistory(a.diffRedoStack, dt); ok {
 				if diffMicroTextBtn(c, p, "dh-redo:"+dt.Key, "↪ "+a.tr("重做", "Redo"), false, a.tr("重做上次撤回的差异操作 (⇧⌘Z)", "Redo last undone diff action (⇧⌘Z)")) {
 					a.redoDiffOp(dt)
 				}
@@ -1048,7 +1263,7 @@ func (a *App) renderDiffSubHeader(
 							opTab = dt
 						}
 						a.runDiffGitOp(opTab, targetRel, a.tr("取消暂存 ", "Unstage ")+filepath.Base(targetRel), func(ctx context.Context) error {
-							return a.gitRepo.Unstage(ctx, targetRel)
+							return a.gitRepo.UnstageFileExact(ctx, targetRel)
 						})
 					}
 				} else {
@@ -1059,7 +1274,7 @@ func (a *App) renderDiffSubHeader(
 							opTab = dt
 						}
 						a.runDiffGitOp(opTab, targetRel, a.tr("暂存 ", "Stage ")+filepath.Base(targetRel), func(ctx context.Context) error {
-							return a.gitRepo.Stage(ctx, targetRel)
+							return a.gitRepo.StageFileExact(ctx, targetRel)
 						})
 					}
 				}
@@ -1135,14 +1350,13 @@ func (a *App) renderMultiFileDiffTab(c *ui.Context, p theme.Palette, dt *diffTab
 				}
 				a.persistSettings()
 			}
-			if len(a.diffUndoStack) > 0 {
-				last := a.diffUndoStack[len(a.diffUndoStack)-1]
+			if last, ok := a.latestDiffHistory(a.diffUndoStack, dt); ok {
 				tip := fmt.Sprintf(a.tr("撤回「%s」(⌘Z)", "Undo %q (⌘Z)"), last.Label)
 				if diffMicroTextBtn(c, p, "dm-undo:"+dt.Key, "↩ "+a.tr("撤回", "Undo"), true, tip) {
 					a.undoDiffOp(dt)
 				}
 			}
-			if len(a.diffRedoStack) > 0 {
+			if _, ok := a.latestDiffHistory(a.diffRedoStack, dt); ok {
 				if diffMicroTextBtn(c, p, "dm-redo:"+dt.Key, "↪ "+a.tr("重做", "Redo"), false, a.tr("重做 (⇧⌘Z)", "Redo (⇧⌘Z)")) {
 					a.redoDiffOp(dt)
 				}
@@ -1186,8 +1400,7 @@ func (a *App) renderMultiFileDiffTab(c *ui.Context, p theme.Palette, dt *diffTab
 			ui.Text(c, a.tr("工作区干净，暂无更改", "Working tree is clean")).FontSize(14).Bold().TextColor(p.Text)
 			ui.Text(c, a.tr("修改任意文件后，此处将统一汇总展示所有文件差异。", "Modified files will appear here as a unified diff stream.")).
 				FontSize(12).TextColor(p.TextMuted)
-			if len(a.diffUndoStack) > 0 {
-				last := a.diffUndoStack[len(a.diffUndoStack)-1]
+			if last, ok := a.latestDiffHistory(a.diffUndoStack, dt); ok {
 				lbl := fmt.Sprintf(a.tr("↩ 撤回「%s」(⌘Z)", "↩ Undo %q (⌘Z)"), last.Label)
 				if wincPillBtn(c, p, "dm-empty-undo:"+dt.Key, lbl, true) {
 					a.undoDiffOp(dt)
@@ -1284,14 +1497,14 @@ func (a *App) renderMultiFileDiffTab(c *ui.Context, p theme.Palette, dt *diffTab
 								if diffMicroTextBtn(c, p, fmt.Sprintf("mf-unstg-%d:%s", fi, f.RelPath), a.tr("取消暂存", "Unstage"), false, a.tr("取消暂存此文件", "Unstage file")) {
 									actClicked = true
 									a.runDiffGitOp(dt, relCopy, a.tr("取消暂存 ", "Unstage ")+filepath.Base(relCopy), func(ctx context.Context) error {
-										return a.gitRepo.Unstage(ctx, relCopy)
+										return a.gitRepo.UnstageFileExact(ctx, relCopy)
 									})
 								}
 							} else {
 								if diffMicroAccentBtn(c, p, fmt.Sprintf("mf-stg-%d:%s", fi, f.RelPath), a.tr("暂存", "Stage"), a.tr("暂存此文件", "Stage file")) {
 									actClicked = true
 									a.runDiffGitOp(dt, relCopy, a.tr("暂存 ", "Stage ")+filepath.Base(relCopy), func(ctx context.Context) error {
-										return a.gitRepo.Stage(ctx, relCopy)
+										return a.gitRepo.StageFileExact(ctx, relCopy)
 									})
 								}
 							}

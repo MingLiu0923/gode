@@ -2254,9 +2254,9 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	// Diff View Undo / Redo (⌘Z / ⇧⌘Z when a Diff tab or Diff page is active)
 	if (a.activeDiffKey != "" || a.page == 1) && !a.hasBlockingModal() {
 		if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyZ) {
-			a.redoDiffOp(a.activeDiffTab())
+			a.redoDiffOpKey(a.activeDiffTab(), c.ShortcutRepeated())
 		} else if c.Shortcut(ui.Cmd, ui.KeyZ) {
-			a.undoDiffOp(a.activeDiffTab())
+			a.undoDiffOpKey(a.activeDiffTab(), c.ShortcutRepeated())
 		}
 	}
 	// Move active tab left / right (⇧⌘[ / ⇧⌘])
