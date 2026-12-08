@@ -69,7 +69,7 @@ func renderIcon(size int) *image.NRGBA {
 			} else if tY > 1 {
 				tY = 1
 			}
-			glow := math.Exp(-((px+170)*(px+170)+(py+210)*(py+210)) / (2 * 330 * 330))
+			glow := math.Exp(-((px+170)*(px+170) + (py+210)*(py+210)) / (2 * 330 * 330))
 			r := 30*(1-tY) + 17*tY + 38*glow
 			g := 35*(1-tY) + 20*tY + 56*glow
 			b := 48*(1-tY) + 27*tY + 95*glow

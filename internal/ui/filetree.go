@@ -1064,7 +1064,7 @@ func (a *App) treeDeleteConfirmModal(c *ui.Context, p theme.Palette) {
 					for _, rel := range targets {
 						r := rel
 						isDir := a.isTreeRelDir(r, nil)
-						ui.Row(c.Key("del-item:"+r)).Height(22).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
+						ui.Row(c.Key("del-item:" + r)).Height(22).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
 							if isDir {
 								theme.DrawIcon(c, theme.IconFolder, 13, p.TextMuted)
 							} else {
@@ -2191,56 +2191,56 @@ func (a *App) outlineSectionView(c *ui.Context, p theme.Palette) {
 						row := ui.Row(c.Key(fmt.Sprintf("out:%s:%d", s.Name, s.StartLine))).
 							Height(23).Padding(0, 8).Gap(6).AlignItems(ui.Center).Radius(theme.RadiusRow).
 							Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
-					if active {
-						row.Background(p.CurrentFile)
-					} else if row.Hovered() {
-						row.Background(p.Hover)
-					}
-					row.Children(func() {
-						tc := symbolTagColor(s.Kind, p)
-						ui.Row(c).Width(15).Height(15).Center().Radius(3).Background(tc.Alpha(0.16)).Children(func() {
-							ui.Text(c, s.Tag).FontSize(9.5).Bold().TextColor(tc)
-						})
-						lbl := ui.Text(c, s.Name).FontSize(11.5).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 						if active {
-							lbl.Bold().TextColor(p.Text)
-						} else {
-							lbl.TextColor(p.TextMuted)
+							row.Background(p.CurrentFile)
+						} else if row.Hovered() {
+							row.Background(p.Hover)
 						}
-						ui.Textf(c, ":%d", s.StartLine).FontSize(10).TextColor(p.TextDim)
-					})
-					row.ContextMenu(func(m *ui.Menu) {
-						if m.Item("跳转到声明").Chosen() && tab != nil {
+						row.Children(func() {
+							tc := symbolTagColor(s.Kind, p)
+							ui.Row(c).Width(15).Height(15).Center().Radius(3).Background(tc.Alpha(0.16)).Children(func() {
+								ui.Text(c, s.Tag).FontSize(9.5).Bold().TextColor(tc)
+							})
+							lbl := ui.Text(c, s.Name).FontSize(11.5).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+							if active {
+								lbl.Bold().TextColor(p.Text)
+							} else {
+								lbl.TextColor(p.TextMuted)
+							}
+							ui.Textf(c, ":%d", s.StartLine).FontSize(10).TextColor(p.TextDim)
+						})
+						row.ContextMenu(func(m *ui.Menu) {
+							if m.Item("跳转到声明").Chosen() && tab != nil {
+								a.pushHistory()
+								a.navigateTo(tab.doc.AbsPath, s.StartLine, 1)
+							}
+							if m.Item("查找所有用法").Trailing(a.shortcutHint(keymap.ActionFindUsages)).Chosen() && tab != nil {
+								off := tab.doc.Buffer.Offset(editor.Pos{Line: s.StartLine - 1, Col: 0})
+								if idx := strings.Index(tab.doc.Buffer.Line(s.StartLine-1), s.Name); idx >= 0 {
+									off += idx
+								}
+								a.findUsages(tab.doc, off)
+							}
+							if m.Item("跨文件重命名").Trailing(a.shortcutHint(keymap.ActionRenameElement)).Chosen() && tab != nil {
+								off := tab.doc.Buffer.Offset(editor.Pos{Line: s.StartLine - 1, Col: 0})
+								if idx := strings.Index(tab.doc.Buffer.Line(s.StartLine-1), s.Name); idx >= 0 {
+									off += idx
+								}
+								a.openRenameSymbol(tab.doc, off)
+							}
+							m.Separator()
+							if m.Item("复制符号名称").Chosen() {
+								c.WriteClipboard(s.Name)
+								a.statusMsg = "已复制 " + s.Name
+							}
+						})
+						if row.Clicked() && tab != nil {
 							a.pushHistory()
 							a.navigateTo(tab.doc.AbsPath, s.StartLine, 1)
 						}
-						if m.Item("查找所有用法").Trailing(a.shortcutHint(keymap.ActionFindUsages)).Chosen() && tab != nil {
-							off := tab.doc.Buffer.Offset(editor.Pos{Line: s.StartLine - 1, Col: 0})
-							if idx := strings.Index(tab.doc.Buffer.Line(s.StartLine-1), s.Name); idx >= 0 {
-								off += idx
-							}
-							a.findUsages(tab.doc, off)
-						}
-						if m.Item("跨文件重命名").Trailing(a.shortcutHint(keymap.ActionRenameElement)).Chosen() && tab != nil {
-							off := tab.doc.Buffer.Offset(editor.Pos{Line: s.StartLine - 1, Col: 0})
-							if idx := strings.Index(tab.doc.Buffer.Line(s.StartLine-1), s.Name); idx >= 0 {
-								off += idx
-							}
-							a.openRenameSymbol(tab.doc, off)
-						}
-						m.Separator()
-						if m.Item("复制符号名称").Chosen() {
-							c.WriteClipboard(s.Name)
-							a.statusMsg = "已复制 " + s.Name
-						}
-					})
-					if row.Clicked() && tab != nil {
-						a.pushHistory()
-						a.navigateTo(tab.doc.AbsPath, s.StartLine, 1)
 					}
-				}
+				})
 			})
-		})
 		}
 	})
 }

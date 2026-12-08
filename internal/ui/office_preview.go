@@ -309,7 +309,7 @@ func (a *App) xlsxPreviewPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 	fileSize := st.fileSize
 	st.mu.Unlock()
 
-	ui.Column(c.Key("xlsx-root:"+absPath)).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() {
+	ui.Column(c.Key("xlsx-root:" + absPath)).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() {
 		// Top Header Bar
 		ui.Row(c).Height(36).Shrink(0).Padding(0, 12).Gap(8).AlignItems(ui.Center).
 			Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
@@ -488,7 +488,7 @@ func (a *App) xlsxPreviewPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 		ui.Row(c).Height(32).Shrink(0).Padding(0, 10).Gap(6).AlignItems(ui.Center).
 			Background(p.GroupBg).BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
 			ui.Textf(c, a.tr("工作表 (%d)", "Sheets (%d)"), len(wb.Sheets)).FontSize(11).TextColor(p.TextDim).Shrink(0)
-			ui.ScrollHorizontal(c.Key("xlsx-sheets:"+absPath)).Scrollbars(false).Grow(1).MinWidth(0).FillHeight().Gap(4).AlignItems(ui.Center).Children(func() {
+			ui.ScrollHorizontal(c.Key("xlsx-sheets:" + absPath)).Scrollbars(false).Grow(1).MinWidth(0).FillHeight().Gap(4).AlignItems(ui.Center).Children(func() {
 				for si, sh := range wb.Sheets {
 					idx := si
 					isAct := idx == activeIdx
@@ -543,7 +543,7 @@ func (a *App) renderSelectedRowInspector(c *ui.Context, p theme.Palette, key str
 	ui.Row(c.Key(key)).Height(28).Padding(0, 12).Gap(8).AlignItems(ui.Center).
 		Background(p.CurrentFile.Alpha(0.45)).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 		ui.Textf(c, "#%d", row.origIdx).FontSize(11).Bold().TextColor(p.Accent).FontFeatures("tnum").Shrink(0)
-		ui.ScrollHorizontal(c.Key(key+":scroll")).Scrollbars(false).Grow(1).MinWidth(0).FillHeight().AlignItems(ui.Center).Children(func() {
+		ui.ScrollHorizontal(c.Key(key + ":scroll")).Scrollbars(false).Grow(1).MinWidth(0).FillHeight().AlignItems(ui.Center).Children(func() {
 			ui.Text(c, summary).FontSize(11.5).TextColor(p.Text).SingleLine()
 		})
 		if wincPillBtn(c, p, key+":copy", a.tr("复制行", "Copy Row"), false) {
@@ -617,7 +617,7 @@ func (a *App) docxPreviewPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 	fileSize := st.fileSize
 	st.mu.Unlock()
 
-	ui.Column(c.Key("docx-root:"+absPath)).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() {
+	ui.Column(c.Key("docx-root:" + absPath)).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() {
 		ui.Row(c).Height(36).Shrink(0).Padding(0, 12).Gap(8).AlignItems(ui.Center).
 			Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 			ui.Text(c, filepath.Base(tab.doc.RelPath)).FontSize(12.5).Bold().TextColor(p.Text).SingleLine().Ellipsis("…")
@@ -878,7 +878,7 @@ func (a *App) pdfPreviewPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 		zoom = 1.0
 	}
 
-	ui.Column(c.Key("pdf-root:"+absPath)).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() {
+	ui.Column(c.Key("pdf-root:" + absPath)).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() {
 		ui.Row(c).Height(36).Shrink(0).Padding(0, 12).Gap(8).AlignItems(ui.Center).
 			Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 			ui.Text(c, filepath.Base(tab.doc.RelPath)).FontSize(12.5).Bold().TextColor(p.Text).SingleLine().Ellipsis("…")

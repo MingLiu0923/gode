@@ -98,45 +98,45 @@ type App struct {
 	editorBindingsSig    string
 	cachedEditorBindings []editor.Binding
 
-	win           *mygo.Window
-	files         []engine.FileEntry
-	workspaceDirs []string
-	openOrder      []string // ordered clean absPaths shown in the top tab strip
-	tabMRU         []string // MRU order for ⌃Tab switcher
-	recentFiles    []string // GoLand ⌘E persistent recent files (includes closed files, max 30)
-	activeAbs      string   // active tab's clean absPath
-	provisionalAbs string   // Winc-style preview tab slot (italic; replaced on next single-click)
-	diffTabs       []*diffTab
-	activeDiffKey  string   // non-empty when an independent Diff Tab is active in the Editor Island
-	splitOpen      bool     // Winc side-by-side Split Editor open
-	splitWidth     float32  // left pane width when split is open
-	splitAbs       string   // file shown in right split pane
-	splitOpenOrder []string // right split pane's own multi-tab list
-	splitEditor    *editor.State
-	tabs           map[string]*editorTab
-	expandedDirs   map[string]bool
-	treeFilter     string
-	treeFilterOpen bool
-	treeScroll              ui.ScrollState
-	treeSelectedDir         string
-	treeSelected            map[string]bool // multi-selected slash-normalized relative paths (files & folders)
-	treeAnchorRel           string          // anchor row relPath for Shift range selection
-	treeFocusedRel          string          // focused cursor row relPath for keyboard tree navigation
+	win                    *mygo.Window
+	files                  []engine.FileEntry
+	workspaceDirs          []string
+	openOrder              []string // ordered clean absPaths shown in the top tab strip
+	tabMRU                 []string // MRU order for ⌃Tab switcher
+	recentFiles            []string // GoLand ⌘E persistent recent files (includes closed files, max 30)
+	activeAbs              string   // active tab's clean absPath
+	provisionalAbs         string   // Winc-style preview tab slot (italic; replaced on next single-click)
+	diffTabs               []*diffTab
+	activeDiffKey          string   // non-empty when an independent Diff Tab is active in the Editor Island
+	splitOpen              bool     // Winc side-by-side Split Editor open
+	splitWidth             float32  // left pane width when split is open
+	splitAbs               string   // file shown in right split pane
+	splitOpenOrder         []string // right split pane's own multi-tab list
+	splitEditor            *editor.State
+	tabs                   map[string]*editorTab
+	expandedDirs           map[string]bool
+	treeFilter             string
+	treeFilterOpen         bool
+	treeScroll             ui.ScrollState
+	treeSelectedDir        string
+	treeSelected           map[string]bool // multi-selected slash-normalized relative paths (files & folders)
+	treeAnchorRel          string          // anchor row relPath for Shift range selection
+	treeFocusedRel         string          // focused cursor row relPath for keyboard tree navigation
 	pendingTreeReveal      string
 	pendingTreeFocusScroll string
 	suppressAutoFocusAbs   string
 	pendingFocusEditorAbs  string
 	treeDeleteConfirm      bool
-	treeDeleteTargets       []string
-	treeEditMode            string // "", "new_file", "new_folder", "rename"
-	treeEditTarget string
-	treeEditValue  string
+	treeDeleteTargets      []string
+	treeEditMode           string // "", "new_file", "new_folder", "rename"
+	treeEditTarget         string
+	treeEditValue          string
 	treeEditErr            string
 	fileTreeSortByModTime  bool
 	fileTreeCompactFolders bool
 	tabListMenuOpen        bool
-	minimapDragging       bool
-	lastSyncedTheme       theme.ID
+	minimapDragging        bool
+	lastSyncedTheme        theme.ID
 
 	// Winc Island layout state
 	showSidebar     bool
@@ -331,20 +331,20 @@ type App struct {
 	testCancel         context.CancelFunc
 	testStreamLine     string
 	selectedTestKey    string
-	profileKind     string
-	selectedProfIdx int
-	permTickID      string
+	profileKind        string
+	selectedProfIdx    int
+	permTickID         string
 
 	// Phase 3: Full Git engine, Branch Tree, Branch/Worktree Picker, Bezier Diff, Blame & IDEA 3-Way Merge
-	gitRepo           *git.Repo
-	gitStatus         git.StatusSnapshot
-	gitLocalBranches  []git.BranchInfo
-	gitRemoteBranches []git.BranchInfo
-	gitTags           []string
-	gitWorktrees      []git.WorktreeInfo
-	gitCommits        []git.Commit
-	gitSelectedSHA    string
-	gitSelectedFiles  []git.CommitFile
+	gitRepo              *git.Repo
+	gitStatus            git.StatusSnapshot
+	gitLocalBranches     []git.BranchInfo
+	gitRemoteBranches    []git.BranchInfo
+	gitTags              []string
+	gitWorktrees         []git.WorktreeInfo
+	gitCommits           []git.Commit
+	gitSelectedSHA       string
+	gitSelectedFiles     []git.CommitFile
 	gitBranchFilter      string
 	gitLogQuery          string
 	gitLogAuthorFilter   string
@@ -357,33 +357,33 @@ type App struct {
 	gitStashesExpanded   bool
 	gitCommitMsg         string
 	gitAmend             bool
-	branchTreeOpen    bool
-	btCollapsed       map[string]bool
-	branchPickerOpen  bool
-	branchPickerQuery string
-	newBranchOpen     bool
-	newBranchIsWT     bool
-	newBranchName     string
-	newBranchBase     string
-	newBranchCheckout bool
-	newBranchWTPath   string
-	gitDiffRelPath    string
-	gitDiffStaged     bool
-	gitDiffResult     *git.FileDiffResult
-	gitDiffFocusHunk  int
-	diffUndoStack     []diffUndoEntry
-	diffRedoStack     []diffUndoEntry
-	gitBlameByFile    map[string][]git.BlameLine
-	gitBlameLoading   map[string]bool
-	conflictsModalOpen bool
-	cfSelectedRel     string
-	ideaMergeOpen     bool
-	ideaMergeRelPath  string
-	ideaMergeFile     *git.MergeFile
-	ideaMergeInitial  []git.MergeHunk
-	ideaMergeUndo     [][]git.MergeHunk
-	ideaMergeErr      string
-	ideaMergeFocusIdx int
+	branchTreeOpen       bool
+	btCollapsed          map[string]bool
+	branchPickerOpen     bool
+	branchPickerQuery    string
+	newBranchOpen        bool
+	newBranchIsWT        bool
+	newBranchName        string
+	newBranchBase        string
+	newBranchCheckout    bool
+	newBranchWTPath      string
+	gitDiffRelPath       string
+	gitDiffStaged        bool
+	gitDiffResult        *git.FileDiffResult
+	gitDiffFocusHunk     int
+	diffUndoStack        []diffUndoEntry
+	diffRedoStack        []diffUndoEntry
+	gitBlameByFile       map[string][]git.BlameLine
+	gitBlameLoading      map[string]bool
+	conflictsModalOpen   bool
+	cfSelectedRel        string
+	ideaMergeOpen        bool
+	ideaMergeRelPath     string
+	ideaMergeFile        *git.MergeFile
+	ideaMergeInitial     []git.MergeHunk
+	ideaMergeUndo        [][]git.MergeHunk
+	ideaMergeErr         string
+	ideaMergeFocusIdx    int
 
 	syncMu                sync.Mutex
 	syncTimers            map[string]*time.Timer
@@ -408,41 +408,41 @@ func newApp(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit bool) *App {
 	}
 	SetUILocale(cfg.Locale)
 	a := &App{
-		eng:                  eng,
-		mcpLabel:             mcpLabel,
-		cfgPath:              cfgPath,
-		cfg:                  cfg,
-		lastSyncedTheme:      cfg.Theme,
-		bindings:             keymap.Resolve(cfg.KeymapPreset, cfg.KeymapOverrides),
-		tabs:                 make(map[string]*editorTab),
-		expandedDirs:         make(map[string]bool),
-		treeSelected:         make(map[string]bool),
-		showSidebar:          true,
-		sidebarWidth:         theme.SidebarDefaultW,
-		splitWidth:           540,
-		outlineOpen:          false,
-		showBottom:           false,
-		bottomHeight:         theme.PanelDefaultH,
-		rightPanelW:          theme.PanelRightDockW,
-		bottomTab:            bottomTerminal,
-		gitLogHeight:         330,
-		gitLogDetailW:        320,
+		eng:                   eng,
+		mcpLabel:              mcpLabel,
+		cfgPath:               cfgPath,
+		cfg:                   cfg,
+		lastSyncedTheme:       cfg.Theme,
+		bindings:              keymap.Resolve(cfg.KeymapPreset, cfg.KeymapOverrides),
+		tabs:                  make(map[string]*editorTab),
+		expandedDirs:          make(map[string]bool),
+		treeSelected:          make(map[string]bool),
+		showSidebar:           true,
+		sidebarWidth:          theme.SidebarDefaultW,
+		splitWidth:            540,
+		outlineOpen:           false,
+		showBottom:            false,
+		bottomHeight:          theme.PanelDefaultH,
+		rightPanelW:           theme.PanelRightDockW,
+		bottomTab:             bottomTerminal,
+		gitLogHeight:          330,
+		gitLogDetailW:         320,
 		diffLayout:            diffLayout,
 		mdPreviewMode:         cfg.EffectiveMarkdownMode(),
 		settingsPage:          "general",
-		searchMask:           "",
-		gitRepo:              git.NewRepo(eng.RootDir()),
-		gitBranchFilter:      "ALL",
-		branchTreeOpen:       true,
-		btCollapsed:          make(map[string]bool),
-		gitBlameByFile:       make(map[string][]git.BlameLine),
-		gitBlameLoading:      make(map[string]bool),
-		gitNumStatStaged:     make(map[string]git.LineStat),
-		gitNumStatUnstaged:   make(map[string]git.LineStat),
-		gitWorktreesExpanded: true,
-		gitStashesExpanded:   false,
-		expandedVars:         make(map[int]bool),
-		varChildren:          make(map[int][]dap.Variable),
+		searchMask:            "",
+		gitRepo:               git.NewRepo(eng.RootDir()),
+		gitBranchFilter:       "ALL",
+		branchTreeOpen:        true,
+		btCollapsed:           make(map[string]bool),
+		gitBlameByFile:        make(map[string][]git.BlameLine),
+		gitBlameLoading:       make(map[string]bool),
+		gitNumStatStaged:      make(map[string]git.LineStat),
+		gitNumStatUnstaged:    make(map[string]git.LineStat),
+		gitWorktreesExpanded:  true,
+		gitStashesExpanded:    false,
+		expandedVars:          make(map[int]bool),
+		varChildren:           make(map[int][]dap.Variable),
 		testFilter:            "all",
 		profileKind:           "cpu",
 		syncTimers:            make(map[string]*time.Timer),

@@ -1393,7 +1393,7 @@ func (a *App) editorMinimapView(c *ui.Context, p theme.Palette, tab *editorTab, 
 		for _, lm := range landmarks {
 			item := lm
 			tag := ui.Row(c.Key(fmt.Sprintf("mm-sym:%d", item.line0))).
-				Absolute().Left(8).Top(max(float32(1), item.y-1)).MaxWidth(mmWidth - 14).Height(13).
+				Absolute().Left(8).Top(max(float32(1), item.y-1)).MaxWidth(mmWidth-14).Height(13).
 				Padding(0, 3).AlignItems(ui.Center).Radius(2.5).
 				Background(p.CardBg.Alpha(0.84)).Cursor(ui.CursorPointer)
 			if tag.Hovered() {

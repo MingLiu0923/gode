@@ -16,9 +16,9 @@ import (
 )
 
 var (
-	winRegMu    sync.Mutex
-	windowApps  = map[*mygo.Window]*App{}
-	primaryApp  *App
+	winRegMu      sync.Mutex
+	windowApps    = map[*mygo.Window]*App{}
+	primaryApp    *App
 	menuInstalled bool
 )
 

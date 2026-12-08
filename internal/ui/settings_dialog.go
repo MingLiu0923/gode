@@ -559,7 +559,7 @@ func (a *App) renderMiniThemeCard(c *ui.Context, p theme.Palette, tm theme.Theme
 	tp := tm.Palette
 	title := a.tr(tm.Name, tm.EnglishName)
 
-	card := ui.Column(c.Key("themecard:"+tm.ID)).Grow(1).MinWidth(0).Gap(6).
+	card := ui.Column(c.Key("themecard:" + tm.ID)).Grow(1).MinWidth(0).Gap(6).
 		AlignItems(ui.Center).Cursor(ui.CursorPointer)
 	hovered := card.Hovered()
 	card.Children(func() {

@@ -164,10 +164,10 @@ func TestBuildThreeWayMerge_LargeFilesNoOOM(t *testing.T) {
 
 		// Spread edits across the whole file so prefix/suffix trim alone leaves ~9,980 x 9,980 > 4M.
 		oursLines[10] = "ours_edit_top"
-		theirsLines[10] = "theirs_edit_top"       // conflict at top
-		oursLines[5000] = "identical_mid_edit"    // identical edit in middle
-		theirsLines[5000] = "identical_mid_edit"  // must be preserved!
-		oursLines[9990] = "ours_edit_bottom"      // left-only edit near bottom
+		theirsLines[10] = "theirs_edit_top"      // conflict at top
+		oursLines[5000] = "identical_mid_edit"   // identical edit in middle
+		theirsLines[5000] = "identical_mid_edit" // must be preserved!
+		oursLines[9990] = "ours_edit_bottom"     // left-only edit near bottom
 
 		mf := BuildThreeWayMerge("big.go", "main", "feat",
 			strings.Join(baseLines, "\n")+"\n",

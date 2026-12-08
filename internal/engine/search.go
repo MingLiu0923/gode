@@ -32,9 +32,9 @@ type SearchRequest struct {
 	CaseSensitive    bool   `json:"case_sensitive,omitempty"`
 	Regex            bool   `json:"regex,omitempty"`
 	WholeWord        bool   `json:"whole_word,omitempty"`
-	FileMask         string `json:"file_mask,omitempty"`          // e.g. "*.go"
-	PathGlob         string `json:"path_glob,omitempty"`          // e.g. "*.go,internal/**/*.go"
-	RespectGitIgnore *bool  `json:"respect_gitignore,omitempty"`  // nil defaults to true
+	FileMask         string `json:"file_mask,omitempty"`         // e.g. "*.go"
+	PathGlob         string `json:"path_glob,omitempty"`         // e.g. "*.go,internal/**/*.go"
+	RespectGitIgnore *bool  `json:"respect_gitignore,omitempty"` // nil defaults to true
 	MaxResults       int    `json:"max_results,omitempty"`
 }
 

@@ -29,15 +29,15 @@ type LSPServerSetting struct {
 // ~/.config/gode/settings.json.
 type Settings struct {
 	// Appearance
-	Theme      theme.ID `json:"theme"`
-	ThemeMode  string   `json:"theme_mode,omitempty"`  // "system", "light", "dark"
-	LightTheme string   `json:"light_theme,omitempty"` // default "light"
-	DarkTheme  string   `json:"dark_theme,omitempty"`  // default "dark"
-	Locale     string   `json:"locale,omitempty"`      // "zh-Hans" or "en"
-	FontFamily string   `json:"font_family"`
-	FontSize   float32  `json:"font_size"`
-	FontThicken bool    `json:"font_thicken"`
-	Minimap    bool     `json:"minimap"`
+	Theme       theme.ID `json:"theme"`
+	ThemeMode   string   `json:"theme_mode,omitempty"`  // "system", "light", "dark"
+	LightTheme  string   `json:"light_theme,omitempty"` // default "light"
+	DarkTheme   string   `json:"dark_theme,omitempty"`  // default "dark"
+	Locale      string   `json:"locale,omitempty"`      // "zh-Hans" or "en"
+	FontFamily  string   `json:"font_family"`
+	FontSize    float32  `json:"font_size"`
+	FontThicken bool     `json:"font_thicken"`
+	Minimap     bool     `json:"minimap"`
 
 	// Window & Session Behavior
 	AutoSave             bool   `json:"auto_save,omitempty"`
@@ -54,10 +54,10 @@ type Settings struct {
 	Ligatures           bool   `json:"ligatures"`
 	SmoothCaret         bool   `json:"smooth_caret"`
 	AutoFollowTree      bool   `json:"auto_follow_tree"`
-	LineNumbers         string `json:"line_numbers,omitempty"`          // "on", "relative", "off"
-	CursorShape         string `json:"cursor_shape,omitempty"`          // "bar", "block", "underline"
-	Whitespace          string `json:"whitespace,omitempty"`            // "none", "selection", "all"
-	TabSize             int    `json:"tab_size,omitempty"`              // default 4
+	LineNumbers         string `json:"line_numbers,omitempty"` // "on", "relative", "off"
+	CursorShape         string `json:"cursor_shape,omitempty"` // "bar", "block", "underline"
+	Whitespace          string `json:"whitespace,omitempty"`   // "none", "selection", "all"
+	TabSize             int    `json:"tab_size,omitempty"`     // default 4
 	InsertSpaces        bool   `json:"insert_spaces,omitempty"`
 	MarkdownDefaultMode string `json:"markdown_default_mode,omitempty"` // "preview", "split", "source"
 	MarkdownMaxWidth    bool   `json:"markdown_max_width"`              // centered 780px reading column in preview

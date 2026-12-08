@@ -1034,40 +1034,40 @@ func (p Palette) BuildTerminalTheme() *terminal.Theme {
 	} else if p.Dark {
 		ansi = [16]ui.Color{
 			mixColor(ui.Hex("#FFFFFF"), p.CardBg, 0.14), // 0 black (elevated charcoal)
-			p.Error,                                     // 1 red
-			p.GitAdd,                                    // 2 green
-			p.Warning,                                   // 3 yellow
-			p.Accent,                                    // 4 blue
-			p.AIViolet,                                  // 5 magenta
-			p.SynType,                                   // 6 cyan
-			p.Text,                                      // 7 white
-			p.TextDim,                                   // 8 bright black
-			mixColor(ui.Hex("#FFFFFF"), p.Error, 0.22),  // 9 bright red
-			mixColor(ui.Hex("#FFFFFF"), p.GitAdd, 0.22), // 10 bright green
-			mixColor(ui.Hex("#FFFFFF"), p.Warning, 0.2), // 11 bright yellow
-			mixColor(ui.Hex("#FFFFFF"), p.Accent, 0.22), // 12 bright blue
+			p.Error,    // 1 red
+			p.GitAdd,   // 2 green
+			p.Warning,  // 3 yellow
+			p.Accent,   // 4 blue
+			p.AIViolet, // 5 magenta
+			p.SynType,  // 6 cyan
+			p.Text,     // 7 white
+			p.TextDim,  // 8 bright black
+			mixColor(ui.Hex("#FFFFFF"), p.Error, 0.22),   // 9 bright red
+			mixColor(ui.Hex("#FFFFFF"), p.GitAdd, 0.22),  // 10 bright green
+			mixColor(ui.Hex("#FFFFFF"), p.Warning, 0.2),  // 11 bright yellow
+			mixColor(ui.Hex("#FFFFFF"), p.Accent, 0.22),  // 12 bright blue
 			mixColor(ui.Hex("#FFFFFF"), p.AIViolet, 0.2), // 13 bright magenta
 			mixColor(ui.Hex("#FFFFFF"), p.SynType, 0.22), // 14 bright cyan
-			ui.Hex("#F3F6FA"),                           // 15 bright white
+			ui.Hex("#F3F6FA"), // 15 bright white
 		}
 	} else {
 		ansi = [16]ui.Color{
-			ui.Hex("#24272E"),                           // 0 black
-			p.Error,                                     // 1 red
-			p.GitAdd,                                    // 2 green
-			p.Warning,                                   // 3 yellow
-			p.Accent,                                    // 4 blue
-			p.AIViolet,                                  // 5 magenta
-			p.SynType,                                   // 6 cyan
-			p.TextMuted,                                 // 7 white
-			p.TextDim,                                   // 8 bright black
-			mixColor(ui.Hex("#000000"), p.Error, 0.10),  // 9 bright red
-			mixColor(ui.Hex("#000000"), p.GitAdd, 0.10), // 10 bright green
-			mixColor(ui.Hex("#000000"), p.Warning, 0.1), // 11 bright yellow
-			mixColor(ui.Hex("#000000"), p.Accent, 0.10), // 12 bright blue
+			ui.Hex("#24272E"), // 0 black
+			p.Error,           // 1 red
+			p.GitAdd,          // 2 green
+			p.Warning,         // 3 yellow
+			p.Accent,          // 4 blue
+			p.AIViolet,        // 5 magenta
+			p.SynType,         // 6 cyan
+			p.TextMuted,       // 7 white
+			p.TextDim,         // 8 bright black
+			mixColor(ui.Hex("#000000"), p.Error, 0.10),   // 9 bright red
+			mixColor(ui.Hex("#000000"), p.GitAdd, 0.10),  // 10 bright green
+			mixColor(ui.Hex("#000000"), p.Warning, 0.1),  // 11 bright yellow
+			mixColor(ui.Hex("#000000"), p.Accent, 0.10),  // 12 bright blue
 			mixColor(ui.Hex("#000000"), p.AIViolet, 0.1), // 13 bright magenta
 			mixColor(ui.Hex("#000000"), p.SynType, 0.10), // 14 bright cyan
-			ui.Hex("#111318"),                           // 15 bright white
+			ui.Hex("#111318"), // 15 bright white
 		}
 	}
 	return &terminal.Theme{

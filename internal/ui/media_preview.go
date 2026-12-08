@@ -334,7 +334,7 @@ func (a *App) mediaPreviewPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 
 	extBadge := strings.ToUpper(strings.TrimPrefix(filepath.Ext(tab.doc.AbsPath), "."))
 
-	ui.Column(c.Key("media-root:"+tab.doc.AbsPath)).Grow(1).FillWidth().Children(func() {
+	ui.Column(c.Key("media-root:" + tab.doc.AbsPath)).Grow(1).FillWidth().Children(func() {
 		// Top info bar
 		ui.Row(c).Height(32).Padding(0, 12).Gap(10).AlignItems(ui.Center).
 			Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
@@ -391,10 +391,10 @@ func (a *App) mediaPreviewPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 		dispW, dispH := natW*effScale, natH*effScale
 
 		// Viewport container with scrollable checkerboard image canvas + floating zoom toolbar
-		ui.Column(c.Key("media-viewport:"+tab.doc.AbsPath)).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() {
-			ui.Scroll(c.Key("media-scroll:"+tab.doc.AbsPath)).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() {
+		ui.Column(c.Key("media-viewport:" + tab.doc.AbsPath)).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() {
+			ui.Scroll(c.Key("media-scroll:" + tab.doc.AbsPath)).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() {
 				ui.Column(c).FillWidth().Padding(28, 28, 72, 28).Center().Children(func() {
-					frame := ui.Box(c.Key("media-frame:"+tab.doc.AbsPath)).Padding(12).Radius(theme.RadiusIsland).
+					frame := ui.Box(c.Key("media-frame:" + tab.doc.AbsPath)).Padding(12).Radius(theme.RadiusIsland).
 						BorderWidth(1).BorderColor(p.Border).Clip()
 					frame.Draw(func(painter *ui.Painter, r ui.Rect) {
 						drawCheckerboard(painter, r, p.Dark)
@@ -406,7 +406,7 @@ func (a *App) mediaPreviewPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 			})
 
 			// Floating zoom & metadata toolbar pill
-			ui.Row(c.Key("media-float-wrap:"+tab.doc.AbsPath)).Absolute().Left(0).Right(0).Bottom(14).
+			ui.Row(c.Key("media-float-wrap:" + tab.doc.AbsPath)).Absolute().Left(0).Right(0).Bottom(14).
 				PassThrough().Justify(ui.Center).Children(func() {
 				shadowAlpha := float32(0.32)
 				if !p.Dark {
@@ -475,7 +475,7 @@ func (a *App) csvPreviewPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 		formatTag = "TSV"
 	}
 
-	ui.Column(c.Key("csv-root:"+absPath)).Grow(1).FillWidth().Children(func() {
+	ui.Column(c.Key("csv-root:" + absPath)).Grow(1).FillWidth().Children(func() {
 		// Header bar
 		ui.Row(c).Height(34).Padding(0, 12).Gap(8).AlignItems(ui.Center).
 			Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
@@ -1045,7 +1045,7 @@ func (a *App) markdownPreviewView(c *ui.Context, p theme.Palette, text, absPath 
 						BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 						ui.Text(c, a.tr("目录大纲", "Outline")).FontSize(11).Bold().TextColor(p.TextMuted)
 					})
-					ui.Scroll(c.Key("md-toc-scroll:"+absPath)).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() {
+					ui.Scroll(c.Key("md-toc-scroll:" + absPath)).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() {
 						ui.Column(c).Padding(6, 6).Gap(2).FillWidth().Children(func() {
 							for hi, hd := range headings {
 								hItem := hd

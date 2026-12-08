@@ -46,7 +46,7 @@ func wincVerticalSash(c *ui.Context, p theme.Palette, key string, size *float32,
 			pillCol = p.Accent.Alpha(0.55)
 			pillH = 38
 		}
-		ui.Box(c.Key(key+":pill")).Width(2).Height(pillH).Radius(1).
+		ui.Box(c.Key(key + ":pill")).Width(2).Height(pillH).Radius(1).
 			Background(pillCol).Transition(theme.SlideTransition())
 	})
 	return dragging
@@ -86,7 +86,7 @@ func wincHorizontalSash(c *ui.Context, p theme.Palette, key string, size *float3
 			pillCol = p.Accent.Alpha(0.55)
 			pillW = 44
 		}
-		ui.Box(c.Key(key+":pill")).Width(pillW).Height(2).Radius(1).
+		ui.Box(c.Key(key + ":pill")).Width(pillW).Height(2).Radius(1).
 			Background(pillCol).Transition(theme.SlideTransition())
 	})
 	return dragging

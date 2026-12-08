@@ -48,14 +48,14 @@ type SpreadsheetWorkbook struct {
 // Rows are sparse: a row holds cells up to its last non-empty one, and
 // readers treat missing trailing cells as empty.
 type SpreadsheetSheet struct {
-	Name       string
-	Headers    []string
-	Rows       [][]string
-	TotalRows  int
-	TotalCols  int
-	Truncated  bool
-	Notice     string // why the sheet was truncated, when it was
-	HeaderRow  int    // 1-based source row used as header (0 if synthetic A/B/C headers)
+	Name      string
+	Headers   []string
+	Rows      [][]string
+	TotalRows int
+	TotalCols int
+	Truncated bool
+	Notice    string // why the sheet was truncated, when it was
+	HeaderRow int    // 1-based source row used as header (0 if synthetic A/B/C headers)
 }
 
 // xlsxBudget is what a workbook preview may still store. Its sheets share it,

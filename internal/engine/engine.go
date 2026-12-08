@@ -176,20 +176,20 @@ type Engine struct {
 	mode    string // "gui" or "headless"
 
 	mu          sync.RWMutex
-	docs        map[string]*Document               // keyed by clean abs path
-	diags       map[string][]lsp.Diagnostic        // keyed by clean abs path
-	compCache   map[string][]lsp.CompletionItem    // keyed by clean abs path
-	breakpoints map[string]map[int]Breakpoint      // absPath -> 1-based line -> Breakpoint
-	aiEdited    map[string]bool                    // absPath -> modified by MCP AI agent
+	docs        map[string]*Document            // keyed by clean abs path
+	diags       map[string][]lsp.Diagnostic     // keyed by clean abs path
+	compCache   map[string][]lsp.CompletionItem // keyed by clean abs path
+	breakpoints map[string]map[int]Breakpoint   // absPath -> 1-based line -> Breakpoint
+	aiEdited    map[string]bool                 // absPath -> modified by MCP AI agent
 	activeFile  string
 	cursorLine  int // 1-based
 	cursorCol   int // 1-based
 
-	lspMu         sync.RWMutex
-	lspConfigs    map[string]lsp.ServerConfig
-	lspConfigOrd  []string
-	lspLangToKey  map[string]string
-	lspExtToLang  map[string]string
+	lspMu          sync.RWMutex
+	lspConfigs     map[string]lsp.ServerConfig
+	lspConfigOrd   []string
+	lspLangToKey   map[string]string
+	lspExtToLang   map[string]string
 	lspEntries     map[string]*lspEntry
 	lspPrimaryKey  string
 	lspAutoStart   bool
@@ -251,16 +251,16 @@ func New(rootDir string, mode string) (*Engine, error) {
 		mode = "headless"
 	}
 	eng := &Engine{
-		rootDir:       absRoot,
-		mode:          mode,
-		docs:          make(map[string]*Document),
-		diags:         make(map[string][]lsp.Diagnostic),
-		compCache:     make(map[string][]lsp.CompletionItem),
-		breakpoints:   make(map[string]map[int]Breakpoint),
-		aiEdited:      make(map[string]bool),
-		lspConfigs:    make(map[string]lsp.ServerConfig),
-		lspLangToKey:  make(map[string]string),
-		lspExtToLang:  make(map[string]string),
+		rootDir:        absRoot,
+		mode:           mode,
+		docs:           make(map[string]*Document),
+		diags:          make(map[string][]lsp.Diagnostic),
+		compCache:      make(map[string][]lsp.CompletionItem),
+		breakpoints:    make(map[string]map[int]Breakpoint),
+		aiEdited:       make(map[string]bool),
+		lspConfigs:     make(map[string]lsp.ServerConfig),
+		lspLangToKey:   make(map[string]string),
+		lspExtToLang:   make(map[string]string),
 		lspEntries:     make(map[string]*lspEntry),
 		lspPrimaryKey:  "go",
 		lspIdleTimeout: 2 * time.Minute,

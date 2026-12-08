@@ -384,10 +384,10 @@ func (c *Client) initialize(ctx context.Context) error {
 				},
 				"completion": map[string]any{
 					"completionItem": map[string]any{
-						"snippetSupport":          true,
-						"documentationFormat":     []string{"markdown", "plaintext"},
-						"insertReplaceSupport":    false,
-						"deprecatedSupport": true,
+						"snippetSupport":       true,
+						"documentationFormat":  []string{"markdown", "plaintext"},
+						"insertReplaceSupport": false,
+						"deprecatedSupport":    true,
 						"resolveSupport": map[string]any{
 							"properties": []string{"documentation", "detail", "additionalTextEdits"},
 						},
@@ -460,15 +460,15 @@ func (c *Client) initialize(ctx context.Context) error {
 		params["initializationOptions"] = map[string]any{
 			"hostInfo": "gode",
 			"preferences": map[string]any{
-				"includeInlayParameterNameHints":              "literals",
-				"includeInlayFunctionLikeReturnTypeHints":     true,
-				"includeInlayVariableTypeHints":               false,
-				"includeInlayPropertyDeclarationTypeHints":    true,
-				"includeInlayFunctionParameterTypeHints":      true,
-				"includeInlayEnumMemberValueHints":            true,
-				"importModuleSpecifierPreference":             "shortest",
-				"includeCompletionsForModuleExports":          true,
-				"includeCompletionsWithInsertText":            true,
+				"includeInlayParameterNameHints":           "literals",
+				"includeInlayFunctionLikeReturnTypeHints":  true,
+				"includeInlayVariableTypeHints":            false,
+				"includeInlayPropertyDeclarationTypeHints": true,
+				"includeInlayFunctionParameterTypeHints":   true,
+				"includeInlayEnumMemberValueHints":         true,
+				"importModuleSpecifierPreference":          "shortest",
+				"includeCompletionsForModuleExports":       true,
+				"includeCompletionsWithInsertText":         true,
 			},
 		}
 	}

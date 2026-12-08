@@ -21,11 +21,11 @@ type FileEntry struct {
 type DiagnosticInfo struct {
 	Path     string `json:"path"`
 	RelPath  string `json:"rel_path"`
-	Line     int    `json:"line"`      // 1-based
-	Col      int    `json:"col"`       // 1-based
-	EndLine  int    `json:"end_line"`  // 1-based
-	EndCol   int    `json:"end_col"`   // 1-based
-	Severity string `json:"severity"`  // error, warning, info, hint
+	Line     int    `json:"line"`     // 1-based
+	Col      int    `json:"col"`      // 1-based
+	EndLine  int    `json:"end_line"` // 1-based
+	EndCol   int    `json:"end_col"`  // 1-based
+	Severity string `json:"severity"` // error, warning, info, hint
 	Source   string `json:"source,omitempty"`
 	Message  string `json:"message"`
 }
@@ -114,11 +114,11 @@ type ReadResult struct {
 
 // EditRequest describes a live-buffer edit made by an AI agent or tool.
 type EditRequest struct {
-	Path      string `json:"path"`
-	OldText   string `json:"old_text,omitempty"`   // If non-empty, replaces first match of OldText with NewText
-	NewText   string `json:"new_text"`             // Replacement text (or full content if OldText is empty and ReplaceAll is true)
-	FullFile  bool   `json:"full_file,omitempty"`  // If true, replaces entire buffer with NewText
-	Save      bool   `json:"save,omitempty"`       // If true, writes buffer to disk immediately
+	Path     string `json:"path"`
+	OldText  string `json:"old_text,omitempty"`  // If non-empty, replaces first match of OldText with NewText
+	NewText  string `json:"new_text"`            // Replacement text (or full content if OldText is empty and ReplaceAll is true)
+	FullFile bool   `json:"full_file,omitempty"` // If true, replaces entire buffer with NewText
+	Save     bool   `json:"save,omitempty"`      // If true, writes buffer to disk immediately
 }
 
 // EditResult summarizes the result of applying an edit.

@@ -247,11 +247,11 @@ func ParseCoverProfile(raw string) (map[string]map[int]bool, float64) {
 
 // ProfileRequest configures a CPU or Memory pprof capture.
 type ProfileRequest struct {
-	Kind        string `json:"kind,omitempty"`         // "cpu" (default) or "mem"
-	Package     string `json:"package,omitempty"`      // Go package to benchmark, default "."
-	Bench       string `json:"bench,omitempty"`        // -bench regex, default "."
-	BenchTime   string `json:"bench_time,omitempty"`   // e.g. "1s" (default "500ms")
-	URL         string `json:"url,omitempty"`          // Optional live pprof URL instead of running benchmarks
+	Kind        string `json:"kind,omitempty"`       // "cpu" (default) or "mem"
+	Package     string `json:"package,omitempty"`    // Go package to benchmark, default "."
+	Bench       string `json:"bench,omitempty"`      // -bench regex, default "."
+	BenchTime   string `json:"bench_time,omitempty"` // e.g. "1s" (default "500ms")
+	URL         string `json:"url,omitempty"`        // Optional live pprof URL instead of running benchmarks
 	ModReadonly bool   `json:"mod_readonly,omitempty"`
 }
 

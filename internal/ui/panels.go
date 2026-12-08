@@ -1601,13 +1601,13 @@ func (a *App) renderTerminalPane(c *ui.Context, p theme.Palette, sess *termSessi
 			if focused {
 				barCol = p.Accent.Alpha(0.60)
 			}
-			ui.Box(c.Key(keyPrefix+":focusbar")).Absolute().Top(0).Left(0).Right(0).Height(1.5).
+			ui.Box(c.Key(keyPrefix + ":focusbar")).Absolute().Top(0).Left(0).Right(0).Height(1.5).
 				Background(barCol).Transition(theme.HoverTransition())
 		}
 
 		// Tiny hover × button to close the split pane cleanly
 		if isSplit && sess != nil && hovered {
-			cb := ui.Row(c.Key(keyPrefix+":close")).Absolute().Top(4).Right(6).
+			cb := ui.Row(c.Key(keyPrefix + ":close")).Absolute().Top(4).Right(6).
 				Width(18).Height(18).Center().Radius(4).Cursor(ui.CursorPointer).
 				Transition(theme.HoverTransition()).Label(a.tr("关闭此拆分终端", "Close Split Pane"))
 			cbHover := cb.Hovered()
