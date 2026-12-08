@@ -5,9 +5,12 @@ package docfmt
 import (
 	"bytes"
 	"fmt"
+	"image"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
+	"time"
 )
 
 // buildTestPDF assembles a PDF with correct xref offsets from 1-based object bodies.
@@ -26,6 +29,51 @@ func buildTestPDF(objs []string) []byte {
 	}
 	fmt.Fprintf(&b, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objs)+1, x)
 	return b.Bytes()
+}
+
+// A document dropped without Close (an App or test discarding its renderer)
+// must be reclaimed quietly; it must never take the process down.
+func TestLeakedPDFDocumentsDoNotCrashTheProcess(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "leak.pdf")
+	data := buildTestPDF([]string{
+		"<< /Type /Catalog /Pages 2 0 R >>",
+		"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+		"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 60 40] >>",
+	})
+	if err := os.WriteFile(p, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	before := nativePDFReleased.Load()
+	leak := func() {
+		doc, err := OpenPDF(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := doc.RenderPage(1, 1); err != nil {
+			t.Fatal(err)
+		}
+		r := NewPDFRenderer(nil)
+		var rErr error
+		r.Render(PDFRenderRequest{Path: p, Page: 1, Scale: 1, Done: func(_ *image.RGBA, err error) { rErr = err }})
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		// doc and r (with its cached document) go out of scope unclosed.
+	}
+	for i := 0; i < 4; i++ {
+		leak()
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		runtime.GC()
+		if nativePDFReleased.Load()-before >= 8 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := nativePDFReleased.Load() - before; got < 8 {
+		t.Fatalf("expected the 8 leaked documents to be released by the GC, released %d", got)
+	}
 }
 
 func TestPDFDocumentRendersPagesFromCachedBytes(t *testing.T) {

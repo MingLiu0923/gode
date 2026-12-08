@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"structs"
 	"sync"
+	"sync/atomic"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
@@ -38,33 +39,41 @@ const (
 )
 
 var cgPDF struct {
-	once             sync.Once
-	ok               bool
-	dataProviderMem  func(info, data unsafe.Pointer, size uintptr, release uintptr) uintptr
-	releaseProvider  func(p uintptr)
-	docCreate        func(provider uintptr) uintptr
-	docRelease       func(doc uintptr)
-	docNumPages      func(doc uintptr) uintptr
-	docGetPage       func(doc uintptr, page uintptr) uintptr
-	pageBoxRect      func(page uintptr, box int32) cgRect
-	spaceCreate      func() uintptr
-	spaceRelease     func(space uintptr)
-	bitmapCreate     func(data unsafe.Pointer, w, h, bpc, bpr, space uintptr, info uint32) uintptr
-	ctxRelease       func(ctx uintptr)
-	ctxSetRGBFill    func(ctx uintptr, r, g, b, a float64)
-	ctxFillRect      func(ctx uintptr, rect cgRect)
-	ctxScaleCTM      func(ctx uintptr, sx, sy float64)
-	ctxTranslateCTM  func(ctx uintptr, tx, ty float64)
-	ctxDrawPDFPage   func(ctx uintptr, page uintptr)
+	once               sync.Once
+	ok                 bool
+	cfDataCreate       func(allocator uintptr, bytes unsafe.Pointer, length uintptr) uintptr
+	cfRelease          func(cf uintptr)
+	dataProviderCFData func(data uintptr) uintptr
+	releaseProvider    func(p uintptr)
+	docCreate          func(provider uintptr) uintptr
+	docRelease         func(doc uintptr)
+	docNumPages        func(doc uintptr) uintptr
+	docGetPage         func(doc uintptr, page uintptr) uintptr
+	pageBoxRect        func(page uintptr, box int32) cgRect
+	spaceCreate        func() uintptr
+	spaceRelease       func(space uintptr)
+	bitmapCreate       func(data unsafe.Pointer, w, h, bpc, bpr, space uintptr, info uint32) uintptr
+	ctxRelease         func(ctx uintptr)
+	ctxSetRGBFill      func(ctx uintptr, r, g, b, a float64)
+	ctxFillRect        func(ctx uintptr, rect cgRect)
+	ctxScaleCTM        func(ctx uintptr, sx, sy float64)
+	ctxTranslateCTM    func(ctx uintptr, tx, ty float64)
+	ctxDrawPDFPage     func(ctx uintptr, page uintptr)
 }
 
 func loadCGPDF() bool {
 	cgPDF.once.Do(func() {
+		cfLib, err := purego.Dlopen("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+		if err != nil {
+			return
+		}
 		lib, err := purego.Dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", purego.RTLD_NOW|purego.RTLD_GLOBAL)
 		if err != nil {
 			return
 		}
-		purego.RegisterLibFunc(&cgPDF.dataProviderMem, lib, "CGDataProviderCreateWithData")
+		purego.RegisterLibFunc(&cgPDF.cfDataCreate, cfLib, "CFDataCreate")
+		purego.RegisterLibFunc(&cgPDF.cfRelease, cfLib, "CFRelease")
+		purego.RegisterLibFunc(&cgPDF.dataProviderCFData, lib, "CGDataProviderCreateWithCFData")
 		purego.RegisterLibFunc(&cgPDF.releaseProvider, lib, "CGDataProviderRelease")
 		purego.RegisterLibFunc(&cgPDF.docCreate, lib, "CGPDFDocumentCreateWithProvider")
 		purego.RegisterLibFunc(&cgPDF.docRelease, lib, "CGPDFDocumentRelease")
@@ -94,14 +103,28 @@ func inspectPDFNative(filePath string) (int, bool) {
 	return n.pages, true
 }
 
-// nativePDF is a CGPDFDocument over the file's bytes, which stay pinned (the
-// data provider reads them in place) until close releases the document.
+// nativePDFReleased counts released native documents (tests watch it).
+var nativePDFReleased atomic.Int64
+
+// nativePDFHandle owns the CGPDFDocumentRef so a runtime.AddCleanup callback
+// can release it without keeping a pointer back to nativePDF.
+type nativePDFHandle struct {
+	doc atomic.Uintptr
+}
+
+func (h *nativePDFHandle) release() {
+	if doc := h.doc.Swap(0); doc != 0 {
+		cgPDF.docRelease(doc)
+		nativePDFReleased.Add(1)
+	}
+}
+
+// nativePDF is a CGPDFDocument backed by CoreFoundation-owned bytes (no Go
+// memory is pinned). If dropped without close, its GC cleanup releases doc.
 type nativePDF struct {
-	data     []byte
-	pin      runtime.Pinner
-	provider uintptr
-	doc      uintptr
-	pages    int
+	handle  *nativePDFHandle
+	cleanup runtime.Cleanup
+	pages   int
 }
 
 func openNativePDF(filePath string) (*nativePDF, error) {
@@ -115,38 +138,45 @@ func openNativePDF(filePath string) (*nativePDF, error) {
 	if len(data) == 0 {
 		return nil, fmt.Errorf("empty pdf")
 	}
-	n := &nativePDF{data: data}
-	n.pin.Pin(&data[0])
-	n.provider = cgPDF.dataProviderMem(nil, unsafe.Pointer(&data[0]), uintptr(len(data)), 0)
-	if n.provider == 0 {
-		n.close()
+	cfData := cgPDF.cfDataCreate(0, unsafe.Pointer(&data[0]), uintptr(len(data)))
+	runtime.KeepAlive(data)
+	if cfData == 0 {
+		return nil, fmt.Errorf("failed to create CFData")
+	}
+	provider := cgPDF.dataProviderCFData(cfData)
+	cgPDF.cfRelease(cfData)
+	if provider == 0 {
 		return nil, fmt.Errorf("failed to create CGDataProvider")
 	}
-	n.doc = cgPDF.docCreate(n.provider)
-	if n.doc == 0 {
-		n.close()
+	doc := cgPDF.docCreate(provider)
+	cgPDF.releaseProvider(provider)
+	if doc == 0 {
 		return nil, fmt.Errorf("invalid or encrypted PDF document")
 	}
-	n.pages = int(cgPDF.docNumPages(n.doc))
+	h := &nativePDFHandle{}
+	h.doc.Store(doc)
+	n := &nativePDF{
+		handle: h,
+		pages:  int(cgPDF.docNumPages(doc)),
+	}
+	n.cleanup = runtime.AddCleanup(n, (*nativePDFHandle).release, h)
 	return n, nil
 }
 
-// close releases the document, then the provider reading data, then unpins data.
+// close releases the CGPDFDocument (which drops its retained provider and CFData).
 func (n *nativePDF) close() {
-	if n.doc != 0 {
-		cgPDF.docRelease(n.doc)
-		n.doc = 0
+	n.cleanup.Stop()
+	if n.handle != nil {
+		n.handle.release()
 	}
-	if n.provider != 0 {
-		cgPDF.releaseProvider(n.provider)
-		n.provider = 0
-	}
-	n.pin.Unpin()
-	n.data = nil
 }
 
 func (n *nativePDF) render(page1Based int, scale float64) (*image.RGBA, error) {
-	doc := n.doc
+	defer runtime.KeepAlive(n)
+	if n.handle == nil {
+		return nil, fmt.Errorf("pdf document closed")
+	}
+	doc := n.handle.doc.Load()
 	if doc == 0 {
 		return nil, fmt.Errorf("pdf document closed")
 	}
