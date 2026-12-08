@@ -1552,6 +1552,62 @@ func (e *Engine) ImplementationsAtOffset(ctx context.Context, doc *Document, off
 	return e.Implementations(ctx, doc.AbsPath, pos.Line+1, pos.Character+1)
 }
 
+// ImplementationChoicesAtOffset queries LSP implementations at offset, populates
+// single-line code previews, and classifies each target as "interface" (parent
+// interface), "test" (test/mock implementation), or "impl" (production impl).
+func (e *Engine) ImplementationChoicesAtOffset(ctx context.Context, doc *Document, offset int) (*ImplChoicesResult, error) {
+	pos := offsetToLSPPos(doc.Buffer, offset)
+	line, col := pos.Line+1, pos.Character+1
+	sym := wordAtOffset(doc.Buffer.String(), offset)
+
+	locs, err := e.Implementations(ctx, doc.AbsPath, line, col)
+	if err != nil {
+		return nil, err
+	}
+	res := &ImplChoicesResult{Symbol: sym}
+	if len(locs) == 0 {
+		return res, nil
+	}
+
+	var impls, tests, ifaces []NavChoice
+	seen := make(map[string]bool, len(locs))
+	for _, loc := range locs {
+		key := fmt.Sprintf("%s:%d:%d", filepath.Clean(loc.Path), loc.Line, loc.Col)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if strings.TrimSpace(loc.Preview) == "" {
+			if txt := e.readFileTextForSearch(loc.Path); txt != "" && loc.Line >= 1 {
+				lines := strings.Split(txt, "\n")
+				if loc.Line-1 < len(lines) {
+					loc.Preview = strings.TrimSpace(strings.TrimRight(lines[loc.Line-1], "\r"))
+				}
+			}
+		}
+		switch {
+		case e.isGoInterfaceLocation(loc.Path, loc.Line):
+			ifaces = append(ifaces, NavChoice{Location: loc, Kind: "interface"})
+		case isTestOrMockPath(loc.RelPath):
+			tests = append(tests, NavChoice{Location: loc, Kind: "test"})
+		default:
+			impls = append(impls, NavChoice{Location: loc, Kind: "impl"})
+		}
+	}
+
+	originIsIface := e.isGoInterfaceLocation(doc.AbsPath, line)
+	if !originIsIface && len(ifaces) > 0 && len(impls) == 0 && len(tests) == 0 {
+		res.IsParentQuery = true
+	}
+
+	choices := make([]NavChoice, 0, len(impls)+len(tests)+len(ifaces))
+	choices = append(choices, impls...)
+	choices = append(choices, tests...)
+	choices = append(choices, ifaces...)
+	res.Choices = choices
+	return res, nil
+}
+
 // SmartDefinitionAtOffset performs Winc/GoLand-style smart navigation:
 //   - For concrete funcs/methods/types/vars: jumps directly to definition.
 //   - For Go interface types or interface methods: queries implementations,
@@ -1561,19 +1617,20 @@ func (e *Engine) ImplementationsAtOffset(ctx context.Context, doc *Document, off
 func (e *Engine) SmartDefinitionAtOffset(ctx context.Context, doc *Document, offset int) (*SmartNavResult, error) {
 	pos := offsetToLSPPos(doc.Buffer, offset)
 	line, col := pos.Line+1, pos.Character+1
+	sym := wordAtOffset(doc.Buffer.String(), offset)
 
 	defs, err := e.Definition(ctx, doc.AbsPath, line, col)
 	if err != nil {
 		return nil, err
 	}
 	if len(defs) == 0 {
-		return &SmartNavResult{}, nil
+		return &SmartNavResult{Symbol: sym}, nil
 	}
 
 	def := defs[0]
 	isSelfDef := filepath.Clean(def.Path) == filepath.Clean(doc.AbsPath) && def.Line == line
 	if doc.LanguageID != "go" || !e.isGoInterfaceLocation(def.Path, def.Line) {
-		return &SmartNavResult{Direct: &def, IsSelfDeclaration: isSelfDef}, nil
+		return &SmartNavResult{Symbol: sym, Direct: &def, IsSelfDeclaration: isSelfDef}, nil
 	}
 
 	impls, implErr := e.Implementations(ctx, doc.AbsPath, line, col)
@@ -1581,7 +1638,7 @@ func (e *Engine) SmartDefinitionAtOffset(ctx context.Context, doc *Document, off
 		return nil, context.Canceled
 	}
 	if implErr != nil || len(impls) == 0 {
-		return &SmartNavResult{Direct: &def, IsSelfDeclaration: isSelfDef}, nil
+		return &SmartNavResult{Symbol: sym, Direct: &def, IsSelfDeclaration: isSelfDef}, nil
 	}
 
 	var prodImpls []LocationInfo
@@ -1610,16 +1667,16 @@ func (e *Engine) SmartDefinitionAtOffset(ctx context.Context, doc *Document, off
 	// Single unambiguous production implementation -> jump directly!
 	if len(prodImpls) == 1 {
 		target := prodImpls[0]
-		return &SmartNavResult{Direct: &target, ResolvedToImpl: true}, nil
+		return &SmartNavResult{Symbol: sym, Direct: &target, ResolvedToImpl: true}, nil
 	}
 	// No production impls, single test impl -> jump directly!
 	if len(prodImpls) == 0 && len(testImpls) == 1 {
 		target := testImpls[0]
-		return &SmartNavResult{Direct: &target, ResolvedToImpl: true}, nil
+		return &SmartNavResult{Symbol: sym, Direct: &target, ResolvedToImpl: true}, nil
 	}
 	// No concrete implementations found -> fall back to interface definition.
 	if len(prodImpls) == 0 && len(testImpls) == 0 {
-		return &SmartNavResult{Direct: &def}, nil
+		return &SmartNavResult{Symbol: sym, Direct: &def}, nil
 	}
 
 	// Multiple implementations -> return ordered choices for picker UI.
@@ -1631,7 +1688,7 @@ func (e *Engine) SmartDefinitionAtOffset(ctx context.Context, doc *Document, off
 		choices = append(choices, NavChoice{Location: loc, Kind: "test"})
 	}
 	choices = append(choices, NavChoice{Location: def, Kind: "interface"})
-	return &SmartNavResult{Choices: choices, ResolvedToImpl: true}, nil
+	return &SmartNavResult{Symbol: sym, Choices: choices, ResolvedToImpl: true}, nil
 }
 
 func (e *Engine) isGoInterfaceLocation(absPath string, oneBasedLine int) bool {

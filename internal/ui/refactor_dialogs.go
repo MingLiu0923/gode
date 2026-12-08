@@ -691,7 +691,7 @@ func (a *App) switchWorkspace(dir string) {
 	a.treeEditMode = ""
 	a.navBack = nil
 	a.navForward = nil
-	a.navChoices = nil
+	a.closeNavChoices()
 	a.searchResults = nil
 	a.usagesItems = nil
 	a.findBarOpen = false

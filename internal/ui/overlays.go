@@ -400,8 +400,8 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 			ID: "find-usages", Category: "导航", Title: "查找当前符号所有用法 (Find Usages)",
 			Shortcut: a.shortcutHint(keymap.ActionFindUsages),
 			Run: func() {
-				if tab != nil {
-					a.findUsages(tab.doc, tab.editor.Cursor())
+				if doc, off := a.activeNavTarget(tab); doc != nil {
+					a.findUsagesAnchored(doc, off, a.captureCaretAnchor(doc, off))
 				}
 			},
 		},

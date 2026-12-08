@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
 
 	"gode/internal/config"
 	"gode/internal/engine"
@@ -554,4 +555,294 @@ func TestDiffViewLongLinesHorizontalScrollSplitAndInline(t *testing.T) {
 	app.diffLayout = 1
 	tt.Frame()
 	tt.Frame()
+}
+
+func TestComputeAnchoredCardLayout(t *testing.T) {
+	// Normal position: cleanly below anchor.BottomY & slightly left of X
+	x, y, cardW, maxH := computeAnchoredCardLayout(
+		popupAnchor{X: 300, TopY: 162, BottomY: 180, Valid: true},
+		700, 220, 1400, 900, 38, 36,
+	)
+	if x != 276 || y != 186 || cardW != 700 || maxH != 812 {
+		t.Fatalf("normal layout = (x=%.1f, y=%.1f, w=%.1f, maxH=%.1f), want (276, 186, 700, 812)", x, y, cardW, maxH)
+	}
+	// Right-edge clamp: stays inside window with 12px margin
+	x, _, cardW, _ = computeAnchoredCardLayout(
+		popupAnchor{X: 1360, TopY: 200, BottomY: 218, Valid: true},
+		700, 220, 1400, 900, 38, 36,
+	)
+	if x+cardW > 1400-12 {
+		t.Fatalf("right edge clipped: x=%.1f w=%.1f (winW=1400)", x, cardW)
+	}
+	// Bottom-edge flip cleanly ABOVE anchor.TopY (does not cover caret line!)
+	_, y, _, _ = computeAnchoredCardLayout(
+		popupAnchor{X: 320, TopY: 762, BottomY: 780, Valid: true},
+		700, 220, 1400, 900, 38, 36,
+	)
+	if y != 536 {
+		t.Fatalf("bottom-flipped y = %.1f, want 536 (762-6-220)", y)
+	}
+	// Top-edge + narrow window clamp: card shrinks to fit width and stays below titlebar inset
+	x, y, cardW, maxH = computeAnchoredCardLayout(
+		popupAnchor{X: 10, TopY: 20, BottomY: 38, Valid: true},
+		700, 320, 560, 400, 38, 36,
+	)
+	if x < 12 || x+cardW > 560-12 || y < 44 || y+min(320, maxH) > 400-44 {
+		t.Fatalf("narrow/short viewport clipped: x=%.1f y=%.1f w=%.1f maxH=%.1f", x, y, cardW, maxH)
+	}
+}
+
+func TestUsagesModalFollowsMouseAndKeyboardFollowsCaret(t *testing.T) {
+	ws := t.TempDir()
+	f := filepath.Join(ws, "main.go")
+	if err := os.WriteFile(f, []byte("package main\n\nconst RequestIDKey = \"rid\"\n\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	eng, err := engine.New(ws, "gui")
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	app := NewApp(eng, "MCP", filepath.Join(t.TempDir(), "settings.json"))
+	cleanupTestApp(t, app)
+	app.openFileTab(f)
+
+	tt := ui.NewTester(app.view, 1400, 900)
+	tt.SetTitleBar(ui.TitleBar{Height: 38, Left: 76})
+	tt.Frame()
+	tt.Frame() // populate lastEditorRect from previous frame's Bounds()
+
+	// 1. Mouse-triggered anchor follows pointer (180, 140)
+	tt.Move(180, 140)
+	tt.Frame()
+	ptrAnc := app.capturePointerAnchor(app.currentTab().doc, 0)
+	if !ptrAnc.Valid || ptrAnc.X != 180 {
+		t.Fatalf("capturePointerAnchor = %+v, want X=180", ptrAnc)
+	}
+	app.usagesOpen = true
+	app.usagesSymbol = "RequestIDKey"
+	app.usagesAnchor = ptrAnc
+	app.usagesItems = []engine.UsageItem{{
+		Kind:     "call",
+		Location: engine.LocationInfo{Path: f, RelPath: "main.go", Line: 3, Preview: `const RequestIDKey = "rid"`},
+	}}
+	tt.Frame()
+	rect, found := tt.Find("RequestIDKey")
+	if !found || rect.X > 260 || rect.Y > 240 {
+		t.Fatalf("expected mouse-anchored usages modal near (180, 140), found=%v rect=%+v", found, rect)
+	}
+
+	// Clicking backdrop outside the anchored card dismisses cleanly!
+	tt.ClickAt(1250, 760)
+	tt.Frame()
+	if app.usagesOpen {
+		t.Fatal("expected clicking outside anchored usages modal to close it")
+	}
+
+	// 2. Keyboard-triggered anchor follows EDITOR CARET even when mouse is parked far away in bottom-right corner!
+	tab := app.currentTab()
+	tab.editor.GoTo(editor.Pos{Line: 2, Col: 6}) // line 3 (`const RequestIDKey`) near top of editor
+	tt.Move(1350, 840)                           // park mouse far away at bottom-right!
+	tt.Frame()
+
+	caretAnc := app.captureCaretAnchor(tab.doc, tab.editor.Cursor())
+	if !caretAnc.Valid {
+		t.Fatalf("expected valid caret anchor, lastEditorRect=%+v", app.lastEditorRect)
+	}
+	if caretAnc.X > 900 || caretAnc.BottomY > 400 {
+		t.Fatalf("expected keyboard caret anchor near top-left editor line (NOT mouse 1350,840), got %+v", caretAnc)
+	}
+
+	// 3. Even if anchored directly at bottom-right edge (1390, 880), the rendered card stays 100% inside window!
+	app.usagesOpen = true
+	app.usagesAnchor = popupAnchor{X: 1390, TopY: 860, BottomY: 880, Valid: true}
+	app.usagesItems = make([]engine.UsageItem, 9)
+	for i := range app.usagesItems {
+		app.usagesItems[i] = engine.UsageItem{
+			Kind:     "call",
+			Location: engine.LocationInfo{Path: f, RelPath: "main.go", Line: 3, Preview: `const RequestIDKey = "rid"`},
+		}
+	}
+	tt.Frame()
+	hdrRect, ok := tt.Find("9 处用法")
+	if !ok {
+		t.Fatalf("expected 9 usages header; texts=%v", tt.Texts())
+	}
+	footerRect, ok2 := tt.Find("点击或 Enter 跳转")
+	if !ok2 {
+		t.Fatalf("expected footer visible; texts=%v", tt.Texts())
+	}
+	if hdrRect.Y < 44 || footerRect.X+footerRect.W > 1400-10 || footerRect.Y+footerRect.H > 900-36 {
+		t.Fatalf("expected anchored card clamped inside viewport without clipping; hdr=%+v footer=%+v", hdrRect, footerRect)
+	}
+}
+
+func TestNavChoicesModalImplementationsAndParentInterfaces(t *testing.T) {
+	ws := t.TempDir()
+	implFile := filepath.Join(ws, "store.go")
+	testFile := filepath.Join(ws, "store_test.go")
+	ifaceFile := filepath.Join(ws, "iface.go")
+	_ = os.WriteFile(implFile, []byte("package demo\n\ntype SQLStore struct{}\nfunc (s *SQLStore) Save() error { return nil }\n"), 0o644)
+	_ = os.WriteFile(testFile, []byte("package demo\n\ntype MockStore struct{}\nfunc (m *MockStore) Save() error { return nil }\n"), 0o644)
+	_ = os.WriteFile(ifaceFile, []byte("package demo\n\ntype Saver interface {\n\tSave() error\n}\n"), 0o644)
+
+	eng, err := engine.New(ws, "gui")
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	app := NewApp(eng, "MCP", filepath.Join(t.TempDir(), "settings.json"))
+	cleanupTestApp(t, app)
+	app.openFileTab(ifaceFile)
+
+	tt := ui.NewTester(app.view, 1400, 900)
+	tt.Frame()
+	tt.Move(220, 190)
+	tt.Frame()
+
+	// 1. Multiple implementations modal (replaces old bottom navChoicesPane!)
+	anchor := app.capturePointerAnchor(app.currentTab().doc, 0)
+	app.openNavChoices("Save", false, []engine.NavChoice{
+		{Kind: "impl", Location: engine.LocationInfo{Path: implFile, RelPath: "store.go", Line: 4, Col: 1, Preview: "func (s *SQLStore) Save() error { return nil }"}},
+		{Kind: "test", Location: engine.LocationInfo{Path: testFile, RelPath: "store_test.go", Line: 4, Col: 1, Preview: "func (m *MockStore) Save() error { return nil }"}},
+		{Kind: "interface", Location: engine.LocationInfo{Path: ifaceFile, RelPath: "iface.go", Line: 4, Col: 1, Preview: "Save() error"}},
+	}, anchor)
+	tt.Frame()
+
+	if !tt.HasText("3 个接口实现") || !tt.HasText("生产 1") || !tt.HasText("测试 1") || !tt.HasText("接口 1") {
+		t.Fatalf("expected unified floating implementations modal with filters; texts=%v", tt.Texts())
+	}
+	if tt.HasText("点击跳转，Esc 关闭") {
+		t.Fatal("legacy bottom navChoicesPane should be completely removed")
+	}
+	// Verify anchored position near (220, 190), NOT centered!
+	if rect, ok := tt.Find("3 个接口实现"); !ok || rect.X > 360 || rect.Y > 280 {
+		t.Fatalf("expected navChoicesModal anchored near (220, 190), got ok=%v rect=%+v", ok, rect)
+	}
+
+	// Arrow Down selects 2nd row (store_test.go) and Enter jumps & closes!
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	if app.navChoicesSelIdx != 1 {
+		t.Fatalf("expected Down key to select index 1, got %d", app.navChoicesSelIdx)
+	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if app.navChoicesOpen || len(app.navChoices) != 0 {
+		t.Fatal("expected Enter to jump and close navChoicesModal")
+	}
+	if app.activeAbs != filepath.Clean(testFile) {
+		t.Fatalf("expected active tab switched to %s, got %s", testFile, app.activeAbs)
+	}
+
+	// 2. Parent Interfaces mode (IsParentQuery == true -> "2 个父级接口" + IFACE badges + Esc dismiss)
+	app.openNavChoices("Save", true, []engine.NavChoice{
+		{Kind: "interface", Location: engine.LocationInfo{Path: ifaceFile, RelPath: "iface.go", Line: 4, Col: 1, Preview: "Save() error"}},
+		{Kind: "interface", Location: engine.LocationInfo{Path: ifaceFile, RelPath: "iface.go", Line: 3, Col: 1, Preview: "type Saver interface {"}},
+	}, popupAnchor{X: 260, TopY: 200, BottomY: 220, Valid: true})
+	tt.Frame()
+	if !tt.HasText("2 个父级接口") || !tt.HasText("IFACE") {
+		t.Fatalf("expected parent interface header and IFACE badges; texts=%v", tt.Texts())
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if app.navChoicesOpen || len(app.navChoices) != 0 {
+		t.Fatal("expected Esc to close parent-interface modal")
+	}
+}
+
+func TestUsagesAndNavChoicesTypeFilterAndTabCycle(t *testing.T) {
+	ws := t.TempDir()
+	prodFile := filepath.Join(ws, "order.go")
+	testFile := filepath.Join(ws, "order_test.go")
+	ifaceFile := filepath.Join(ws, "iface.go")
+	_ = os.WriteFile(prodFile, []byte("package demo\n\ntype OrderStore struct{}\nfunc (s *OrderStore) Save() error { return nil }\n"), 0o644)
+	_ = os.WriteFile(testFile, []byte("package demo\n\ntype MockOrderStore struct{}\nfunc (m *MockOrderStore) Save() error { return nil }\n"), 0o644)
+	_ = os.WriteFile(ifaceFile, []byte("package demo\n\ntype OrderSaver interface {\n\tSave() error\n}\n"), 0o644)
+
+	eng, err := engine.New(ws, "gui")
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	app := NewApp(eng, "MCP", filepath.Join(t.TempDir(), "settings.json"))
+	cleanupTestApp(t, app)
+	app.openFileTab(ifaceFile)
+
+	tt := ui.NewTester(app.view, 1400, 900)
+	tt.Frame()
+
+	// 1. usagesModal: direct typing filters immediately + Tab / Shift+Tab cycles category pills!
+	app.usagesOpen = true
+	app.usagesSymbol = "Save"
+	app.usagesFilter = "all"
+	app.usagesQuery = ""
+	app.usagesAnchor = popupAnchor{X: 260, TopY: 160, BottomY: 180, Valid: true}
+	app.usagesItems = []engine.UsageItem{
+		{Kind: "call", Location: engine.LocationInfo{Path: prodFile, RelPath: "pkg/order.go", Line: 4, Col: 1, Preview: "OrderStore.Save(ctx)"}},
+		{Kind: "test", Location: engine.LocationInfo{Path: testFile, RelPath: "pkg/order_test.go", Line: 4, Col: 1, Preview: "MockOrderStore.Save(t)"}},
+		{Kind: "decl", Location: engine.LocationInfo{Path: ifaceFile, RelPath: "pkg/iface.go", Line: 4, Col: 1, Preview: "Save() error"}},
+	}
+	tt.Frame()
+
+	// Direct typing without clicking the input filters immediately (auto-focused)!
+	tt.Type("order")
+	tt.Frame()
+	if app.usagesQuery != "order" {
+		t.Fatalf("expected auto-focused usages filter input to capture 'order', got %q", app.usagesQuery)
+	}
+	if len(app.filteredUsages()) != 2 || !tt.HasText("2/3 处用法") || tt.HasText("Save() error") {
+		t.Fatalf("expected keyword 'order' to filter to 2/3 usages; count=%d texts=%v", len(app.filteredUsages()), tt.Texts())
+	}
+
+	// Tab cycles category pills: all -> call -> test -> all; Shift+Tab cycles backwards!
+	tt.Key(0, ui.KeyTab)
+	tt.Frame()
+	if app.usagesFilter != "call" || len(app.filteredUsages()) != 1 {
+		t.Fatalf("after 1st Tab: filter=%q count=%d, want call/1", app.usagesFilter, len(app.filteredUsages()))
+	}
+	tt.Key(0, ui.KeyTab)
+	tt.Frame()
+	if app.usagesFilter != "test" || len(app.filteredUsages()) != 1 {
+		t.Fatalf("after 2nd Tab: filter=%q count=%d, want test/1", app.usagesFilter, len(app.filteredUsages()))
+	}
+	tt.Key(ui.Shift, ui.KeyTab)
+	tt.Frame()
+	if app.usagesFilter != "call" {
+		t.Fatalf("after Shift+Tab: filter=%q, want call", app.usagesFilter)
+	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if app.usagesOpen || app.activeAbs != filepath.Clean(prodFile) {
+		t.Fatalf("expected Enter to jump to %s and close usagesModal; open=%v active=%s", prodFile, app.usagesOpen, app.activeAbs)
+	}
+
+	// 2. navChoicesModal: Tab cycles all -> impl -> test -> interface -> all + direct typing filters & Enter jumps!
+	app.openNavChoices("Save", false, []engine.NavChoice{
+		{Kind: "impl", Location: engine.LocationInfo{Path: prodFile, RelPath: "pkg/order.go", Line: 4, Col: 1, Preview: "func (s *OrderStore) Save() error"}},
+		{Kind: "test", Location: engine.LocationInfo{Path: testFile, RelPath: "pkg/order_test.go", Line: 4, Col: 1, Preview: "func (m *MockOrderStore) Save() error"}},
+		{Kind: "interface", Location: engine.LocationInfo{Path: ifaceFile, RelPath: "pkg/iface.go", Line: 4, Col: 1, Preview: "Save() error"}},
+	}, popupAnchor{X: 280, TopY: 180, BottomY: 200, Valid: true})
+	tt.Frame()
+
+	for _, want := range []string{"impl", "test", "interface", "all"} {
+		tt.Key(0, ui.KeyTab)
+		tt.Frame()
+		if app.navChoicesFilter != want {
+			t.Fatalf("Tab cycle got filter=%q, want %q", app.navChoicesFilter, want)
+		}
+	}
+	tt.Type("mock")
+	tt.Frame()
+	if app.navChoicesQuery != "mock" || len(app.filteredNavChoices()) != 1 || !tt.HasText("1/3 个接口实现") {
+		t.Fatalf("expected direct typing 'mock' to filter to 1/3; query=%q count=%d texts=%v", app.navChoicesQuery, len(app.filteredNavChoices()), tt.Texts())
+	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if app.navChoicesOpen || app.activeAbs != filepath.Clean(testFile) {
+		t.Fatalf("expected Enter after typing 'mock' to jump to %s and close; open=%v active=%s", testFile, app.navChoicesOpen, app.activeAbs)
+	}
 }

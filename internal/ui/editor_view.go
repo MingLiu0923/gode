@@ -198,9 +198,6 @@ func (a *App) editorIslandCard(c *ui.Context, p theme.Palette, tab *editorTab) {
 		} else {
 			a.diffPane(c, p, tab)
 		}
-		if len(a.navChoices) > 0 {
-			a.navChoicesPane(c, p)
-		}
 	})
 }
 
@@ -664,6 +661,9 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 				}
 			}
 			edEl := editor.View(c.Key(tab.doc.AbsPath), st).Fill()
+			if b := edEl.Bounds(); b.W > 0 && b.H > 0 {
+				a.lastEditorRect = b
+			}
 			if a.pendingFocusEditorAbs == tab.doc.AbsPath {
 				edEl.Focus(ui.FocusOptions{PreventScroll: true})
 				a.pendingFocusEditorAbs = ""
@@ -2034,7 +2034,10 @@ func (a *App) splitEditorPane(c *ui.Context, p theme.Palette) {
 			a.largeFileBanner(c, p, splitTab)
 		}
 		ui.Box(c).Grow(1).FillWidth().Children(func() {
-			editor.View(c.Key("split:"+splitTab.doc.AbsPath), st).Fill()
+			splitEdEl := editor.View(c.Key("split:"+splitTab.doc.AbsPath), st).Fill()
+			if b := splitEdEl.Bounds(); b.W > 0 && b.H > 0 {
+				a.lastSplitEditorRect = b
+			}
 			a.renderGoLandGutterRunnersForState(c, p, splitTab, st, "split")
 			if a.gutterRunMenuOpen && a.gutterRunTarget.AbsPath == splitTab.doc.AbsPath && a.gutterRunTarget.PaneID == "split" {
 				a.renderGutterRunPopup(c, p)
@@ -2121,45 +2124,6 @@ func (a *App) diffPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 		return
 	}
 	editor.DiffView(c.Key("diff:"+tab.doc.AbsPath), d).Grow(1).FillWidth()
-}
-
-func (a *App) navChoicesPane(c *ui.Context, p theme.Palette) {
-	ui.Column(c).Height(190).Shrink(0).Background(p.GroupBg).BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
-		ui.Row(c).Height(30).Padding(0, 12).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-			ui.Textf(c, "发现 %d 个接口实现 — 点击跳转，Esc 关闭", len(a.navChoices)).FontSize(11).Bold().TextColor(p.TextMuted).Grow(1)
-			if wincIconBtn(c, p, "navch-close", theme.IconClose, 20, false, false, "关闭") {
-				a.navChoices = nil
-			}
-		})
-		ui.Scroll(c).Grow(1).FillWidth().Children(func() {
-			ui.Column(c).Padding(4, 8).Gap(2).Children(func() {
-				for i, ch := range a.navChoices {
-					row := ui.Row(c.Key(i)).Height(26).Padding(0, 8).Gap(8).AlignItems(ui.Center).Radius(theme.RadiusRow)
-					if row.Hovered() {
-						row.Background(p.Hover)
-					}
-					row.Children(func() {
-						badgeColor := p.GitAdd
-						switch ch.Kind {
-						case "test":
-							badgeColor = p.Warning
-						case "interface":
-							badgeColor = p.Accent
-						}
-						ui.Text(c, strings.ToUpper(ch.Kind)).FontSize(10).Bold().TextColor(badgeColor)
-						ui.Textf(c, "%s:%d", ch.Location.RelPath, ch.Location.Line).FontSize(11).TextColor(p.TextMuted)
-						ui.Text(c, ch.Location.Preview).FontSize(12).TextColor(p.Text).Grow(1)
-					})
-					if row.Clicked() {
-						a.pushHistory()
-						a.navigateTo(ch.Location.Path, ch.Location.Line, ch.Location.Col)
-						a.statusMsg = fmt.Sprintf("跳转到 %s:%d", ch.Location.RelPath, ch.Location.Line)
-						a.navChoices = nil
-					}
-				}
-			})
-		})
-	})
 }
 
 func symbolTagColor(kind string, p theme.Palette) ui.Color {

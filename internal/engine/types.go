@@ -47,10 +47,19 @@ type NavChoice struct {
 
 // SmartNavResult is returned by SmartDefinitionAtOffset.
 type SmartNavResult struct {
+	Symbol            string        `json:"symbol,omitempty"`
 	Direct            *LocationInfo `json:"direct,omitempty"`
 	Choices           []NavChoice   `json:"choices,omitempty"`
 	ResolvedToImpl    bool          `json:"resolved_to_impl,omitempty"`
 	IsSelfDeclaration bool          `json:"is_self_declaration,omitempty"`
+}
+
+// ImplChoicesResult is returned by ImplementationChoicesAtOffset, classifying
+// returned LSP implementation targets into production impls, tests, or parent interfaces.
+type ImplChoicesResult struct {
+	Symbol        string      `json:"symbol,omitempty"`
+	IsParentQuery bool        `json:"is_parent_query,omitempty"`
+	Choices       []NavChoice `json:"choices,omitempty"`
 }
 
 // UsageItem represents a single reference/callsite returned by Find Usages.

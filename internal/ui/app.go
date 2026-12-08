@@ -176,115 +176,123 @@ type App struct {
 	diffLayout      int // 0 = Split, 1 = Unified
 
 	// Overlays & modals
-	quickOpen         bool
-	quickQuery        string
-	quickSelIdx       int
-	cmdPaletteOpen    bool
-	cmdPaletteQuery   string
-	cmdPaletteIdx     int
-	symbolPickerOpen  bool
-	symbolPickerQuery string
-	symbolPickerIdx   int
-	findBarOpen       bool
-	findReplaceOpen   bool
-	findQuery         string
-	findReplaceText   string
-	findCase          bool
-	findRegex         bool
-	findMatchIdx      int
-	renameOpen        bool
-	renameDoc         *engine.Document
-	renameOffset      int
-	renameOldName     string
-	renameNewName     string
-	renameLoading     bool
-	renameErr         string
-	quickFixOpen      bool
-	quickFixItems     []engine.CodeActionInfo
-	quickFixSelIdx    int
-	quickFixLoading   bool
-	quickFixErr       string
-	projectPickerOpen bool
-	dirtyCloseOpen    bool
-	dirtyCloseAbs     string
-	gotoLineOpen      bool
-	gotoLineInput     string
-	aiReviewOpen      bool
-	wsSymbolsOpen     bool
-	wsSymbolsQuery    string
-	wsSymbolsItems    []engine.SymbolEntry
-	wsSymbolsIdx      int
-	wsSymbolsLoading  bool
-	wsSymbolsErr      string
-	bookmarks         []bookmarkEntry
-	bookmarksOpen     bool
-	attachPIDInput    string
-	mediaCache        map[string]*mediaAsset
-	svgSourceMode     bool
-	mdPreviewMode     int // 0=Source, 1=Preview, 2=Split
-	gutterRunMenuOpen bool
-	gutterRunTarget   gutterRunnable
-	runConfigs        config.RunConfigStore
-	runConfigOpen     bool
-	runConfigSelIdx   int
-	recentFilesOpen   bool
-	recentFilesQuery  string
-	recentFilesIdx    int
-	peekDefOpen       bool
-	peekDefLoading    bool
-	peekDefTitle      string
-	peekDefPath       string
-	peekDefRelPath    string
-	peekDefLine       int
-	peekDefLines      []string
-	peekDefErr        string
-	peekDefSeq        uint64
-	peekDefCancel     context.CancelFunc
-	searchDialogOpen  bool
-	searchReplaceOpen bool
-	searchQuery       string
-	searchReplaceText string
-	searchMask        string
-	searchCase        bool
-	searchRegex       bool
-	searchWholeWord   bool
-	searchTreeMode    bool
-	searchResults     []engine.SearchMatch
-	searchSelIdx      int
-	searchRunning     bool
-	searchErr         string
-	searchSeq         uint64
-	searchCancel      context.CancelFunc
-	usagesOpen        bool
-	usagesLoading     bool
-	usagesSymbol      string
-	usagesItems       []engine.UsageItem
-	usagesSelIdx      int
-	usagesFilter      string
-	usagesErr         string
-	usagesSeq         uint64
-	usagesCancel      context.CancelFunc
-	tabSwitcherOpen   bool
-	tabSwitchIdx      int
-	settingsOpen      bool
-	settingsPage      string
-	settingsFilter    string
-	discoveredKeymaps []string
-	ideaXMLPathInput  string
-	ideaImportNote    string
-	ideaImportErr     string
-	editingActionID   string
-	editingStrokeText string
-	lspCustomLang     string
-	lspCustomCmd      string
-	lspCustomArgs     string
-	lspCustomExts     string
-	lspCustomErr      string
-	themeImportErr    string
-	themeImportNote   string
-	newThemeNameInput string
-	pendingToasts     []ui.Toast
-	fileDragDropHover bool
+	quickOpen           bool
+	quickQuery          string
+	quickSelIdx         int
+	cmdPaletteOpen      bool
+	cmdPaletteQuery     string
+	cmdPaletteIdx       int
+	symbolPickerOpen    bool
+	symbolPickerQuery   string
+	symbolPickerIdx     int
+	findBarOpen         bool
+	findReplaceOpen     bool
+	findQuery           string
+	findReplaceText     string
+	findCase            bool
+	findRegex           bool
+	findMatchIdx        int
+	renameOpen          bool
+	renameDoc           *engine.Document
+	renameOffset        int
+	renameOldName       string
+	renameNewName       string
+	renameLoading       bool
+	renameErr           string
+	quickFixOpen        bool
+	quickFixItems       []engine.CodeActionInfo
+	quickFixSelIdx      int
+	quickFixLoading     bool
+	quickFixErr         string
+	projectPickerOpen   bool
+	dirtyCloseOpen      bool
+	dirtyCloseAbs       string
+	gotoLineOpen        bool
+	gotoLineInput       string
+	aiReviewOpen        bool
+	wsSymbolsOpen       bool
+	wsSymbolsQuery      string
+	wsSymbolsItems      []engine.SymbolEntry
+	wsSymbolsIdx        int
+	wsSymbolsLoading    bool
+	wsSymbolsErr        string
+	bookmarks           []bookmarkEntry
+	bookmarksOpen       bool
+	attachPIDInput      string
+	mediaCache          map[string]*mediaAsset
+	svgSourceMode       bool
+	mdPreviewMode       int // 0=Source, 1=Preview, 2=Split
+	gutterRunMenuOpen   bool
+	gutterRunTarget     gutterRunnable
+	runConfigs          config.RunConfigStore
+	runConfigOpen       bool
+	runConfigSelIdx     int
+	recentFilesOpen     bool
+	recentFilesQuery    string
+	recentFilesIdx      int
+	peekDefOpen         bool
+	peekDefLoading      bool
+	peekDefTitle        string
+	peekDefPath         string
+	peekDefRelPath      string
+	peekDefLine         int
+	peekDefLines        []string
+	peekDefErr          string
+	peekDefSeq          uint64
+	peekDefCancel       context.CancelFunc
+	searchDialogOpen    bool
+	searchReplaceOpen   bool
+	searchQuery         string
+	searchReplaceText   string
+	searchMask          string
+	searchCase          bool
+	searchRegex         bool
+	searchWholeWord     bool
+	searchTreeMode      bool
+	searchResults       []engine.SearchMatch
+	searchSelIdx        int
+	searchRunning       bool
+	searchErr           string
+	searchSeq           uint64
+	searchCancel        context.CancelFunc
+	usagesOpen          bool
+	usagesLoading       bool
+	usagesSymbol        string
+	usagesItems         []engine.UsageItem
+	usagesSelIdx        int
+	usagesFilter        string
+	usagesQuery         string
+	usagesErr           string
+	usagesSeq           uint64
+	usagesCancel        context.CancelFunc
+	usagesScroll        ui.ScrollState
+	usagesAnchor        popupAnchor
+	lastPointerX        float32
+	lastPointerY        float32
+	hasLastPointer      bool
+	lastEditorRect      ui.Rect
+	lastSplitEditorRect ui.Rect
+	tabSwitcherOpen     bool
+	tabSwitchIdx        int
+	settingsOpen        bool
+	settingsPage        string
+	settingsFilter      string
+	discoveredKeymaps   []string
+	ideaXMLPathInput    string
+	ideaImportNote      string
+	ideaImportErr       string
+	editingActionID     string
+	editingStrokeText   string
+	lspCustomLang       string
+	lspCustomCmd        string
+	lspCustomArgs       string
+	lspCustomExts       string
+	lspCustomErr        string
+	themeImportErr      string
+	themeImportNote     string
+	newThemeNameInput   string
+	pendingToasts       []ui.Toast
+	fileDragDropHover   bool
 
 	// In-app update check & SHA256-verified self-updater state
 	updateChecking      bool
@@ -298,6 +306,14 @@ type App struct {
 	updateActionErr     string
 
 	navChoices        []engine.NavChoice
+	navChoicesOpen    bool
+	navChoicesSymbol  string
+	navChoicesParent  bool // true when results are parent interfaces of a concrete type/method
+	navChoicesSelIdx  int
+	navChoicesFilter  string
+	navChoicesQuery   string
+	navChoicesScroll  ui.ScrollState
+	navChoicesAnchor  popupAnchor
 	navBack           []navEntry
 	navForward        []navEntry
 	navigatingHistory bool
@@ -1480,7 +1496,132 @@ func (a *App) formatNavError(doc *engine.Document, err error) string {
 	return err.Error()
 }
 
+func (a *App) viewportSize(c *ui.Context) (float32, float32) {
+	if c != nil {
+		if w, h := c.Size(); w > 0 && h > 0 {
+			return w, h
+		}
+		if b := a.rootHandle.Bounds(c); b.W > 0 && b.H > 0 {
+			return b.W, b.H
+		}
+	}
+	return 1280, 820
+}
+
+func (a *App) activeNavTarget(tab *editorTab) (*engine.Document, int) {
+	if a.splitOpen && a.splitEditor != nil && a.splitEditor.Focused() {
+		if stTab, ok := a.tabs[a.splitAbs]; ok && stTab != nil && stTab.doc != nil {
+			return stTab.doc, a.splitEditor.Cursor()
+		}
+	}
+	if tab != nil && tab.doc != nil && tab.editor != nil {
+		return tab.doc, tab.editor.Cursor()
+	}
+	return nil, 0
+}
+
+func (a *App) caretAnchorOnly(doc *engine.Document, offset int) popupAnchor {
+	if doc == nil {
+		return popupAnchor{}
+	}
+	var (
+		st     *editor.State
+		edRect ui.Rect
+	)
+	if a.splitOpen && a.splitEditor != nil && a.splitAbs == doc.AbsPath && a.splitEditor.Focused() && a.lastSplitEditorRect.W > 0 {
+		st = a.splitEditor
+		edRect = a.lastSplitEditorRect
+	} else if tab, ok := a.tabs[doc.AbsPath]; ok && tab != nil && tab.editor != nil && a.lastEditorRect.W > 0 {
+		st = tab.editor
+		edRect = a.lastEditorRect
+	}
+	if st == nil || edRect.W <= 0 || edRect.H <= 0 {
+		return popupAnchor{}
+	}
+	r, ok := st.Rect(offset)
+	if !ok {
+		return popupAnchor{}
+	}
+	// Caret scrolled out of the editor's visible viewport -> do not anchor off-screen.
+	if r.Y+r.H < 0 || r.Y > edRect.H {
+		return popupAnchor{}
+	}
+	x := edRect.X + r.X
+	if x < edRect.X {
+		x = edRect.X
+	}
+	if x > edRect.X+edRect.W {
+		x = edRect.X + edRect.W
+	}
+	topY := edRect.Y + r.Y
+	bottomY := edRect.Y + r.Y + r.H
+	if bottomY <= topY {
+		bottomY = topY + 18
+	}
+	if topY < edRect.Y {
+		topY = edRect.Y
+	}
+	if bottomY > edRect.Y+edRect.H {
+		bottomY = edRect.Y + edRect.H
+	}
+	return popupAnchor{X: x, TopY: topY, BottomY: bottomY, Valid: true}
+}
+
+func (a *App) pointerAnchorOnly() popupAnchor {
+	if !a.hasLastPointer {
+		return popupAnchor{}
+	}
+	return popupAnchor{
+		X:       a.lastPointerX,
+		TopY:    a.lastPointerY - 8,
+		BottomY: a.lastPointerY + 10,
+		Valid:   true,
+	}
+}
+
+// captureCaretAnchor anchors keyboard-triggered popups (⌘B, ⌥⌘B, ⌥F7) to the
+// active editor caret line, falling back to pointer position if the caret is off-screen.
+func (a *App) captureCaretAnchor(doc *engine.Document, offset int) popupAnchor {
+	if anc := a.caretAnchorOnly(doc, offset); anc.Valid {
+		return anc
+	}
+	return a.pointerAnchorOnly()
+}
+
+// capturePointerAnchor anchors mouse-triggered popups (⌘+Click, right-click menu)
+// to the mouse pointer position, falling back to the editor caret if unavailable.
+func (a *App) capturePointerAnchor(doc *engine.Document, offset int) popupAnchor {
+	if anc := a.pointerAnchorOnly(); anc.Valid {
+		return anc
+	}
+	return a.caretAnchorOnly(doc, offset)
+}
+
+func (a *App) openNavChoices(symbol string, isParent bool, choices []engine.NavChoice, anchor popupAnchor) {
+	a.usagesOpen = false
+	a.navChoices = choices
+	a.navChoicesOpen = len(choices) > 0
+	a.navChoicesSymbol = symbol
+	a.navChoicesParent = isParent
+	a.navChoicesSelIdx = 0
+	a.navChoicesFilter = "all"
+	a.navChoicesQuery = ""
+	a.navChoicesAnchor = anchor
+}
+
+func (a *App) closeNavChoices() {
+	a.navChoices = nil
+	a.navChoicesOpen = false
+	a.navChoicesSelIdx = 0
+	a.navChoicesFilter = "all"
+	a.navChoicesQuery = ""
+}
+
 func (a *App) smartJump(doc *engine.Document, offset int) {
+	a.smartJumpAnchored(doc, offset, a.capturePointerAnchor(doc, offset))
+}
+
+func (a *App) smartJumpAnchored(doc *engine.Document, offset int, anchor popupAnchor) {
 	if doc == nil {
 		return
 	}
@@ -1509,11 +1650,11 @@ func (a *App) smartJump(doc *engine.Document, offset int) {
 			}
 			if res.IsSelfDeclaration {
 				// GoLand ergonomics: Cmd+B / Cmd+Click at a symbol's own declaration shows Find Usages!
-				a.findUsages(doc, offset)
+				a.findUsagesAnchored(doc, offset, anchor)
 				return
 			}
 			if res.Direct != nil {
-				a.navChoices = nil
+				a.closeNavChoices()
 				a.pushHistory()
 				prefix := "跳转到 "
 				if res.ResolvedToImpl {
@@ -1524,8 +1665,8 @@ func (a *App) smartJump(doc *engine.Document, offset int) {
 				return
 			}
 			if len(res.Choices) > 0 {
-				a.navChoices = res.Choices
-				a.statusMsg = fmt.Sprintf("发现 %d 个实现，请在下方选择", len(res.Choices))
+				a.openNavChoices(res.Symbol, false, res.Choices, anchor)
+				a.statusMsg = fmt.Sprintf("发现 %d 个接口实现", len(res.Choices))
 				return
 			}
 			a.statusMsg = "未找到定义或实现"
@@ -1535,13 +1676,17 @@ func (a *App) smartJump(doc *engine.Document, offset int) {
 }
 
 func (a *App) jumpImplementations(doc *engine.Document, offset int) {
+	a.jumpImplementationsAnchored(doc, offset, a.capturePointerAnchor(doc, offset))
+}
+
+func (a *App) jumpImplementationsAnchored(doc *engine.Document, offset int, anchor popupAnchor) {
 	if doc == nil {
 		return
 	}
 	ctx, cancel, seq := a.beginNavRequest(doc, "查找实现", "implementations")
 	go func() {
 		defer cancel()
-		locs, err := a.eng.ImplementationsAtOffset(ctx, doc, offset)
+		res, err := a.eng.ImplementationChoicesAtOffset(ctx, doc, offset)
 		if a.win == nil {
 			return
 		}
@@ -1561,24 +1706,29 @@ func (a *App) jumpImplementations(doc *engine.Document, offset int) {
 				a.notifyToastSilentLog(a.tr("查找实现失败", "Implementation Lookup Failed"), msg, "warning")
 				return
 			}
-			if len(locs) == 0 {
-				a.statusMsg = "未找到接口实现"
-				a.notifyToast(a.tr("未找到接口实现", "No Implementations Found"), filepath.Base(doc.RelPath), "info")
+			if res == nil || len(res.Choices) == 0 {
+				a.statusMsg = "未找到接口实现或父级接口"
+				a.notifyToast(a.tr("未找到接口实现或父级接口", "No Implementations or Interfaces Found"), filepath.Base(doc.RelPath), "info")
 				return
 			}
-			if len(locs) == 1 {
-				a.navChoices = nil
+			if len(res.Choices) == 1 {
+				a.closeNavChoices()
 				a.pushHistory()
-				a.statusMsg = fmt.Sprintf("直达实现 %s:%d", locs[0].RelPath, locs[0].Line)
-				a.navigateTo(locs[0].Path, locs[0].Line, locs[0].Col)
+				loc := res.Choices[0].Location
+				prefix := "直达实现 "
+				if res.IsParentQuery || res.Choices[0].Kind == "interface" {
+					prefix = "直达父级接口 "
+				}
+				a.statusMsg = fmt.Sprintf("%s%s:%d", prefix, loc.RelPath, loc.Line)
+				a.navigateTo(loc.Path, loc.Line, loc.Col)
 				return
 			}
-			choices := make([]engine.NavChoice, 0, len(locs))
-			for _, loc := range locs {
-				choices = append(choices, engine.NavChoice{Location: loc, Kind: "impl"})
+			a.openNavChoices(res.Symbol, res.IsParentQuery, res.Choices, anchor)
+			if res.IsParentQuery {
+				a.statusMsg = fmt.Sprintf("发现 %d 个父级接口", len(res.Choices))
+			} else {
+				a.statusMsg = fmt.Sprintf("发现 %d 个接口实现", len(res.Choices))
 			}
-			a.navChoices = choices
-			a.statusMsg = fmt.Sprintf("发现 %d 个实现", len(choices))
 		})
 	}()
 }
@@ -1615,7 +1765,7 @@ func (a *App) jumpRawDefinition(doc *engine.Document, offset int) {
 				a.notifyToast(a.tr("未找到符号声明", "No Declaration Found"), filepath.Base(doc.RelPath), "info")
 				return
 			}
-			a.navChoices = nil
+			a.closeNavChoices()
 			a.pushHistory()
 			a.statusMsg = fmt.Sprintf("跳转到 %s:%d", locs[0].RelPath, locs[0].Line)
 			a.navigateTo(locs[0].Path, locs[0].Line, locs[0].Col)
@@ -2195,7 +2345,7 @@ func (a *App) focusedEditor(tab *editorTab) (*editorTab, *editor.State) {
 
 func (a *App) hasBlockingModal() bool {
 	return a.quickOpen || a.cmdPaletteOpen || a.symbolPickerOpen || a.renameOpen ||
-		a.quickFixOpen || a.projectPickerOpen || a.searchDialogOpen || a.usagesOpen ||
+		a.quickFixOpen || a.projectPickerOpen || a.searchDialogOpen || a.usagesOpen || a.navChoicesOpen ||
 		a.branchPickerOpen || a.newBranchOpen || a.branchRenameOpen || a.conflictsModalOpen || a.ideaMergeOpen ||
 		a.tabSwitcherOpen || a.settingsOpen || a.dirtyCloseOpen || a.gotoLineOpen ||
 		a.smartStepOpen || a.breakpointsOpen || a.aiReviewOpen || a.ai.importOpen || a.wsSymbolsOpen || a.bookmarksOpen ||
@@ -2736,20 +2886,28 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 			}
 		}
 		if triggered(keymap.ActionGotoDeclaration) {
-			a.smartJump(tab.doc, tab.editor.Cursor())
+			if doc, off := a.activeNavTarget(tab); doc != nil {
+				a.smartJumpAnchored(doc, off, a.captureCaretAnchor(doc, off))
+			}
 		}
 		if triggered(keymap.ActionGotoImplementation) {
-			a.jumpImplementations(tab.doc, tab.editor.Cursor())
+			if doc, off := a.activeNavTarget(tab); doc != nil {
+				a.jumpImplementationsAnchored(doc, off, a.captureCaretAnchor(doc, off))
+			}
 		}
 		if triggered(keymap.ActionGotoTypeDeclaration) {
-			a.jumpTypeDefinition(tab.doc, tab.editor.Cursor())
+			if doc, off := a.activeNavTarget(tab); doc != nil {
+				a.jumpTypeDefinition(doc, off)
+			}
 		}
 		if triggered(keymap.ActionGotoTest) {
 			a.jumpToTestFile(tab)
 			tab = a.currentTab()
 		}
 		if triggered(keymap.ActionFindUsages) || c.Shortcut(ui.Alt|ui.Cmd, ui.KeyF7) {
-			a.findUsages(tab.doc, tab.editor.Cursor())
+			if doc, off := a.activeNavTarget(tab); doc != nil {
+				a.findUsagesAnchored(doc, off, a.captureCaretAnchor(doc, off))
+			}
 		}
 		if triggered(keymap.ActionRenameElement) {
 			a.openRenameSymbol(tab.doc, tab.editor.Cursor())
@@ -2856,8 +3014,8 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	if a.gutterRunMenuOpen && c.Shortcut(0, ui.KeyEscape) {
 		a.gutterRunMenuOpen = false
 	}
-	if len(a.navChoices) > 0 && c.Shortcut(0, ui.KeyEscape) {
-		a.navChoices = nil
+	if a.navChoicesOpen && c.Shortcut(0, ui.KeyEscape) {
+		a.closeNavChoices()
 	}
 	return tab
 }
@@ -3075,6 +3233,11 @@ func (a *App) view(c *ui.Context) {
 
 	// Root window container on recessed Winc FrameBg with Finder Drag & Drop support
 	root := ui.Box(c.Key("gode-root")).Bind(&a.rootHandle).Fill().Background(p.FrameBg)
+	if px, py, ok := root.PointerPosition(); ok {
+		a.lastPointerX = px
+		a.lastPointerY = py
+		a.hasLastPointer = true
+	}
 	if dropped := root.DroppedFiles(); len(dropped) > 0 {
 		a.handleDroppedFiles(dropped)
 	}
@@ -3255,6 +3418,9 @@ func (a *App) view(c *ui.Context) {
 	}
 	if a.usagesOpen {
 		a.usagesModal(c, p)
+	}
+	if a.navChoicesOpen {
+		a.navChoicesModal(c, p)
 	}
 	if a.branchPickerOpen {
 		a.branchPickerModal(c, p)

@@ -275,6 +275,171 @@ func wincFloatingCard(c *ui.Context, p theme.Palette, open *bool, width float32,
 	})
 }
 
+// popupAnchor describes the window-DIP target span (cursor line or mouse point)
+// that an anchored floating peek card should open beside.
+type popupAnchor struct {
+	X       float32
+	TopY    float32
+	BottomY float32
+	Valid   bool
+}
+
+// computeAnchoredCardLayout computes the clamped top-left (x, y) coordinates and
+// safe (cardW, maxH) bounds for a floating peek card anchored beside anchor so it
+// opens cleanly beneath the target line/cursor, flips above anchor.TopY when near
+// the bottom edge (without covering the target line), and NEVER clips outside any
+// edge of the window viewport (respecting top titlebar & bottom status bar insets).
+func computeAnchoredCardLayout(
+	anchor popupAnchor,
+	prefW, estH, winW, winH, topInset, bottomInset float32,
+) (x, y, cardW, maxH float32) {
+	const sideMargin float32 = 12
+	if winW <= 0 {
+		winW = 1280
+	}
+	if winH <= 0 {
+		winH = 820
+	}
+	topMargin := float32(12)
+	if topInset+6 > topMargin {
+		topMargin = topInset + 6
+	}
+	bottomMargin := float32(14)
+	if bottomInset+8 > bottomMargin {
+		bottomMargin = bottomInset + 8
+	}
+
+	availW := winW - sideMargin*2
+	if availW < 240 {
+		availW = max(160, winW-8)
+	}
+	availH := winH - topMargin - bottomMargin
+	if availH < 120 {
+		availH = max(96, winH-24)
+		topMargin = 12
+		bottomMargin = 12
+	}
+
+	cardW = prefW
+	if cardW <= 0 {
+		cardW = 680
+	}
+	if cardW > availW {
+		cardW = availW
+	}
+	maxH = availH
+
+	cardH := estH
+	if cardH < 72 {
+		cardH = 72
+	}
+	if cardH > maxH {
+		cardH = maxH
+	}
+
+	// Horizontal position: slightly left of anchor X, strictly clamped inside [sideMargin, winW-sideMargin-cardW].
+	x = anchor.X - 24
+	if maxX := winW - sideMargin - cardW; x > maxX {
+		x = maxX
+	}
+	if x < sideMargin {
+		x = sideMargin
+	}
+
+	// Vertical position: prefer below anchor.BottomY; flip above anchor.TopY if overflowing bottom;
+	// finally strictly clamp inside [topMargin, winH-bottomMargin-cardH] so nothing ever clips!
+	topY := anchor.TopY
+	bottomY := anchor.BottomY
+	if bottomY < topY {
+		bottomY = topY
+	}
+	belowY := bottomY + 6
+	aboveY := topY - 6 - cardH
+	maxY := winH - bottomMargin - cardH
+	if maxY < topMargin {
+		maxY = topMargin
+	}
+
+	switch {
+	case belowY <= maxY:
+		y = belowY
+	case aboveY >= topMargin:
+		y = aboveY
+	default:
+		// Neither side fits completely without overlap: clamp cleanly to the side with more room.
+		spaceBelow := (winH - bottomMargin) - bottomY
+		spaceAbove := topY - topMargin
+		if spaceAbove > spaceBelow {
+			y = topMargin
+		} else {
+			y = maxY
+		}
+	}
+	if y > maxY {
+		y = maxY
+	}
+	if y < topMargin {
+		y = topMargin
+	}
+	return x, y, cardW, maxH
+}
+
+// wincAnchoredFloatingCard renders the same Liquid Glass floating peek card as
+// wincFloatingCard, anchored beside anchor via ui.Overlay (clamped cleanly inside
+// the window viewport on all 4 edges). When anchor.Valid is false, it falls back
+// to centered wincFloatingCard.
+func wincAnchoredFloatingCard(
+	c *ui.Context,
+	p theme.Palette,
+	key string,
+	open *bool,
+	prefW, estHeight float32,
+	anchor popupAnchor,
+	winW, winH float32,
+	body func(cardW float32),
+) {
+	if open == nil || !*open {
+		return
+	}
+	if !anchor.Valid {
+		wincFloatingCard(c, p, open, prefW, func() { body(prefW) })
+		return
+	}
+
+	if winW <= 0 || winH <= 0 {
+		winW, winH = c.Size()
+	}
+	topInset := c.TitleBar().Height
+	bottomInset := float32(theme.StatusBarHeight)
+	x, y, cardW, maxH := computeAnchoredCardLayout(anchor, prefW, estHeight, winW, winH, topInset, bottomInset)
+
+	shadowAlpha := float32(0.42)
+	tintAlpha := float32(0.90)
+	if !p.Dark {
+		shadowAlpha = 0.14
+		tintAlpha = 0.92
+	}
+
+	ui.Overlay(c, func() {
+		if c.Shortcut(0, ui.KeyEscape) {
+			*open = false
+			return
+		}
+		backdrop := ui.Box(c.Key(key + "-backdrop")).Absolute().Fill().Background(ui.Transparent)
+		if backdrop.Clicked() {
+			*open = false
+			return
+		}
+		ui.Column(c.Key(key+"-panel")).Absolute().Left(x).Top(y).Width(cardW).MaxWidth(cardW).MaxHeight(maxH).
+			Padding(0).Radius(theme.RadiusBar).
+			Material(glass.Glass{Tint: p.PopupBg.Alpha(tintAlpha), Clarity: 0.32}).
+			BorderWidth(1).BorderColor(p.PopupBorder).Clip().
+			Shadow(0, 10, 30, 0, ui.RGBA(0, 0, 0, shadowAlpha)).
+			Transition(theme.PopupTransition()).
+			Children(func() { body(cardW) })
+	})
+}
+
 // wincSpinner renders a smooth MyGo loading.Arc progress spinner.
 func wincSpinner(c *ui.Context, size float32, col ui.Color) ui.Element {
 	return loading.Arc(c, loading.Options{
