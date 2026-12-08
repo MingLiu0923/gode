@@ -19,6 +19,38 @@ func (a *App) openBreakpointsModal() {
 	a.bpCondKey = ""
 }
 
+// breakpointKey identifies a breakpoint independently of its position in the list.
+func breakpointKey(bp engine.Breakpoint) string {
+	return fmt.Sprintf("%s:%d", bp.Path, bp.Line)
+}
+
+// selectBreakpoint selects bp in the Breakpoints dialog and loads its condition for editing.
+func (a *App) selectBreakpoint(idx int, bp engine.Breakpoint) {
+	a.bpSelIdx = idx
+	a.bpCondKey = breakpointKey(bp)
+	a.bpCondInput = bp.Condition
+}
+
+// resolveBreakpointSelection keeps the dialog's selection on the same breakpoint, keyed
+// by Path:Line in a.bpCondKey (a.bpCondInput is the condition being edited for it),
+// while MCP or the editor add and remove breakpoints. When that breakpoint is gone, or
+// nothing is selected yet, it falls back to the one now at the previous index
+// (a.bpSelIdx). It returns the selected index, or -1 when there are no breakpoints.
+func (a *App) resolveBreakpointSelection(bps []engine.Breakpoint) int {
+	if len(bps) == 0 {
+		return -1
+	}
+	for i, bp := range bps {
+		if breakpointKey(bp) == a.bpCondKey {
+			a.bpSelIdx = i
+			return i
+		}
+	}
+	idx := min(max(a.bpSelIdx, 0), len(bps)-1)
+	a.selectBreakpoint(idx, bps[idx])
+	return idx
+}
+
 // breakpointsModal renders GoLand's View Breakpoints dialog (⇧⌘F8):
 // left pane lists every active breakpoint across all files (User & AI),
 // right pane shows a live syntax-highlighted source preview + condition editor.
@@ -27,9 +59,7 @@ func (a *App) breakpointsModal(c *ui.Context, p theme.Palette) {
 		return
 	}
 	bps, _ := a.eng.ListBreakpoints(context.Background())
-	if a.bpSelIdx >= len(bps) {
-		a.bpSelIdx = max(0, len(bps)-1)
-	}
+	selIdx := a.resolveBreakpointSelection(bps)
 
 	wincDialog(c, p, &a.breakpointsOpen, 760, 470, true, func() {
 		ui.Column(c).Fill().Children(func() {
@@ -77,7 +107,7 @@ func (a *App) breakpointsModal(c *ui.Context, p theme.Palette) {
 							for i, item := range bps {
 								idx := i
 								bp := item
-								sel := idx == a.bpSelIdx
+								sel := idx == selIdx
 								row := ui.Row(c.Key(fmt.Sprintf("bp-row:%s:%d", bp.RelPath, bp.Line))).
 									Height(30).Padding(0, 8).Gap(6).AlignItems(ui.Center).Radius(theme.RadiusRow).
 									Cursor(ui.CursorPointer)
@@ -117,24 +147,22 @@ func (a *App) breakpointsModal(c *ui.Context, p theme.Palette) {
 										}
 									}
 								})
-								if row.Clicked() && !delClicked {
-									a.bpSelIdx = idx
+								// Re-clicking the selected row keeps the condition being typed.
+								if row.Clicked() && !delClicked && breakpointKey(bp) != a.bpCondKey {
+									a.selectBreakpoint(idx, bp)
 								}
 							}
 						})
 					})
 				})
 
-				// Right details + live code preview + condition editor
-				if a.bpSelIdx >= len(bps) {
+				// Right details + live code preview + condition editor (re-resolved so a
+				// row clicked this frame shows immediately).
+				selIdx = a.resolveBreakpointSelection(bps)
+				if selIdx < 0 {
 					return
 				}
-				sel := bps[a.bpSelIdx]
-				selKey := fmt.Sprintf("%s:%d", sel.Path, sel.Line)
-				if a.bpCondKey != selKey {
-					a.bpCondKey = selKey
-					a.bpCondInput = sel.Condition
-				}
+				sel := bps[selIdx]
 
 				ui.Column(c).Grow(1).MinWidth(0).FillHeight().Padding(14, 16).Gap(12).Children(func() {
 					// File path + line + jump button
