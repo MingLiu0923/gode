@@ -237,6 +237,9 @@ func (e *Engine) ApplyWorkspaceEdit(ctx context.Context, wsEdit *lsp.WorkspaceEd
 	var touched []string
 	for uri, edits := range fileEdits {
 		absPath := filepath.Clean(lsp.URIToPath(uri))
+		if e.ActiveCheckpointTurnID() != "" {
+			e.CapturePreEditSnapshot(absPath)
+		}
 		e.mu.RLock()
 		doc, isOpen := e.docs[absPath]
 		e.mu.RUnlock()
@@ -258,11 +261,7 @@ func (e *Engine) ApplyWorkspaceEdit(ctx context.Context, wsEdit *lsp.WorkspaceEd
 		if err := os.WriteFile(absPath, []byte(tmpBuf.String()), 0o644); err != nil {
 			return touched, fmt.Errorf("write %s: %w", absPath, err)
 		}
-		rel, err := filepath.Rel(e.rootDir, absPath)
-		if err != nil {
-			rel = absPath
-		}
-		touched = append(touched, filepath.ToSlash(rel))
+		touched = append(touched, e.VirtualRelPath(absPath))
 		if client := e.getLSPForPath(absPath); client != nil {
 			_ = client.DidChangeWatchedFiles([]lsp.FileEvent{{
 				URI:  lsp.PathToURI(absPath),
@@ -475,13 +474,9 @@ func (e *Engine) TypeDefinitionAtOffset(ctx context.Context, doc *Document, offs
 	out := make([]LocationInfo, 0, len(locs))
 	for _, l := range locs {
 		p := filepath.Clean(lsp.URIToPath(l.URI))
-		rel, rErr := filepath.Rel(e.rootDir, p)
-		if rErr != nil {
-			rel = p
-		}
 		out = append(out, LocationInfo{
 			Path:    p,
-			RelPath: filepath.ToSlash(rel),
+			RelPath: e.VirtualRelPath(p),
 			Line:    l.Range.Start.Line + 1,
 			Col:     l.Range.Start.Character + 1,
 			Preview: readLinePreview(p, l.Range.Start.Line),
@@ -509,11 +504,7 @@ func (e *Engine) WorkspaceSymbols(ctx context.Context, query string) ([]SymbolEn
 		}
 		for _, s := range raw {
 			p := filepath.Clean(lsp.URIToPath(s.Location.URI))
-			rel, rErr := filepath.Rel(e.rootDir, p)
-			if rErr != nil {
-				rel = p
-			}
-			relSlash := filepath.ToSlash(rel)
+			relSlash := e.VirtualRelPath(p)
 			line := s.Location.Range.Start.Line + 1
 			dedupKey := fmt.Sprintf("%s:%d:%s", relSlash, line, s.Name)
 			if seen[dedupKey] {

@@ -157,7 +157,9 @@ type LSPServerState struct {
 }
 
 type lspEntry struct {
-	key       string
+	key       string // map key in e.lspEntries ("go" for primary root, "go\x00<rootDir>" for attached roots)
+	serverKey string // canonical config key (e.g. "go", "typescript")
+	rootDir   string // workspace root directory for this server instance
 	cfg       lsp.ServerConfig
 	client    *lsp.Client
 	status    string
@@ -173,17 +175,23 @@ type lspEntry struct {
 // headless `--mcp` mode.
 type Engine struct {
 	rootDir string
+	rootsMu sync.RWMutex
+	roots   []WorkspaceRoot
 	mode    string // "gui" or "headless"
 
-	mu          sync.RWMutex
-	docs        map[string]*Document            // keyed by clean abs path
-	diags       map[string][]lsp.Diagnostic     // keyed by clean abs path
-	compCache   map[string][]lsp.CompletionItem // keyed by clean abs path
-	breakpoints map[string]map[int]Breakpoint   // absPath -> 1-based line -> Breakpoint
-	aiEdited    map[string]bool                 // absPath -> modified by MCP AI agent
-	activeFile  string
-	cursorLine  int // 1-based
-	cursorCol   int // 1-based
+	mu            sync.RWMutex
+	docs          map[string]*Document            // keyed by clean abs path
+	diags         map[string][]lsp.Diagnostic     // keyed by clean abs path
+	compCache     map[string][]lsp.CompletionItem // keyed by clean abs path
+	breakpoints   map[string]map[int]Breakpoint   // absPath -> 1-based line -> Breakpoint
+	aiEdited      map[string]bool                 // absPath -> modified by AI agent
+	aiBaselines   map[string]*FileSnapshot        // absPath -> pre-AI snapshot baseline for review/undo
+	checkpoints   []*TurnCheckpoint               // chronological per-turn Pre-Turn Checkpoints
+	activeTurnID  string
+	checkpointSeq uint64
+	activeFile    string
+	cursorLine    int // 1-based
+	cursorCol     int // 1-based
 
 	lspMu          sync.RWMutex
 	lspConfigs     map[string]lsp.ServerConfig
@@ -230,8 +238,9 @@ type Engine struct {
 	onNavigate        func(absPath string, line, col int)
 	onWorkspaceChange func(WorkspaceChange)
 
-	watchMu   sync.Mutex
-	watchStop chan struct{}
+	watchMu       sync.Mutex
+	watchStop     chan struct{}
+	watchInterval time.Duration
 }
 
 // New creates a workspace Engine rooted at rootDir.
@@ -247,17 +256,20 @@ func New(rootDir string, mode string) (*Engine, error) {
 	if !info.IsDir() {
 		absRoot = filepath.Dir(absRoot)
 	}
+	absRoot = filepath.Clean(absRoot)
 	if mode == "" {
 		mode = "headless"
 	}
 	eng := &Engine{
 		rootDir:        absRoot,
+		roots:          []WorkspaceRoot{{Name: workspaceRootBaseName(absRoot), Dir: absRoot}},
 		mode:           mode,
 		docs:           make(map[string]*Document),
 		diags:          make(map[string][]lsp.Diagnostic),
 		compCache:      make(map[string][]lsp.CompletionItem),
 		breakpoints:    make(map[string]map[int]Breakpoint),
 		aiEdited:       make(map[string]bool),
+		aiBaselines:    make(map[string]*FileSnapshot),
 		lspConfigs:     make(map[string]lsp.ServerConfig),
 		lspLangToKey:   make(map[string]string),
 		lspExtToLang:   make(map[string]string),
@@ -356,13 +368,21 @@ func (e *Engine) ConfigureLSPs(configs []lsp.ServerConfig) {
 		}
 	}
 
-	for key, ent := range e.lspEntries {
-		newCfg, ok := nextConfigs[key]
+	for entryKey, ent := range e.lspEntries {
+		cfgKey := ent.serverKey
+		if cfgKey == "" {
+			cfgKey = entryKey
+		}
+		newCfg, ok := nextConfigs[cfgKey]
 		if !ok || !sameServerConfig(ent.cfg, newCfg) {
+			if ent.idleTimer != nil {
+				ent.idleTimer.Stop()
+				ent.idleTimer = nil
+			}
 			if ent.client != nil {
 				toClose = append(toClose, ent.client)
 			}
-			delete(e.lspEntries, key)
+			delete(e.lspEntries, entryKey)
 		}
 	}
 	e.lspConfigs = nextConfigs
@@ -391,9 +411,23 @@ func sameServerConfig(a, b lsp.ServerConfig) bool {
 	return slices.Equal(a.Args, b.Args)
 }
 
-// StartLSP launches a specific language server and registers it in the multi-LSP
-// router under cfg.CanonicalKey() (preserving backward compatibility with gopls).
+func (e *Engine) lspEntryKey(rootDir, serverKey string) string {
+	clean := filepath.Clean(rootDir)
+	if clean == "" || clean == "." || sameDirPath(clean, e.rootDir) {
+		return serverKey
+	}
+	return serverKey + "\x00" + clean
+}
+
+// StartLSP launches a specific language server for the primary workspace root
+// and registers it in the multi-LSP router under cfg.CanonicalKey().
 func (e *Engine) StartLSP(ctx context.Context, cfg lsp.ServerConfig) error {
+	return e.StartLSPInRoot(ctx, cfg, e.rootDir)
+}
+
+// StartLSPInRoot launches a language server scoped to rootDir (supporting
+// independent per-project LSP instances in multi-root workspaces).
+func (e *Engine) StartLSPInRoot(ctx context.Context, cfg lsp.ServerConfig, rootDir string) error {
 	key := cfg.CanonicalKey()
 	if key == "" {
 		return errors.New("lsp server config missing language ID")
@@ -404,6 +438,11 @@ func (e *Engine) StartLSP(ctx context.Context, cfg lsp.ServerConfig) error {
 	if cfg.LanguageID == "" {
 		cfg.LanguageID = key
 	}
+	if strings.TrimSpace(rootDir) == "" {
+		rootDir = e.rootDir
+	}
+	rootDir = filepath.Clean(rootDir)
+	entryKey := e.lspEntryKey(rootDir, key)
 
 	var prevClient *lsp.Client
 	e.lspMu.Lock()
@@ -423,11 +462,13 @@ func (e *Engine) StartLSP(ctx context.Context, cfg lsp.ServerConfig) error {
 			e.lspExtToLang[ext] = cfg.LanguageID
 		}
 	}
-	ent := e.lspEntries[key]
+	ent := e.lspEntries[entryKey]
 	if ent == nil {
-		ent = &lspEntry{key: key}
-		e.lspEntries[key] = ent
+		ent = &lspEntry{key: entryKey, serverKey: key, rootDir: rootDir}
+		e.lspEntries[entryKey] = ent
 	}
+	ent.serverKey = key
+	ent.rootDir = rootDir
 	if ent.idleTimer != nil {
 		ent.idleTimer.Stop()
 		ent.idleTimer = nil
@@ -439,7 +480,7 @@ func (e *Engine) StartLSP(ctx context.Context, cfg lsp.ServerConfig) error {
 	ent.starting = true
 	ent.gen++
 	gen := ent.gen
-	if e.lspPrimaryKey == "" || key == "go" {
+	if e.lspPrimaryKey == "" || (key == "go" && sameDirPath(rootDir, e.rootDir)) {
 		e.lspPrimaryKey = key
 	}
 	e.lspMu.Unlock()
@@ -449,10 +490,10 @@ func (e *Engine) StartLSP(ctx context.Context, cfg lsp.ServerConfig) error {
 	}
 	e.notifyChange()
 
-	client, err := lsp.Start(ctx, cfg, e.rootDir, e.handleDiagnostics, e.lspClientStatusHandler(ent, gen))
+	client, err := lsp.Start(ctx, cfg, rootDir, e.handleDiagnostics, e.lspClientStatusHandler(ent, gen))
 	if err != nil {
 		e.lspMu.Lock()
-		if cur := e.lspEntries[key]; cur == ent && cur.gen == gen {
+		if cur := e.lspEntries[entryKey]; cur == ent && cur.gen == gen {
 			cur.starting = false
 			cur.status = "unavailable: " + err.Error()
 		}
@@ -471,7 +512,7 @@ func (e *Engine) StartLSP(ctx context.Context, cfg lsp.ServerConfig) error {
 	})
 
 	e.lspMu.Lock()
-	if cur := e.lspEntries[key]; cur == ent && cur.gen == gen {
+	if cur := e.lspEntries[entryKey]; cur == ent && cur.gen == gen {
 		cur.client = client
 		cur.status = client.ReadyStatus()
 		cur.starting = false
@@ -483,11 +524,11 @@ func (e *Engine) StartLSP(ctx context.Context, cfg lsp.ServerConfig) error {
 	}
 	e.lspMu.Unlock()
 
-	// Sync any open documents belonging to this server's language(s).
+	// Sync any open documents belonging to this server's root & language(s).
 	e.mu.RLock()
 	docs := make([]*Document, 0, len(e.docs))
 	for _, d := range e.docs {
-		if e.serverKeyForLang(d.LanguageID) == key {
+		if e.serverKeyForLang(d.LanguageID) == key && sameDirPath(e.RootDirForPath(d.AbsPath), rootDir) {
 			docs = append(docs, d)
 		}
 	}
@@ -497,6 +538,37 @@ func (e *Engine) StartLSP(ctx context.Context, cfg lsp.ServerConfig) error {
 	}
 	e.notifyChange()
 	return nil
+}
+
+func (e *Engine) closeLSPsForRoot(rootDir string) {
+	e.lspMu.Lock()
+	var toClose []*lsp.Client
+	for k, ent := range e.lspEntries {
+		if ent == nil {
+			continue
+		}
+		entRoot := ent.rootDir
+		if entRoot == "" {
+			entRoot = e.rootDir
+		}
+		if sameDirPath(entRoot, rootDir) {
+			if ent.idleTimer != nil {
+				ent.idleTimer.Stop()
+				ent.idleTimer = nil
+			}
+			if ent.client != nil {
+				toClose = append(toClose, ent.client)
+				ent.client = nil
+			}
+			ent.starting = false
+			ent.gen++
+			delete(e.lspEntries, k)
+		}
+	}
+	e.lspMu.Unlock()
+	for _, c := range toClose {
+		_ = c.Close()
+	}
 }
 
 // StartLSPByKey starts or restarts a configured LSP server by its canonical key
@@ -588,16 +660,24 @@ func (e *Engine) workspaceHasExt(ext string) bool {
 	return false
 }
 
-// EnsureLSPForDoc lazily starts the configured LSP server for doc's language in
-// the background when auto-start is enabled and the server is idle.
+// EnsureLSPForDoc lazily starts the configured LSP server for doc's language
+// and owning workspace root in the background when auto-start is enabled.
 func (e *Engine) EnsureLSPForDoc(doc *Document) {
 	if doc == nil || doc.LargeFile || doc.BinaryFile {
 		return
 	}
-	e.ensureLSPForLang(doc.LanguageID)
+	e.ensureLSPForLangInRoot(doc.LanguageID, e.RootDirForPath(doc.AbsPath))
 }
 
 func (e *Engine) ensureLSPForLang(langID string) {
+	e.ensureLSPForLangInRoot(langID, e.rootDir)
+}
+
+func (e *Engine) ensureLSPForLangInRoot(langID, rootDir string) {
+	if strings.TrimSpace(rootDir) == "" {
+		rootDir = e.rootDir
+	}
+	rootDir = filepath.Clean(rootDir)
 	e.lspMu.Lock()
 	if !e.lspAutoStart {
 		e.lspMu.Unlock()
@@ -613,7 +693,8 @@ func (e *Engine) ensureLSPForLang(langID string) {
 		e.lspMu.Unlock()
 		return
 	}
-	ent := e.lspEntries[key]
+	entryKey := e.lspEntryKey(rootDir, key)
+	ent := e.lspEntries[entryKey]
 	if ent != nil && ent.idleTimer != nil {
 		ent.idleTimer.Stop()
 		ent.idleTimer = nil
@@ -623,8 +704,8 @@ func (e *Engine) ensureLSPForLang(langID string) {
 		return
 	}
 	if ent == nil {
-		ent = &lspEntry{key: key, cfg: cfg}
-		e.lspEntries[key] = ent
+		ent = &lspEntry{key: entryKey, serverKey: key, rootDir: rootDir, cfg: cfg}
+		e.lspEntries[entryKey] = ent
 	}
 	if e.lspPrimaryKey == "" {
 		e.lspPrimaryKey = key
@@ -643,7 +724,7 @@ func (e *Engine) ensureLSPForLang(langID string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
-		_ = e.StartLSP(ctx, cfg)
+		_ = e.StartLSPInRoot(ctx, cfg, rootDir)
 	}()
 }
 
@@ -693,7 +774,7 @@ func (e *Engine) setLSPStatusForKey(key, status string) {
 	e.lspMu.Lock()
 	ent := e.lspEntries[key]
 	if ent == nil {
-		ent = &lspEntry{key: key, cfg: e.lspConfigs[key]}
+		ent = &lspEntry{key: key, serverKey: key, rootDir: e.rootDir, cfg: e.lspConfigs[key]}
 		e.lspEntries[key] = ent
 	}
 	ent.status = status
@@ -741,9 +822,22 @@ func (e *Engine) LSPStatus() string {
 	return "idle"
 }
 
+// LSPStatusForDoc returns the server display name and live status for doc's
+// language and owning workspace root.
+func (e *Engine) LSPStatusForDoc(doc *Document) (name, status string) {
+	if doc == nil {
+		return "", ""
+	}
+	return e.lspStatusForLangInRoot(doc.LanguageID, e.RootDirForPath(doc.AbsPath))
+}
+
 // LSPStatusForLanguage returns the server display name and live status for a
 // document LanguageID (e.g. "typescript" -> ("vtsls", "ready")).
 func (e *Engine) LSPStatusForLanguage(langID string) (name, status string) {
+	return e.lspStatusForLangInRoot(langID, e.rootDir)
+}
+
+func (e *Engine) lspStatusForLangInRoot(langID, rootDir string) (name, status string) {
 	e.lspMu.RLock()
 	defer e.lspMu.RUnlock()
 	key := e.lspLangToKey[strings.ToLower(strings.TrimSpace(langID))]
@@ -758,8 +852,14 @@ func (e *Engine) LSPStatusForLanguage(langID string) (name, status string) {
 	if name == "" {
 		name = cfg.Command
 	}
-	if ent := e.lspEntries[key]; ent != nil && ent.status != "" {
+	entryKey := e.lspEntryKey(rootDir, key)
+	if ent := e.lspEntries[entryKey]; ent != nil && ent.status != "" {
 		return name, ent.status
+	}
+	if entryKey != key {
+		if ent := e.lspEntries[key]; ent != nil && ent.status != "" {
+			return name, ent.status
+		}
 	}
 	return name, "idle"
 }
@@ -808,7 +908,7 @@ func (e *Engine) IsLSPReadyForDoc(doc *Document) bool {
 	if doc == nil {
 		return false
 	}
-	_, status := e.LSPStatusForLanguage(doc.LanguageID)
+	_, status := e.LSPStatusForDoc(doc)
 	return e.getLSPForDoc(doc) != nil && (strings.Contains(status, "ready") || strings.Contains(status, "connected"))
 }
 
@@ -819,13 +919,18 @@ func (e *Engine) serverKeyForLang(langID string) string {
 }
 
 func (e *Engine) getLSPForLang(langID string) *lsp.Client {
+	return e.getLSPForLangInRoot(langID, e.rootDir)
+}
+
+func (e *Engine) getLSPForLangInRoot(langID, rootDir string) *lsp.Client {
 	e.lspMu.RLock()
 	key := e.lspLangToKey[strings.ToLower(strings.TrimSpace(langID))]
 	if key == "" {
 		e.lspMu.RUnlock()
 		return nil
 	}
-	ent := e.lspEntries[key]
+	entryKey := e.lspEntryKey(rootDir, key)
+	ent := e.lspEntries[entryKey]
 	var c *lsp.Client
 	if ent != nil {
 		c = ent.client
@@ -838,20 +943,21 @@ func (e *Engine) getLSPForDoc(doc *Document) *lsp.Client {
 	if doc == nil {
 		return nil
 	}
-	return e.getLSPForLang(doc.LanguageID)
+	return e.getLSPForLangInRoot(doc.LanguageID, e.RootDirForPath(doc.AbsPath))
 }
 
 func (e *Engine) isLSPStartingForDoc(doc *Document) bool {
 	if doc == nil {
 		return false
 	}
+	rootDir := e.RootDirForPath(doc.AbsPath)
 	e.lspMu.RLock()
 	defer e.lspMu.RUnlock()
 	key := e.lspLangToKey[strings.ToLower(strings.TrimSpace(doc.LanguageID))]
 	if key == "" {
 		return false
 	}
-	ent := e.lspEntries[key]
+	ent := e.lspEntries[e.lspEntryKey(rootDir, key)]
 	return ent != nil && ent.starting
 }
 
@@ -890,15 +996,23 @@ func (e *Engine) waitForLSP(ctx context.Context, doc *Document) *lsp.Client {
 }
 
 func (e *Engine) getLSPForPath(absPath string) *lsp.Client {
-	return e.getLSPForLang(e.detectLanguageIDForPath(absPath))
+	return e.getLSPForLangInRoot(e.detectLanguageIDForPath(absPath), e.RootDirForPath(absPath))
 }
 
 func (e *Engine) allActiveLSPs() []*lsp.Client {
 	e.lspMu.RLock()
 	defer e.lspMu.RUnlock()
 	out := make([]*lsp.Client, 0, len(e.lspEntries))
+	seen := make(map[*lsp.Client]bool, len(e.lspEntries))
 	for _, key := range e.lspConfigOrd {
-		if ent := e.lspEntries[key]; ent != nil && ent.client != nil {
+		if ent := e.lspEntries[key]; ent != nil && ent.client != nil && !seen[ent.client] {
+			seen[ent.client] = true
+			out = append(out, ent.client)
+		}
+	}
+	for _, ent := range e.lspEntries {
+		if ent != nil && ent.client != nil && !seen[ent.client] {
+			seen[ent.client] = true
 			out = append(out, ent.client)
 		}
 	}
@@ -907,7 +1021,7 @@ func (e *Engine) allActiveLSPs() []*lsp.Client {
 
 func (e *Engine) lspNotReadyError(doc *Document) error {
 	if doc != nil {
-		if name, status := e.LSPStatusForLanguage(doc.LanguageID); name != "" {
+		if name, status := e.LSPStatusForDoc(doc); name != "" {
 			if status != "" && status != "idle" {
 				return fmt.Errorf("%s is not ready (%s)", name, status)
 			}
@@ -930,22 +1044,34 @@ func (e *Engine) handleDiagnostics(uri string, diags []lsp.Diagnostic) {
 	e.notifyChange()
 }
 
-// ResolvePath resolves either a workspace-relative or absolute path safely.
+// ResolvePath resolves either a workspace-relative (including multi-root
+// "<rootAlias>/..." virtual paths) or absolute path safely.
 func (e *Engine) ResolvePath(path string) (string, string, error) {
-	if strings.TrimSpace(path) == "" {
+	path = strings.TrimSpace(path)
+	if path == "" {
 		return "", "", errors.New("path is empty")
 	}
-	var abs string
 	if filepath.IsAbs(path) {
-		abs = filepath.Clean(path)
-	} else {
-		abs = filepath.Clean(filepath.Join(e.rootDir, path))
+		abs := filepath.Clean(path)
+		return abs, e.VirtualRelPath(abs), nil
 	}
-	rel, err := filepath.Rel(e.rootDir, abs)
-	if err != nil {
-		rel = abs
+	roots := e.WorkspaceRoots()
+	if len(roots) > 1 {
+		slash := strings.TrimPrefix(filepath.ToSlash(path), "./")
+		slash = strings.TrimSuffix(slash, "/")
+		head, rest, hasRest := strings.Cut(slash, "/")
+		for _, r := range roots {
+			if head == r.Name {
+				abs := r.Dir
+				if hasRest && rest != "" {
+					abs = filepath.Clean(filepath.Join(r.Dir, filepath.FromSlash(rest)))
+				}
+				return abs, e.VirtualRelPath(abs), nil
+			}
+		}
 	}
-	return abs, filepath.ToSlash(rel), nil
+	abs := filepath.Clean(filepath.Join(e.rootDir, filepath.FromSlash(path)))
+	return abs, e.VirtualRelPath(abs), nil
 }
 
 // SetActiveCursor records the active file and 1-based cursor position from the GUI.
@@ -1077,7 +1203,7 @@ func (e *Engine) CloseDocument(absPath string) {
 	if client != nil && uri != "" {
 		_ = client.DidClose(uri)
 	}
-	e.maybeScheduleIdleLSPReap(doc.LanguageID)
+	e.maybeScheduleIdleLSPReapInRoot(doc.LanguageID, e.RootDirForPath(doc.AbsPath))
 }
 
 // SetLSPIdleTimeout configures how long an LSP server stays alive after the last
@@ -1088,8 +1214,8 @@ func (e *Engine) SetLSPIdleTimeout(d time.Duration) {
 	e.lspMu.Unlock()
 }
 
-func (e *Engine) openDocsCountForKey(key string) int {
-	if key == "" {
+func (e *Engine) openDocsCountForEntry(serverKey, rootDir string) int {
+	if serverKey == "" {
 		return 0
 	}
 	e.mu.RLock()
@@ -1101,21 +1227,24 @@ func (e *Engine) openDocsCountForKey(key string) int {
 
 	count := 0
 	for _, d := range docs {
-		if d != nil && !d.LargeFile && !d.BinaryFile && e.serverKeyForLang(d.LanguageID) == key {
+		if d != nil && !d.LargeFile && !d.BinaryFile &&
+			e.serverKeyForLang(d.LanguageID) == serverKey &&
+			sameDirPath(e.RootDirForPath(d.AbsPath), rootDir) {
 			count++
 		}
 	}
 	return count
 }
 
-func (e *Engine) maybeScheduleIdleLSPReap(langID string) {
-	key := e.serverKeyForLang(langID)
-	if key == "" || e.openDocsCountForKey(key) > 0 {
+func (e *Engine) maybeScheduleIdleLSPReapInRoot(langID, rootDir string) {
+	serverKey := e.serverKeyForLang(langID)
+	if serverKey == "" || e.openDocsCountForEntry(serverKey, rootDir) > 0 {
 		return
 	}
+	entryKey := e.lspEntryKey(rootDir, serverKey)
 	e.lspMu.Lock()
 	timeout := e.lspIdleTimeout
-	ent := e.lspEntries[key]
+	ent := e.lspEntries[entryKey]
 	if timeout <= 0 || ent == nil || ent.client == nil {
 		e.lspMu.Unlock()
 		return
@@ -1124,17 +1253,17 @@ func (e *Engine) maybeScheduleIdleLSPReap(langID string) {
 		ent.idleTimer.Stop()
 	}
 	ent.idleTimer = time.AfterFunc(timeout, func() {
-		e.reapIdleLSP(key)
+		e.reapIdleLSP(entryKey, serverKey, rootDir)
 	})
 	e.lspMu.Unlock()
 }
 
-func (e *Engine) reapIdleLSP(key string) {
-	if e.openDocsCountForKey(key) > 0 {
+func (e *Engine) reapIdleLSP(entryKey, serverKey, rootDir string) {
+	if e.openDocsCountForEntry(serverKey, rootDir) > 0 {
 		return
 	}
 	e.lspMu.Lock()
-	ent := e.lspEntries[key]
+	ent := e.lspEntries[entryKey]
 	if ent == nil || ent.client == nil {
 		e.lspMu.Unlock()
 		return
@@ -1516,54 +1645,64 @@ func (e *Engine) ListFiles(_ context.Context, pattern string) ([]FileEntry, erro
 	}
 	e.mu.RUnlock()
 
-	err := filepath.WalkDir(e.rootDir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
+	roots := e.WorkspaceRoots()
+	multi := len(roots) > 1
+	for _, r := range roots {
 		if len(entries) >= maxWorkspaceWalkEntries {
-			return filepath.SkipAll
+			break
 		}
-		name := d.Name()
-		if d.IsDir() {
-			if path != e.rootDir && shouldSkipWorkspaceDir(e.rootDir, name) {
-				return filepath.SkipDir
+		err := filepath.WalkDir(r.Dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil {
+				return nil
 			}
+			if len(entries) >= maxWorkspaceWalkEntries {
+				return filepath.SkipAll
+			}
+			name := d.Name()
+			if d.IsDir() {
+				if path != r.Dir && shouldSkipWorkspaceDir(r.Dir, name) {
+					return filepath.SkipDir
+				}
+				return nil
+			}
+			if name == ".DS_Store" {
+				return nil
+			}
+			if isIgnoredBinaryExt(filepath.Ext(name)) {
+				return nil
+			}
+			rel, err := filepath.Rel(r.Dir, path)
+			if err != nil {
+				return nil
+			}
+			relSlash := filepath.ToSlash(rel)
+			if multi {
+				relSlash = r.Name + "/" + relSlash
+			}
+			if pattern != "" && !strings.Contains(strings.ToLower(relSlash), pattern) {
+				return nil
+			}
+			cleanAbs := filepath.Clean(path)
+			entry := FileEntry{
+				RelPath: relSlash,
+				AbsPath: cleanAbs,
+			}
+			if doc, ok := docs[cleanAbs]; ok {
+				entry.Modified = doc.Buffer.Modified()
+			}
+			for _, dg := range diags[cleanAbs] {
+				if dg.Severity == lsp.SeverityError {
+					entry.Errors++
+				} else if dg.Severity == lsp.SeverityWarning {
+					entry.Warnings++
+				}
+			}
+			entries = append(entries, entry)
 			return nil
-		}
-		if name == ".DS_Store" {
-			return nil
-		}
-		if isIgnoredBinaryExt(filepath.Ext(name)) {
-			return nil
-		}
-		rel, err := filepath.Rel(e.rootDir, path)
+		})
 		if err != nil {
-			return nil
+			return nil, err
 		}
-		relSlash := filepath.ToSlash(rel)
-		if pattern != "" && !strings.Contains(strings.ToLower(relSlash), pattern) {
-			return nil
-		}
-		cleanAbs := filepath.Clean(path)
-		entry := FileEntry{
-			RelPath: relSlash,
-			AbsPath: cleanAbs,
-		}
-		if doc, ok := docs[cleanAbs]; ok {
-			entry.Modified = doc.Buffer.Modified()
-		}
-		for _, dg := range diags[cleanAbs] {
-			if dg.Severity == lsp.SeverityError {
-				entry.Errors++
-			} else if dg.Severity == lsp.SeverityWarning {
-				entry.Warnings++
-			}
-		}
-		entries = append(entries, entry)
-		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].RelPath < entries[j].RelPath })
 	return entries, nil
@@ -1579,17 +1718,16 @@ func (e *Engine) ActiveContext(ctx context.Context) (*ActiveContext, error) {
 	sort.Strings(openFiles)
 	activeRel := ""
 	if e.activeFile != "" {
-		if rel, err := filepath.Rel(e.rootDir, e.activeFile); err == nil {
-			activeRel = filepath.ToSlash(rel)
-		} else {
-			activeRel = e.activeFile
-		}
+		activeRel = e.VirtualRelPath(e.activeFile)
 	}
 	line, col := e.cursorLine, e.cursorCol
 	e.mu.RUnlock()
 
+	roots := e.WorkspaceRoots()
 	return &ActiveContext{
 		RootDir:     e.rootDir,
+		Roots:       roots,
+		MultiRoot:   len(roots) > 1,
 		ActiveFile:  activeRel,
 		CursorLine:  line,
 		CursorCol:   col,
@@ -1672,6 +1810,8 @@ func (e *Engine) EditFile(_ context.Context, req EditRequest) (*EditResult, erro
 	if doc.BinaryFile {
 		return nil, fmt.Errorf("cannot edit binary file %s", doc.RelPath)
 	}
+
+	e.CapturePreEditSnapshot(doc.AbsPath)
 
 	if req.FullFile {
 		doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: req.NewText})
@@ -1794,13 +1934,14 @@ func ApplyCodeActionViaService(ctx context.Context, svc Service, action CodeActi
 	return nil, fmt.Errorf("code action %q contains neither workspace edits nor a command", action.Title)
 }
 
-func (e *Engine) Diagnostics(_ context.Context, path string) ([]DiagnosticInfo, error) {
+func (e *Engine) Diagnostics(ctx context.Context, path string) ([]DiagnosticInfo, error) {
 	var filterAbs string
 	if strings.TrimSpace(path) != "" {
 		doc, err := e.GetOrOpenDocument(path)
 		if err != nil {
 			return nil, err
 		}
+		_ = e.waitForLSP(ctx, doc)
 		e.syncDocToLSP(doc)
 		filterAbs = doc.AbsPath
 	}
@@ -1813,11 +1954,7 @@ func (e *Engine) Diagnostics(_ context.Context, path string) ([]DiagnosticInfo, 
 		if filterAbs != "" && abs != filterAbs {
 			continue
 		}
-		rel, err := filepath.Rel(e.rootDir, abs)
-		if err != nil {
-			rel = abs
-		}
-		rel = filepath.ToSlash(rel)
+		rel := e.VirtualRelPath(abs)
 		for _, d := range list {
 			out = append(out, DiagnosticInfo{
 				Path:     abs,
@@ -1901,13 +2038,9 @@ func (e *Engine) queryLocations(ctx context.Context, path string, line, col int,
 	out := make([]LocationInfo, 0, len(locs))
 	for _, l := range locs {
 		abs := filepath.Clean(lsp.URIToPath(l.URI))
-		rel, err := filepath.Rel(e.rootDir, abs)
-		if err != nil {
-			rel = abs
-		}
 		out = append(out, LocationInfo{
 			Path:    abs,
-			RelPath: filepath.ToSlash(rel),
+			RelPath: e.VirtualRelPath(abs),
 			Line:    l.Range.Start.Line + 1,
 			Col:     l.Range.Start.Character + 1,
 			Preview: readLinePreview(abs, l.Range.Start.Line),
@@ -1921,7 +2054,7 @@ func (e *Engine) DocumentSymbols(ctx context.Context, path string) ([]SymbolInfo
 	if err != nil {
 		return nil, err
 	}
-	client := e.getLSPForDoc(doc)
+	client := e.waitForLSP(ctx, doc)
 	if client == nil {
 		return nil, e.lspNotReadyError(doc)
 	}
@@ -1934,7 +2067,7 @@ func (e *Engine) DocumentSymbols(ctx context.Context, path string) ([]SymbolInfo
 }
 
 // EditorConfigFor resolves the effective .editorconfig settings for absPath
-// within the workspace root so callers (editor tabs, statusbar, formatters)
+// within its owning workspace root so callers (editor tabs, statusbar, formatters)
 // can inspect indent style, tab size, EOL, and whitespace normalization rules.
 func (e *Engine) EditorConfigFor(absPath string) EditorConfig {
 	if strings.TrimSpace(absPath) == "" {
@@ -1945,7 +2078,7 @@ func (e *Engine) EditorConfigFor(absPath string) EditorConfig {
 			absPath = resolved
 		}
 	}
-	return ParseEditorConfig(e.rootDir, absPath)
+	return ParseEditorConfig(e.RootDirForPath(absPath), absPath)
 }
 
 // SetFormatterConfig updates per-language formatter selection and import organization rules.
@@ -2039,12 +2172,13 @@ func (e *Engine) FormatDocument(ctx context.Context, doc *Document) (*EditResult
 			})
 		}
 		usedTool = "LSP"
-		if name, _ := e.LSPStatusForLanguage(doc.LanguageID); name != "" {
+		if name, _ := e.LSPStatusForDoc(doc); name != "" {
 			usedTool = name
 		}
 		return true
 	}
 
+	docRoot := e.RootDirForPath(doc.AbsPath)
 	switch selectedLower {
 	case "none", "off":
 		formatted = true
@@ -2053,7 +2187,7 @@ func (e *Engine) FormatDocument(ctx context.Context, doc *Document) (*EditResult
 		formatted = runLSPFormat()
 		if !formatted {
 			src := doc.Buffer.String()
-			out, tool, fErr := FormatWithExternalTool(ctx, e.rootDir, doc.AbsPath, src)
+			out, tool, fErr := FormatWithExternalTool(ctx, docRoot, doc.AbsPath, src)
 			if fErr == nil {
 				if out != src {
 					doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: out})
@@ -2071,7 +2205,7 @@ func (e *Engine) FormatDocument(ctx context.Context, doc *Document) (*EditResult
 		if !formatted {
 			if group == "go" {
 				src := doc.Buffer.String()
-				out, tool, fErr := FormatWithSelectedTool(ctx, e.rootDir, doc.AbsPath, src, "gofmt")
+				out, tool, fErr := FormatWithSelectedTool(ctx, docRoot, doc.AbsPath, src, "gofmt")
 				if fErr != nil {
 					return nil, fErr
 				}
@@ -2093,7 +2227,7 @@ func (e *Engine) FormatDocument(ctx context.Context, doc *Document) (*EditResult
 			}
 		}
 		src := doc.Buffer.String()
-		out, tool, fErr := FormatWithSelectedTool(ctx, e.rootDir, doc.AbsPath, src, selected)
+		out, tool, fErr := FormatWithSelectedTool(ctx, docRoot, doc.AbsPath, src, selected)
 		if fErr != nil {
 			return nil, fErr
 		}
@@ -2191,6 +2325,9 @@ func (e *Engine) ListBreakpoints(_ context.Context) ([]Breakpoint, error) {
 	var out []Breakpoint
 	for _, m := range e.breakpoints {
 		for _, bp := range m {
+			if bp.Path != "" {
+				bp.RelPath = e.VirtualRelPath(bp.Path)
+			}
 			out = append(out, bp)
 		}
 	}
@@ -2299,6 +2436,19 @@ func (e *Engine) usesModReadonly() bool {
 	e.vendorNeedsReadonly = needed
 	e.vendorMu.Unlock()
 	return needed
+}
+
+func (e *Engine) usesModReadonlyInDir(dir string) bool {
+	if strings.TrimSpace(dir) == "" || sameDirPath(dir, e.rootDir) {
+		return e.usesModReadonly()
+	}
+	e.lspMu.RLock()
+	goCfg, hasGoCfg := e.lspConfigs["go"]
+	e.lspMu.RUnlock()
+	if hasGoCfg && goCfg.DisableAutoModReadonly {
+		return false
+	}
+	return lsp.HasInconsistentVendor(dir)
 }
 
 // DiscoverMainPackages scans the workspace for runnable Go `package main` packages
@@ -2492,6 +2642,31 @@ func (e *Engine) DebugLaunch(ctx context.Context, cfg dap.LaunchConfig) (*dap.Sn
 	if cfg.Mode == "" {
 		cfg.Mode = "debug"
 	}
+	launchRoot := e.rootDir
+	if wd := strings.TrimSpace(cfg.WorkDir); wd != "" {
+		if r, err := e.ResolveWorkspaceRoot(wd); err == nil {
+			launchRoot = r.Dir
+			if sameDirPath(r.Dir, wd) || strings.EqualFold(r.Name, strings.TrimSuffix(filepath.ToSlash(wd), "/")) {
+				cfg.WorkDir = r.Dir
+				if cfg.Mode != "attach" && cfg.ProcessID <= 0 {
+					cfg.Program = stripRootPrefixFromPkg(r, strings.TrimSpace(cfg.Program))
+				}
+			} else if !filepath.IsAbs(wd) {
+				if absWD, _, rErr := e.ResolvePath(wd); rErr == nil {
+					cfg.WorkDir = absWD
+				}
+			}
+		} else if filepath.IsAbs(wd) {
+			launchRoot = e.RootDirForPath(wd)
+		} else {
+			return nil, err
+		}
+	} else if cfg.Mode != "attach" && cfg.ProcessID <= 0 && strings.TrimSpace(cfg.Program) != "" {
+		if r, localProg, err := e.ResolveRootAndPackage("", cfg.Program); err == nil {
+			launchRoot = r.Dir
+			cfg.Program = localProg
+		}
+	}
 	if cfg.Mode != "attach" && cfg.ProcessID <= 0 && strings.TrimSpace(cfg.Program) == "" {
 		cfg.Program = "."
 	}
@@ -2525,7 +2700,7 @@ func (e *Engine) DebugLaunch(ctx context.Context, cfg dap.LaunchConfig) (*dap.Sn
 	}
 	e.notifyChange()
 
-	if cfg.Mode != "attach" && cfg.ProcessID <= 0 && e.usesModReadonly() && !strings.Contains(cfg.BuildFlags, "-mod=") {
+	if cfg.Mode != "attach" && cfg.ProcessID <= 0 && e.usesModReadonlyInDir(launchRoot) && !strings.Contains(cfg.BuildFlags, "-mod=") {
 		if strings.TrimSpace(cfg.BuildFlags) == "" {
 			cfg.BuildFlags = "-mod=readonly"
 		} else {
@@ -2549,7 +2724,7 @@ func (e *Engine) DebugLaunch(ctx context.Context, cfg dap.LaunchConfig) (*dap.Sn
 		sentMu.Unlock()
 		return bps
 	}
-	dc, err := dap.StartWithBreakpoints(launchCtx, e.rootDir, cfg, readBreakpoints, func(snap dap.Snapshot) {
+	dc, err := dap.StartWithBreakpoints(launchCtx, launchRoot, cfg, readBreakpoints, func(snap dap.Snapshot) {
 		collectedMu.Lock()
 		if len(snap.Output) > 0 {
 			collectedOutput = append([]string(nil), snap.Output...)
@@ -2860,12 +3035,28 @@ func (e *Engine) DebugStepInTarget(ctx context.Context, targetID int) (*dap.Snap
 	return &snap, nil
 }
 
-// RunTests executes `go test -json` and caches the latest report for the GUI.
+// RunTests executes `go test -json` in the resolved workspace root (supporting
+// req.Root or "<rootName>/<pkg>" prefixes in multi-root mode) and caches the report.
 func (e *Engine) RunTests(ctx context.Context, req gotools.TestRequest) (*gotools.TestReport, error) {
-	if !req.ModReadonly && e.usesModReadonly() {
+	target, localPkg, err := e.ResolveRootAndPackage(req.Root, req.Package)
+	if err != nil {
+		return nil, err
+	}
+	req.Root = ""
+	req.Package = localPkg
+	return e.RunTestsInRoot(ctx, target.Dir, req)
+}
+
+// RunTestsInRoot executes `go test -json` in rootDir (falling back to primary rootDir) and caches the report.
+func (e *Engine) RunTestsInRoot(ctx context.Context, rootDir string, req gotools.TestRequest) (*gotools.TestReport, error) {
+	targetDir := strings.TrimSpace(rootDir)
+	if targetDir == "" {
+		targetDir = e.rootDir
+	}
+	if !req.ModReadonly && e.usesModReadonlyInDir(targetDir) {
 		req.ModReadonly = true
 	}
-	rep, err := gotools.RunTests(ctx, e.rootDir, req)
+	rep, err := gotools.RunTests(ctx, targetDir, req)
 	if err != nil {
 		return nil, err
 	}
@@ -2883,12 +3074,26 @@ func (e *Engine) LastTestReport() *gotools.TestReport {
 	return e.lastTests
 }
 
-// RunProfile captures a CPU/Mem pprof report and caches it for the GUI.
+// SetLastTestReport stores rep as the cached test report and notifies observers.
+func (e *Engine) SetLastTestReport(rep *gotools.TestReport) {
+	e.toolsMu.Lock()
+	e.lastTests = rep
+	e.toolsMu.Unlock()
+	e.notifyChange()
+}
+
+// RunProfile captures a CPU/Mem pprof report in the resolved workspace root and caches it for the GUI.
 func (e *Engine) RunProfile(ctx context.Context, req gotools.ProfileRequest) (*gotools.ProfileReport, error) {
-	if !req.ModReadonly && e.usesModReadonly() {
+	target, localPkg, err := e.ResolveRootAndPackage(req.Root, req.Package)
+	if err != nil {
+		return nil, err
+	}
+	req.Root = ""
+	req.Package = localPkg
+	if !req.ModReadonly && e.usesModReadonlyInDir(target.Dir) {
 		req.ModReadonly = true
 	}
-	rep, err := gotools.RunProfile(ctx, e.rootDir, req)
+	rep, err := gotools.RunProfile(ctx, target.Dir, req)
 	if err != nil {
 		return nil, err
 	}

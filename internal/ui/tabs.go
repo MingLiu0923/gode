@@ -40,15 +40,16 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 		}
 	}
 
-	// Index Git status for tab filename tinting (exact Winc top_bar.rs behavior).
-	tabGit := make(map[string]string, len(a.gitStatus.Conflicts)+len(a.gitStatus.Staged)+len(a.gitStatus.Unstaged))
-	for _, s := range a.gitStatus.Unstaged {
+	// Index Git status for tab filename tinting (across all attached roots).
+	mergedGit := a.mergedTreeGitStatus()
+	tabGit := make(map[string]string, len(mergedGit.Conflicts)+len(mergedGit.Staged)+len(mergedGit.Unstaged))
+	for _, s := range mergedGit.Unstaged {
 		tabGit[filepath.ToSlash(s.RelPath)] = mapGitStatusToTreeCode(s)
 	}
-	for _, s := range a.gitStatus.Staged {
+	for _, s := range mergedGit.Staged {
 		tabGit[filepath.ToSlash(s.RelPath)] = mapGitStatusToTreeCode(s)
 	}
-	for _, s := range a.gitStatus.Conflicts {
+	for _, s := range mergedGit.Conflicts {
 		tabGit[filepath.ToSlash(s.RelPath)] = "C"
 	}
 
@@ -228,8 +229,12 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 						a.revealFileInTree(relSlash)
 					}
 					if m.Item(a.tr("审阅文件 Diff", "Open File Diff")).Chosen() {
+						repoRoot, localRel := a.gitRepoPathFor(abs)
+						if filepath.Clean(a.activeGitRootDir()) != filepath.Clean(repoRoot) {
+							a.setActiveGitRoot(repoRoot)
+						}
 						if a.gitStatus.IsRepo {
-							a.openDiffTab(relSlash, false)
+							a.openDiffTab(localRel, false)
 						} else {
 							a.activeDiffKey = ""
 							a.activeAbs = abs
@@ -278,6 +283,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					a.page = 0
 					a.activeAbs = abs
 					a.suppressAutoFocusAbs = ""
+					a.syncGitRootForAbsPath(abs)
 					a.lastScrolledTabKey = ""
 					pill.ScrollIntoView(ui.ScrollIntoViewOptions{
 						Inline: ui.ScrollNearest,
@@ -356,7 +362,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					}
 					if dtCur.RelPath != "" && a.eng != nil {
 						if m.Item(a.tr("跳转到源文件", "Open Source File")).Chosen() {
-							abs := filepath.Clean(filepath.Join(a.eng.RootDir(), filepath.FromSlash(dtCur.RelPath)))
+							abs := filepath.Clean(filepath.Join(a.activeGitRootDir(), filepath.FromSlash(dtCur.RelPath)))
 							a.openFileTab(abs)
 						}
 					}
@@ -409,20 +415,23 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 			if a.eng.CurrentAgentTool() != "" || a.eng.PendingPermission() != nil {
 				a.agentTopBarPill(c, p)
 			}
-			// Multi-File AI Edit Review Queue Pill appears ONLY when unreviewed AI edits exist!
-			if aiFiles := a.eng.AgentEditedFiles(); len(aiFiles) > 0 {
-				btn := ui.Row(c.Key("top-ai-queue")).Height(24).Padding(0, 8).Gap(5).AlignItems(ui.Center).
-					Radius(theme.RadiusTab).Background(p.AIViolet.Alpha(0.14)).BorderWidth(1).BorderColor(p.AIViolet.Alpha(0.32)).
-					Cursor(ui.CursorPointer)
-				if btn.Hovered() {
-					btn.Background(p.AIViolet.Alpha(0.22))
-				}
-				btn.Children(func() {
-					theme.DrawIcon(c, theme.IconAI, 11.5, p.AIViolet)
-					ui.Textf(c, "AI 改动 (%d)", len(aiFiles)).FontSize(11).Bold().TextColor(p.AIViolet).SingleLine()
-				})
-				if btn.Clicked() {
-					a.aiReviewOpen = true
+			// Multi-File AI Edit Review Queue Pill appears ONLY when unreviewed AI edits exist
+			// AND the built-in AI sidebar (which has its own collapsible Review Tray) is closed.
+			if !a.ai.show {
+				if aiFiles := a.eng.AgentEditedFiles(); len(aiFiles) > 0 {
+					btn := ui.Row(c.Key("top-ai-queue")).Height(24).Padding(0, 8).Gap(5).AlignItems(ui.Center).
+						Radius(theme.RadiusTab).Background(p.AIViolet.Alpha(0.14)).BorderWidth(1).BorderColor(p.AIViolet.Alpha(0.32)).
+						Cursor(ui.CursorPointer)
+					if btn.Hovered() {
+						btn.Background(p.AIViolet.Alpha(0.22))
+					}
+					btn.Children(func() {
+						theme.DrawIcon(c, theme.IconAI, 11.5, p.AIViolet)
+						ui.Textf(c, "AI 改动 (%d)", len(aiFiles)).FontSize(11).Bold().TextColor(p.AIViolet).SingleLine()
+					})
+					if btn.Clicked() {
+						a.aiReviewOpen = true
+					}
 				}
 			}
 
@@ -461,6 +470,16 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					a.cfg.Minimap = !a.cfg.Minimap
 					a.persistSettings()
 				}
+			}
+
+			// Built-in AI Agent Sidebar quick toggle (✨)
+			if wincColoredIconBtn(c, p, "tab-toggle-ai", theme.IconAI, 24, func() ui.Color {
+				if a.ai.show {
+					return p.AIViolet
+				}
+				return p.TextMuted
+			}(), a.withShortcutHint(a.tr("展开/收起 AI Agent 侧栏", "Toggle AI Agent Sidebar"), keymap.ActionToggleAI)) {
+				a.toggleAISidebar(c)
 			}
 
 			// Minimalist Winc + (Quick Open) & ⌄ (Tab List Popover Menu)
@@ -895,6 +914,7 @@ func (a *App) tabSwitcherModal(c *ui.Context, p theme.Palette) {
 					a.page = 0
 					a.activeAbs = abs
 					a.suppressAutoFocusAbs = ""
+					a.syncGitRootForAbsPath(abs)
 					a.recordTabVisit(abs)
 					if a.cfg.AutoFollowTree {
 						a.revealFileInTree(t.doc.RelPath)

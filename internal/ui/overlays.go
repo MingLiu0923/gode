@@ -14,10 +14,16 @@ import (
 	"gode/internal/theme"
 )
 
-// aiEditReviewBanner renders Passenger's calm violet review strip when an MCP
-// AI Agent has modified the active file, offering 1-click Diff, Queue, Accept, or Revert.
+// aiEditReviewBanner renders the calm violet per-file & per-hunk review strip
+// when an AI Agent has modified the active file, with hunk jump, Diff, Accept, or Revert.
 func (a *App) aiEditReviewBanner(c *ui.Context, p theme.Palette, tab *editorTab) {
 	allEdited := a.eng.AgentEditedFiles()
+	hunks := a.eng.AgentFileHunks(tab.doc.AbsPath)
+	addedLines, deletedLines := 0, 0
+	for _, h := range hunks {
+		addedLines += h.NewCount
+		deletedLines += h.OldCount
+	}
 	ui.Row(c.Key("ai-edit-banner")).Height(32).Padding(0, 12).Gap(8).AlignItems(ui.Center).
 		Background(p.AIViolet.Alpha(0.11)).
 		BorderWidth(0, 0, 1, 0).BorderColor(p.AIViolet.Alpha(0.28)).Children(func() {
@@ -34,7 +40,25 @@ func (a *App) aiEditReviewBanner(c *ui.Context, p theme.Palette, tab *editorTab)
 			title = fmt.Sprintf("AI Agent 已修改 %d 个文件 (%d/%d)", len(allEdited), pos, len(allEdited))
 		}
 		ui.Text(c, title).FontSize(11.5).Bold().TextColor(p.AIViolet)
-		ui.Text(c, "可实时对比差异、保留或一键还原").FontSize(11).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+		if len(hunks) > 0 {
+			ui.Textf(c, "%d 处改动块 (+%d -%d)", len(hunks), addedLines, deletedLines).
+				FontSize(10.5).TextColor(p.TextMuted).Shrink(0)
+		}
+		ui.Text(c, "可在代码行右侧逐块 ✓ 接受 / ✕ 撤销").FontSize(11).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+
+		if len(hunks) > 0 {
+			if wincPillBtn(c, p, "ai-rev-next-hunk", "下一改动块", false) {
+				curLine := tab.editor.CursorPos().Line
+				target := hunks[0].NewStart
+				for _, h := range hunks {
+					if h.NewStart > curLine {
+						target = h.NewStart
+						break
+					}
+				}
+				tab.editor.GoTo(editor.Pos{Line: target, Col: 0})
+			}
+		}
 
 		if len(allEdited) > 1 {
 			if wincPillBtn(c, p, "ai-rev-next", "下一个", false) {
@@ -100,11 +124,7 @@ func (a *App) aiReviewModal(c *ui.Context, p theme.Palette) {
 				ui.Column(c).Padding(8).Gap(4).Children(func() {
 					for i, abs := range files {
 						fAbs := abs
-						rel, err := filepath.Rel(a.eng.RootDir(), fAbs)
-						if err != nil {
-							rel = fAbs
-						}
-						rel = filepath.ToSlash(rel)
+						rel := a.eng.VirtualRelPath(fAbs)
 						row := ui.Row(c.Key(fmt.Sprintf("airev-%d-%s", i, rel))).Height(32).Padding(0, 10).Gap(8).
 							AlignItems(ui.Center).Radius(theme.RadiusRow)
 						if row.Hovered() {
@@ -116,8 +136,10 @@ func (a *App) aiReviewModal(c *ui.Context, p theme.Palette) {
 							if wincPillBtn(c, p, fmt.Sprintf("airev-diff-%d", i), "差异", false) {
 								a.openFileTab(fAbs)
 								a.page = 1
+								repoDir, localRel := a.gitRepoPathFor(fAbs)
+								a.setActiveGitRoot(repoDir)
 								if a.gitStatus.IsRepo {
-									a.loadGitDiff(rel, false)
+									a.loadGitDiff(localRel, false)
 								}
 								a.aiReviewOpen = false
 							}
@@ -534,6 +556,24 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 			Run:      func() { a.toggleSplitPane() },
 		},
 		{
+			ID: "ai-toggle-sidebar", Category: "AI / MCP", Title: "展开 / 收起内置 AI Agent 侧栏",
+			Shortcut: a.shortcutHint(keymap.ActionToggleAI),
+			Run:      func() { a.toggleAISidebar(nil) },
+		},
+		{
+			ID: "ai-new-conversation", Category: "AI / MCP", Title: "新建 AI Agent 对话",
+			Shortcut: "",
+			Run: func() {
+				a.openAISidebar(nil)
+				a.newAIDraftSession()
+			},
+		},
+		{
+			ID: "ai-send-selection", Category: "AI / MCP", Title: "发送当前选区到 AI Agent 侧栏",
+			Shortcut: a.shortcutHint(keymap.ActionSendSelectionToAI),
+			Run:      func() { a.sendSelectionToAI(nil) },
+		},
+		{
 			ID: "ai-review-queue", Category: "AI / MCP", Title: "打开多文件 AI 改动审阅队列",
 			Shortcut: "",
 			Run:      func() { a.aiReviewOpen = true },
@@ -633,6 +673,11 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 			Run: func() {
 				a.triggerInstallCLI()
 			},
+		},
+		{
+			ID: "add-folder-workspace", Category: "项目", Title: "添加文件夹到当前工作区（多根目录同窗口）...",
+			Shortcut: "",
+			Run:      func() { a.pickFolderAndAddToWorkspace() },
 		},
 		{
 			ID: "open-folder", Category: "项目", Title: "打开本地项目文件夹...",

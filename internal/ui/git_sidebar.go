@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -21,6 +22,8 @@ func (a *App) refreshGit() {
 		return
 	}
 	repo := a.gitRepo
+	activeRoot := filepath.Clean(a.activeGitRootDir())
+	roots := a.eng.WorkspaceRoots()
 	filter := git.LogFilter{
 		Query:  a.gitLogQuery,
 		Branch: a.gitBranchFilter,
@@ -33,6 +36,7 @@ func (a *App) refreshGit() {
 
 	type gitSnapshot struct {
 		status      git.StatusSnapshot
+		byRoot      map[string]git.StatusSnapshot
 		local       []git.BranchInfo
 		remote      []git.BranchInfo
 		tags        []string
@@ -47,9 +51,21 @@ func (a *App) refreshGit() {
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
 		st := repo.Status(ctx)
+		byRoot := make(map[string]git.StatusSnapshot, len(roots))
+		byRoot[activeRoot] = st
+		if len(roots) > 1 {
+			for _, r := range roots {
+				cleanDir := filepath.Clean(r.Dir)
+				if cleanDir == activeRoot {
+					continue
+				}
+				byRoot[cleanDir] = git.NewRepo(cleanDir).Status(ctx)
+			}
+		}
 		if !st.IsRepo {
 			return gitSnapshot{
 				status:      st,
+				byRoot:      byRoot,
 				numStaged:   map[string]git.LineStat{},
 				numUnstaged: map[string]git.LineStat{},
 			}
@@ -66,6 +82,7 @@ func (a *App) refreshGit() {
 		authors, _ := repo.DistinctAuthors(ctx, 50)
 		return gitSnapshot{
 			status:      st,
+			byRoot:      byRoot,
 			local:       local,
 			remote:      remote,
 			tags:        tags,
@@ -94,6 +111,7 @@ func (a *App) refreshGit() {
 	if a.win == nil {
 		snap := run()
 		a.gitStatus = snap.status
+		a.gitStatusByRoot = snap.byRoot
 		a.gitLocalBranches = snap.local
 		a.gitRemoteBranches = snap.remote
 		a.gitTags = snap.tags
@@ -128,6 +146,7 @@ func (a *App) refreshGit() {
 				return
 			}
 			a.gitStatus = snap.status
+			a.gitStatusByRoot = snap.byRoot
 			a.gitLocalBranches = snap.local
 			a.gitRemoteBranches = snap.remote
 			a.gitTags = snap.tags
@@ -143,22 +162,101 @@ func (a *App) refreshGit() {
 	}()
 }
 
-// runGitOp executes a mutating git action off the UI thread, reports status/toast, and refreshes Git state.
+type gitOpEntry struct {
+	id        uint64
+	label     string
+	startedAt time.Time
+}
+
+type gitOpTracker struct {
+	nextID uint64
+	ops    []gitOpEntry
+}
+
+var (
+	gitOpMu       sync.Mutex
+	gitOpTrackers = map[*App]*gitOpTracker{}
+)
+
+func (a *App) beginGitOp(label string) uint64 {
+	gitOpMu.Lock()
+	defer gitOpMu.Unlock()
+	tr, ok := gitOpTrackers[a]
+	if !ok {
+		tr = &gitOpTracker{}
+		gitOpTrackers[a] = tr
+	}
+	tr.nextID++
+	tr.ops = append(tr.ops, gitOpEntry{
+		id:        tr.nextID,
+		label:     label,
+		startedAt: time.Now(),
+	})
+	return tr.nextID
+}
+
+func (a *App) endGitOp(id uint64) time.Duration {
+	gitOpMu.Lock()
+	defer gitOpMu.Unlock()
+	tr := gitOpTrackers[a]
+	if tr == nil {
+		return 0
+	}
+	for i, op := range tr.ops {
+		if op.id == id {
+			d := time.Since(op.startedAt)
+			tr.ops = append(tr.ops[:i], tr.ops[i+1:]...)
+			return d
+		}
+	}
+	return 0
+}
+
+func (a *App) activeGitOps() []gitOpEntry {
+	gitOpMu.Lock()
+	defer gitOpMu.Unlock()
+	tr := gitOpTrackers[a]
+	if tr == nil || len(tr.ops) == 0 {
+		return nil
+	}
+	out := make([]gitOpEntry, len(tr.ops))
+	copy(out, tr.ops)
+	return out
+}
+
+func (a *App) formatGitOpElapsed(d time.Duration) string {
+	if d < time.Millisecond {
+		return a.tr("操作已完成", "Operation completed")
+	}
+	if d < time.Second {
+		return fmt.Sprintf(a.tr("耗时 %dms", "Completed in %dms"), d.Milliseconds())
+	}
+	return fmt.Sprintf(a.tr("耗时 %.1fs", "Completed in %.1fs"), d.Seconds())
+}
+
+// runGitOp executes a mutating git action off the UI thread, tracks live
+// progress for the status bar & Git sidebar spinner, emits a completion/error
+// toast, and refreshes Git state.
 func (a *App) runGitOp(label string, fn func(ctx context.Context) error) {
 	if a.gitRepo == nil {
 		return
 	}
+	opID := a.beginGitOp(label)
 	a.statusMsg = label + "..."
 	execFn := func() error {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
 		return fn(ctx)
 	}
 	if a.win == nil {
-		if err := execFn(); err != nil {
+		err := execFn()
+		elapsed := a.endGitOp(opID)
+		if err != nil {
 			a.statusMsg = label + a.tr("失败: ", " failed: ") + err.Error()
+			a.notifyToast(label+a.tr(" 失败", " Failed"), err.Error(), "error")
 		} else {
 			a.statusMsg = label + a.tr("完成", " done")
+			a.notifyToast(label+a.tr(" 完成", " Complete"), a.formatGitOpElapsed(elapsed), "success")
 		}
 		a.refreshGit()
 		return
@@ -167,11 +265,13 @@ func (a *App) runGitOp(label string, fn func(ctx context.Context) error) {
 	go func() {
 		err := execFn()
 		win.Update(func() {
+			elapsed := a.endGitOp(opID)
 			if err != nil {
 				a.statusMsg = label + a.tr("失败: ", " failed: ") + err.Error()
-				a.notifyToast(label+a.tr("失败", " Failed"), err.Error(), "error")
+				a.notifyToast(label+a.tr(" 失败", " Failed"), err.Error(), "error")
 			} else {
 				a.statusMsg = label + a.tr("完成", " done")
+				a.notifyToast(label+a.tr(" 完成", " Complete"), a.formatGitOpElapsed(elapsed), "success")
 			}
 			a.refreshFiles()
 			a.refreshGit()
@@ -182,6 +282,184 @@ func (a *App) runGitOp(label string, fn func(ctx context.Context) error) {
 			}
 		})
 	}()
+}
+
+// gitOpProgressBanner renders a slim live progress strip inside the Git sidebar
+// whenever one or more Git operations are in flight.
+func (a *App) gitOpProgressBanner(c *ui.Context, p theme.Palette) {
+	ops := a.activeGitOps()
+	if len(ops) == 0 {
+		return
+	}
+	latest := ops[len(ops)-1]
+	label := latest.label + "..."
+	if len(ops) > 1 {
+		label = fmt.Sprintf("%s... (+%d)", latest.label, len(ops)-1)
+	}
+	ui.Column(c.Key("git-op-banner")).FillWidth().Shrink(0).Background(p.Accent.Alpha(0.08)).
+		BorderWidth(0, 0, 1, 0).BorderColor(p.Accent.Alpha(0.25)).Children(func() {
+		ui.Row(c).Height(26).Padding(0, 10).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
+			wincSpinner(c, 11, p.Accent)
+			ui.Text(c, label).FontSize(11).Bold().TextColor(p.Accent).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+		})
+		ui.Box(c).Height(2).FillWidth().Background(p.Accent.Alpha(0.55))
+	})
+}
+
+type gitAutoFetchState struct {
+	gen     uint64
+	timer   *time.Timer
+	cancel  context.CancelFunc
+	running bool
+	stopped bool
+}
+
+var (
+	gitAutoFetchMu     sync.Mutex
+	gitAutoFetchStates = map[*App]*gitAutoFetchState{}
+)
+
+// scheduleGitAutoFetch cancels any prior timer or in-flight background fetch
+// (e.g. after switching project/repo or changing settings) and arms a fresh
+// silent `git fetch --all --prune` cycle according to cfg.
+func (a *App) scheduleGitAutoFetch() {
+	enabled := a.cfg.ModuleEnabled("git") && a.cfg.GitAutoFetch
+	interval := time.Duration(a.cfg.EffectiveGitAutoFetchIntervalSec()) * time.Second
+	win := a.win
+
+	var prevCancel context.CancelFunc
+	gitAutoFetchMu.Lock()
+	st, ok := gitAutoFetchStates[a]
+	if !ok {
+		if !enabled || win == nil {
+			gitAutoFetchMu.Unlock()
+			return
+		}
+		st = &gitAutoFetchState{}
+		gitAutoFetchStates[a] = st
+	}
+	st.gen++
+	myGen := st.gen
+	if st.timer != nil {
+		st.timer.Stop()
+		st.timer = nil
+	}
+	if st.cancel != nil {
+		prevCancel = st.cancel
+		st.cancel = nil
+	}
+	st.running = false
+	if !enabled || win == nil {
+		gitAutoFetchMu.Unlock()
+		if prevCancel != nil {
+			prevCancel()
+		}
+		return
+	}
+	st.stopped = false
+	st.timer = time.AfterFunc(interval, func() {
+		a.triggerSilentAutoFetch(myGen)
+	})
+	gitAutoFetchMu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+}
+
+// stopGitAutoFetch cancels any pending timer and in-flight background fetch on window close.
+func (a *App) stopGitAutoFetch() {
+	var prevCancel context.CancelFunc
+	gitAutoFetchMu.Lock()
+	if st, ok := gitAutoFetchStates[a]; ok {
+		st.stopped = true
+		st.gen++
+		if st.timer != nil {
+			st.timer.Stop()
+			st.timer = nil
+		}
+		if st.cancel != nil {
+			prevCancel = st.cancel
+			st.cancel = nil
+		}
+		delete(gitAutoFetchStates, a)
+	}
+	gitAutoFetchMu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
+}
+
+func (a *App) triggerSilentAutoFetch(expectedGen uint64) {
+	win := a.win
+	if win == nil {
+		return
+	}
+	win.Update(func() {
+		if a.win == nil || !a.cfg.ModuleEnabled("git") || !a.cfg.GitAutoFetch {
+			return
+		}
+		gitAutoFetchMu.Lock()
+		st := gitAutoFetchStates[a]
+		if st == nil || st.stopped || st.gen != expectedGen || st.running {
+			gitAutoFetchMu.Unlock()
+			return
+		}
+		repo := a.gitRepo
+		if repo == nil || !a.gitStatus.IsRepo || len(a.activeGitOps()) > 0 || a.gitStatus.OpState.InProgress() {
+			gitAutoFetchMu.Unlock()
+			a.scheduleGitAutoFetch()
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		st.running = true
+		st.cancel = cancel
+		gitAutoFetchMu.Unlock()
+
+		w := a.win
+		go func() {
+			// Offline errors or repos without remotes are ignored silently:
+			// no Toast, no statusMsg noise, and no stderr/log output.
+			fetched, err := repo.FetchNonInteractive(ctx)
+			cancel()
+
+			gitAutoFetchMu.Lock()
+			stale := true
+			if cur := gitAutoFetchStates[a]; cur != nil && !cur.stopped && cur.gen == expectedGen {
+				cur.running = false
+				cur.cancel = nil
+				stale = false
+			}
+			gitAutoFetchMu.Unlock()
+
+			if stale || w == nil {
+				return
+			}
+			w.Update(func() {
+				if fetched && err == nil && a.gitRepo == repo {
+					a.refreshGit()
+				}
+				a.scheduleGitAutoFetch()
+			})
+		}()
+	})
+}
+
+// runSilentAutoFetchOnce executes one silent background fetch synchronously
+// (no Toast, no progress spinner, skips repos with no remote, silences offline errors).
+func (a *App) runSilentAutoFetchOnce() (bool, error) {
+	if !a.cfg.ModuleEnabled("git") || !a.cfg.GitAutoFetch || a.gitRepo == nil {
+		return false, nil
+	}
+	if len(a.activeGitOps()) > 0 || a.gitStatus.OpState.InProgress() {
+		return false, nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	fetched, err := a.gitRepo.FetchNonInteractive(ctx)
+	if fetched && err == nil {
+		a.refreshGit()
+	}
+	return fetched, err
 }
 
 // wincMicroCheckbox draws a crisp Winc-style 14x14 rounded checkbox without heavy OS chrome.
@@ -252,11 +530,97 @@ func formatCompactParentDir(dir string) string {
 // changesSidebarBody renders Winc's pixel-accurate Git Source Control sidebar (View 2):
 // top branch/sync bar, optional operation banner, scrollable checkbox changes list with live +N/-M,
 // pinned collapsible Worktrees & Stashes sections, and bottom-pinned Commit Composer.
+// mergedTreeGitStatus returns a unified Git status snapshot for the file tree:
+// in single-root mode it returns a.gitStatus directly; in multi-root mode it
+// prefixes each root's changed/ignored paths with "<rootAlias>/" so every
+// attached project renders live Git badges simultaneously.
+func (a *App) mergedTreeGitStatus() git.StatusSnapshot {
+	if a.eng == nil || !a.eng.IsMultiRoot() {
+		return a.gitStatus
+	}
+	out := git.StatusSnapshot{
+		Branch:  a.gitStatus.Branch,
+		Ignored: make(map[string]bool),
+	}
+	for _, r := range a.eng.WorkspaceRoots() {
+		st, ok := a.gitStatusByRoot[filepath.Clean(r.Dir)]
+		if !ok || !st.IsRepo {
+			continue
+		}
+		out.IsRepo = true
+		prefix := r.Name + "/"
+		for _, f := range st.Conflicts {
+			fc := f
+			fc.RelPath = prefix + strings.TrimPrefix(filepath.ToSlash(f.RelPath), "/")
+			out.Conflicts = append(out.Conflicts, fc)
+		}
+		for _, f := range st.Staged {
+			fc := f
+			fc.RelPath = prefix + strings.TrimPrefix(filepath.ToSlash(f.RelPath), "/")
+			out.Staged = append(out.Staged, fc)
+		}
+		for _, f := range st.Unstaged {
+			fc := f
+			fc.RelPath = prefix + strings.TrimPrefix(filepath.ToSlash(f.RelPath), "/")
+			out.Unstaged = append(out.Unstaged, fc)
+		}
+		for ign := range st.Ignored {
+			out.Ignored[prefix+strings.TrimPrefix(filepath.ToSlash(ign), "/")] = true
+		}
+	}
+	return out
+}
+
+func (a *App) renderGitRepoSwitcherBar(c *ui.Context, p theme.Palette) {
+	roots := a.eng.WorkspaceRoots()
+	if len(roots) <= 1 {
+		return
+	}
+	activeDir := filepath.Clean(a.activeGitRootDir())
+	activeName := filepath.Base(activeDir)
+	for _, r := range roots {
+		if filepath.Clean(r.Dir) == activeDir {
+			activeName = r.Name
+			break
+		}
+	}
+	ui.Row(c.Key("git-sb-repo-bar")).Height(28).Shrink(0).Padding(0, 8).Gap(6).AlignItems(ui.Center).
+		Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+		ui.Text(c, a.tr("仓库", "Repo")).FontSize(10.5).Bold().TextColor(p.TextDim)
+		chip := ui.Row(c.Key("git-sb-repo-pick")).Height(20).Padding(0, 6).Gap(4).Grow(1).MinWidth(0).
+			AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+			Transition(theme.HoverTransition())
+		if chip.Hovered() {
+			chip.Background(p.Hover)
+		}
+		chip.Children(func() {
+			theme.DrawIcon(c, theme.IconFolder, 11.5, p.Accent)
+			ui.Text(c, activeName).FontSize(11).Bold().TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+			theme.DrawIcon(c, theme.IconChevD, 8.5, p.TextDim)
+		})
+		chip.Menu(func(m *ui.Menu) {
+			for _, r := range roots {
+				rc := r
+				lbl := rc.Name
+				if st, ok := a.gitStatusByRoot[filepath.Clean(rc.Dir)]; ok && st.IsRepo && st.Branch != "" {
+					lbl += "  (" + st.Branch + ")"
+				}
+				if m.Item(lbl).Checked(filepath.Clean(rc.Dir) == activeDir).Chosen() {
+					a.setActiveGitRoot(rc.Dir)
+				}
+			}
+		})
+	})
+}
+
 func (a *App) changesSidebarBody(c *ui.Context, p theme.Palette) {
 	if !a.gitStatus.IsRepo {
-		ui.Column(c).Grow(1).FillWidth().MinHeight(0).Center().Gap(6).Padding(16).Children(func() {
-			theme.DrawIcon(c, theme.IconGit, 20, p.TextDim)
-			ui.Text(c, a.tr("当前目录不是 Git 仓库", "Not a Git repository")).FontSize(12).Bold().TextColor(p.TextMuted)
+		ui.Column(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
+			a.renderGitRepoSwitcherBar(c, p)
+			ui.Column(c).Grow(1).FillWidth().Center().Gap(6).Padding(16).Children(func() {
+				theme.DrawIcon(c, theme.IconGit, 20, p.TextDim)
+				ui.Text(c, a.tr("当前目录不是 Git 仓库", "Not a Git repository")).FontSize(12).Bold().TextColor(p.TextMuted)
+			})
 		})
 		return
 	}
@@ -266,6 +630,7 @@ func (a *App) changesSidebarBody(c *ui.Context, p theme.Palette) {
 	st := a.gitStatus
 
 	ui.Column(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
+		a.renderGitRepoSwitcherBar(c, p)
 		// 1. Top Header Bar (30px): Branch switcher pill + Pull/Push/Fetch/All-Diff/Refresh icons
 		ui.Row(c).Height(30).Shrink(0).Padding(0, 6, 0, 8).Gap(2).AlignItems(ui.Center).
 			BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
@@ -347,6 +712,8 @@ func (a *App) changesSidebarBody(c *ui.Context, p theme.Palette) {
 		})
 
 		// 2. Optional In-Progress Repo Operation Banner (Rebase / Merge / Cherry-Pick / Revert)
+		a.gitOpProgressBanner(c, p)
+
 		if st.OpState.InProgress() {
 			a.gitRepoOpBanner(c, p, st)
 		}
@@ -857,7 +1224,8 @@ func (a *App) gitFileRow(c *ui.Context, p theme.Palette, f git.FileStatus, stage
 		if m.Item(a.tr("在文件树中定位", "Reveal in File Tree")).Chosen() {
 			a.showSidebar = true
 			a.sidebarTab = 0
-			a.revealFileInTree(rel)
+			absPath := filepath.Clean(filepath.Join(a.activeGitRootDir(), filepath.FromSlash(rel)))
+			a.revealFileInTree(a.eng.VirtualRelPath(absPath))
 		}
 		if m.Item(a.tr("复制相对路径", "Copy Relative Path")).Chosen() {
 			c.WriteClipboard(rel)
@@ -901,10 +1269,7 @@ func (a *App) gitSidebarWorktreesSection(c *ui.Context, p theme.Palette) {
 
 		if a.gitWorktreesExpanded {
 			curRoot := filepath.Clean(a.gitRepo.Root())
-			engRoot := ""
-			if a.eng != nil {
-				engRoot = filepath.Clean(a.eng.RootDir())
-			}
+			engRoot := filepath.Clean(a.activeGitRootDir())
 			body := func() {
 				if len(a.gitWorktrees) == 0 {
 					ui.Row(c).Height(24).Padding(0, 14).AlignItems(ui.Center).Children(func() {

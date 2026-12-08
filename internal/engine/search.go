@@ -29,6 +29,7 @@ const defaultMaxSearchResults = 2000
 // SearchRequest configures a full-text workspace search.
 type SearchRequest struct {
 	Query            string `json:"query"`
+	Root             string `json:"root,omitempty"` // optional workspace root alias or path to scope search
 	CaseSensitive    bool   `json:"case_sensitive,omitempty"`
 	Regex            bool   `json:"regex,omitempty"`
 	WholeWord        bool   `json:"whole_word,omitempty"`
@@ -614,67 +615,87 @@ func (f *pathGlobFilter) match(relSlash string) bool {
 	return true
 }
 
-// collectSearchFiles walks the workspace honoring .gitignore (when enabled) and
-// PathGlob/FileMask filters, returning files sorted deterministically by RelPath.
+// collectSearchFiles walks all attached workspace roots honoring each root's
+// .gitignore (when enabled) and PathGlob/FileMask filters, returning files
+// sorted deterministically by RelPath.
 func (e *Engine) collectSearchFiles(ctx context.Context, req SearchRequest) ([]FileEntry, error) {
 	respectIgnore := req.ShouldRespectGitIgnore()
-	var gi *GitIgnoreMatcher
-	if respectIgnore {
-		gi = NewGitIgnoreMatcher(e.rootDir)
-	}
 	globFilter := compilePathGlobFilter(req.PathGlob, req.FileMask)
+	allRoots := e.WorkspaceRoots()
+	multi := len(allRoots) > 1
+	roots := allRoots
+	if strings.TrimSpace(req.Root) != "" {
+		target, err := e.ResolveWorkspaceRoot(req.Root)
+		if err != nil {
+			return nil, err
+		}
+		roots = []WorkspaceRoot{target}
+	}
 
 	var entries []FileEntry
-	err := filepath.WalkDir(e.rootDir, func(p string, d fs.DirEntry, walkErr error) error {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if walkErr != nil {
-			return nil
-		}
-		if p == e.rootDir {
-			return nil
-		}
+	for _, r := range roots {
 		if len(entries) >= maxWorkspaceWalkEntries {
-			return filepath.SkipAll
+			break
 		}
-		name := d.Name()
-		rel, rErr := filepath.Rel(e.rootDir, p)
-		if rErr != nil {
-			return nil
+		var gi *GitIgnoreMatcher
+		if respectIgnore {
+			gi = NewGitIgnoreMatcher(r.Dir)
 		}
-		relSlash := filepath.ToSlash(rel)
-
-		if d.IsDir() {
-			if name == ".git" {
-				return filepath.SkipDir
+		err := filepath.WalkDir(r.Dir, func(p string, d fs.DirEntry, walkErr error) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
 			}
-			if respectIgnore {
-				if gi.Match(relSlash, true) {
+			if walkErr != nil {
+				return nil
+			}
+			if p == r.Dir {
+				return nil
+			}
+			if len(entries) >= maxWorkspaceWalkEntries {
+				return filepath.SkipAll
+			}
+			name := d.Name()
+			rel, rErr := filepath.Rel(r.Dir, p)
+			if rErr != nil {
+				return nil
+			}
+			localSlash := filepath.ToSlash(rel)
+			virtSlash := localSlash
+			if multi {
+				virtSlash = r.Name + "/" + localSlash
+			}
+
+			if d.IsDir() {
+				if name == ".git" {
 					return filepath.SkipDir
 				}
-			} else if shouldSkipWorkspaceDir(e.rootDir, name) {
-				return filepath.SkipDir
+				if respectIgnore {
+					if gi.Match(localSlash, true) {
+						return filepath.SkipDir
+					}
+				} else if shouldSkipWorkspaceDir(r.Dir, name) {
+					return filepath.SkipDir
+				}
+				return nil
 			}
+			if name == ".DS_Store" || isIgnoredBinaryExt(filepath.Ext(name)) {
+				return nil
+			}
+			if respectIgnore && gi.Match(localSlash, false) {
+				return nil
+			}
+			if globFilter != nil && !globFilter.match(virtSlash) {
+				return nil
+			}
+			entries = append(entries, FileEntry{
+				RelPath: virtSlash,
+				AbsPath: filepath.Clean(p),
+			})
 			return nil
-		}
-		if name == ".DS_Store" || isIgnoredBinaryExt(filepath.Ext(name)) {
-			return nil
-		}
-		if respectIgnore && gi.Match(relSlash, false) {
-			return nil
-		}
-		if globFilter != nil && !globFilter.match(relSlash) {
-			return nil
-		}
-		entries = append(entries, FileEntry{
-			RelPath: relSlash,
-			AbsPath: filepath.Clean(p),
 		})
-		return nil
-	})
-	if err != nil {
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].RelPath < entries[j].RelPath })
 	return entries, nil

@@ -1,0 +1,971 @@
+package ai
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+
+	"gode/internal/config"
+	"gode/internal/engine"
+)
+
+// SessionRuntime tracks live execution state for one active or background AI session.
+type SessionRuntime struct {
+	Session         *Session
+	Running         bool
+	PendingApproval bool
+	QueuedPrompts   []string
+	cancel          context.CancelFunc
+	thinkStart      time.Time
+}
+
+// Manager coordinates multiple concurrent AI sessions, Pre-Turn Checkpoint
+// lifecycle hooks on Engine, streaming Event folding, Stop/Queue controls,
+// and automatic session persistence.
+type Manager struct {
+	eng      *engine.Engine
+	store    *SessionStore
+	broker   *ApprovalBroker
+	onChange func()
+
+	mu               sync.RWMutex
+	sessions         map[string]*SessionRuntime
+	backends         map[string]Backend
+	backendOrder     []string
+	cliSlashCommands []string
+	discoveredACP    []DiscoveredACP
+	lastCfg          config.AIAgentSettings
+	lastGodeBin      string
+	hasCfg           bool
+}
+
+// NewManager creates an AI session Manager wired to eng and store.
+func NewManager(eng *engine.Engine, store *SessionStore, onChange func()) *Manager {
+	if store == nil {
+		store = NewSessionStore("")
+	}
+	m := &Manager{
+		eng:      eng,
+		store:    store,
+		onChange: onChange,
+		sessions: make(map[string]*SessionRuntime),
+		backends: make(map[string]Backend),
+	}
+	m.broker = NewApprovalBroker(m.notify)
+	return m
+}
+
+// Broker returns the Manager's independent built-in ApprovalBroker.
+func (m *Manager) Broker() *ApprovalBroker { return m.broker }
+
+// PendingApproval returns the currently blocked built-in tool approval for sessionID, if any.
+func (m *Manager) PendingApproval(sessionID string) *PendingApproval {
+	if m == nil || m.broker == nil {
+		return nil
+	}
+	return m.broker.Pending(sessionID)
+}
+
+// AnyPendingApproval returns any pending built-in tool approval across sessions.
+func (m *Manager) AnyPendingApproval() *PendingApproval {
+	if m == nil || m.broker == nil {
+		return nil
+	}
+	return m.broker.AnyPending()
+}
+
+// ResolveApproval delivers a user Allow/Deny decision to the Sticky Approval Card for sessionID.
+func (m *Manager) ResolveApproval(sessionID string, dec ApprovalDecision) bool {
+	if m == nil || m.broker == nil {
+		return false
+	}
+	return m.broker.Resolve(sessionID, dec)
+}
+
+// RegisterBackend registers or replaces a Backend by its ID.
+func (m *Manager) RegisterBackend(b Backend) {
+	if b == nil {
+		return
+	}
+	m.mu.Lock()
+	if _, exists := m.backends[b.ID()]; !exists {
+		m.backendOrder = append(m.backendOrder, b.ID())
+	}
+	m.backends[b.ID()] = b
+	m.mu.Unlock()
+}
+
+// SyncBackends refreshes the registered backends from persisted AI settings:
+// auto-discovered local CLIs (Claude Code + ACP CLIs) + OpenAI-compatible presets.
+func (m *Manager) SyncBackends(cfg config.AIAgentSettings, godeBinPath string) {
+	m.mu.Lock()
+	m.lastCfg = cfg
+	m.lastGodeBin = godeBinPath
+	m.hasCfg = true
+	stale := m.rebuildBackendsLocked()
+	m.mu.Unlock()
+	for _, b := range stale {
+		b.Close()
+	}
+	m.notify()
+}
+
+// SetDiscoveredACP updates the list of auto-discovered ACP CLIs (e.g. Antigravity,
+// Cursor Agent, Codex ACP, OpenCode) and refreshes active backends without
+// disrupting unchanged running ACP processes.
+func (m *Manager) SetDiscoveredACP(list []DiscoveredACP) {
+	m.mu.Lock()
+	cp := make([]DiscoveredACP, len(list))
+	for i, item := range list {
+		item.Args = append([]string(nil), item.Args...)
+		cp[i] = item
+	}
+	m.discoveredACP = cp
+	stale := m.rebuildBackendsLocked()
+	m.mu.Unlock()
+	for _, b := range stale {
+		b.Close()
+	}
+	m.notify()
+}
+
+// DiscoveredACP returns all auto-discovered and custom ACP CLI entries (both
+// enabled and disabled) for rendering in Settings.
+func (m *Manager) DiscoveredACP() []DiscoveredACP {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]DiscoveredACP, 0, len(m.discoveredACP))
+	seen := make(map[string]bool, len(m.discoveredACP))
+	for _, item := range m.discoveredACP {
+		if m.hasCfg {
+			item.Enabled = !m.lastCfg.DisabledCLIs[item.ID]
+		}
+		item.Args = append([]string(nil), item.Args...)
+		seen[item.ID] = true
+		out = append(out, item)
+	}
+	if m.hasCfg {
+		for _, custom := range m.lastCfg.CustomACPs {
+			cmdStr := strings.TrimSpace(custom.Command)
+			if cmdStr == "" {
+				continue
+			}
+			id := strings.TrimSpace(custom.ID)
+			if id == "" {
+				id = "acp:custom:" + sanitizeACPID(cmdStr)
+			} else if !strings.HasPrefix(id, "acp:") {
+				id = "acp:custom:" + sanitizeACPID(id)
+			}
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			name := strings.TrimSpace(custom.Name)
+			if name == "" {
+				name = prettyACPName(cmdStr)
+			}
+			out = append(out, DiscoveredACP{
+				ID:      id,
+				Name:    name,
+				Binary:  cmdStr,
+				Path:    cmdStr,
+				Args:    append([]string(nil), custom.Args...),
+				Env:     custom.Env,
+				Source:  "custom",
+				Enabled: !m.lastCfg.DisabledCLIs[id],
+			})
+		}
+	}
+	return out
+}
+
+func (m *Manager) rebuildBackendsLocked() []*ACPBackend {
+	existingACP := make(map[string]*ACPBackend)
+	for id, b := range m.backends {
+		if ab, ok := b.(*ACPBackend); ok {
+			existingACP[id] = ab
+		}
+	}
+
+	next := make(map[string]Backend)
+	var order []string
+	add := func(b Backend) {
+		if b == nil {
+			return
+		}
+		if _, dup := next[b.ID()]; dup {
+			return
+		}
+		next[b.ID()] = b
+		order = append(order, b.ID())
+	}
+
+	if m.hasCfg {
+		if !m.lastCfg.DisabledCLIs["claude_cli"] {
+			add(&ClaudeCLIBackend{
+				GodeBinaryPath: m.lastGodeBin,
+				DefaultModel:   m.lastCfg.BackendModels["claude_cli"],
+			})
+		}
+	} else if claude, ok := m.backends["claude_cli"]; ok {
+		add(claude)
+	}
+
+	// Register enabled discovered + custom ACP backends (reusing unchanged live instances).
+	acpEntries := make([]DiscoveredACP, 0, len(m.discoveredACP)+len(m.lastCfg.CustomACPs))
+	seenACP := make(map[string]bool)
+	for _, item := range m.discoveredACP {
+		if m.hasCfg {
+			item.Enabled = !m.lastCfg.DisabledCLIs[item.ID]
+		}
+		if !item.Enabled || seenACP[item.ID] {
+			continue
+		}
+		seenACP[item.ID] = true
+		acpEntries = append(acpEntries, item)
+	}
+	if m.hasCfg {
+		for _, custom := range m.lastCfg.CustomACPs {
+			cmdStr := strings.TrimSpace(custom.Command)
+			if cmdStr == "" {
+				continue
+			}
+			id := strings.TrimSpace(custom.ID)
+			if id == "" {
+				id = "acp:custom:" + sanitizeACPID(cmdStr)
+			} else if !strings.HasPrefix(id, "acp:") {
+				id = "acp:custom:" + sanitizeACPID(id)
+			}
+			if seenACP[id] || m.lastCfg.DisabledCLIs[id] {
+				continue
+			}
+			seenACP[id] = true
+			name := strings.TrimSpace(custom.Name)
+			if name == "" {
+				name = prettyACPName(cmdStr)
+			}
+			acpEntries = append(acpEntries, DiscoveredACP{
+				ID:      id,
+				Name:    name,
+				Binary:  cmdStr,
+				Path:    cmdStr,
+				Args:    append([]string(nil), custom.Args...),
+				Env:     custom.Env,
+				Source:  "custom",
+				Enabled: true,
+			})
+		}
+	}
+
+	usedACP := make(map[string]bool)
+	for _, entry := range acpEntries {
+		if prev, ok := existingACP[entry.ID]; ok && sameACPSpec(prev.Info, entry) && prev.GodeBinaryPath == m.lastGodeBin {
+			usedACP[entry.ID] = true
+			add(prev)
+			continue
+		}
+		add(&ACPBackend{
+			Info:           entry,
+			GodeBinaryPath: m.lastGodeBin,
+			Broker:         m.broker,
+		})
+	}
+
+	if m.hasCfg {
+		for _, preset := range m.lastCfg.Presets {
+			if strings.TrimSpace(preset.ID) == "" {
+				continue
+			}
+			if preset.Protocol == "" || preset.Protocol == "openai" {
+				add(&OpenAICompatBackend{
+					Preset:  preset,
+					Service: m.eng,
+					Broker:  m.broker,
+				})
+			}
+		}
+	} else {
+		// Preserve non-ACP custom/test backends when SyncBackends wasn't called.
+		for _, id := range m.backendOrder {
+			if b, ok := m.backends[id]; ok {
+				if _, isACP := b.(*ACPBackend); !isACP {
+					add(b)
+				}
+			}
+		}
+	}
+
+	m.backends = next
+	m.backendOrder = order
+
+	var stale []*ACPBackend
+	for id, ab := range existingACP {
+		if !usedACP[id] {
+			stale = append(stale, ab)
+		}
+	}
+	return stale
+}
+
+func sameACPSpec(a, b DiscoveredACP) bool {
+	if a.ID != b.ID || a.Name != b.Name || a.Path != b.Path || len(a.Args) != len(b.Args) || len(a.Env) != len(b.Env) {
+		return false
+	}
+	for i := range a.Args {
+		if a.Args[i] != b.Args[i] {
+			return false
+		}
+	}
+	for k, v := range a.Env {
+		if b.Env[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+// Close terminates any active persistent ACP subprocesses managed by m.
+func (m *Manager) Close() {
+	if m == nil {
+		return
+	}
+	m.mu.RLock()
+	var acps []*ACPBackend
+	for _, b := range m.backends {
+		if ab, ok := b.(*ACPBackend); ok {
+			acps = append(acps, ab)
+		}
+	}
+	m.mu.RUnlock()
+	for _, ab := range acps {
+		ab.Close()
+	}
+}
+
+// Backends returns all registered backends in stable display order.
+func (m *Manager) Backends() []Backend {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	out := make([]Backend, 0, len(m.backendOrder))
+	for _, id := range m.backendOrder {
+		if b, ok := m.backends[id]; ok {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+// Backend returns the registered Backend for id.
+func (m *Manager) Backend(id string) Backend {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.backends[id]
+}
+
+// Store returns the underlying SessionStore.
+func (m *Manager) Store() *SessionStore { return m.store }
+
+// PutSession registers an existing or newly drafted Session in memory.
+func (m *Manager) PutSession(s *Session) *SessionRuntime {
+	if s == nil {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if rt, ok := m.sessions[s.ID]; ok {
+		rt.Session = s
+		return rt
+	}
+	rt := &SessionRuntime{Session: s}
+	m.sessions[s.ID] = rt
+	return rt
+}
+
+// GetRuntime returns the live runtime for sessionID (loading from disk if needed).
+func (m *Manager) GetRuntime(workspaceRoot, sessionID string) *SessionRuntime {
+	m.mu.RLock()
+	if rt, ok := m.sessions[sessionID]; ok {
+		m.mu.RUnlock()
+		return rt
+	}
+	m.mu.RUnlock()
+	if workspaceRoot != "" && sessionID != "" {
+		if s, err := m.store.Load(workspaceRoot, sessionID); err == nil && s != nil {
+			return m.PutSession(s)
+		}
+	}
+	return nil
+}
+
+// IsRunning reports whether sessionID currently has an active turn running.
+func (m *Manager) IsRunning(sessionID string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	rt := m.sessions[sessionID]
+	return rt != nil && rt.Running
+}
+
+// AnyRunning reports whether ANY session has an active turn running in the background.
+func (m *Manager) AnyRunning() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, rt := range m.sessions {
+		if rt.Running {
+			return true
+		}
+	}
+	return false
+}
+
+// Cancel stops the currently running turn in sessionID cleanly (sending SIGTERM to CLI process group).
+func (m *Manager) Cancel(sessionID string) {
+	m.mu.Lock()
+	rt := m.sessions[sessionID]
+	var cancel context.CancelFunc
+	if rt != nil {
+		rt.QueuedPrompts = nil
+		cancel = rt.cancel
+	}
+	m.mu.Unlock()
+	if m.broker != nil {
+		m.broker.Resolve(sessionID, DecisionDeny)
+	}
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// QueueFollowUp appends a follow-up prompt to run automatically once the current turn finishes.
+func (m *Manager) QueueFollowUp(sessionID, prompt string) bool {
+	prompt = strings.TrimSpace(prompt)
+	if prompt == "" {
+		return false
+	}
+	m.mu.Lock()
+	rt := m.sessions[sessionID]
+	if rt == nil || !rt.Running {
+		m.mu.Unlock()
+		return false
+	}
+	rt.QueuedPrompts = append(rt.QueuedPrompts, prompt)
+	m.mu.Unlock()
+	m.notify()
+	return true
+}
+
+// SendPrompt appends the user turn + streaming assistant placeholder to session,
+// begins an Engine Pre-Turn Checkpoint, and executes backend.RunTurn asynchronously.
+func (m *Manager) SendPrompt(session *Session, backendID, prompt string, attachments []ContextAttachment, forkCLI bool) error {
+	prompt = strings.TrimSpace(prompt)
+	if session == nil || prompt == "" {
+		return fmt.Errorf("prompt cannot be empty")
+	}
+	m.mu.Lock()
+	backend := m.backends[backendID]
+	if backend == nil {
+		m.mu.Unlock()
+		return fmt.Errorf("未找到 AI 后端 %q", backendID)
+	}
+	rt, ok := m.sessions[session.ID]
+	if !ok {
+		rt = &SessionRuntime{Session: session}
+		m.sessions[session.ID] = rt
+	}
+	if rt.Running {
+		rt.QueuedPrompts = append(rt.QueuedPrompts, prompt)
+		m.mu.Unlock()
+		m.notify()
+		return nil
+	}
+
+	now := time.Now()
+	if len(session.Messages) == 0 && (session.Title == "" || session.Title == "新对话") {
+		session.Title = DeriveTitleFromPrompt(prompt)
+	}
+	session.BackendID = backend.ID()
+	session.BackendKind = backend.Kind()
+	session.UpdatedAt = now
+
+	// Snapshot prior history BEFORE appending this turn (for API backends or CLI handoff).
+	historyCopy := make([]Message, len(session.Messages))
+	copy(historyCopy, session.Messages)
+
+	turnID := fmt.Sprintf("turn-%d", now.UnixNano())
+	checkpointID := ""
+	if m.eng != nil {
+		checkpointID = m.eng.BeginCheckpointTurn(session.ID, turnID, DeriveTitleFromPrompt(prompt))
+	}
+
+	userMsg := Message{
+		ID:           "u-" + turnID,
+		Role:         "user",
+		Text:         prompt,
+		Attachments:  append([]ContextAttachment(nil), attachments...),
+		CheckpointID: checkpointID,
+		Done:         true,
+		CreatedAt:    now,
+	}
+	asstMsg := Message{
+		ID:        "a-" + turnID,
+		Role:      "assistant",
+		CreatedAt: now,
+	}
+	session.Messages = append(session.Messages, userMsg, asstMsg)
+	asstIdx := len(session.Messages) - 1
+
+	ctx, cancel := context.WithCancel(context.Background())
+	rt.Running = true
+	rt.cancel = cancel
+	rt.thinkStart = time.Time{}
+
+	req := TurnRequest{
+		SessionID:      session.ID,
+		TurnID:         turnID,
+		CLISessionID:   session.CLISessionID,
+		ForkCLISession: forkCLI,
+		Prompt:         prompt,
+		Mode:           session.Mode,
+		Approval:       session.Approval,
+		Model:          session.Model,
+		Effort:         session.Effort,
+		ServiceTier:    session.ServiceTier,
+		PrimaryRoot:    session.WorkspaceRoot,
+		ScopeRoot:      session.ScopeRoot,
+		Attachments:    attachments,
+		History:        historyCopy,
+	}
+	if m.eng != nil {
+		req.WorkspaceRoots = m.eng.WorkspaceRoots()
+		if ac, err := m.eng.ActiveContext(context.Background()); err == nil && ac != nil {
+			req.ActiveFile = ac.ActiveFile
+		}
+	}
+	initialSnap := cloneSession(session)
+	m.mu.Unlock()
+
+	_ = m.store.Save(&initialSnap)
+	m.notify()
+
+	go func() {
+		defer func() {
+			if m.eng != nil && checkpointID != "" {
+				m.eng.EndCheckpointTurn(checkpointID)
+			}
+			var nextQueued string
+			m.mu.Lock()
+			if asstIdx < len(session.Messages) {
+				session.Messages[asstIdx].Done = true
+			}
+			session.UpdatedAt = time.Now()
+			rt.Running = false
+			rt.cancel = nil
+			if len(rt.QueuedPrompts) > 0 && ctx.Err() == nil {
+				nextQueued = rt.QueuedPrompts[0]
+				rt.QueuedPrompts = rt.QueuedPrompts[1:]
+			}
+			finalSnap := cloneSession(session)
+			m.mu.Unlock()
+
+			_ = m.store.Save(&finalSnap)
+			m.notify()
+
+			if nextQueued != "" {
+				_ = m.SendPrompt(session, backendID, nextQueued, nil, false)
+			}
+		}()
+
+		err := backend.RunTurn(ctx, req, func(ev Event) {
+			m.applyEvent(rt, asstIdx, ev)
+		})
+		if err != nil && ctx.Err() == nil {
+			m.mu.Lock()
+			if asstIdx < len(session.Messages) && session.Messages[asstIdx].Error == "" {
+				session.Messages[asstIdx].Error = err.Error()
+			}
+			m.mu.Unlock()
+		}
+	}()
+
+	return nil
+}
+
+func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event) {
+	m.mu.Lock()
+	s := rt.Session
+	if s == nil || asstIdx >= len(s.Messages) {
+		m.mu.Unlock()
+		return
+	}
+	msg := &s.Messages[asstIdx]
+
+	switch ev.Kind {
+	case EventSessionInit:
+		if ev.CLISessionID != "" {
+			s.CLISessionID = ev.CLISessionID
+		}
+		if ev.Model != "" && (s.Model == "" || strings.EqualFold(s.Model, "default")) {
+			s.Model = ev.Model
+		}
+		if len(ev.SlashCommands) > 0 || len(ev.Skills) > 0 {
+			seen := make(map[string]bool, len(m.cliSlashCommands))
+			for _, cmd := range m.cliSlashCommands {
+				seen[cmd] = true
+			}
+			for _, cmd := range append(append([]string(nil), ev.SlashCommands...), ev.Skills...) {
+				cmd = strings.TrimPrefix(strings.TrimSpace(cmd), "/")
+				if cmd != "" && !seen[cmd] {
+					seen[cmd] = true
+					m.cliSlashCommands = append(m.cliSlashCommands, cmd)
+				}
+			}
+		}
+
+	case EventThinkingDelta:
+		if rt.thinkStart.IsZero() {
+			rt.thinkStart = time.Now()
+		}
+		if n := len(msg.Blocks); n > 0 && msg.Blocks[n-1].Type == "thinking" {
+			msg.Blocks[n-1].Text += ev.Text
+			msg.Blocks[n-1].Duration = time.Since(rt.thinkStart).Milliseconds()
+		} else {
+			msg.Blocks = append(msg.Blocks, ContentBlock{
+				Type:     "thinking",
+				Text:     ev.Text,
+				Duration: time.Since(rt.thinkStart).Milliseconds(),
+			})
+		}
+
+	case EventTextDelta:
+		rt.thinkStart = time.Time{}
+		if n := len(msg.Blocks); n > 0 && msg.Blocks[n-1].Type == "text" {
+			msg.Blocks[n-1].Text += ev.Text
+		} else {
+			msg.Blocks = append(msg.Blocks, ContentBlock{
+				Type: "text",
+				Text: ev.Text,
+			})
+		}
+
+	case EventToolStart:
+		rt.thinkStart = time.Time{}
+		msg.Blocks = append(msg.Blocks, ContentBlock{
+			Type: "tool",
+			Tool: &ToolCallBlock{
+				ID:          ev.ToolCallID,
+				Name:        ev.ToolName,
+				DisplayVerb: ev.DisplayVerb,
+				Target:      ev.Target,
+				InputJSON:   ev.InputJSON,
+				ReadOnly:    ev.ReadOnly,
+				Running:     true,
+				FilePath:    ev.FilePath,
+			},
+		})
+
+	case EventToolDone:
+		for i := len(msg.Blocks) - 1; i >= 0; i-- {
+			if msg.Blocks[i].Type == "tool" && msg.Blocks[i].Tool != nil && msg.Blocks[i].Tool.ID == ev.ToolCallID {
+				t := msg.Blocks[i].Tool
+				t.Running = false
+				t.Output = ev.Output
+				t.IsError = ev.IsError
+				t.DurationMs = ev.DurationMs
+				if ev.AddedLines > 0 || ev.DeletedLines > 0 {
+					t.AddedLines = ev.AddedLines
+					t.DeletedLines = ev.DeletedLines
+				} else if !ev.IsError && t.FilePath != "" && !t.ReadOnly && m.eng != nil {
+					if abs, _, err := m.eng.ResolvePath(t.FilePath); err == nil {
+						for _, h := range m.eng.AgentFileHunks(abs) {
+							t.AddedLines += h.NewCount
+							t.DeletedLines += h.OldCount
+						}
+					}
+				}
+				break
+			}
+		}
+
+	case EventUsage:
+		s.InputTokens += ev.InputTokens
+		s.OutputTokens += ev.OutputTokens
+		s.CostUSD += ev.CostUSD
+
+	case EventError:
+		msg.Error = ev.Err
+
+	case EventDone:
+		msg.Done = true
+	}
+	s.UpdatedAt = time.Now()
+	m.mu.Unlock()
+
+	m.notify()
+}
+
+// SnapshotSession returns a deep, race-free snapshot of sessionID plus its live
+// Running flag and queued follow-up prompts for safe rendering on the UI thread.
+func (m *Manager) SnapshotSession(sessionID string) (Session, bool, []string, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	rt, ok := m.sessions[sessionID]
+	if !ok || rt == nil || rt.Session == nil {
+		return Session{}, false, nil, false
+	}
+	cp := cloneSession(rt.Session)
+	queued := append([]string(nil), rt.QueuedPrompts...)
+	return cp, rt.Running, queued, true
+}
+
+// UpdateSession mutates a session safely under the manager mutex and persists
+// it if it already has messages on disk.
+func (m *Manager) UpdateSession(sessionID string, fn func(*Session)) {
+	if m == nil || fn == nil || sessionID == "" {
+		return
+	}
+	m.mu.Lock()
+	rt := m.sessions[sessionID]
+	if rt == nil || rt.Session == nil {
+		m.mu.Unlock()
+		return
+	}
+	fn(rt.Session)
+	shouldSave := len(rt.Session.Messages) > 0
+	var snap Session
+	if shouldSave {
+		snap = cloneSession(rt.Session)
+	}
+	m.mu.Unlock()
+	if shouldSave {
+		_ = m.store.Save(&snap)
+	}
+	m.notify()
+}
+
+// CLISlashCommands returns any slash commands / skills reported by Claude CLI or ACP init.
+func (m *Manager) CLISlashCommands() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return append([]string(nil), m.cliSlashCommands...)
+}
+
+// AddCLISlashCommands merges dynamically discovered CLI/ACP slash commands into m.
+func (m *Manager) AddCLISlashCommands(cmds []string) {
+	if len(cmds) == 0 {
+		return
+	}
+	m.mu.Lock()
+	seen := make(map[string]bool, len(m.cliSlashCommands))
+	for _, c := range m.cliSlashCommands {
+		seen[c] = true
+	}
+	added := false
+	for _, c := range cmds {
+		c = strings.TrimPrefix(strings.TrimSpace(c), "/")
+		if c != "" && !seen[c] {
+			seen[c] = true
+			m.cliSlashCommands = append(m.cliSlashCommands, c)
+			added = true
+		}
+	}
+	m.mu.Unlock()
+	if added {
+		m.notify()
+	}
+}
+
+// AppendLocalNote appends a local assistant Markdown message (for instant IDE
+// commands like /help) without invoking a remote LLM turn.
+func (m *Manager) AppendLocalNote(sessionID, userText, markdownNote string) {
+	m.mu.Lock()
+	rt := m.sessions[sessionID]
+	if rt == nil || rt.Session == nil {
+		m.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	if strings.TrimSpace(userText) != "" {
+		rt.Session.Messages = append(rt.Session.Messages, Message{
+			ID:        fmt.Sprintf("u-local-%d", now.UnixNano()),
+			Role:      "user",
+			Text:      userText,
+			Done:      true,
+			CreatedAt: now,
+		})
+	}
+	rt.Session.Messages = append(rt.Session.Messages, Message{
+		ID:   fmt.Sprintf("a-local-%d", now.UnixNano()),
+		Role: "assistant",
+		Blocks: []ContentBlock{{
+			Type: "text",
+			Text: markdownNote,
+		}},
+		Done:      true,
+		CreatedAt: now,
+	})
+	rt.Session.UpdatedAt = now
+	m.mu.Unlock()
+	m.notify()
+}
+
+// RenameSession updates a session's title and saves it to disk.
+func (m *Manager) RenameSession(workspaceRoot, sessionID, newTitle string) error {
+	newTitle = strings.TrimSpace(newTitle)
+	if newTitle == "" {
+		return fmt.Errorf("title cannot be empty")
+	}
+	rt := m.GetRuntime(workspaceRoot, sessionID)
+	if rt == nil || rt.Session == nil {
+		return fmt.Errorf("session %q not found", sessionID)
+	}
+	m.mu.Lock()
+	rt.Session.Title = newTitle
+	rt.Session.UpdatedAt = time.Now()
+	snap := cloneSession(rt.Session)
+	m.mu.Unlock()
+	err := m.store.Save(&snap)
+	m.notify()
+	return err
+}
+
+// TogglePinSession toggles Pinned on a session and persists it.
+func (m *Manager) TogglePinSession(workspaceRoot, sessionID string) (bool, error) {
+	rt := m.GetRuntime(workspaceRoot, sessionID)
+	if rt == nil || rt.Session == nil {
+		return false, fmt.Errorf("session %q not found", sessionID)
+	}
+	m.mu.Lock()
+	rt.Session.Pinned = !rt.Session.Pinned
+	pinned := rt.Session.Pinned
+	snap := cloneSession(rt.Session)
+	m.mu.Unlock()
+	err := m.store.Save(&snap)
+	m.notify()
+	return pinned, err
+}
+
+// DeleteSession cancels any running turn, removes the session from memory and disk.
+func (m *Manager) DeleteSession(workspaceRoot, sessionID string) error {
+	m.Cancel(sessionID)
+	if m.broker != nil {
+		m.broker.ClearSession(sessionID)
+	}
+	m.mu.Lock()
+	delete(m.sessions, sessionID)
+	var acps []*ACPBackend
+	for _, b := range m.backends {
+		if ab, ok := b.(*ACPBackend); ok {
+			acps = append(acps, ab)
+		}
+	}
+	m.mu.Unlock()
+	for _, ab := range acps {
+		ab.CloseSession(sessionID)
+	}
+	err := m.store.Delete(workspaceRoot, sessionID)
+	m.notify()
+	return err
+}
+
+// ForkSession clones an existing session into a brand-new conversation branch
+// preserving history (and passing --fork-session on next Claude CLI turn).
+func (m *Manager) ForkSession(workspaceRoot, sourceSessionID string) (*Session, error) {
+	rt := m.GetRuntime(workspaceRoot, sourceSessionID)
+	if rt == nil || rt.Session == nil {
+		return nil, fmt.Errorf("session %q not found", sourceSessionID)
+	}
+	m.mu.RLock()
+	src := cloneSession(rt.Session)
+	m.mu.RUnlock()
+
+	now := time.Now()
+	forked := &src
+	forked.ID = NewSessionID()
+	forked.Title = src.Title + " (分支)"
+	forked.Pinned = false
+	forked.CreatedAt = now
+	forked.UpdatedAt = now
+	// Keep CLISessionID if present; caller passes forkCLI=true on the first turn.
+	m.PutSession(forked)
+	if err := m.store.Save(forked); err != nil {
+		return nil, err
+	}
+	m.notify()
+	return forked, nil
+}
+
+// ExportMarkdown formats a Session into clean Markdown for clipboard/export.
+func ExportMarkdown(s *Session) string {
+	if s == nil {
+		return ""
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "# %s\n\n", s.Title)
+	fmt.Fprintf(&sb, "- 工作区：`%s`\n", s.WorkspaceRoot)
+	fmt.Fprintf(&sb, "- 后端：`%s` (%s)\n", s.BackendID, s.Model)
+	fmt.Fprintf(&sb, "- 模式：`%s`\n\n", s.Mode)
+	for _, msg := range s.Messages {
+		if msg.Role == "user" {
+			sb.WriteString("## 用户\n\n")
+			if len(msg.Attachments) > 0 {
+				var chips []string
+				for _, a := range msg.Attachments {
+					chips = append(chips, "`@"+a.Label+"`")
+				}
+				sb.WriteString("上下文：" + strings.Join(chips, " ") + "\n\n")
+			}
+			sb.WriteString(strings.TrimSpace(msg.Text) + "\n\n")
+		} else {
+			sb.WriteString("## AI 助手\n\n")
+			for _, blk := range msg.Blocks {
+				switch blk.Type {
+				case "tool":
+					if blk.Tool != nil {
+						fmt.Fprintf(&sb, "> 工具：%s `%s`\n", blk.Tool.DisplayVerb, blk.Tool.Target)
+					}
+				case "text":
+					if strings.TrimSpace(blk.Text) != "" {
+						sb.WriteString(strings.TrimSpace(blk.Text) + "\n\n")
+					}
+				}
+			}
+			if msg.Error != "" {
+				fmt.Fprintf(&sb, "**错误**：%s\n\n", msg.Error)
+			}
+		}
+	}
+	return strings.TrimSpace(sb.String()) + "\n"
+}
+
+func cloneSession(s *Session) Session {
+	cp := *s
+	if len(s.Messages) > 0 {
+		cp.Messages = make([]Message, len(s.Messages))
+		for i, msg := range s.Messages {
+			mc := msg
+			if len(msg.Attachments) > 0 {
+				mc.Attachments = append([]ContextAttachment(nil), msg.Attachments...)
+			}
+			if len(msg.Blocks) > 0 {
+				mc.Blocks = make([]ContentBlock, len(msg.Blocks))
+				for j, blk := range msg.Blocks {
+					bc := blk
+					if blk.Tool != nil {
+						tc := *blk.Tool
+						bc.Tool = &tc
+					}
+					mc.Blocks[j] = bc
+				}
+			}
+			cp.Messages[i] = mc
+		}
+	}
+	return cp
+}
+
+func (m *Manager) notify() {
+	if m.onChange != nil {
+		m.onChange()
+	}
+}

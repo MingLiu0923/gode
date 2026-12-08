@@ -133,6 +133,8 @@ func writeRPC(w http.ResponseWriter, res any, err error) {
 
 func (s *Server) dispatch(ctx context.Context, method string, raw json.RawMessage) (any, error) {
 	switch method {
+	case "list_workspace_roots":
+		return s.svc.ListWorkspaceRoots(ctx)
 	case "list_files":
 		var p struct{ Pattern string }
 		_ = json.Unmarshal(raw, &p)
@@ -286,16 +288,21 @@ func (s *Server) dispatch(ctx context.Context, method string, raw json.RawMessag
 		}
 		return s.svc.WorkspaceSearch(ctx, p)
 	case "git_status":
-		return s.svc.GitStatus(ctx)
+		var p struct{ Root string }
+		_ = json.Unmarshal(raw, &p)
+		return s.svc.GitStatus(ctx, p.Root)
+	case "git_status_all":
+		return s.svc.GitStatusAll(ctx)
 	case "git_diff":
 		var p struct {
 			RelPath string
 			Staged  bool
+			Root    string
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		return s.svc.GitDiff(ctx, p.RelPath, p.Staged)
+		return s.svc.GitDiff(ctx, p.RelPath, p.Staged, p.Root)
 	case "create_workspace_file":
 		var p struct {
 			RelPath string
@@ -361,36 +368,47 @@ func (s *Server) dispatch(ctx context.Context, method string, raw json.RawMessag
 		var p struct {
 			Kind string
 			Pkg  string
+			Root string
 		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		return s.svc.RunGoCheck(ctx, p.Kind, p.Pkg)
+		return s.svc.RunGoCheck(ctx, p.Kind, p.Pkg, p.Root)
 	case "git_log":
 		var p struct {
 			Limit int
 			Query string
+			Root  string
 		}
 		_ = json.Unmarshal(raw, &p)
-		return s.svc.GitLog(ctx, p.Limit, p.Query)
+		return s.svc.GitLog(ctx, p.Limit, p.Query, p.Root)
 	case "git_blame":
-		var p struct{ RelPath string }
+		var p struct {
+			RelPath string
+			Root    string
+		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		return s.svc.GitBlame(ctx, p.RelPath)
+		return s.svc.GitBlame(ctx, p.RelPath, p.Root)
 	case "git_stage":
-		var p struct{ Paths []string }
+		var p struct {
+			Paths []string
+			Root  string
+		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		return nil, s.svc.GitStage(ctx, p.Paths)
+		return nil, s.svc.GitStage(ctx, p.Paths, p.Root)
 	case "git_commit":
-		var p struct{ Message string }
+		var p struct {
+			Message string
+			Root    string
+		}
 		if err := json.Unmarshal(raw, &p); err != nil {
 			return nil, err
 		}
-		return nil, s.svc.GitCommit(ctx, p.Message)
+		return nil, s.svc.GitCommit(ctx, p.Message, p.Root)
 	case "request_mcp_permission":
 		var p struct {
 			Tool     string
@@ -486,6 +504,12 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 		return json.Unmarshal(rpcResp.Result, out)
 	}
 	return nil
+}
+
+func (c *Client) ListWorkspaceRoots(ctx context.Context) ([]engine.WorkspaceRoot, error) {
+	var out []engine.WorkspaceRoot
+	err := c.call(ctx, "list_workspace_roots", nil, &out)
+	return out, err
 }
 
 func (c *Client) ListFiles(ctx context.Context, pattern string) ([]engine.FileEntry, error) {
@@ -628,15 +652,21 @@ func (c *Client) WorkspaceSearch(ctx context.Context, req engine.SearchRequest) 
 	return out, err
 }
 
-func (c *Client) GitStatus(ctx context.Context) (*git.StatusSnapshot, error) {
+func (c *Client) GitStatus(ctx context.Context, root string) (*git.StatusSnapshot, error) {
 	var out git.StatusSnapshot
-	err := c.call(ctx, "git_status", nil, &out)
+	err := c.call(ctx, "git_status", map[string]any{"Root": root}, &out)
 	return &out, err
 }
 
-func (c *Client) GitDiff(ctx context.Context, relPath string, staged bool) (*git.FileDiffResult, error) {
+func (c *Client) GitStatusAll(ctx context.Context) ([]engine.GitRootStatus, error) {
+	var out []engine.GitRootStatus
+	err := c.call(ctx, "git_status_all", nil, &out)
+	return out, err
+}
+
+func (c *Client) GitDiff(ctx context.Context, relPath string, staged bool, root string) (*git.FileDiffResult, error) {
 	var out git.FileDiffResult
-	err := c.call(ctx, "git_diff", map[string]any{"RelPath": relPath, "Staged": staged}, &out)
+	err := c.call(ctx, "git_diff", map[string]any{"RelPath": relPath, "Staged": staged, "Root": root}, &out)
 	return &out, err
 }
 
@@ -690,28 +720,28 @@ func (c *Client) CodeActions(ctx context.Context, path string, line, col, endLin
 	return out, err
 }
 
-func (c *Client) RunGoCheck(ctx context.Context, kind, pkg string) (*engine.GoCheckResult, error) {
+func (c *Client) RunGoCheck(ctx context.Context, kind, pkg, root string) (*engine.GoCheckResult, error) {
 	var out engine.GoCheckResult
-	err := c.call(ctx, "run_go_check", map[string]any{"Kind": kind, "Pkg": pkg}, &out)
+	err := c.call(ctx, "run_go_check", map[string]any{"Kind": kind, "Pkg": pkg, "Root": root}, &out)
 	return &out, err
 }
 
-func (c *Client) GitLog(ctx context.Context, limit int, query string) ([]git.Commit, error) {
+func (c *Client) GitLog(ctx context.Context, limit int, query, root string) ([]git.Commit, error) {
 	var out []git.Commit
-	err := c.call(ctx, "git_log", map[string]any{"Limit": limit, "Query": query}, &out)
+	err := c.call(ctx, "git_log", map[string]any{"Limit": limit, "Query": query, "Root": root}, &out)
 	return out, err
 }
 
-func (c *Client) GitBlame(ctx context.Context, relPath string) ([]git.BlameLine, error) {
+func (c *Client) GitBlame(ctx context.Context, relPath, root string) ([]git.BlameLine, error) {
 	var out []git.BlameLine
-	err := c.call(ctx, "git_blame", map[string]any{"RelPath": relPath}, &out)
+	err := c.call(ctx, "git_blame", map[string]any{"RelPath": relPath, "Root": root}, &out)
 	return out, err
 }
 
-func (c *Client) GitStage(ctx context.Context, paths []string) error {
-	return c.call(ctx, "git_stage", map[string]any{"Paths": paths}, nil)
+func (c *Client) GitStage(ctx context.Context, paths []string, root string) error {
+	return c.call(ctx, "git_stage", map[string]any{"Paths": paths, "Root": root}, nil)
 }
 
-func (c *Client) GitCommit(ctx context.Context, message string) error {
-	return c.call(ctx, "git_commit", map[string]any{"Message": message}, nil)
+func (c *Client) GitCommit(ctx context.Context, message, root string) error {
+	return c.call(ctx, "git_commit", map[string]any{"Message": message, "Root": root}, nil)
 }

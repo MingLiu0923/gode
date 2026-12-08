@@ -16,11 +16,14 @@ import (
 
 // BranchInfo describes a local or remote Git branch.
 type BranchInfo struct {
-	Name     string
-	Upstream string
-	TimeAgo  string
-	Current  bool
-	Remote   bool
+	Name         string
+	Upstream     string
+	TimeAgo      string
+	Ahead        int
+	Behind       int
+	UpstreamGone bool
+	Current      bool
+	Remote       bool
 }
 
 // WorktreeInfo describes one git worktree entry, enriched with dirty & ahead/behind stats.
@@ -55,21 +58,29 @@ type PrefixLeaf struct {
 // Branches returns local branches, remote branches, tags, and worktrees.
 func (r *Repo) Branches(ctx context.Context) (local []BranchInfo, remote []BranchInfo, tags []string, worktrees []WorktreeInfo) {
 	if out, err := r.run(ctx, "for-each-ref", "--sort=-committerdate",
-		"--format=%(HEAD)\t%(refname:short)\t%(upstream:short)\t%(committerdate:relative)",
+		"--format=%(HEAD)\t%(refname:short)\t%(upstream:short)\t%(committerdate:relative)\t%(upstream:track,nobracket)",
 		"refs/heads"); err == nil {
 		for _, line := range strings.Split(strings.TrimRight(out, "\r\n"), "\n") {
 			if line == "" {
 				continue
 			}
-			parts := strings.SplitN(line, "\t", 4)
+			parts := strings.SplitN(line, "\t", 5)
 			if len(parts) < 4 {
 				continue
 			}
+			var ahead, behind int
+			var gone bool
+			if len(parts) >= 5 {
+				ahead, behind, gone = parseUpstreamTrack(parts[4])
+			}
 			local = append(local, BranchInfo{
-				Current:  strings.TrimSpace(parts[0]) == "*",
-				Name:     parts[1],
-				Upstream: parts[2],
-				TimeAgo:  shortenRelTime(parts[3]),
+				Current:      strings.TrimSpace(parts[0]) == "*",
+				Name:         parts[1],
+				Upstream:     parts[2],
+				TimeAgo:      shortenRelTime(parts[3]),
+				Ahead:        ahead,
+				Behind:       behind,
+				UpstreamGone: gone,
 			})
 		}
 	}
@@ -227,6 +238,115 @@ func (r *Repo) Checkout(ctx context.Context, branch string) error {
 	// never be reinterpreted as a path whose edits checkout would discard.
 	_, err := r.run(ctx, "checkout", branch, "--")
 	return err
+}
+
+// SplitRemoteBranch splits a remote-tracking ref like "origin/feat/foo" into
+// ("origin", "feat/foo", true).
+func SplitRemoteBranch(remoteRef string) (remote, branch string, ok bool) {
+	remoteRef = strings.TrimSpace(remoteRef)
+	idx := strings.IndexByte(remoteRef, '/')
+	if idx <= 0 || idx >= len(remoteRef)-1 {
+		return "", "", false
+	}
+	return remoteRef[:idx], remoteRef[idx+1:], true
+}
+
+// CheckoutRemote checks out a remote-tracking branch (e.g. "origin/feat/foo")
+// as a local tracking branch. If a local branch of the same short name already
+// exists it checks that out; otherwise it runs `git checkout -t <remoteRef>`.
+func (r *Repo) CheckoutRemote(ctx context.Context, remoteRef string) error {
+	_, localName, ok := SplitRemoteBranch(remoteRef)
+	if !ok {
+		return fmt.Errorf("invalid remote branch %q", remoteRef)
+	}
+	if _, err := r.run(ctx, "show-ref", "--verify", "--quiet", "refs/heads/"+localName); err == nil {
+		return r.Checkout(ctx, localName)
+	}
+	_, err := r.run(ctx, "checkout", "-t", remoteRef)
+	return err
+}
+
+// CheckoutAndRebaseOnto switches to target and rebases it onto onto (IDEA's
+// "Checkout and Rebase onto Current").
+func (r *Repo) CheckoutAndRebaseOnto(ctx context.Context, target, onto string) error {
+	target = strings.TrimSpace(target)
+	onto = strings.TrimSpace(onto)
+	if target == "" || onto == "" {
+		return fmt.Errorf("branch names must be non-empty")
+	}
+	if err := r.Checkout(ctx, target); err != nil {
+		return err
+	}
+	return r.Rebase(ctx, onto)
+}
+
+// UpdateBranch updates a local branch from its upstream: if it is the active
+// branch it runs `git pull`, otherwise it fast-forwards it in place via
+// `git fetch <remote> <remoteBranch>:<branch>` without switching HEAD.
+func (r *Repo) UpdateBranch(ctx context.Context, branch string) error {
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		return fmt.Errorf("branch name is empty")
+	}
+	if cur, err := r.run(ctx, "symbolic-ref", "--quiet", "--short", "HEAD"); err == nil && strings.TrimSpace(cur) == branch {
+		return r.Pull(ctx)
+	}
+	upOut, err := r.run(ctx, "for-each-ref", "--format=%(upstream:short)", "refs/heads/"+branch)
+	if err != nil {
+		return err
+	}
+	upstream := strings.TrimSpace(upOut)
+	if upstream == "" {
+		return fmt.Errorf("branch %q has no upstream configured", branch)
+	}
+	remote, remoteBranch, ok := SplitRemoteBranch(upstream)
+	if !ok {
+		return fmt.Errorf("invalid upstream %q", upstream)
+	}
+	_, err = r.run(ctx, "fetch", remote, remoteBranch+":"+branch)
+	return err
+}
+
+// PushBranch pushes a local branch to its configured upstream remote (or
+// "origin" if none is configured), setting upstream tracking with -u.
+func (r *Repo) PushBranch(ctx context.Context, branch string) error {
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		return fmt.Errorf("branch name is empty")
+	}
+	remote := "origin"
+	if out, err := r.run(ctx, "config", "--get", "branch."+branch+".remote"); err == nil {
+		if v := strings.TrimSpace(out); v != "" {
+			remote = v
+		}
+	}
+	_, err := r.run(ctx, "push", "-u", remote, branch)
+	return err
+}
+
+// DeleteRemoteBranch deletes a remote branch (`git push <remote> --delete <branch>`).
+func (r *Repo) DeleteRemoteBranch(ctx context.Context, remoteRef string) error {
+	remote, branch, ok := SplitRemoteBranch(remoteRef)
+	if !ok {
+		return fmt.Errorf("invalid remote branch %q", remoteRef)
+	}
+	_, err := r.run(ctx, "push", remote, "--delete", branch)
+	return err
+}
+
+func parseUpstreamTrack(track string) (ahead, behind int, gone bool) {
+	for _, part := range strings.Split(track, ",") {
+		part = strings.TrimSpace(part)
+		switch {
+		case part == "gone":
+			gone = true
+		case strings.HasPrefix(part, "ahead "):
+			ahead, _ = strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(part, "ahead ")))
+		case strings.HasPrefix(part, "behind "):
+			behind, _ = strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(part, "behind ")))
+		}
+	}
+	return ahead, behind, gone
 }
 
 func (r *Repo) CreateBranch(ctx context.Context, name, base string, checkout bool) error {

@@ -84,14 +84,19 @@ type Settings struct {
 	TerminalShellIntegration bool   `json:"terminal_shell_integration"`
 
 	// Git
-	DiffStyle            string `json:"diff_style"` // "split", "inline", or legacy "unified"
-	DiffIgnoreWhitespace bool   `json:"diff_ignore_whitespace,omitempty"`
-	InlineBlame          bool   `json:"inline_blame"`
-	GutterBlame          bool   `json:"gutter_blame"`
+	DiffStyle               string `json:"diff_style"` // "split", "inline", or legacy "unified"
+	DiffIgnoreWhitespace    bool   `json:"diff_ignore_whitespace,omitempty"`
+	InlineBlame             bool   `json:"inline_blame"`
+	GutterBlame             bool   `json:"gutter_blame"`
+	GitAutoFetch            bool   `json:"git_auto_fetch"`
+	GitAutoFetchIntervalSec int    `json:"git_auto_fetch_interval_sec"`
 
-	// Passenger MCP
+	// Passenger MCP (external MCP clients via Unix socket IPC — kept independent from Built-in AI Agent)
 	MCPMode     string `json:"mcp_mode"` // "Ask" or "Auto"
 	FollowAgent bool   `json:"follow_agent"`
+
+	// Built-in AI Agent Sidebar (native Coding Agent)
+	AI AIAgentSettings `json:"ai,omitempty"`
 
 	// Modules (all enabled when key is absent or false)
 	DisabledModules map[string]bool `json:"disabled_modules,omitempty"`
@@ -103,6 +108,112 @@ type Settings struct {
 
 	// Workspace history for Winc Project Switcher
 	RecentWorkspaces []string `json:"recent_workspaces,omitempty"`
+}
+
+// AIProviderPreset defines one direct-API LLM backend preset (OpenAI-compatible
+// or Anthropic Messages). Secrets are stored in macOS Keychain ("keychain:<id>")
+// or referenced via environment variable ("$OPENAI_API_KEY"), never plaintext JSON.
+type AIProviderPreset struct {
+	ID       string            `json:"id"`
+	Name     string            `json:"name"`
+	Protocol string            `json:"protocol"` // "openai" (covers OpenAI/DeepSeek/Gemini/Ollama/OneAPI) or "anthropic"
+	BaseURL  string            `json:"base_url"`
+	Model    string            `json:"model"`
+	KeyRef   string            `json:"key_ref,omitempty"` // "$ENV_VAR" or "keychain:<id>"; empty for keyless local Ollama
+	Headers  map[string]string `json:"headers,omitempty"`
+}
+
+// CustomACPConfig defines a user-registered ACP (Agent Client Protocol) CLI backend
+// in addition to auto-discovered CLIs (Antigravity, Cursor Agent, Codex ACP, etc.).
+type CustomACPConfig struct {
+	ID      string            `json:"id"`
+	Name    string            `json:"name"`
+	Command string            `json:"command"`
+	Args    []string          `json:"args,omitempty"`
+	Env     map[string]string `json:"env,omitempty"`
+}
+
+// AIAgentSettings configures Gode's built-in right-hand AI Agent sidebar,
+// intentionally isolated from external Passenger MCP settings (MCPMode).
+type AIAgentSettings struct {
+	DefaultBackend          string             `json:"default_backend,omitempty"`          // "claude_cli", "acp:<id>", or preset ID
+	DefaultMode             string             `json:"default_mode,omitempty"`             // "agent", "plan", "ask"
+	DefaultApproval         string             `json:"default_approval,omitempty"`         // "review", "auto", "bypass", or "dontAsk"
+	BackendModels           map[string]string  `json:"backend_models,omitempty"`           // last chosen model per CLI backend ID (e.g. "claude_cli", "acp:antigravity", "acp:codex-acp")
+	AutoCollapseTreeOnSmall *bool              `json:"auto_collapse_tree_small,omitempty"` // nil defaults to true (< 1360px window width)
+	Presets                 []AIProviderPreset `json:"presets,omitempty"`
+	DisabledCLIs            map[string]bool    `json:"disabled_clis,omitempty"` // local CLI backend IDs explicitly disabled by user ("claude_cli" or "acp:<id>")
+	CustomACPs              []CustomACPConfig  `json:"custom_acps,omitempty"`   // user-added ACP CLI commands
+}
+
+// DefaultAISettings returns sensible defaults for the built-in AI Agent sidebar:
+// auto-discovered local Coding CLIs (Claude Code / ACP) plus OpenAI-compatible & Ollama presets.
+func DefaultAISettings() AIAgentSettings {
+	autoCollapse := true
+	return AIAgentSettings{
+		DefaultBackend:          "claude_cli",
+		DefaultMode:             "agent",
+		DefaultApproval:         "review",
+		AutoCollapseTreeOnSmall: &autoCollapse,
+		Presets: []AIProviderPreset{
+			{
+				ID:       "openai",
+				Name:     "OpenAI 兼容",
+				Protocol: "openai",
+				BaseURL:  "https://api.openai.com/v1",
+				Model:    "gpt-5",
+				KeyRef:   "$OPENAI_API_KEY",
+			},
+			{
+				ID:       "ollama",
+				Name:     "Ollama 本地模型",
+				Protocol: "openai",
+				BaseURL:  "http://127.0.0.1:11434/v1",
+				Model:    "qwen2.5-coder:14b",
+				KeyRef:   "",
+			},
+		},
+	}
+}
+
+// ShouldAutoCollapseTreeOnSmall reports whether opening the AI sidebar should
+// automatically collapse the left file tree on narrow windows (< 1360px).
+func (a AIAgentSettings) ShouldAutoCollapseTreeOnSmall() bool {
+	return a.AutoCollapseTreeOnSmall == nil || *a.AutoCollapseTreeOnSmall
+}
+
+// EffectiveBackend returns the configured default backend ID ("claude_cli" when unset).
+func (a AIAgentSettings) EffectiveBackend() string {
+	if s := strings.TrimSpace(a.DefaultBackend); s != "" {
+		return s
+	}
+	return "claude_cli"
+}
+
+// EffectiveMode returns "agent", "plan", or "ask" (defaulting to "agent").
+func (a AIAgentSettings) EffectiveMode() string {
+	switch strings.ToLower(strings.TrimSpace(a.DefaultMode)) {
+	case "plan":
+		return "plan"
+	case "ask":
+		return "ask"
+	default:
+		return "agent"
+	}
+}
+
+// EffectiveApproval returns "review", "auto", "bypass", or "dontAsk" (defaulting to "review").
+func (a AIAgentSettings) EffectiveApproval() string {
+	switch strings.ToLower(strings.TrimSpace(a.DefaultApproval)) {
+	case "auto":
+		return "auto"
+	case "bypass", "bypasspermissions":
+		return "bypass"
+	case "dontask", "readonly":
+		return "dontAsk"
+	default:
+		return "review"
+	}
 }
 
 // Default returns confirmed Gode defaults (夜航 Dark / system-aware light+dark pair,
@@ -157,13 +268,32 @@ func Default() Settings {
 		DiffIgnoreWhitespace:     false,
 		InlineBlame:              true,
 		GutterBlame:              false,
+		GitAutoFetch:             true,
+		GitAutoFetchIntervalSec:  180,
 		MCPMode:                  "Ask",
+		AI:                       DefaultAISettings(),
 		FollowAgent:              true,
 		DisabledModules:          map[string]bool{},
 		KeymapPreset:             "idea",
 		KeymapOverrides:          map[string]string{},
 		LSPServers:               map[string]LSPServerSetting{},
 	}
+}
+
+// EffectiveGitAutoFetchIntervalSec returns the normalized background auto-fetch
+// interval in seconds (default 180s = 3 minutes, clamped to [30s, 3600s]).
+func (s Settings) EffectiveGitAutoFetchIntervalSec() int {
+	sec := s.GitAutoFetchIntervalSec
+	if sec <= 0 {
+		return 180
+	}
+	if sec < 30 {
+		return 30
+	}
+	if sec > 3600 {
+		return 3600
+	}
+	return sec
 }
 
 // EffectiveTheme resolves the concrete theme ID to render based on ThemeMode,

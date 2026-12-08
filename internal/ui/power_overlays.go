@@ -253,7 +253,7 @@ func (a *App) jumpWorkspaceSymbol(s engine.SymbolEntry) {
 	if s.Signature == "" {
 		return
 	}
-	abs := filepath.Clean(filepath.Join(a.eng.RootDir(), filepath.FromSlash(s.Signature)))
+	abs := a.resolveTreeAbsPath(s.Signature)
 	a.pushHistory()
 	a.navigateTo(abs, s.StartLine, 1)
 	a.statusMsg = fmt.Sprintf("跳转到符号 %s (%s:%d)", s.Name, s.Signature, s.StartLine)
@@ -268,11 +268,7 @@ func (a *App) recentFilesModal(c *ui.Context, p theme.Palette) {
 	q := strings.ToLower(strings.TrimSpace(a.recentFilesQuery))
 	var filtered []string
 	for _, abs := range a.recentFiles {
-		rel, err := filepath.Rel(a.eng.RootDir(), abs)
-		if err != nil {
-			rel = abs
-		}
-		rel = filepath.ToSlash(rel)
+		rel := a.eng.VirtualRelPath(abs)
 		if q == "" || strings.Contains(strings.ToLower(rel), q) {
 			filtered = append(filtered, abs)
 		}
@@ -311,11 +307,7 @@ func (a *App) recentFilesModal(c *ui.Context, p theme.Palette) {
 							fAbs := abs
 							sel := i == a.recentFilesIdx
 							isOpen := slices.Contains(a.openOrder, fAbs)
-							rel, err := filepath.Rel(a.eng.RootDir(), fAbs)
-							if err != nil {
-								rel = fAbs
-							}
-							rel = filepath.ToSlash(rel)
+							rel := a.eng.VirtualRelPath(fAbs)
 							base := filepath.Base(rel)
 							dir := filepath.ToSlash(filepath.Dir(rel))
 							if dir == "." {

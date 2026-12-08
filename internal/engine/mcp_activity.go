@@ -293,19 +293,46 @@ func truncateRunes(s string, maxRunes int) string {
 	return string(r[:maxRunes-3]) + "..."
 }
 
-// GitStatus returns the workspace Git status snapshot for MCP agents and UI.
-func (e *Engine) GitStatus(ctx context.Context) (*git.StatusSnapshot, error) {
-	repo := git.NewRepo(e.rootDir)
+// GitStatus returns the workspace Git status snapshot for the selected root
+// (or primary root when root is empty).
+func (e *Engine) GitStatus(ctx context.Context, root string) (*git.StatusSnapshot, error) {
+	target, err := e.ResolveWorkspaceRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	repo := git.NewRepo(target.Dir)
 	snap := repo.Status(ctx)
 	return &snap, nil
 }
 
+// GitStatusAll returns the Git status snapshot for every attached workspace root.
+func (e *Engine) GitStatusAll(ctx context.Context) ([]GitRootStatus, error) {
+	roots := e.WorkspaceRoots()
+	out := make([]GitRootStatus, 0, len(roots))
+	for i, r := range roots {
+		snap := git.NewRepo(r.Dir).Status(ctx)
+		out = append(out, GitRootStatus{
+			Name:    r.Name,
+			Dir:     r.Dir,
+			Primary: i == 0,
+			Status:  snap,
+		})
+	}
+	return out, nil
+}
+
 // GitDiff returns structured hunks & word-level diff spans for a workspace file.
-func (e *Engine) GitDiff(ctx context.Context, relPath string, staged bool) (*git.FileDiffResult, error) {
+// In multi-root workspaces, relPath may be a virtual path ("<root>/<file>"), an
+// absolute path, or a root-local path paired with root.
+func (e *Engine) GitDiff(ctx context.Context, relPath string, staged bool, root string) (*git.FileDiffResult, error) {
 	relPath = strings.TrimSpace(relPath)
 	if relPath == "" {
 		return nil, errors.New("path is required for git_diff")
 	}
-	repo := git.NewRepo(e.rootDir)
-	return repo.FileDiff(ctx, relPath, staged)
+	target, localRel, err := e.ResolveGitTarget(root, relPath)
+	if err != nil {
+		return nil, err
+	}
+	repo := git.NewRepo(target.Dir)
+	return repo.FileDiff(ctx, localRel, staged)
 }

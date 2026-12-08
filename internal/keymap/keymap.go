@@ -102,6 +102,10 @@ const (
 	ActionToggleTerminal    ActionID = "ToggleTerminal"
 	ActionHideAllWindows    ActionID = "HideAllWindows"
 	ActionTabSwitcher       ActionID = "Switcher"
+
+	// AI Agent
+	ActionToggleAI          ActionID = "ToggleAIAgent"
+	ActionSendSelectionToAI ActionID = "SendSelectionToAI"
 )
 
 // Binding describes a single shortcut entry shown in Settings → Keymap.
@@ -239,6 +243,10 @@ func baseBindingsForPlatform(preset string, ctrlIsCmd bool) []Binding {
 			{ID: ActionToggleTerminal, Label: "展开/收起内置终端", Category: "窗口", Stroke: "⌥⌘T"},
 			{ID: ActionHideAllWindows, Label: "隐藏全部工具窗口 (专注模式)", Category: "窗口", Stroke: "⇧⌘F12"},
 			{ID: ActionTabSwitcher, Label: "切换最近标签页", Category: "窗口", Stroke: "⌃Tab"},
+
+			// AI Agent
+			{ID: ActionToggleAI, Label: "展开/收起 AI Agent 侧栏", Category: "AI", Stroke: "⌘I"},
+			{ID: ActionSendSelectionToAI, Label: "发送当前选区到 AI 侧栏", Category: "AI", Stroke: "⇧⌘L"},
 		}
 	case "vscode":
 		list = []Binding{
@@ -331,6 +339,10 @@ func baseBindingsForPlatform(preset string, ctrlIsCmd bool) []Binding {
 			{ID: ActionToggleTerminal, Label: "展开/收起内置终端", Category: "窗口", Stroke: "⌃`"},
 			{ID: ActionHideAllWindows, Label: "专注模式 (Zen Mode)", Category: "窗口", Stroke: "⌥⌘Z"},
 			{ID: ActionTabSwitcher, Label: "切换最近标签页", Category: "窗口", Stroke: "⌃Tab"},
+
+			// AI Agent
+			{ID: ActionToggleAI, Label: "展开/收起 AI Agent 侧栏", Category: "AI", Stroke: "⌘I"},
+			{ID: ActionSendSelectionToAI, Label: "发送当前选区到 AI 侧栏", Category: "AI", Stroke: "⇧⌘L"},
 		}
 	default: // "idea" (GoLand / IntelliJ IDEA macOS)
 		list = []Binding{
@@ -423,6 +435,10 @@ func baseBindingsForPlatform(preset string, ctrlIsCmd bool) []Binding {
 			{ID: ActionToggleTerminal, Label: "展开/收起内置终端 (Terminal)", Category: "窗口", Stroke: "⌥F12"},
 			{ID: ActionHideAllWindows, Label: "隐藏全部工具窗口 (Hide All Windows)", Category: "窗口", Stroke: "⇧⌘F12"},
 			{ID: ActionTabSwitcher, Label: "切换最近标签页 (Switcher)", Category: "窗口", Stroke: "⌃Tab"},
+
+			// AI Agent
+			{ID: ActionToggleAI, Label: "展开/收起 AI Agent 侧栏 (AI Agent)", Category: "AI", Stroke: "⌘I"},
+			{ID: ActionSendSelectionToAI, Label: "发送当前选区到 AI 侧栏", Category: "AI", Stroke: "⇧⌘L"},
 		}
 	}
 	if ctrlIsCmd {

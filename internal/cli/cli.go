@@ -676,6 +676,20 @@ func runMCP(rootDir string, forceHeadless bool) {
 	}
 	defer eng.Close()
 
+	// Restore any extra multi-root folders saved in this workspace's session so
+	// standalone/headless MCP mode sees the same mounted projects as the GUI.
+	if sess := config.LoadSession(rootDir); sess != nil {
+		for _, extraDir := range sess.ExtraRoots {
+			extraDir = strings.TrimSpace(extraDir)
+			if extraDir == "" {
+				continue
+			}
+			if info, statErr := os.Stat(extraDir); statErr == nil && info.IsDir() {
+				_, _, _ = eng.AddWorkspaceRoot(extraDir)
+			}
+		}
+	}
+
 	cfg := config.Load(config.DefaultPath())
 	eng.ConfigureLSPs(cfg.BuildLSPConfigs())
 	eng.SetAutoStartLSP(true)

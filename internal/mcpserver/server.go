@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -87,22 +88,74 @@ func addGuardedTool[In any](
 }
 
 func registerWorkspaceTools(srv *mcp.Server, svc engine.Service) {
+	type emptyArgs struct{}
+	addGuardedTool(srv, svc, &mcp.Tool{
+		Name:        "workspace_roots",
+		Description: "List all project root directories mounted in the current IDE window (primary root plus any attached multi-root workspace folders). In multi-root mode, workspace-relative paths use '<rootName>/<relPath>' or absolute paths.",
+	}, "", func(ctx context.Context, _ emptyArgs) (*mcp.CallToolResult, error) {
+		roots, err := svc.ListWorkspaceRoots(ctx)
+		if err != nil {
+			return nil, err
+		}
+		type rootItem struct {
+			Name    string `json:"name"`
+			Dir     string `json:"dir"`
+			Primary bool   `json:"primary"`
+		}
+		items := make([]rootItem, 0, len(roots))
+		primaryRoot := ""
+		for i, r := range roots {
+			if i == 0 {
+				primaryRoot = r.Dir
+			}
+			items = append(items, rootItem{
+				Name:    r.Name,
+				Dir:     r.Dir,
+				Primary: i == 0,
+			})
+		}
+		return jsonResult(map[string]any{
+			"multi_root":   len(roots) > 1,
+			"primary_root": primaryRoot,
+			"roots":        items,
+		}), nil
+	})
+
 	type listFilesArgs struct {
 		Pattern string `json:"pattern,omitempty" jsonschema:"optional case-insensitive substring filter on relative path"`
+		Root    string `json:"root,omitempty" jsonschema:"optional workspace root name or directory path to list files from a single attached project"`
 	}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "workspace_files",
-		Description: "List files in the IDE workspace with modified status and LSP diagnostic counts.",
+		Description: "List files across all mounted workspace roots with modified status and LSP diagnostic counts. In multi-root mode rel_path is prefixed with '<rootName>/'.",
 	}, "", func(ctx context.Context, args listFilesArgs) (*mcp.CallToolResult, error) {
+		var targetRoot *engine.WorkspaceRoot
+		if strings.TrimSpace(args.Root) != "" {
+			r, err := matchWorkspaceRoot(ctx, svc, args.Root)
+			if err != nil {
+				return nil, err
+			}
+			targetRoot = &r
+		}
 		files, err := svc.ListFiles(ctx, args.Pattern)
 		if err != nil {
 			return nil, err
+		}
+		if targetRoot != nil {
+			filtered := make([]engine.FileEntry, 0, len(files))
+			for _, f := range files {
+				if absPathInDir(targetRoot.Dir, f.AbsPath) {
+					filtered = append(filtered, f)
+				}
+			}
+			files = filtered
 		}
 		return jsonResult(files), nil
 	})
 
 	type searchArgs struct {
 		Query            string `json:"query" jsonschema:"text or regular expression to search for across workspace files"`
+		Root             string `json:"root,omitempty" jsonschema:"optional workspace root name or directory path to restrict search to one attached project"`
 		FileMask         string `json:"file_mask,omitempty" jsonschema:"optional glob mask such as '*.go'"`
 		PathGlob         string `json:"path_glob,omitempty" jsonschema:"optional comma-separated path globs such as '*.go,internal/**/*.go'"`
 		CaseSensitive    bool   `json:"case_sensitive,omitempty" jsonschema:"match exact letter casing"`
@@ -113,10 +166,11 @@ func registerWorkspaceTools(srv *mcp.Server, svc engine.Service) {
 	}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "workspace_search",
-		Description: "Full-text or regex search across the workspace (including live unsaved GUI editor buffers, respecting .gitignore) with surrounding preview lines.",
+		Description: "Full-text or regex search across all mounted workspace roots (including live unsaved GUI editor buffers, respecting each root's .gitignore) with surrounding preview lines.",
 	}, "", func(ctx context.Context, args searchArgs) (*mcp.CallToolResult, error) {
 		matches, err := svc.WorkspaceSearch(ctx, engine.SearchRequest{
 			Query:            args.Query,
+			Root:             args.Root,
 			FileMask:         args.FileMask,
 			PathGlob:         args.PathGlob,
 			CaseSensitive:    args.CaseSensitive,
@@ -131,10 +185,9 @@ func registerWorkspaceTools(srv *mcp.Server, svc engine.Service) {
 		return jsonResult(matches), nil
 	})
 
-	type emptyArgs struct{}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "editor_context",
-		Description: "Get the current IDE state: active file, cursor position, open buffers, gopls status, and breakpoints.",
+		Description: "Get the current IDE state: primary root_dir, all mounted multi-root folders (roots/multi_root), active file, cursor position, open buffers, LSP status, and breakpoints.",
 	}, "", func(ctx context.Context, _ emptyArgs) (*mcp.CallToolResult, error) {
 		ac, err := svc.ActiveContext(ctx)
 		if err != nil {
@@ -144,13 +197,13 @@ func registerWorkspaceTools(srv *mcp.Server, svc engine.Service) {
 	})
 
 	type openArgs struct {
-		Path string `json:"path" jsonschema:"workspace-relative or absolute file path"`
+		Path string `json:"path" jsonschema:"workspace-relative path ('<rootName>/<relPath>' in multi-root mode) or absolute file path"`
 		Line int    `json:"line,omitempty" jsonschema:"1-based line number to navigate to"`
 		Col  int    `json:"col,omitempty" jsonschema:"1-based column number to navigate to"`
 	}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "editor_open",
-		Description: "Open a file in the IDE (and jump the GUI editor viewport to line/col if GUI is running).",
+		Description: "Open a file from any mounted workspace root in the IDE (and jump the GUI editor viewport to line/col if GUI is running).",
 	}, "", func(ctx context.Context, args openArgs) (*mcp.CallToolResult, error) {
 		res, err := svc.OpenFile(ctx, args.Path, args.Line, args.Col)
 		if err != nil {
@@ -160,13 +213,13 @@ func registerWorkspaceTools(srv *mcp.Server, svc engine.Service) {
 	})
 
 	type readArgs struct {
-		Path      string `json:"path" jsonschema:"workspace-relative or absolute file path"`
+		Path      string `json:"path" jsonschema:"workspace-relative path ('<rootName>/<relPath>' in multi-root mode) or absolute file path"`
 		StartLine int    `json:"start_line,omitempty" jsonschema:"optional 1-based start line"`
 		EndLine   int    `json:"end_line,omitempty" jsonschema:"optional 1-based inclusive end line"`
 	}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "editor_read",
-		Description: "Read live editor buffer contents (including unsaved edits in the GUI) with line numbers.",
+		Description: "Read live editor buffer contents from any mounted workspace root (including unsaved edits in the GUI) with line numbers.",
 	}, "", func(ctx context.Context, args readArgs) (*mcp.CallToolResult, error) {
 		res, err := svc.ReadFile(ctx, args.Path, args.StartLine, args.EndLine)
 		if err != nil {
@@ -186,7 +239,7 @@ func registerWorkspaceTools(srv *mcp.Server, svc engine.Service) {
 	})
 
 	type editArgs struct {
-		Path     string `json:"path" jsonschema:"workspace-relative or absolute file path"`
+		Path     string `json:"path" jsonschema:"workspace-relative path ('<rootName>/<relPath>' in multi-root mode) or absolute file path"`
 		OldText  string `json:"old_text,omitempty" jsonschema:"exact substring to replace (required unless full_file=true)"`
 		NewText  string `json:"new_text" jsonschema:"replacement text"`
 		FullFile bool   `json:"full_file,omitempty" jsonschema:"replace the entire buffer with new_text"`
@@ -194,7 +247,7 @@ func registerWorkspaceTools(srv *mcp.Server, svc engine.Service) {
 	}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "editor_edit",
-		Description: "Edit a file's live editor buffer (visible immediately in GUI and Diff view) and sync changes to gopls.",
+		Description: "Edit a file's live editor buffer in any mounted workspace root (visible immediately in GUI and Diff view) and sync changes to its language server.",
 	}, "write", func(ctx context.Context, args editArgs) (*mcp.CallToolResult, error) {
 		res, err := svc.EditFile(ctx, engine.EditRequest{
 			Path:     args.Path,
@@ -210,11 +263,11 @@ func registerWorkspaceTools(srv *mcp.Server, svc engine.Service) {
 	})
 
 	type saveArgs struct {
-		Path string `json:"path" jsonschema:"workspace-relative or absolute file path"`
+		Path string `json:"path" jsonschema:"workspace-relative path ('<rootName>/<relPath>' in multi-root mode) or absolute file path"`
 	}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "editor_save",
-		Description: "Save a modified editor buffer to disk and notify gopls.",
+		Description: "Save a modified editor buffer to disk and notify its language server.",
 	}, "write", func(ctx context.Context, args saveArgs) (*mcp.CallToolResult, error) {
 		if err := svc.SaveFile(ctx, args.Path); err != nil {
 			return nil, err
@@ -225,15 +278,33 @@ func registerWorkspaceTools(srv *mcp.Server, svc engine.Service) {
 
 func registerLSPTools(srv *mcp.Server, svc engine.Service) {
 	type diagArgs struct {
-		Path string `json:"path,omitempty" jsonschema:"optional file path; omit for all workspace diagnostics"`
+		Path string `json:"path,omitempty" jsonschema:"optional file path ('<rootName>/<relPath>' or absolute); omit for all workspace diagnostics"`
+		Root string `json:"root,omitempty" jsonschema:"optional workspace root name or directory path to filter workspace-wide diagnostics when path is omitted"`
 	}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "lsp_diagnostics",
-		Description: "Get live compiler errors and analyzer warnings from gopls for a file or the entire workspace.",
+		Description: "Get live compiler errors and analyzer warnings from per-root language servers for a file, a specific workspace root, or the entire multi-root workspace.",
 	}, "", func(ctx context.Context, args diagArgs) (*mcp.CallToolResult, error) {
+		var targetRoot *engine.WorkspaceRoot
+		if strings.TrimSpace(args.Path) == "" && strings.TrimSpace(args.Root) != "" {
+			r, err := matchWorkspaceRoot(ctx, svc, args.Root)
+			if err != nil {
+				return nil, err
+			}
+			targetRoot = &r
+		}
 		diags, err := svc.Diagnostics(ctx, args.Path)
 		if err != nil {
 			return nil, err
+		}
+		if targetRoot != nil {
+			filtered := make([]engine.DiagnosticInfo, 0, len(diags))
+			for _, d := range diags {
+				if absPathInDir(targetRoot.Dir, d.Path) {
+					filtered = append(filtered, d)
+				}
+			}
+			diags = filtered
 		}
 		if len(diags) == 0 {
 			return textResult("No diagnostics."), nil
@@ -242,7 +313,7 @@ func registerLSPTools(srv *mcp.Server, svc engine.Service) {
 	})
 
 	type posArgs struct {
-		Path string `json:"path" jsonschema:"workspace-relative or absolute file path"`
+		Path string `json:"path" jsonschema:"workspace-relative path ('<rootName>/<relPath>' in multi-root mode) or absolute file path"`
 		Line int    `json:"line" jsonschema:"1-based line number"`
 		Col  int    `json:"col" jsonschema:"1-based column number"`
 	}
@@ -272,7 +343,7 @@ func registerLSPTools(srv *mcp.Server, svc engine.Service) {
 	})
 
 	type refsArgs struct {
-		Path        string `json:"path" jsonschema:"workspace-relative or absolute file path"`
+		Path        string `json:"path" jsonschema:"workspace-relative path ('<rootName>/<relPath>' in multi-root mode) or absolute file path"`
 		Line        int    `json:"line" jsonschema:"1-based line number"`
 		Col         int    `json:"col" jsonschema:"1-based column number"`
 		IncludeDecl bool   `json:"include_declaration,omitempty" jsonschema:"include the symbol declaration in results"`
@@ -300,7 +371,7 @@ func registerLSPTools(srv *mcp.Server, svc engine.Service) {
 	})
 
 	type pathArgs struct {
-		Path string `json:"path" jsonschema:"workspace-relative or absolute file path"`
+		Path string `json:"path" jsonschema:"workspace-relative path ('<rootName>/<relPath>' in multi-root mode) or absolute file path"`
 	}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "lsp_symbols",
@@ -327,7 +398,7 @@ func registerLSPTools(srv *mcp.Server, svc engine.Service) {
 
 func registerDebugTools(srv *mcp.Server, svc engine.Service) {
 	type bpArgs struct {
-		Path      string `json:"path" jsonschema:"workspace-relative or absolute file path"`
+		Path      string `json:"path" jsonschema:"workspace-relative path ('<rootName>/<relPath>' in multi-root mode) or absolute file path"`
 		Line      int    `json:"line" jsonschema:"1-based line number"`
 		Condition string `json:"condition,omitempty" jsonschema:"optional breakpoint condition expression"`
 	}
@@ -359,18 +430,25 @@ func registerDebugTools(srv *mcp.Server, svc engine.Service) {
 	})
 
 	type launchArgs struct {
+		Root        string   `json:"root,omitempty" jsonschema:"optional workspace root name or directory path (multi-root; auto-inferred if program starts with '<rootName>/')"`
+		WorkDir     string   `json:"work_dir,omitempty" jsonschema:"optional working directory override (workspace root alias, virtual relative path, or absolute path)"`
 		Mode        string   `json:"mode,omitempty" jsonschema:"'debug' (default) to debug a main package, or 'test' to debug go tests"`
-		Program     string   `json:"program,omitempty" jsonschema:"package directory to debug, e.g. '.' or './cmd/server'"`
+		Program     string   `json:"program,omitempty" jsonschema:"package directory to debug, e.g. '.', './cmd/server', or './<rootName>/cmd/server'"`
 		Args        []string `json:"args,omitempty" jsonschema:"optional program or test arguments (e.g. ['-test.run', '^TestFoo$'])"`
 		StopOnEntry bool     `json:"stop_on_entry,omitempty" jsonschema:"pause immediately on program entry"`
 	}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "debug_launch",
-		Description: "Launch a Go program or test under Delve DAP using all shared user & AI breakpoints. Synchronizes paused execution line, stack, and variables live with the GUI.",
+		Description: "Launch a Go program or test in any mounted workspace root under Delve DAP using all shared user & AI breakpoints. Synchronizes paused execution line, stack, and variables live with the GUI.",
 	}, "debug", func(ctx context.Context, args launchArgs) (*mcp.CallToolResult, error) {
+		workDir := strings.TrimSpace(args.WorkDir)
+		if workDir == "" {
+			workDir = strings.TrimSpace(args.Root)
+		}
 		snap, err := svc.DebugLaunch(ctx, dap.LaunchConfig{
 			Mode:        args.Mode,
 			Program:     args.Program,
+			WorkDir:     workDir,
 			Args:        args.Args,
 			StopOnEntry: args.StopOnEntry,
 		})
@@ -437,16 +515,18 @@ func registerDebugTools(srv *mcp.Server, svc engine.Service) {
 
 func registerGoTools(srv *mcp.Server, svc engine.Service) {
 	type testArgs struct {
-		Package  string `json:"package,omitempty" jsonschema:"Go package pattern (default './...')"`
+		Root     string `json:"root,omitempty" jsonschema:"optional workspace root name or directory path (multi-root; auto-inferred if package starts with '<rootName>/')"`
+		Package  string `json:"package,omitempty" jsonschema:"Go package pattern (default './...'; supports './<rootName>/...' in multi-root mode)"`
 		Run      string `json:"run,omitempty" jsonschema:"optional -run test name regex"`
 		Race     bool   `json:"race,omitempty" jsonschema:"enable Go race detector (-race)"`
 		Coverage bool   `json:"coverage,omitempty" jsonschema:"enable statement coverage profiling (-coverprofile) and return coverage_pct summary"`
 	}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "go_test_run",
-		Description: "Run `go test -json` and return structured pass/fail counts with concise failure logs and optional coverage summary (also updates the GUI Tests panel).",
+		Description: "Run `go test -json` in the primary or selected multi-root project and return structured pass/fail counts with concise failure logs and optional coverage summary (also updates the GUI Tests panel).",
 	}, "exec", func(ctx context.Context, args testArgs) (*mcp.CallToolResult, error) {
 		rep, err := svc.RunTests(ctx, gotools.TestRequest{
+			Root:     args.Root,
 			Package:  args.Package,
 			Run:      args.Run,
 			Race:     args.Race,
@@ -459,6 +539,7 @@ func registerGoTools(srv *mcp.Server, svc engine.Service) {
 	})
 
 	type profileArgs struct {
+		Root      string `json:"root,omitempty" jsonschema:"optional workspace root name or directory path (multi-root; auto-inferred if package starts with '<rootName>/')"`
 		Kind      string `json:"kind,omitempty" jsonschema:"'cpu' (default) or 'mem'"`
 		Package   string `json:"package,omitempty" jsonschema:"Go package containing benchmarks (default '.')"`
 		Bench     string `json:"bench,omitempty" jsonschema:"-bench regex (default '.')"`
@@ -467,9 +548,10 @@ func registerGoTools(srv *mcp.Server, svc engine.Service) {
 	}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "go_profile",
-		Description: "Capture a CPU or Memory pprof profile (via Go benchmarks or a live pprof URL) and return Top-25 hotspot functions.",
+		Description: "Capture a CPU or Memory pprof profile in the primary or selected multi-root project (via Go benchmarks or a live pprof URL) and return Top-25 hotspot functions.",
 	}, "exec", func(ctx context.Context, args profileArgs) (*mcp.CallToolResult, error) {
 		rep, err := svc.RunProfile(ctx, gotools.ProfileRequest{
+			Root:      args.Root,
 			Kind:      args.Kind,
 			Package:   args.Package,
 			Bench:     args.Bench,
@@ -482,13 +564,14 @@ func registerGoTools(srv *mcp.Server, svc engine.Service) {
 		return jsonResult(rep), nil
 	})
 	type checkArgs struct {
-		Package string `json:"package,omitempty" jsonschema:"Go package pattern (default './...')"`
+		Root    string `json:"root,omitempty" jsonschema:"optional workspace root name or directory path (multi-root; auto-inferred if package starts with '<rootName>/')"`
+		Package string `json:"package,omitempty" jsonschema:"Go package pattern (default './...'; supports './<rootName>/...' in multi-root mode)"`
 	}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "go_build",
-		Description: "Run `go build` (respecting -mod=readonly if needed) and return compiler diagnostics.",
+		Description: "Run `go build` in the primary or selected multi-root project (respecting -mod=readonly if needed) and return compiler diagnostics.",
 	}, "exec", func(ctx context.Context, args checkArgs) (*mcp.CallToolResult, error) {
-		res, err := svc.RunGoCheck(ctx, "build", args.Package)
+		res, err := svc.RunGoCheck(ctx, "build", args.Package, args.Root)
 		if err != nil {
 			return nil, err
 		}
@@ -496,9 +579,9 @@ func registerGoTools(srv *mcp.Server, svc engine.Service) {
 	})
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "go_vet",
-		Description: "Run `go vet` static analysis across packages (respecting -mod=readonly if needed).",
+		Description: "Run `go vet` static analysis across packages in the primary or selected multi-root project (respecting -mod=readonly if needed).",
 	}, "exec", func(ctx context.Context, args checkArgs) (*mcp.CallToolResult, error) {
-		res, err := svc.RunGoCheck(ctx, "vet", args.Package)
+		res, err := svc.RunGoCheck(ctx, "vet", args.Package, args.Root)
 		if err != nil {
 			return nil, err
 		}
@@ -506,12 +589,12 @@ func registerGoTools(srv *mcp.Server, svc engine.Service) {
 	})
 
 	type createFileArgs struct {
-		Path    string `json:"path" jsonschema:"workspace-relative path of the new file"`
+		Path    string `json:"path" jsonschema:"workspace-relative path ('<rootName>/<relPath>' in multi-root mode) or absolute path of the new file"`
 		Content string `json:"content,omitempty" jsonschema:"optional initial UTF-8 file contents"`
 	}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "workspace_create_file",
-		Description: "Create a new file safely inside the workspace (protected by Passenger permission guard).",
+		Description: "Create a new file safely inside any mounted workspace root (protected by Passenger permission guard).",
 	}, "write", func(ctx context.Context, args createFileArgs) (*mcp.CallToolResult, error) {
 		rel, err := svc.CreateWorkspaceFile(ctx, args.Path, args.Content)
 		if err != nil {
@@ -521,12 +604,12 @@ func registerGoTools(srv *mcp.Server, svc engine.Service) {
 	})
 
 	type renamePathArgs struct {
-		OldPath string `json:"old_path" jsonschema:"existing workspace-relative file or directory path"`
-		NewPath string `json:"new_path" jsonschema:"target workspace-relative path"`
+		OldPath string `json:"old_path" jsonschema:"existing workspace-relative path ('<rootName>/<relPath>' in multi-root mode) or absolute path"`
+		NewPath string `json:"new_path" jsonschema:"target workspace-relative path ('<rootName>/<relPath>' in multi-root mode) or absolute path"`
 	}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "workspace_rename_path",
-		Description: "Rename or move a file/directory safely inside the workspace.",
+		Description: "Rename or move a file/directory safely inside mounted workspace roots (workspace root folders themselves cannot be renamed).",
 	}, "write", func(ctx context.Context, args renamePathArgs) (*mcp.CallToolResult, error) {
 		rel, err := svc.RenameWorkspacePath(ctx, args.OldPath, args.NewPath)
 		if err != nil {
@@ -536,11 +619,11 @@ func registerGoTools(srv *mcp.Server, svc engine.Service) {
 	})
 
 	type deletePathArgs struct {
-		Path string `json:"path" jsonschema:"workspace-relative file or directory path to delete"`
+		Path string `json:"path" jsonschema:"workspace-relative path ('<rootName>/<relPath>' in multi-root mode) or absolute path to delete"`
 	}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "workspace_delete_path",
-		Description: "Delete a file or directory safely inside the workspace.",
+		Description: "Delete a file or directory safely inside mounted workspace roots (workspace root folders themselves are protected and cannot be deleted).",
 	}, "write", func(ctx context.Context, args deletePathArgs) (*mcp.CallToolResult, error) {
 		if err := svc.DeleteWorkspacePath(ctx, args.Path); err != nil {
 			return nil, err
@@ -549,7 +632,7 @@ func registerGoTools(srv *mcp.Server, svc engine.Service) {
 	})
 
 	type renameSymArgs struct {
-		Path    string `json:"path" jsonschema:"workspace-relative or absolute file path"`
+		Path    string `json:"path" jsonschema:"workspace-relative path ('<rootName>/<relPath>' in multi-root mode) or absolute file path"`
 		Line    int    `json:"line" jsonschema:"1-based line number"`
 		Col     int    `json:"col" jsonschema:"1-based column number"`
 		NewName string `json:"new_name" jsonschema:"new Go identifier name"`
@@ -566,7 +649,7 @@ func registerGoTools(srv *mcp.Server, svc engine.Service) {
 	})
 
 	type codeActArgs struct {
-		Path    string `json:"path" jsonschema:"workspace-relative or absolute file path"`
+		Path    string `json:"path" jsonschema:"workspace-relative path ('<rootName>/<relPath>' in multi-root mode) or absolute file path"`
 		Line    int    `json:"line" jsonschema:"1-based start line"`
 		Col     int    `json:"col" jsonschema:"1-based start column"`
 		EndLine int    `json:"end_line,omitempty" jsonschema:"optional 1-based end line for selection refactors"`
@@ -584,7 +667,7 @@ func registerGoTools(srv *mcp.Server, svc engine.Service) {
 	})
 
 	type applyCodeActArgs struct {
-		Path    string `json:"path" jsonschema:"workspace-relative or absolute file path"`
+		Path    string `json:"path" jsonschema:"workspace-relative path ('<rootName>/<relPath>' in multi-root mode) or absolute file path"`
 		Line    int    `json:"line" jsonschema:"1-based start line"`
 		Col     int    `json:"col" jsonschema:"1-based start column"`
 		EndLine int    `json:"end_line,omitempty" jsonschema:"optional 1-based end line for selection refactors"`
@@ -634,13 +717,13 @@ func registerGoTools(srv *mcp.Server, svc engine.Service) {
 	})
 
 	type typeDefArgs struct {
-		Path string `json:"path" jsonschema:"workspace-relative or absolute file path"`
+		Path string `json:"path" jsonschema:"workspace-relative path ('<rootName>/<relPath>' in multi-root mode) or absolute file path"`
 		Line int    `json:"line" jsonschema:"1-based line number"`
 		Col  int    `json:"col" jsonschema:"1-based column number"`
 	}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "lsp_type_definition",
-		Description: "Jump to the type definition of the expression or variable at path:line:col via gopls.",
+		Description: "Jump to the type definition of the expression or variable at path:line:col via its project's language server.",
 	}, "", func(ctx context.Context, args typeDefArgs) (*mcp.CallToolResult, error) {
 		locs, err := svc.TypeDefinition(ctx, args.Path, args.Line, args.Col)
 		if err != nil {
@@ -651,26 +734,71 @@ func registerGoTools(srv *mcp.Server, svc engine.Service) {
 
 	type wsSymArgs struct {
 		Query string `json:"query" jsonschema:"substring query for workspace symbol search"`
+		Root  string `json:"root,omitempty" jsonschema:"optional workspace root name or directory path to filter symbol results to one attached project"`
 	}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "lsp_workspace_symbols",
-		Description: "Search symbols across the entire Go workspace via gopls workspace/symbol.",
+		Description: "Search symbols across all active workspace language servers (all mounted multi-root projects) via workspace/symbol.",
 	}, "", func(ctx context.Context, args wsSymArgs) (*mcp.CallToolResult, error) {
+		var targetRoot *engine.WorkspaceRoot
+		multiRoot := false
+		if strings.TrimSpace(args.Root) != "" {
+			roots, err := svc.ListWorkspaceRoots(ctx)
+			if err != nil {
+				return nil, err
+			}
+			multiRoot = len(roots) > 1
+			r, err := matchWorkspaceRootFromList(roots, args.Root)
+			if err != nil {
+				return nil, err
+			}
+			targetRoot = &r
+		}
 		syms, err := svc.WorkspaceSymbols(ctx, args.Query)
 		if err != nil {
 			return nil, err
+		}
+		if targetRoot != nil && multiRoot {
+			prefix := targetRoot.Name + "/"
+			filtered := make([]engine.SymbolEntry, 0, len(syms))
+			for _, s := range syms {
+				sig := filepath.ToSlash(s.Signature)
+				if sig == targetRoot.Name || strings.HasPrefix(sig, prefix) {
+					filtered = append(filtered, s)
+				}
+			}
+			syms = filtered
 		}
 		return jsonResult(syms), nil
 	})
 }
 
 func registerGitTools(srv *mcp.Server, svc engine.Service) {
-	type emptyArgs struct{}
+	type statusArgs struct {
+		Root string `json:"root,omitempty" jsonschema:"optional workspace root name or directory path; omit in multi-root mode to inspect all mounted repositories at once"`
+	}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "git_status",
-		Description: "Inspect the workspace Git repository status: branch, ahead/behind counts, merge conflicts, staged/unstaged changes, and stashes.",
-	}, "", func(ctx context.Context, _ emptyArgs) (*mcp.CallToolResult, error) {
-		snap, err := svc.GitStatus(ctx)
+		Description: "Inspect Git repository status (branch, ahead/behind, conflicts, staged/unstaged changes, stashes). In multi-root workspaces, omit root to inspect every mounted repository, or specify root to inspect one repository.",
+	}, "", func(ctx context.Context, args statusArgs) (*mcp.CallToolResult, error) {
+		if strings.TrimSpace(args.Root) != "" {
+			snap, err := svc.GitStatus(ctx, args.Root)
+			if err != nil {
+				return nil, err
+			}
+			return jsonResult(snap), nil
+		}
+		if roots, err := svc.ListWorkspaceRoots(ctx); err == nil && len(roots) > 1 {
+			all, err := svc.GitStatusAll(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return jsonResult(map[string]any{
+				"multi_root": true,
+				"roots":      all,
+			}), nil
+		}
+		snap, err := svc.GitStatus(ctx, "")
 		if err != nil {
 			return nil, err
 		}
@@ -678,14 +806,15 @@ func registerGitTools(srv *mcp.Server, svc engine.Service) {
 	})
 
 	type diffArgs struct {
-		Path   string `json:"path" jsonschema:"workspace-relative file path to inspect diff hunks for"`
+		Path   string `json:"path" jsonschema:"file path ('<rootName>/<relPath>', absolute path, or root-local path paired with root)"`
+		Root   string `json:"root,omitempty" jsonschema:"optional workspace root name or directory path (auto-detected from path when omitted)"`
 		Staged bool   `json:"staged,omitempty" jsonschema:"inspect staged index diff instead of unstaged working tree diff"`
 	}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "git_diff",
-		Description: "Return structured side-by-side Git diff hunks and word-level change spans for a file.",
+		Description: "Return structured side-by-side Git diff hunks and word-level change spans for a file in any mounted workspace repository.",
 	}, "", func(ctx context.Context, args diffArgs) (*mcp.CallToolResult, error) {
-		res, err := svc.GitDiff(ctx, args.Path, args.Staged)
+		res, err := svc.GitDiff(ctx, args.Path, args.Staged, args.Root)
 		if err != nil {
 			return nil, err
 		}
@@ -693,14 +822,15 @@ func registerGitTools(srv *mcp.Server, svc engine.Service) {
 	})
 
 	type logArgs struct {
+		Root  string `json:"root,omitempty" jsonschema:"optional workspace root name or directory path (defaults to primary root)"`
 		Limit int    `json:"limit,omitempty" jsonschema:"maximum commits to return (default 30)"`
 		Query string `json:"query,omitempty" jsonschema:"optional commit message/author filter"`
 	}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "git_log",
-		Description: "Return recent Git commit history for the workspace.",
+		Description: "Return recent Git commit history for the primary or selected multi-root repository.",
 	}, "", func(ctx context.Context, args logArgs) (*mcp.CallToolResult, error) {
-		commits, err := svc.GitLog(ctx, args.Limit, args.Query)
+		commits, err := svc.GitLog(ctx, args.Limit, args.Query, args.Root)
 		if err != nil {
 			return nil, err
 		}
@@ -708,13 +838,14 @@ func registerGitTools(srv *mcp.Server, svc engine.Service) {
 	})
 
 	type blameArgs struct {
-		Path string `json:"path" jsonschema:"workspace-relative file path"`
+		Path string `json:"path" jsonschema:"file path ('<rootName>/<relPath>', absolute path, or root-local path paired with root)"`
+		Root string `json:"root,omitempty" jsonschema:"optional workspace root name or directory path (auto-detected from path when omitted)"`
 	}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "git_blame",
-		Description: "Return line-by-line Git blame attribution (author, commit, time, summary) for a file.",
+		Description: "Return line-by-line Git blame attribution (author, commit, time, summary) for a file in any mounted workspace repository.",
 	}, "", func(ctx context.Context, args blameArgs) (*mcp.CallToolResult, error) {
-		lines, err := svc.GitBlame(ctx, args.Path)
+		lines, err := svc.GitBlame(ctx, args.Path, args.Root)
 		if err != nil {
 			return nil, err
 		}
@@ -722,13 +853,14 @@ func registerGitTools(srv *mcp.Server, svc engine.Service) {
 	})
 
 	type stageArgs struct {
-		Paths []string `json:"paths" jsonschema:"list of workspace-relative file paths to stage"`
+		Paths []string `json:"paths" jsonschema:"list of file paths to stage ('<rootName>/<relPath>', absolute paths, or root-local paths paired with root)"`
+		Root  string   `json:"root,omitempty" jsonschema:"optional workspace root name or directory path (auto-detected per path when omitted)"`
 	}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "git_stage",
-		Description: "Stage one or more files into the Git index.",
+		Description: "Stage one or more files into their owning Git index (supports files across multiple mounted repositories).",
 	}, "write", func(ctx context.Context, args stageArgs) (*mcp.CallToolResult, error) {
-		if err := svc.GitStage(ctx, args.Paths); err != nil {
+		if err := svc.GitStage(ctx, args.Paths, args.Root); err != nil {
 			return nil, err
 		}
 		return jsonResult(map[string]any{"staged": args.Paths}), nil
@@ -736,16 +868,76 @@ func registerGitTools(srv *mcp.Server, svc engine.Service) {
 
 	type commitArgs struct {
 		Message string `json:"message" jsonschema:"Git commit message"`
+		Root    string `json:"root,omitempty" jsonschema:"optional workspace root name or directory path (defaults to primary root)"`
 	}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "git_commit",
-		Description: "Create a Git commit from currently staged changes.",
+		Description: "Create a Git commit from currently staged changes in the primary or selected multi-root repository.",
 	}, "write", func(ctx context.Context, args commitArgs) (*mcp.CallToolResult, error) {
-		if err := svc.GitCommit(ctx, args.Message); err != nil {
+		if err := svc.GitCommit(ctx, args.Message, args.Root); err != nil {
 			return nil, err
 		}
-		return jsonResult(map[string]string{"committed": args.Message}), nil
+		res := map[string]string{"committed": args.Message}
+		if strings.TrimSpace(args.Root) != "" {
+			res["root"] = strings.TrimSpace(args.Root)
+		}
+		return jsonResult(res), nil
 	})
+}
+
+func matchWorkspaceRoot(ctx context.Context, svc engine.Service, selector string) (engine.WorkspaceRoot, error) {
+	roots, err := svc.ListWorkspaceRoots(ctx)
+	if err != nil {
+		return engine.WorkspaceRoot{}, err
+	}
+	return matchWorkspaceRootFromList(roots, selector)
+}
+
+func matchWorkspaceRootFromList(roots []engine.WorkspaceRoot, selector string) (engine.WorkspaceRoot, error) {
+	sel := strings.TrimSpace(selector)
+	cleanSlash := strings.TrimSuffix(filepath.ToSlash(sel), "/")
+	for _, r := range roots {
+		if r.Name == cleanSlash {
+			return r, nil
+		}
+	}
+	for _, r := range roots {
+		if strings.EqualFold(r.Name, cleanSlash) {
+			return r, nil
+		}
+	}
+	if filepath.IsAbs(sel) {
+		cleanAbs := filepath.Clean(sel)
+		for _, r := range roots {
+			if absPathInDir(r.Dir, cleanAbs) {
+				return r, nil
+			}
+		}
+	}
+	names := make([]string, 0, len(roots))
+	for _, r := range roots {
+		names = append(names, r.Name)
+	}
+	return engine.WorkspaceRoot{}, fmt.Errorf("unknown workspace root %q (available: %s)", selector, strings.Join(names, ", "))
+}
+
+func absPathInDir(dir, target string) bool {
+	if dir == "" || target == "" {
+		return false
+	}
+	rel, err := filepath.Rel(filepath.Clean(dir), filepath.Clean(target))
+	if err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+		return true
+	}
+	evalDir, err1 := filepath.EvalSymlinks(dir)
+	evalTarget, err2 := filepath.EvalSymlinks(target)
+	if err1 == nil && err2 == nil {
+		rel2, err := filepath.Rel(filepath.Clean(evalDir), filepath.Clean(evalTarget))
+		if err == nil && rel2 != ".." && !strings.HasPrefix(rel2, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel2) {
+			return true
+		}
+	}
+	return false
 }
 
 func selectCodeAction(actions []engine.CodeActionInfo, index *int, title string) (engine.CodeActionInfo, int, error) {

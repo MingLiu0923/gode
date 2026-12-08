@@ -25,11 +25,14 @@ import (
 // ensureTabOutline keeps tab.outline synced with the current buffer version
 // using instant pure-Go AST extraction (0ms for Go files).
 func (a *App) welcomeEmptyView(c *ui.Context, p theme.Palette) {
-	curRoot := filepath.Clean(a.eng.RootDir())
+	attached := make(map[string]bool)
+	for _, r := range a.eng.WorkspaceRoots() {
+		attached[filepath.Clean(r.Dir)] = true
+	}
 	var recents []string
 	for _, dir := range a.cfg.RecentWorkspaces {
 		clean := filepath.Clean(dir)
-		if !config.IsUnsafeWorkspaceDir(clean) && clean != curRoot {
+		if !config.IsUnsafeWorkspaceDir(clean) && !attached[clean] {
 			recents = append(recents, clean)
 		}
 		if len(recents) >= 5 {
@@ -465,15 +468,12 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 	edDiags := a.eng.EditorDiagnostics(tab.doc)
 	st.SetDiagnostics(tab.doc.Buffer.Version(), edDiags)
 
-	// Render shared breakpoints (red = user, violet = AI) + amber execution marker when paused.
+	// Render shared breakpoints using Delve's signature red circle; AI-placed breakpoints
+	// additionally receive a crisp violet AI corner badge in renderAIBreakpointBadges.
 	bps := a.eng.BreakpointsForFile(tab.doc.AbsPath)
 	marks := make([]editor.GutterMark, 0, len(bps)+1)
 	for _, bp := range bps {
-		col := p.Error
-		if bp.Source == "ai" {
-			col = p.AIViolet
-		}
-		marks = append(marks, editor.GutterMark{Line: bp.Line - 1, Color: col})
+		marks = append(marks, editor.GutterMark{Line: bp.Line - 1, Color: p.Error})
 	}
 	for _, bmLn := range a.bookmarksForFile(tab.doc.AbsPath) {
 		marks = append(marks, editor.GutterMark{Line: bmLn - 1, Color: p.Accent})
@@ -609,7 +609,7 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 
 	var blames []git.BlameLine
 	if (a.cfg.InlineBlame || a.cfg.GutterBlame) && a.gitStatus.IsRepo {
-		rel := filepath.ToSlash(tab.doc.RelPath)
+		_, rel := a.gitRepoPathFor(tab.doc.AbsPath)
 		blames = a.ensureBlameForFile(rel)
 	}
 
@@ -657,6 +657,10 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 				edEl.AutoFocus()
 			}
 			a.renderGoLandGutterRunnersForState(c, p, tab, st, "main")
+			a.renderAIBreakpointBadges(c, p, tab, st, bps, "main")
+			if a.eng.IsAgentEdited(tab.doc.AbsPath) {
+				a.renderInlineAIHunkControls(c, p, tab, st, "main")
+			}
 			if a.gutterRunMenuOpen && a.gutterRunTarget.AbsPath == tab.doc.AbsPath && a.gutterRunTarget.PaneID == "main" {
 				a.renderGutterRunPopup(c, p)
 			}
@@ -1489,7 +1493,8 @@ func (a *App) collectGutterRunnables(tab *editorTab) []gutterRunnable {
 		return nil
 	}
 	syms := a.ensureTabOutline(tab)
-	pkgDir := filepath.ToSlash(filepath.Dir(filepath.ToSlash(tab.doc.RelPath)))
+	_, localRel := a.gitRepoPathFor(tab.doc.AbsPath)
+	pkgDir := filepath.ToSlash(filepath.Dir(filepath.ToSlash(localRel)))
 	pkgPattern := "."
 	if pkgDir != "." && pkgDir != "" {
 		pkgPattern = "./" + pkgDir
@@ -1597,6 +1602,112 @@ func (a *App) renderGoLandGutterRunnersForState(c *ui.Context, p theme.Palette, 
 				a.gutterRunMenuOpen = true
 			}
 		}
+	}
+}
+
+// renderAIBreakpointBadges overlays a crisp violet AI corner badge onto the
+// red Delve breakpoint gutter marker so AI-placed breakpoints are visually
+// unmistakable from both user breakpoints and file-tree AI badges.
+func (a *App) renderAIBreakpointBadges(c *ui.Context, p theme.Palette, tab *editorTab, st *editor.State, bps []engine.Breakpoint, paneID string) {
+	if st == nil || len(bps) == 0 {
+		return
+	}
+	viewH := float32(st.ViewportHeight())
+	lineCount := tab.doc.Buffer.LineCount()
+	for _, bp := range bps {
+		if bp.Source != "ai" || bp.Line < 1 || bp.Line > lineCount {
+			continue
+		}
+		off := tab.doc.Buffer.Offset(editor.Pos{Line: bp.Line - 1, Col: 0})
+		rect, ok := st.Rect(off)
+		if !ok {
+			continue
+		}
+		if viewH > 0 && (rect.Y+rect.H < 0 || rect.Y > viewH) {
+			continue
+		}
+		ui.Box(c.Key(fmt.Sprintf("ai-bp-badge:%s:%d", paneID, bp.Line))).
+			Absolute().Left(11).Top(rect.Y + 2).Width(7).Height(7).Radius(3.5).
+			Background(p.AIViolet).BorderWidth(1).BorderColor(p.CardBg).
+			Tooltip(a.tr("AI 调试断点", "AI Breakpoint"))
+	}
+}
+
+// renderInlineAIHunkControls draws floating per-hunk [✓ 接受] [✕ 撤销] pill bars
+// aligned to each AI-edited hunk inside the editor viewport (Reviewer #4).
+func (a *App) renderInlineAIHunkControls(c *ui.Context, p theme.Palette, tab *editorTab, st *editor.State, paneID string) {
+	if st == nil || tab == nil || tab.doc == nil {
+		return
+	}
+	hunks := a.eng.AgentFileHunks(tab.doc.AbsPath)
+	if len(hunks) == 0 {
+		return
+	}
+	viewH := float32(st.ViewportHeight())
+	lineCount := tab.doc.Buffer.LineCount()
+
+	for _, h := range hunks {
+		hunk := h
+		line0 := hunk.NewStart
+		if line0 < 0 {
+			line0 = 0
+		}
+		if line0 >= lineCount {
+			line0 = max(0, lineCount-1)
+		}
+		off := tab.doc.Buffer.Offset(editor.Pos{Line: line0, Col: 0})
+		rect, ok := st.Rect(off)
+		if !ok {
+			continue
+		}
+		if viewH > 0 && (rect.Y+rect.H < 0 || rect.Y > viewH) {
+			continue
+		}
+		topY := rect.Y
+		if topY < 2 {
+			topY = 2
+		}
+		barKey := fmt.Sprintf("ai-hunk:%s:%d:%d", paneID, hunk.Index, line0)
+		ui.Row(c.Key(barKey)).Absolute().Right(12).Top(topY).Height(20).Padding(0, 4).Gap(3).
+			AlignItems(ui.Center).Radius(5).Background(p.PopupBg.Alpha(0.92)).
+			BorderWidth(1).BorderColor(p.AIViolet.Alpha(0.38)).Shadow(0, 3, 10, 0, ui.RGBA(0, 0, 0, 0.16)).Children(func() {
+			if hunk.NewCount > 0 {
+				ui.Textf(c, "+%d", hunk.NewCount).FontSize(9.5).Bold().TextColor(p.GitAdd)
+			}
+			if hunk.OldCount > 0 {
+				ui.Textf(c, "-%d", hunk.OldCount).FontSize(9.5).Bold().TextColor(p.GitDel)
+			}
+			acc := ui.Row(c.Key(barKey+":acc")).Height(16).Padding(0, 5).Center().Radius(3).
+				Background(p.Success.Alpha(0.18)).Cursor(ui.CursorPointer)
+			if acc.Hovered() {
+				acc.Background(p.Success.Alpha(0.30))
+			}
+			acc.Children(func() {
+				ui.Text(c, a.tr("✓ 接受", "✓ Accept")).FontSize(9.5).Bold().TextColor(p.Success).SingleLine()
+			})
+			if acc.Clicked() {
+				if err := a.eng.AcceptAgentHunk(tab.doc.AbsPath, hunk.Index); err == nil {
+					a.statusMsg = fmt.Sprintf(a.tr("已接受改动块 #%d", "Accepted hunk #%d"), hunk.Index+1)
+					a.requestFilesRefresh()
+				}
+			}
+
+			rej := ui.Row(c.Key(barKey+":rej")).Height(16).Padding(0, 5).Center().Radius(3).
+				Background(p.Error.Alpha(0.14)).Cursor(ui.CursorPointer)
+			if rej.Hovered() {
+				rej.Background(p.Error.Alpha(0.26))
+			}
+			rej.Children(func() {
+				ui.Text(c, a.tr("✕ 撤销", "✕ Reject")).FontSize(9.5).Bold().TextColor(p.Error).SingleLine()
+			})
+			if rej.Clicked() {
+				if err := a.eng.RejectAgentHunk(tab.doc.AbsPath, hunk.Index); err == nil {
+					a.scheduleLSPSync(tab.doc)
+					a.statusMsg = fmt.Sprintf(a.tr("已撤销改动块 #%d", "Reverted hunk #%d"), hunk.Index+1)
+					a.requestFilesRefresh()
+				}
+			}
+		})
 	}
 }
 
@@ -1798,11 +1909,7 @@ func (a *App) splitEditorPane(c *ui.Context, p theme.Palette) {
 	bps := a.eng.BreakpointsForFile(splitTab.doc.AbsPath)
 	marks := make([]editor.GutterMark, 0, len(bps)+2)
 	for _, bp := range bps {
-		col := p.Error
-		if bp.Source == "ai" {
-			col = p.AIViolet
-		}
-		marks = append(marks, editor.GutterMark{Line: bp.Line - 1, Color: col})
+		marks = append(marks, editor.GutterMark{Line: bp.Line - 1, Color: p.Error})
 	}
 	for _, bmLn := range a.bookmarksForFile(splitTab.doc.AbsPath) {
 		marks = append(marks, editor.GutterMark{Line: bmLn - 1, Color: p.Accent})

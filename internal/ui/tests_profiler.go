@@ -14,6 +14,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/chart"
 
+	"gode/internal/ai"
 	"gode/internal/dap"
 	"gode/internal/gotools"
 	"gode/internal/theme"
@@ -227,6 +228,21 @@ func (a *App) testsPanelView(c *ui.Context, p theme.Palette) {
 								}
 								ui.Textf(c, "%.2fs", item.Elapsed).FontSize(10).TextColor(p.TextDim)
 
+								if item.Status == "fail" {
+									aiBtn := ui.Row(c.Key("tai:"+key)).Height(18).Padding(0, 5).Gap(2).AlignItems(ui.Center).
+										Radius(4).Background(p.AIViolet.Alpha(0.15)).Cursor(ui.CursorPointer)
+									if aiBtn.Hovered() {
+										aiBtn.Background(p.AIViolet.Alpha(0.26))
+									}
+									aiBtn.Children(func() {
+										theme.DrawIcon(c, theme.IconAI, 9.5, p.AIViolet)
+										ui.Text(c, a.tr("AI 修复", "AI Fix")).FontSize(9.5).Bold().TextColor(p.AIViolet).SingleLine()
+									})
+									if aiBtn.Clicked() {
+										actionHit = true
+										a.sendFailingTestToAI(item)
+									}
+								}
 								if sel || row.Hovered() {
 									if wincColoredIconBtn(c, p, "trun:"+key, theme.IconPlay, 20, p.Success, a.tr("重跑此测试", "Rerun Test")) {
 										actionHit = true
@@ -279,6 +295,20 @@ func (a *App) testsPanelView(c *ui.Context, p theme.Palette) {
 						BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 						ui.Text(c, sc.Name).FontSize(11.5).Bold().TextColor(p.Text).Grow(1)
 						ui.Textf(c, "%.3fs", sc.Elapsed).FontSize(10.5).TextColor(p.TextDim)
+						if sc.Status == "fail" {
+							aiFix := ui.Row(c.Key("sel-test-aifix")).Height(22).Padding(0, 8).Gap(4).AlignItems(ui.Center).
+								Radius(5).Background(p.AIViolet.Alpha(0.16)).BorderWidth(1).BorderColor(p.AIViolet.Alpha(0.35)).Cursor(ui.CursorPointer)
+							if aiFix.Hovered() {
+								aiFix.Background(p.AIViolet.Alpha(0.28))
+							}
+							aiFix.Children(func() {
+								theme.DrawIcon(c, theme.IconAI, 10.5, p.AIViolet)
+								ui.Text(c, a.tr("AI 修复", "Fix with AI")).FontSize(10.5).Bold().TextColor(p.AIViolet).SingleLine()
+							})
+							if aiFix.Clicked() {
+								a.sendFailingTestToAI(sc)
+							}
+						}
 						if wincPillBtn(c, p, "sel-test-run", a.tr("▶ 重跑", "▶ Rerun"), false) {
 							a.runTestsFiltered(a.pkgImportToLocal(sc.Package), "^"+regexp.QuoteMeta(sc.Name)+"$")
 						}
@@ -318,6 +348,21 @@ func (a *App) testsPanelView(c *ui.Context, p theme.Palette) {
 			})
 		})
 	})
+}
+
+func (a *App) sendFailingTestToAI(tc gotools.TestCaseResult) {
+	out := strings.TrimSpace(tc.Output)
+	if len(out) > 8000 {
+		out = out[:8000] + "\n... [truncated]"
+	}
+	var snippet strings.Builder
+	fmt.Fprintf(&snippet, "Package: %s\nTest: %s\nOutput:\n%s\n", tc.Package, tc.Name, out)
+	prompt := fmt.Sprintf(a.tr("请定位并修复失败的 Go 测试 `%s`（包 `%s`），修改缓冲区代码后重跑测试验证。", "Diagnose and fix failing Go test `%s` in package `%s`, edit live buffers, and re-run to verify."), tc.Name, tc.Package)
+	a.openAIWithPrompt(prompt, []ai.ContextAttachment{{
+		Kind:    "test_failure",
+		Label:   "FAIL " + tc.Name,
+		Content: snippet.String(),
+	}}, false)
 }
 
 func (a *App) testOutputLine(c *ui.Context, p theme.Palette, key, line string, col ui.Color) {
@@ -673,10 +718,14 @@ func (a *App) profilerTopChartView(c *ui.Context, p theme.Palette, prof *gotools
 }
 
 func (a *App) currentPkgPattern() string {
-	if tab := a.currentTab(); tab != nil && tab.doc.RelPath != "" && !strings.HasPrefix(tab.doc.RelPath, "..") {
-		dir := filepath.ToSlash(filepath.Dir(tab.doc.RelPath))
-		if dir != "." && dir != "" {
-			return "./" + dir
+	if tab := a.currentTab(); tab != nil && tab.doc.AbsPath != "" {
+		_, localRel := a.gitRepoPathFor(tab.doc.AbsPath)
+		if localRel != "" && !strings.HasPrefix(localRel, "..") {
+			dir := filepath.ToSlash(filepath.Dir(localRel))
+			if dir != "." && dir != "" {
+				return "./" + dir
+			}
+			return "."
 		}
 	}
 	return "./..."
@@ -705,6 +754,10 @@ func (a *App) resolveWorkspaceFile(fileRef string) string {
 }
 
 func (a *App) runTestsFiltered(pkg, runRegex string) {
+	a.runTestsFilteredInRoot(a.activeProjectRoot(), pkg, runRegex)
+}
+
+func (a *App) runTestsFilteredInRoot(rootDir, pkg, runRegex string) {
 	if pkg == "" {
 		pkg = "./..."
 	}
@@ -722,7 +775,7 @@ func (a *App) runTestsFiltered(pkg, runRegex string) {
 	a.statusMsg = fmt.Sprintf(a.tr("正在运行 go test %s...", "Running go test %s..."), pkg)
 	go func() {
 		defer cancel()
-		rep, err := a.eng.RunTests(ctx, gotools.TestRequest{
+		rep, err := a.eng.RunTestsInRoot(ctx, rootDir, gotools.TestRequest{
 			Package:  pkg,
 			Run:      runRegex,
 			Race:     race,

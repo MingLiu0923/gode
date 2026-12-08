@@ -108,7 +108,7 @@ func (a *App) usagesModal(c *ui.Context, p theme.Palette) {
 	}
 	calls, tests, _ := usageCounts(a.usagesItems)
 
-	wincFloatingCard(c, p, &a.usagesOpen, 600, func() {
+	wincFloatingCard(c, p, &a.usagesOpen, 700, func() {
 		// Compact 34px Winc header row
 		ui.Row(c).Height(34).Padding(0, 10, 0, 12).Gap(6).AlignItems(ui.Center).
 			BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
@@ -116,11 +116,11 @@ func (a *App) usagesModal(c *ui.Context, p theme.Palette) {
 			if sym == "" {
 				sym = "Usages"
 			}
-			ui.Text(c, sym).FontSize(12.5).Bold().TextColor(p.Text)
+			ui.Text(c, sym).FontSize(12.5).Bold().TextColor(p.Text).MinWidth(0).SingleLine().Ellipsis("…")
 			if a.usagesLoading {
-				ui.Text(c, "查询中...").FontSize(11).TextColor(p.TextDim)
+				ui.Text(c, "查询中...").FontSize(11).TextColor(p.TextDim).Shrink(0).SingleLine()
 			} else {
-				ui.Textf(c, "%d 处用法", len(a.usagesItems)).FontSize(11).TextColor(p.TextMuted)
+				ui.Textf(c, "%d 处用法", len(a.usagesItems)).FontSize(11).TextColor(p.TextMuted).Shrink(0).SingleLine()
 			}
 			ui.Box(c).Grow(1)
 
@@ -195,7 +195,8 @@ func (a *App) usagesModal(c *ui.Context, p theme.Palette) {
 					sel := i == a.usagesSelIdx
 					loc := it.Location
 					row := ui.Row(c.Key(fmt.Sprintf("usg:%s:%d:%d", loc.RelPath, loc.Line, i))).
-						Height(27).Padding(0, 8).Gap(8).AlignItems(ui.Center).Radius(theme.RadiusRow)
+						Height(28).Padding(0, 8).Gap(8).AlignItems(ui.Center).Radius(theme.RadiusRow).
+						Clip().Cursor(ui.CursorPointer).Tooltip(strings.TrimSpace(loc.Preview))
 					if sel {
 						row.Background(p.Selected)
 					} else if row.Hovered() {
@@ -203,17 +204,17 @@ func (a *App) usagesModal(c *ui.Context, p theme.Palette) {
 						a.usagesSelIdx = i
 					}
 					row.Children(func() {
-						// Left ~38%: file icon + filename:line + subtle TEST/DECL badge
-						ui.Row(c).Width(215).Shrink(0).Gap(6).AlignItems(ui.Center).Clip().Children(func() {
+						// Left column: file icon + filename:line + subtle TEST/DECL badge
+						ui.Row(c).Width(220).Shrink(0).FillHeight().Gap(5).AlignItems(ui.Center).Clip().Children(func() {
 							theme.DrawFileIcon(c, filepath.Base(loc.RelPath), p)
-							ui.Text(c, filepath.Base(loc.RelPath)).FontSize(12).TextColor(p.Text)
-							ui.Textf(c, ":%d", loc.Line).FontSize(11).TextColor(p.TextDim)
+							ui.Text(c, filepath.Base(loc.RelPath)).FontSize(12).TextColor(p.Text).MinWidth(0).SingleLine().Ellipsis("…")
+							ui.Textf(c, ":%d", loc.Line).FontSize(11).TextColor(p.TextDim).Shrink(0).SingleLine().FontFeatures("tnum")
 							if it.Kind == "test" || it.Kind == "decl" {
 								kLbl, kCol := usageKindStyle(it.Kind, p)
-								ui.Text(c, kLbl).FontSize(9.5).Bold().TextColor(kCol)
+								ui.Text(c, kLbl).FontSize(9.5).Bold().TextColor(kCol).Shrink(0).SingleLine()
 							}
 						})
-						// Right ~62%: Winc places.rs amber-highlighted symbol inside dimmed code snippet!
+						// Right column: Winc places.rs amber-highlighted symbol inside single-line clipped code snippet!
 						renderAmberSymbolSnippet(c, p, loc.Preview, a.usagesSymbol, sel)
 					})
 					if row.Clicked() {
@@ -229,39 +230,72 @@ func (a *App) usagesModal(c *ui.Context, p theme.Palette) {
 		// Compact 24px Winc footer showing selected item's full relative path & line
 		if len(items) > 0 && a.usagesSelIdx < len(items) {
 			cur := items[a.usagesSelIdx].Location
-			ui.Row(c).Height(25).Padding(0, 12).AlignItems(ui.Center).Background(p.GroupBg).
+			ui.Row(c).Height(25).Padding(0, 12).Gap(8).AlignItems(ui.Center).Background(p.GroupBg).
 				BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
-				ui.Textf(c, "%s:%d", cur.RelPath, cur.Line).FontSize(10.5).TextColor(p.TextMuted).Grow(1)
-				ui.Text(c, "点击或 Enter 跳转").FontSize(10).TextColor(p.TextDim)
+				ui.Textf(c, "%s:%d", cur.RelPath, cur.Line).FontSize(10.5).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				ui.Text(c, "点击或 Enter 跳转").FontSize(10).TextColor(p.TextDim).Shrink(0).SingleLine()
 			})
 		}
 	})
 }
 
+func normalizeSingleLineSnippet(line string) string {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(line))
+	prevSpace := false
+	for _, r := range line {
+		if r == '\r' || r == '\n' || r == '\t' {
+			if !prevSpace {
+				b.WriteByte(' ')
+				prevSpace = true
+			}
+			continue
+		}
+		prevSpace = r == ' '
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+func trimSnippetPrefix(before string, maxRunes int) string {
+	rs := []rune(before)
+	if len(rs) <= maxRunes {
+		return before
+	}
+	return "…" + string(rs[len(rs)-maxRunes:])
+}
+
 // renderAmberSymbolSnippet renders a code line with Winc's signature warm amber
-// highlight behind the matched symbol name (view/editor/places.rs).
+// highlight behind the matched symbol name (view/editor/places.rs), strictly
+// single-line and clipped so long calls never wrap or collide with sibling rows.
 func renderAmberSymbolSnippet(c *ui.Context, p theme.Palette, line, sym string, selected bool) {
 	codeCol := p.TextMuted
 	if selected {
 		codeCol = p.Text
 	}
 	amberBg := p.Warning.Alpha(0.24)
-	ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Clip().Children(func() {
+	clean := normalizeSingleLineSnippet(line)
+	ui.Row(c).Grow(1).MinWidth(0).FillHeight().AlignItems(ui.Center).Clip().Children(func() {
 		if sym == "" {
-			ui.Text(c, line).FontSize(11.5).TextColor(codeCol)
+			ui.Text(c, clean).FontSize(11.5).TextColor(codeCol).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 			return
 		}
-		idx := strings.Index(line, sym)
+		idx := strings.Index(clean, sym)
 		if idx < 0 {
-			ui.Text(c, line).FontSize(11.5).TextColor(codeCol)
+			ui.Text(c, clean).FontSize(11.5).TextColor(codeCol).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 			return
 		}
 		if idx > 0 {
-			ui.Text(c, line[:idx]).FontSize(11.5).TextColor(codeCol)
+			before := trimSnippetPrefix(clean[:idx], 26)
+			ui.Text(c, before).FontSize(11.5).TextColor(codeCol).Shrink(0).SingleLine()
 		}
-		ui.Text(c, line[idx:idx+len(sym)]).FontSize(11.5).Bold().TextColor(p.Text).Background(amberBg).Radius(2)
-		if idx+len(sym) < len(line) {
-			ui.Text(c, line[idx+len(sym):]).FontSize(11.5).TextColor(codeCol)
+		ui.Text(c, clean[idx:idx+len(sym)]).FontSize(11.5).Bold().TextColor(p.Text).Background(amberBg).Radius(2).Shrink(0).SingleLine()
+		if idx+len(sym) < len(clean) {
+			ui.Text(c, clean[idx+len(sym):]).FontSize(11.5).TextColor(codeCol).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 		}
 	})
 }
@@ -303,7 +337,8 @@ func (a *App) usagesPanelView(c *ui.Context, p theme.Palette) {
 						sel := i == a.usagesSelIdx
 						loc := it.Location
 						row := ui.Row(c.Key(fmt.Sprintf("up:%s:%d:%d", loc.RelPath, loc.Line, i))).
-							Height(25).Padding(0, 8).Gap(6).AlignItems(ui.Center).Radius(theme.RadiusRow)
+							Height(26).Padding(0, 8).Gap(6).AlignItems(ui.Center).Radius(theme.RadiusRow).Clip().
+							Cursor(ui.CursorPointer).Tooltip(strings.TrimSpace(loc.Preview))
 						if sel {
 							row.Background(p.Selected)
 						} else if row.Hovered() {
@@ -311,9 +346,9 @@ func (a *App) usagesPanelView(c *ui.Context, p theme.Palette) {
 						}
 						row.Children(func() {
 							kLbl, kCol := usageKindStyle(it.Kind, p)
-							ui.Text(c, kLbl).FontSize(9.5).Bold().TextColor(kCol)
+							ui.Text(c, kLbl).FontSize(9.5).Bold().TextColor(kCol).Shrink(0).SingleLine()
 							theme.DrawFileIcon(c, filepath.Base(loc.RelPath), p)
-							ui.Textf(c, "%s:%d", loc.RelPath, loc.Line).FontSize(11).TextColor(p.TextMuted)
+							ui.Textf(c, "%s:%d", loc.RelPath, loc.Line).FontSize(11).TextColor(p.TextMuted).Shrink(0).SingleLine()
 							renderAmberSymbolSnippet(c, p, loc.Preview, a.usagesSymbol, sel)
 						})
 						if row.Clicked() {
@@ -349,7 +384,7 @@ func (a *App) usagePreviewPane(c *ui.Context, p theme.Palette, items []engine.Us
 		ui.Scroll(c).Grow(1).FillWidth().Children(func() {
 			ui.Column(c).Padding(6, 0).FillWidth().Children(func() {
 				for _, pl := range cur.Preview {
-					lrow := ui.Row(c.Key(fmt.Sprintf("uprev:%d", pl.Line))).Height(22).Padding(0, 12, 0, 0).AlignItems(ui.Center)
+					lrow := ui.Row(c.Key(fmt.Sprintf("uprev:%d", pl.Line))).Height(22).Padding(0, 12, 0, 0).AlignItems(ui.Center).Clip()
 					if pl.IsHit {
 						lrow.Background(p.CurrentLine).BorderWidth(0, 0, 0, 2).BorderColor(p.Accent)
 					}
@@ -360,10 +395,10 @@ func (a *App) usagePreviewPane(c *ui.Context, p theme.Palette, items []engine.Us
 							numCol = p.Accent
 							txtCol = p.Text
 						}
-						ui.Row(c).Width(42).Padding(0, 8, 0, 0).Justify(ui.End).Children(func() {
-							ui.Textf(c, "%d", pl.Line).FontSize(11).TextColor(numCol)
+						ui.Row(c).Width(42).Shrink(0).Padding(0, 8, 0, 0).Justify(ui.End).Children(func() {
+							ui.Textf(c, "%d", pl.Line).FontSize(11).TextColor(numCol).SingleLine().FontFeatures("tnum")
 						})
-						txt := ui.Text(c, pl.Text).FontSize(a.cfg.FontSize - 0.5).TextColor(txtCol).Grow(1)
+						txt := ui.Text(c, pl.Text).FontSize(a.cfg.FontSize - 0.5).TextColor(txtCol).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 						if pl.IsHit {
 							txt.Bold()
 						}

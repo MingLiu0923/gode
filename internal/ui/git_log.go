@@ -62,10 +62,6 @@ type gitLogUIState struct {
 	listHandle     ui.Handle
 	searchHandle   ui.Handle
 
-	renameOpen bool
-	renameOld  string
-	renameNew  string
-
 	tagOpen bool
 	tagName string
 	tagRef  string
@@ -359,6 +355,31 @@ func (a *App) gitLogFilterControls(c *ui.Context, p theme.Palette, uiSt *gitLogU
 			theme.DrawIcon(c, theme.IconChevD, 8.5, p.TextDim)
 		})
 		chip.Menu(menuFn)
+	}
+
+	// 0. Multi-Root Repo Selector Chip
+	if a.eng != nil && a.eng.IsMultiRoot() {
+		roots := a.eng.WorkspaceRoots()
+		activeDir := filepath.Clean(a.activeGitRootDir())
+		repoVal := filepath.Base(activeDir)
+		for _, r := range roots {
+			if filepath.Clean(r.Dir) == activeDir {
+				repoVal = r.Name
+				break
+			}
+		}
+		filterChip("gl-flt-repo", a.tr("仓库", "Repo"), repoVal, true, func(m *ui.Menu) {
+			for _, r := range roots {
+				rc := r
+				lbl := rc.Name
+				if st, ok := a.gitStatusByRoot[filepath.Clean(rc.Dir)]; ok && st.IsRepo && st.Branch != "" {
+					lbl += "  (" + st.Branch + ")"
+				}
+				if m.Item(lbl).Checked(filepath.Clean(rc.Dir) == activeDir).Chosen() {
+					a.setActiveGitRoot(rc.Dir)
+				}
+			}
+		})
 	}
 
 	// 1. Branch Filter Chip
@@ -1537,65 +1558,27 @@ func (a *App) renderPrefixTree(c *ui.Context, p theme.Palette, uiSt *gitLogUISta
 		})
 		row.ContextMenu(func(m *ui.Menu) {
 			target := lf.Full
+			info := git.BranchInfo{
+				Name:    target,
+				Current: isCur,
+				Remote:  !allowCheckout,
+			}
 			if allowCheckout {
-				if m.Item(a.tr("切换到分支 ", "Checkout ") + target).Disabled(isCur).Chosen() {
-					a.runGitOp(a.tr("切换分支 ", "Checkout ")+target, func(ctx context.Context) error {
-						return a.gitRepo.Checkout(ctx, target)
-					})
+				for _, b := range a.gitLocalBranches {
+					if b.Name == target {
+						info = b
+						break
+					}
 				}
 			} else {
-				localName := target
-				if idx := strings.IndexByte(localName, '/'); idx >= 0 {
-					localName = localName[idx+1:]
-				}
-				if m.Item(a.tr("检出为本地分支 ", "Checkout Local ") + localName).Chosen() {
-					a.runGitOp(a.tr("检出远程分支 ", "Checkout ")+localName, func(ctx context.Context) error {
-						return a.gitRepo.Checkout(ctx, localName)
-					})
+				for _, b := range a.gitRemoteBranches {
+					if b.Name == target {
+						info = b
+						break
+					}
 				}
 			}
-			if m.Item(a.tr("按此分支筛选提交历史", "Filter Log by Branch")).Chosen() {
-				a.gitBranchFilter = target
-				a.refreshGit()
-			}
-			if m.Item(a.tr("基于此分支新建分支...", "New Branch from Here...")).Chosen() {
-				a.openNewBranchForm(false)
-				a.newBranchBase = target
-			}
-			m.Separator()
-			if m.Item(a.tr("合并到当前分支 (Merge)", "Merge into Current")).Disabled(isCur).Chosen() {
-				a.runGitOp(a.tr("合并 ", "Merge ")+target, func(ctx context.Context) error {
-					return a.gitRepo.Merge(ctx, target)
-				})
-			}
-			if m.Item(a.tr("变基当前分支到此分支 (Rebase onto)", "Rebase Current onto Here")).Disabled(isCur).Chosen() {
-				a.runGitOp(a.tr("变基到 ", "Rebase onto ")+target, func(ctx context.Context) error {
-					return a.gitRepo.Rebase(ctx, target)
-				})
-			}
-			m.Separator()
-			if m.Item(a.tr("复制分支名", "Copy Branch Name")).Chosen() {
-				c.WriteClipboard(target)
-				a.notifyToast(a.tr("已复制分支名", "Branch Copied"), target, "info")
-			}
-			if allowCheckout {
-				if m.Item(a.tr("重命名分支...", "Rename Branch...")).Chosen() {
-					uiSt.renameOpen = true
-					uiSt.renameOld = target
-					uiSt.renameNew = target
-				}
-				m.Separator()
-				if m.Item(a.tr("删除本地分支 (Delete)", "Delete Branch")).Disabled(isCur).Chosen() {
-					a.runGitOp(a.tr("删除分支 ", "Delete ")+target, func(ctx context.Context) error {
-						return a.gitRepo.DeleteBranch(ctx, target)
-					})
-				}
-				if m.Item(a.tr("强制删除分支 (Force Delete)", "Force Delete Branch")).Disabled(isCur).Danger().Chosen() {
-					a.runGitOp(a.tr("强制删除分支 ", "Force Delete ")+target, func(ctx context.Context) error {
-						return a.gitRepo.ForceDeleteBranch(ctx, target)
-					})
-				}
-			}
+			a.branchContextMenu(c, m, info, false)
 		})
 		if row.Clicked() && !coClicked {
 			a.gitBranchFilter = lf.Full
@@ -1605,46 +1588,6 @@ func (a *App) renderPrefixTree(c *ui.Context, p theme.Palette, uiSt *gitLogUISta
 }
 
 func (a *App) gitLogModals(c *ui.Context, p theme.Palette, uiSt *gitLogUIState) {
-	// Rename Branch dialog
-	if uiSt.renameOpen {
-		wincFloatingCard(c, p, &uiSt.renameOpen, 360, func() {
-			ui.Column(c).FillWidth().Padding(14).Gap(10).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, a.tr("重命名分支", "Rename Branch")).FontSize(13).Bold().TextColor(p.Text).Grow(1)
-					if wincIconBtn(c, p, "gl-ren-close", theme.IconClose, 20, false, false, a.tr("关闭", "Close")) {
-						uiSt.renameOpen = false
-					}
-				})
-				ui.Text(c, a.tr("原分支名: ", "Current: ")+uiSt.renameOld).FontSize(11).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
-				inp := ui.TextInput(c.Key("gl-ren-input"), &uiSt.renameNew).FillWidth().AutoFocus().
-					Placeholder(a.tr("输入新分支名称", "New branch name"))
-				submit := func() {
-					oldName := strings.TrimSpace(uiSt.renameOld)
-					newName := strings.TrimSpace(uiSt.renameNew)
-					if newName == "" || newName == oldName {
-						uiSt.renameOpen = false
-						return
-					}
-					uiSt.renameOpen = false
-					a.runGitOp(a.tr("重命名分支 ", "Rename ")+oldName, func(ctx context.Context) error {
-						return a.gitRepo.RenameBranch(ctx, oldName, newName)
-					})
-				}
-				if inp.Submitted() {
-					submit()
-				}
-				ui.Row(c).FillWidth().Justify(ui.End).Gap(6).Children(func() {
-					if wincPillBtn(c, p, "gl-ren-cancel", a.tr("取消", "Cancel"), false) {
-						uiSt.renameOpen = false
-					}
-					if wincPillBtn(c, p, "gl-ren-ok", a.tr("重命名", "Rename"), true) {
-						submit()
-					}
-				})
-			})
-		})
-	}
-
 	// Create Tag dialog
 	if uiSt.tagOpen {
 		wincFloatingCard(c, p, &uiSt.tagOpen, 380, func() {

@@ -140,18 +140,21 @@ type EvalResult struct {
 
 // ActiveContext describes what the developer is currently looking at in the IDE.
 type ActiveContext struct {
-	RootDir     string       `json:"root_dir"`
-	ActiveFile  string       `json:"active_file,omitempty"`
-	CursorLine  int          `json:"cursor_line,omitempty"` // 1-based
-	CursorCol   int          `json:"cursor_col,omitempty"`  // 1-based
-	OpenFiles   []string     `json:"open_files"`
-	LSPStatus   string       `json:"lsp_status"`
-	Breakpoints []Breakpoint `json:"breakpoints"`
-	Mode        string       `json:"mode"` // "gui" or "headless"
+	RootDir     string          `json:"root_dir"`
+	Roots       []WorkspaceRoot `json:"roots,omitempty"`
+	MultiRoot   bool            `json:"multi_root,omitempty"`
+	ActiveFile  string          `json:"active_file,omitempty"`
+	CursorLine  int             `json:"cursor_line,omitempty"` // 1-based
+	CursorCol   int             `json:"cursor_col,omitempty"`  // 1-based
+	OpenFiles   []string        `json:"open_files"`
+	LSPStatus   string          `json:"lsp_status"`
+	Breakpoints []Breakpoint    `json:"breakpoints"`
+	Mode        string          `json:"mode"` // "gui" or "headless"
 }
 
 // GoCheckResult captures output of `go build` or `go vet`.
 type GoCheckResult struct {
+	Root       string `json:"root,omitempty"`
 	Kind       string `json:"kind"`
 	Package    string `json:"package"`
 	OK         bool   `json:"ok"`
@@ -159,10 +162,19 @@ type GoCheckResult struct {
 	DurationMs int64  `json:"duration_ms"`
 }
 
+// GitRootStatus pairs one attached workspace root with its Git repository status.
+type GitRootStatus struct {
+	Name    string             `json:"name"`
+	Dir     string             `json:"dir"`
+	Primary bool               `json:"primary,omitempty"`
+	Status  git.StatusSnapshot `json:"status"`
+}
+
 // Service is the unified IDE backend contract implemented by both the local
 // Engine and the IPC client proxy (so MCP works identically in headless or
 // GUI-attached mode).
 type Service interface {
+	ListWorkspaceRoots(ctx context.Context) ([]WorkspaceRoot, error)
 	ListFiles(ctx context.Context, pattern string) ([]FileEntry, error)
 	ActiveContext(ctx context.Context) (*ActiveContext, error)
 	OpenFile(ctx context.Context, path string, line, col int) (*ReadResult, error)
@@ -196,15 +208,16 @@ type Service interface {
 
 	RunTests(ctx context.Context, req gotools.TestRequest) (*gotools.TestReport, error)
 	RunProfile(ctx context.Context, req gotools.ProfileRequest) (*gotools.ProfileReport, error)
-	RunGoCheck(ctx context.Context, kind, pkg string) (*GoCheckResult, error)
+	RunGoCheck(ctx context.Context, kind, pkg, root string) (*GoCheckResult, error)
 
 	WorkspaceSearch(ctx context.Context, req SearchRequest) ([]SearchMatch, error)
-	GitStatus(ctx context.Context) (*git.StatusSnapshot, error)
-	GitDiff(ctx context.Context, relPath string, staged bool) (*git.FileDiffResult, error)
-	GitLog(ctx context.Context, limit int, query string) ([]git.Commit, error)
-	GitBlame(ctx context.Context, relPath string) ([]git.BlameLine, error)
-	GitStage(ctx context.Context, paths []string) error
-	GitCommit(ctx context.Context, message string) error
+	GitStatus(ctx context.Context, root string) (*git.StatusSnapshot, error)
+	GitStatusAll(ctx context.Context) ([]GitRootStatus, error)
+	GitDiff(ctx context.Context, relPath string, staged bool, root string) (*git.FileDiffResult, error)
+	GitLog(ctx context.Context, limit int, query, root string) ([]git.Commit, error)
+	GitBlame(ctx context.Context, relPath, root string) ([]git.BlameLine, error)
+	GitStage(ctx context.Context, paths []string, root string) error
+	GitCommit(ctx context.Context, message, root string) error
 	RequestMCPPermission(ctx context.Context, tool, risk, argsJSON string) error
 	RecordMCPCall(ctx context.Context, rec MCPCallRecord) error
 }

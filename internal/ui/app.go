@@ -64,6 +64,7 @@ const (
 	diffTabAllChanges
 	diffTabStash
 	diffTabCompare
+	diffTabCompareRefs
 )
 
 type diffTab struct {
@@ -73,6 +74,8 @@ type diffTab struct {
 	RelPath       string
 	Staged        bool
 	StashRef      string
+	CompareBase   string
+	CompareTarget string
 	Result        *git.FileDiffResult
 	MultiFiles    []git.FileDiffData
 	FocusHunk     int
@@ -336,54 +339,62 @@ type App struct {
 	permTickID         string
 
 	// Phase 3: Full Git engine, Branch Tree, Branch/Worktree Picker, Bezier Diff, Blame & IDEA 3-Way Merge
-	gitRepo              *git.Repo
-	gitStatus            git.StatusSnapshot
-	gitLocalBranches     []git.BranchInfo
-	gitRemoteBranches    []git.BranchInfo
-	gitTags              []string
-	gitWorktrees         []git.WorktreeInfo
-	gitCommits           []git.Commit
-	gitSelectedSHA       string
-	gitSelectedFiles     []git.CommitFile
-	gitBranchFilter      string
-	gitLogQuery          string
-	gitLogAuthorFilter   string
-	gitLogDateFilter     string
-	gitLogPathFilter     string
-	gitLogAuthors        []string
-	gitNumStatStaged     map[string]git.LineStat
-	gitNumStatUnstaged   map[string]git.LineStat
-	gitWorktreesExpanded bool
-	gitStashesExpanded   bool
-	gitCommitMsg         string
-	gitAmend             bool
-	branchTreeOpen       bool
-	btCollapsed          map[string]bool
-	branchPickerOpen     bool
-	branchPickerQuery    string
-	newBranchOpen        bool
-	newBranchIsWT        bool
-	newBranchName        string
-	newBranchBase        string
-	newBranchCheckout    bool
-	newBranchWTPath      string
-	gitDiffRelPath       string
-	gitDiffStaged        bool
-	gitDiffResult        *git.FileDiffResult
-	gitDiffFocusHunk     int
-	diffUndoStack        []diffUndoEntry
-	diffRedoStack        []diffUndoEntry
-	gitBlameByFile       map[string][]git.BlameLine
-	gitBlameLoading      map[string]bool
-	conflictsModalOpen   bool
-	cfSelectedRel        string
-	ideaMergeOpen        bool
-	ideaMergeRelPath     string
-	ideaMergeFile        *git.MergeFile
-	ideaMergeInitial     []git.MergeHunk
-	ideaMergeUndo        [][]git.MergeHunk
-	ideaMergeErr         string
-	ideaMergeFocusIdx    int
+	gitRepo               *git.Repo
+	activeGitRoot         string
+	gitStatusByRoot       map[string]git.StatusSnapshot
+	gitStatus             git.StatusSnapshot
+	gitLocalBranches      []git.BranchInfo
+	gitRemoteBranches     []git.BranchInfo
+	gitTags               []string
+	gitWorktrees          []git.WorktreeInfo
+	gitCommits            []git.Commit
+	gitSelectedSHA        string
+	gitSelectedFiles      []git.CommitFile
+	gitBranchFilter       string
+	gitLogQuery           string
+	gitLogAuthorFilter    string
+	gitLogDateFilter      string
+	gitLogPathFilter      string
+	gitLogAuthors         []string
+	gitNumStatStaged      map[string]git.LineStat
+	gitNumStatUnstaged    map[string]git.LineStat
+	gitWorktreesExpanded  bool
+	gitStashesExpanded    bool
+	gitCommitMsg          string
+	gitAmend              bool
+	branchTreeOpen        bool
+	btCollapsed           map[string]bool
+	branchPickerOpen      bool
+	branchPickerQuery     string
+	branchPickerSelected  string
+	branchPickerSelRemote bool
+	branchPickerCollapsed map[string]bool
+	branchRenameOpen      bool
+	branchRenameOld       string
+	branchRenameNew       string
+	newBranchOpen         bool
+	newBranchIsWT         bool
+	newBranchName         string
+	newBranchBase         string
+	newBranchCheckout     bool
+	newBranchWTPath       string
+	gitDiffRelPath        string
+	gitDiffStaged         bool
+	gitDiffResult         *git.FileDiffResult
+	gitDiffFocusHunk      int
+	diffUndoStack         []diffUndoEntry
+	diffRedoStack         []diffUndoEntry
+	gitBlameByFile        map[string][]git.BlameLine
+	gitBlameLoading       map[string]bool
+	conflictsModalOpen    bool
+	cfSelectedRel         string
+	ideaMergeOpen         bool
+	ideaMergeRelPath      string
+	ideaMergeFile         *git.MergeFile
+	ideaMergeInitial      []git.MergeHunk
+	ideaMergeUndo         [][]git.MergeHunk
+	ideaMergeErr          string
+	ideaMergeFocusIdx     int
 
 	syncMu                sync.Mutex
 	syncTimers            map[string]*time.Timer
@@ -392,6 +403,8 @@ type App struct {
 	lastScrolledTabKey    string
 	lastTabBarOverflow    bool
 	formatterCustomInputs map[string]string
+	rootHandle            ui.Handle
+	ai                    aiUIState
 }
 
 // NewApp constructs a configured App ready for either live execution via Run or
@@ -432,6 +445,8 @@ func newApp(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit bool) *App {
 		settingsPage:          "general",
 		searchMask:            "",
 		gitRepo:               git.NewRepo(eng.RootDir()),
+		activeGitRoot:         eng.RootDir(),
+		gitStatusByRoot:       make(map[string]git.StatusSnapshot),
 		gitBranchFilter:       "ALL",
 		branchTreeOpen:        true,
 		btCollapsed:           make(map[string]bool),
@@ -453,6 +468,7 @@ func newApp(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit bool) *App {
 	eng.SetMCPPolicy(cfg.MCPMode, false)
 	eng.ConfigureLSPs(cfg.BuildLSPConfigs())
 	a.applyFormatterConfig(eng)
+	a.initAI()
 	config.RecordRecentWorkspace(&a.cfg, eng.RootDir())
 	_ = config.Save(cfgPath, a.cfg)
 	if cfgPath == config.DefaultPath() {
@@ -478,7 +494,35 @@ func (a *App) restoreSession() bool {
 		return false
 	}
 	sess := config.LoadSession(a.eng.RootDir())
-	if sess == nil || len(sess.OpenFiles) == 0 {
+	if sess == nil {
+		return false
+	}
+	// Restore any attached multi-root workspace folders first so saved cross-root
+	// open tabs and split tabs resolve cleanly.
+	restoredExtra := false
+	for _, extraDir := range sess.ExtraRoots {
+		extraDir = strings.TrimSpace(extraDir)
+		if extraDir == "" {
+			continue
+		}
+		if info, err := os.Stat(extraDir); err == nil && info.IsDir() {
+			if root, added, addErr := a.eng.AddWorkspaceRoot(extraDir); addErr == nil && added {
+				a.expandedDirs[root.Name] = true
+				restoredExtra = true
+			}
+		}
+	}
+	if a.eng.IsMultiRoot() {
+		for _, r := range a.eng.WorkspaceRoots() {
+			a.expandedDirs[r.Name] = true
+		}
+		if restoredExtra {
+			a.refreshFiles()
+			a.refreshGit()
+			a.updateWindowWorkspaceTitle()
+		}
+	}
+	if len(sess.OpenFiles) == 0 {
 		return false
 	}
 	if sess.SidebarWidth >= 180 && sess.SidebarWidth <= 480 {
@@ -500,11 +544,29 @@ func (a *App) restoreSession() bool {
 	}
 	a.showGitLog = sess.GitLogOpen
 	a.bottomTab = sess.BottomTab
+	if sess.ShowAI != nil {
+		a.ai.show = *sess.ShowAI
+	}
+	if sess.AIWidth >= aiSidebarMinW && sess.AIWidth <= aiSidebarMaxW {
+		a.ai.width = sess.AIWidth
+	}
+	if sess.ActiveAISessionID != "" && a.ai.mgr != nil {
+		if rt := a.ai.mgr.GetRuntime(a.eng.RootDir(), sess.ActiveAISessionID); rt != nil && rt.Session != nil {
+			a.ai.activeID = rt.Session.ID
+		}
+	}
+
+	resolveSaved := func(rel string) string {
+		if abs, _, err := a.eng.ResolvePath(rel); err == nil && abs != "" {
+			return abs
+		}
+		return filepath.Clean(filepath.Join(a.eng.RootDir(), filepath.FromSlash(rel)))
+	}
 
 	openedAny := false
 	restoredUnsaved := 0
 	for _, rel := range sess.OpenFiles {
-		abs := filepath.Clean(filepath.Join(a.eng.RootDir(), filepath.FromSlash(rel)))
+		abs := resolveSaved(rel)
 		if _, err := os.Stat(abs); err != nil {
 			continue
 		}
@@ -529,13 +591,13 @@ func (a *App) restoreSession() bool {
 	}
 	if len(sess.SplitRightTabs) > 0 {
 		for _, rel := range sess.SplitRightTabs {
-			abs := filepath.Clean(filepath.Join(a.eng.RootDir(), filepath.FromSlash(rel)))
+			abs := resolveSaved(rel)
 			if _, err := os.Stat(abs); err == nil {
 				a.openInSplit(abs)
 			}
 		}
 		if sess.ActiveSplitTab != "" {
-			abs := filepath.Clean(filepath.Join(a.eng.RootDir(), filepath.FromSlash(sess.ActiveSplitTab)))
+			abs := resolveSaved(sess.ActiveSplitTab)
 			if _, err := os.Stat(abs); err == nil {
 				a.openInSplit(abs)
 			}
@@ -549,19 +611,22 @@ func (a *App) restoreSession() bool {
 		)
 	}
 	if sess.ActiveFile != "" {
-		abs := filepath.Clean(filepath.Join(a.eng.RootDir(), filepath.FromSlash(sess.ActiveFile)))
+		abs := resolveSaved(sess.ActiveFile)
 		if slices.Contains(a.openOrder, abs) {
 			a.activeAbs = abs
 		}
 	}
 	for _, rel := range sess.RecentFiles {
-		abs := filepath.Clean(filepath.Join(a.eng.RootDir(), filepath.FromSlash(rel)))
+		abs := resolveSaved(rel)
 		if _, err := os.Stat(abs); err == nil && !slices.Contains(a.recentFiles, abs) {
 			a.recentFiles = append(a.recentFiles, abs)
 		}
 	}
 	if a.activeAbs == "" && len(a.openOrder) > 0 {
 		a.activeAbs = a.openOrder[0]
+	}
+	if a.activeAbs != "" {
+		a.syncGitRootForAbsPath(a.activeAbs)
 	}
 	return true
 }
@@ -572,7 +637,9 @@ func (a *App) saveSession() {
 	}
 	showSB := a.showSidebar
 	showBot := a.showBottom
+	showAI := a.ai.show
 	sess := config.WorkspaceSession{
+		ExtraRoots:          a.eng.ExtraRootDirs(),
 		Cursors:             make(map[string]config.CursorPos, len(a.openOrder)),
 		SidebarWidth:        a.sidebarWidth,
 		TerminalHeight:      a.bottomHeight,
@@ -583,13 +650,19 @@ func (a *App) saveSession() {
 		ShowSidebar:         &showSB,
 		ShowBottom:          &showBot,
 		BottomTab:           a.bottomTab,
+		ShowAI:              &showAI,
+		AIWidth:             a.ai.width,
+		ActiveAISessionID:   a.ai.activeID,
 	}
 	if a.cfg.HotExit {
 		sess.UnsavedBuffers = make(map[string]string)
 	}
 	for _, abs := range a.openOrder {
-		if tab, ok := a.tabs[abs]; ok && tab.doc != nil && !strings.HasPrefix(tab.doc.RelPath, "..") {
-			rel := filepath.ToSlash(tab.doc.RelPath)
+		if tab, ok := a.tabs[abs]; ok && tab.doc != nil {
+			rel := a.eng.VirtualRelPath(abs)
+			if strings.HasPrefix(rel, "..") {
+				continue
+			}
 			sess.OpenFiles = append(sess.OpenFiles, rel)
 			pos := tab.editor.CursorPos()
 			sess.Cursors[rel] = config.CursorPos{Line: pos.Line, Col: pos.Col}
@@ -603,18 +676,19 @@ func (a *App) saveSession() {
 	}
 	if a.splitOpen && len(a.splitOpenOrder) > 0 {
 		for _, abs := range a.splitOpenOrder {
-			if rel, err := filepath.Rel(a.eng.RootDir(), abs); err == nil && !strings.HasPrefix(rel, "..") {
-				relSlash := filepath.ToSlash(rel)
-				sess.SplitRightTabs = append(sess.SplitRightTabs, relSlash)
+			rel := a.eng.VirtualRelPath(abs)
+			if !strings.HasPrefix(rel, "..") {
+				sess.SplitRightTabs = append(sess.SplitRightTabs, rel)
 				if abs == a.splitAbs {
-					sess.ActiveSplitTab = relSlash
+					sess.ActiveSplitTab = rel
 				}
 			}
 		}
 	}
 	for _, abs := range a.recentFiles {
-		if rel, err := filepath.Rel(a.eng.RootDir(), abs); err == nil && !strings.HasPrefix(rel, "..") {
-			sess.RecentFiles = append(sess.RecentFiles, filepath.ToSlash(rel))
+		rel := a.eng.VirtualRelPath(abs)
+		if !strings.HasPrefix(rel, "..") {
+			sess.RecentFiles = append(sess.RecentFiles, rel)
 		}
 	}
 	_ = config.SaveSession(a.eng.RootDir(), sess)
@@ -786,6 +860,103 @@ func (a *App) runFilesRefresh(eng *engine.Engine, win *mygo.Window) {
 	}
 }
 
+func (a *App) activeProjectRoot() string {
+	if a.eng == nil {
+		return ""
+	}
+	if a.activeAbs != "" {
+		return a.eng.RootDirForPath(a.activeAbs)
+	}
+	return a.eng.RootDir()
+}
+
+func (a *App) resolveTreeAbsPath(rel string) string {
+	if a.eng == nil {
+		return filepath.Clean(rel)
+	}
+	if abs, _, err := a.eng.ResolvePath(rel); err == nil && abs != "" {
+		return abs
+	}
+	return filepath.Clean(filepath.Join(a.eng.RootDir(), filepath.FromSlash(rel)))
+}
+
+func sameWorkspaceDir(a, b string) bool {
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if ca == cb {
+		return true
+	}
+	ra, errA := filepath.EvalSymlinks(ca)
+	rb, errB := filepath.EvalSymlinks(cb)
+	return errA == nil && errB == nil && filepath.Clean(ra) == filepath.Clean(rb)
+}
+
+func (a *App) activeGitRootDir() string {
+	if a.gitRepo != nil && a.gitRepo.Root() != "" {
+		if a.activeGitRoot != "" && sameWorkspaceDir(a.activeGitRoot, a.gitRepo.Root()) {
+			return a.activeGitRoot
+		}
+		return a.gitRepo.Root()
+	}
+	if a.activeGitRoot != "" {
+		return a.activeGitRoot
+	}
+	if a.eng != nil {
+		return a.eng.RootDir()
+	}
+	return ""
+}
+
+// gitRepoPathFor resolves a workspace virtual relative path or absolute path into
+// its owning root directory and repo-local slash relative path for Git operations.
+func (a *App) gitRepoPathFor(relOrAbs string) (string, string) {
+	if a.eng == nil {
+		return a.activeGitRootDir(), filepath.ToSlash(relOrAbs)
+	}
+	abs := relOrAbs
+	if !filepath.IsAbs(abs) {
+		abs = a.resolveTreeAbsPath(relOrAbs)
+	}
+	if r, localRel, ok := a.eng.RootForAbsPath(abs); ok {
+		return r.Dir, localRel
+	}
+	return a.activeGitRootDir(), filepath.ToSlash(relOrAbs)
+}
+
+func (a *App) setActiveGitRoot(rootDir string) {
+	rootDir = filepath.Clean(strings.TrimSpace(rootDir))
+	if rootDir == "" {
+		return
+	}
+	if filepath.Clean(a.activeGitRoot) == rootDir && a.gitRepo != nil {
+		return
+	}
+	a.activeGitRoot = rootDir
+	a.gitRepo = git.NewRepo(rootDir)
+	a.gitBranchFilter = "ALL"
+	a.gitLogPathFilter = ""
+	a.gitSelectedSHA = ""
+	a.gitSelectedFiles = nil
+	a.gitDiffResult = nil
+	a.gitBlameByFile = make(map[string][]git.BlameLine)
+	a.gitBlameLoading = make(map[string]bool)
+	if st, ok := a.gitStatusByRoot[rootDir]; ok {
+		a.gitStatus = st
+	}
+	a.refreshGit()
+	a.scheduleGitAutoFetch()
+}
+
+func (a *App) syncGitRootForAbsPath(absPath string) {
+	if a.eng == nil || !a.eng.IsMultiRoot() || absPath == "" {
+		return
+	}
+	if r, _, ok := a.eng.RootForAbsPath(absPath); ok {
+		if filepath.Clean(a.activeGitRoot) != filepath.Clean(r.Dir) {
+			a.setActiveGitRoot(r.Dir)
+		}
+	}
+}
+
 func (a *App) activeRelPath() string {
 	if tab := a.currentTab(); tab != nil {
 		return tab.doc.RelPath
@@ -817,6 +988,7 @@ func (a *App) openFileTab(path string) {
 		a.openOrder = append(a.openOrder, tab.doc.AbsPath)
 	}
 	a.recordTabVisit(tab.doc.AbsPath)
+	a.syncGitRootForAbsPath(tab.doc.AbsPath)
 	if a.cfg.AutoFollowTree {
 		a.revealFileInTree(tab.doc.RelPath)
 	} else {
@@ -849,6 +1021,7 @@ func (a *App) openFilePreview(path string) {
 		}
 		a.activeAbs = abs
 		a.recordTabVisit(abs)
+		a.syncGitRootForAbsPath(abs)
 		return
 	}
 	// Replace existing unmodified provisional tab in-place if present.
@@ -859,6 +1032,7 @@ func (a *App) openFilePreview(path string) {
 				a.provisionalAbs = abs
 				a.activeAbs = abs
 				a.recordTabVisit(abs)
+				a.syncGitRootForAbsPath(abs)
 				return
 			}
 		}
@@ -867,6 +1041,7 @@ func (a *App) openFilePreview(path string) {
 	a.provisionalAbs = abs
 	a.activeAbs = abs
 	a.recordTabVisit(abs)
+	a.syncGitRootForAbsPath(abs)
 }
 
 // openInSplit opens path in the right Split Editor pane with an independent
@@ -998,15 +1173,26 @@ func (a *App) ensureTab(path string) (*editorTab, error) {
 // loadHeadDiffBase asynchronously loads the Git HEAD content of tab's file into
 // editor.DiffBase so gutter added/modified/deleted bars persist after ⌘S just like Winc/GoLand.
 func (a *App) loadHeadDiffBase(tab *editorTab) {
-	if tab == nil || tab.headLoaded || !a.gitStatus.IsRepo || a.gitRepo == nil {
+	if tab == nil || tab.headLoaded {
 		return
+	}
+	repoRoot, rel := a.gitRepoPathFor(tab.doc.AbsPath)
+	if rel == "" || strings.HasPrefix(rel, "..") {
+		return
+	}
+	var repo *git.Repo
+	if a.gitRepo != nil && filepath.Clean(a.gitRepo.Root()) == filepath.Clean(repoRoot) {
+		if !a.gitStatus.IsRepo {
+			return
+		}
+		repo = a.gitRepo
+	} else {
+		if st, ok := a.gitStatusByRoot[filepath.Clean(repoRoot)]; ok && !st.IsRepo {
+			return
+		}
+		repo = git.NewRepo(repoRoot)
 	}
 	tab.headLoaded = true
-	rel := filepath.ToSlash(tab.doc.RelPath)
-	if strings.HasPrefix(rel, "..") {
-		return
-	}
-	repo := a.gitRepo
 	if a.win == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -1089,6 +1275,9 @@ func (a *App) bindEditorCallbacksForState(tab *editorTab, st *editor.State) {
 
 	st.ContextMenu = func(m *ui.Menu) {
 		m.Separator()
+		if m.Item("✨ 发送选区到 AI 侧栏").Trailing(a.shortcutHint(keymap.ActionSendSelectionToAI)).Chosen() {
+			a.sendSelectionToAI(nil)
+		}
 		if m.Item("快速修复 / 自动导包").Trailing(a.shortcutHint(keymap.ActionShowIntentionActions)).Chosen() {
 			sel := st.Selection()
 			a.openQuickFixRange(doc, sel.Anchor, sel.Head)
@@ -1420,6 +1609,7 @@ func (a *App) stopAllTimers() {
 		delete(a.autoSaveTimers, k)
 	}
 	a.syncMu.Unlock()
+	a.stopGitAutoFetch()
 }
 
 // maybeAutoSaveOnFocusLeave saves dirty buffers when AutoSaveMode is "onFocusChange".
@@ -1570,7 +1760,15 @@ func (a *App) openGitLogPanel() {
 }
 
 func (a *App) openFileHistory(relPath string) {
-	a.gitLogPathFilter = filepath.ToSlash(relPath)
+	rel := filepath.ToSlash(relPath)
+	if a.eng != nil && a.eng.IsMultiRoot() {
+		repoRoot, localRel := a.gitRepoPathFor(rel)
+		if filepath.Clean(a.activeGitRoot) != filepath.Clean(repoRoot) {
+			a.setActiveGitRoot(repoRoot)
+		}
+		rel = localRel
+	}
+	a.gitLogPathFilter = rel
 	a.showGitLog = true
 	a.refreshGit()
 }
@@ -1708,6 +1906,41 @@ func (a *App) openStashDiffTab(stashRef string) {
 	a.loadGitDiffIntoTab(target)
 }
 
+func (a *App) openCompareRefsDiffTab(baseRef, targetRef string) {
+	baseRef = strings.TrimSpace(baseRef)
+	targetRef = strings.TrimSpace(targetRef)
+	if baseRef == "" {
+		baseRef = "HEAD"
+	}
+	if targetRef == "" {
+		return
+	}
+	key := "diff:cmpref:" + baseRef + ".." + targetRef
+	var target *diffTab
+	for _, dt := range a.diffTabs {
+		if dt.Key == key {
+			target = dt
+			break
+		}
+	}
+	if target == nil {
+		target = &diffTab{
+			Key:           key,
+			Kind:          diffTabCompareRefs,
+			Title:         baseRef + " ↔ " + targetRef,
+			CompareBase:   baseRef,
+			CompareTarget: targetRef,
+			ExpandedGaps:  make(map[string]bool),
+			SelectedLines: make(map[string]map[int]bool),
+			Loading:       true,
+		}
+		a.diffTabs = append(a.diffTabs, target)
+	}
+	a.activeDiffKey = target.Key
+	a.page = 1
+	a.loadGitDiffIntoTab(target)
+}
+
 func (a *App) loadGitDiffIntoTab(dt *diffTab) {
 	if dt == nil || a.gitRepo == nil {
 		return
@@ -1724,6 +1957,9 @@ func (a *App) loadGitDiffIntoTab(dt *diffTab) {
 			return nil, files, nil, err
 		case diffTabStash:
 			_, files, err := a.gitRepo.StashDiff(ctx, dt.StashRef)
+			return nil, files, nil, err
+		case diffTabCompareRefs:
+			files, err := a.gitRepo.CompareRefsDiff(ctx, dt.CompareBase, dt.CompareTarget, ignoreWS)
 			return nil, files, nil, err
 		default:
 			res, err := a.gitRepo.FileDiffWithOptions(ctx, dt.RelPath, dt.Staged, git.DiffOptions{
@@ -1790,9 +2026,9 @@ func (a *App) focusedEditor(tab *editorTab) (*editorTab, *editor.State) {
 func (a *App) hasBlockingModal() bool {
 	return a.quickOpen || a.cmdPaletteOpen || a.symbolPickerOpen || a.renameOpen ||
 		a.quickFixOpen || a.projectPickerOpen || a.searchDialogOpen || a.usagesOpen ||
-		a.branchPickerOpen || a.newBranchOpen || a.conflictsModalOpen || a.ideaMergeOpen ||
+		a.branchPickerOpen || a.newBranchOpen || a.branchRenameOpen || a.conflictsModalOpen || a.ideaMergeOpen ||
 		a.tabSwitcherOpen || a.settingsOpen || a.dirtyCloseOpen || a.gotoLineOpen ||
-		a.smartStepOpen || a.breakpointsOpen || a.aiReviewOpen || a.wsSymbolsOpen || a.bookmarksOpen ||
+		a.smartStepOpen || a.breakpointsOpen || a.aiReviewOpen || a.ai.importOpen || a.wsSymbolsOpen || a.bookmarksOpen ||
 		a.runConfigOpen || a.recentFilesOpen || a.peekDefOpen || a.treeDeleteConfirm
 }
 
@@ -2273,6 +2509,13 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	if c.Shortcut(ui.Cmd, ui.KeyBackslash) {
 		a.toggleSplitPane()
 	}
+	// Built-in AI Agent Sidebar (⌘I) & Send Selection to AI (⇧⌘L)
+	if triggered(keymap.ActionToggleAI) {
+		a.toggleAISidebar(c)
+	}
+	if triggered(keymap.ActionSendSelectionToAI) {
+		a.sendSelectionToAI(c)
+	}
 	if triggered(keymap.ActionGotoLine) && tab != nil {
 		a.gotoLineOpen = true
 		pos := tab.editor.CursorPos()
@@ -2313,7 +2556,8 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 				a.activeDiffKey = ""
 				a.page = 0
 			} else if a.gitStatus.IsRepo {
-				a.openDiffTab(filepath.ToSlash(tab.doc.RelPath), false)
+				_, localRel := a.gitRepoPathFor(tab.doc.AbsPath)
+				a.openDiffTab(localRel, false)
 			} else {
 				a.page = 1 - a.page
 			}
@@ -2633,7 +2877,7 @@ func (a *App) view(c *ui.Context) {
 	}
 
 	// Root window container on recessed Winc FrameBg with Finder Drag & Drop support
-	root := ui.Box(c.Key("gode-root")).Fill().Background(p.FrameBg)
+	root := ui.Box(c.Key("gode-root")).Bind(&a.rootHandle).Fill().Background(p.FrameBg)
 	if dropped := root.DroppedFiles(); len(dropped) > 0 {
 		a.handleDroppedFiles(dropped)
 	}
@@ -2665,6 +2909,22 @@ func (a *App) view(c *ui.Context) {
 						tab = a.currentTab()
 						a.workspaceColumn(c, p, tab)
 					})
+
+					// Right-docked Native AI Agent Island (v2)
+					aiTrans := theme.SidebarTransition()
+					if a.ai.dragging {
+						aiTrans = theme.NoTransition()
+					}
+					if a.ai.show {
+						a.ai.dragging = wincVerticalSash(c, p, "ai-sidebar-sash", &a.ai.width,
+							aiSidebarMinW, aiSidebarMaxW, aiSidebarDefaultW, true)
+						ui.Box(c.Key("ai-sidebar-island")).Width(a.ai.width).Shrink(0).FillHeight().
+							Transition(aiTrans).Children(func() {
+							a.aiSidebarView(c, p)
+						})
+					} else {
+						a.ai.dragging = false
+					}
 				})
 			}
 
@@ -2805,6 +3065,9 @@ func (a *App) view(c *ui.Context) {
 	if a.newBranchOpen {
 		a.newBranchModal(c, p)
 	}
+	if a.branchRenameOpen {
+		a.branchRenameModal(c, p)
+	}
 	if a.conflictsModalOpen {
 		a.conflictsDialogModal(c, p)
 	}
@@ -2834,6 +3097,9 @@ func (a *App) view(c *ui.Context) {
 	}
 	if a.aiReviewOpen {
 		a.aiReviewModal(c, p)
+	}
+	if a.ai.importOpen {
+		a.aiImportHistoryModal(c, p)
 	}
 	if a.wsSymbolsOpen {
 		a.workspaceSymbolsModal(c, p)

@@ -15,32 +15,46 @@ import (
 )
 
 // ListWorkspaceDirs returns relative slash-separated paths of directories in the
-// workspace (including empty folders and skipped top-level folders like .codegraph
-// or node_modules, excluding .git) so the Winc-style explorer shows the exact
-// real folder structure.
+// workspace across all attached roots (including empty folders and skipped
+// top-level folders like .codegraph or node_modules, excluding .git) so the
+// explorer shows the exact real folder structure.
 func (e *Engine) ListWorkspaceDirs() []string {
+	roots := e.WorkspaceRoots()
+	multi := len(roots) > 1
 	var dirs []string
-	_ = filepath.WalkDir(e.rootDir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || !d.IsDir() || path == e.rootDir {
-			return nil
+	for _, r := range roots {
+		if multi {
+			dirs = append(dirs, r.Name)
 		}
 		if len(dirs) >= maxWorkspaceWalkEntries {
-			return filepath.SkipAll
+			break
 		}
-		name := d.Name()
-		if name == ".git" {
-			return filepath.SkipDir
-		}
-		rel, err := filepath.Rel(e.rootDir, path)
-		if err != nil {
+		_ = filepath.WalkDir(r.Dir, func(path string, d fs.DirEntry, err error) error {
+			if err != nil || !d.IsDir() || path == r.Dir {
+				return nil
+			}
+			if len(dirs) >= maxWorkspaceWalkEntries {
+				return filepath.SkipAll
+			}
+			name := d.Name()
+			if name == ".git" {
+				return filepath.SkipDir
+			}
+			rel, err := filepath.Rel(r.Dir, path)
+			if err != nil {
+				return nil
+			}
+			relSlash := filepath.ToSlash(rel)
+			if multi {
+				relSlash = r.Name + "/" + relSlash
+			}
+			dirs = append(dirs, relSlash)
+			if shouldSkipWorkspaceDir(r.Dir, name) {
+				return filepath.SkipDir
+			}
 			return nil
-		}
-		dirs = append(dirs, filepath.ToSlash(rel))
-		if shouldSkipWorkspaceDir(e.rootDir, name) {
-			return filepath.SkipDir
-		}
-		return nil
-	})
+		})
+	}
 	return dirs
 }
 
@@ -49,33 +63,74 @@ func (e *Engine) ensureWithinRoot(relPath string) (string, string, error) {
 	if relPath == "" {
 		return "", "", errors.New("名称不能为空")
 	}
+	roots := e.WorkspaceRoots()
+	multi := len(roots) > 1
+
+	var targetRoot WorkspaceRoot
 	var abs string
+	matchedRoot := false
+
 	if filepath.IsAbs(relPath) {
 		// Absolute paths are honored as-is (MCP agents often pass them) and must still
-		// land inside the workspace; never re-root them under e.rootDir.
+		// land inside one of the workspace roots; never re-root them under e.rootDir.
 		abs = filepath.Clean(relPath)
+		if r, localRel, ok := e.RootForAbsPath(abs); ok {
+			if localRel == "" {
+				return "", "", errors.New("不能直接操作工作区根目录")
+			}
+			targetRoot = r
+			matchedRoot = true
+		}
 	} else {
-		abs = filepath.Clean(filepath.Join(e.rootDir, filepath.FromSlash(relPath)))
+		slash := strings.TrimPrefix(filepath.ToSlash(relPath), "./")
+		slash = strings.TrimSuffix(slash, "/")
+		if multi {
+			head, rest, hasRest := strings.Cut(slash, "/")
+			for _, r := range roots {
+				if head == r.Name {
+					if !hasRest || strings.TrimSpace(rest) == "" {
+						return "", "", errors.New("不能直接操作工作区根目录")
+					}
+					targetRoot = r
+					abs = filepath.Clean(filepath.Join(r.Dir, filepath.FromSlash(rest)))
+					matchedRoot = true
+					break
+				}
+			}
+		}
+		if !matchedRoot {
+			targetRoot = roots[0]
+			abs = filepath.Clean(filepath.Join(targetRoot.Dir, filepath.FromSlash(relPath)))
+			matchedRoot = true
+		}
 	}
-	rel, err := filepath.Rel(e.rootDir, abs)
+	if !matchedRoot {
+		return "", "", errors.New("路径超出当前工作区范围")
+	}
+
+	rel, err := filepath.Rel(targetRoot.Dir, abs)
 	if err != nil || strings.HasPrefix(rel, "..") || rel == "." {
 		return "", "", errors.New("路径超出当前工作区范围")
 	}
 	// Rebuild from the root so case-insensitive matches (Windows) keep canonical casing.
-	abs = filepath.Join(e.rootDir, rel)
-	if err := e.ensureParentResolvesWithinRoot(abs); err != nil {
+	abs = filepath.Join(targetRoot.Dir, rel)
+	if err := ensureParentResolvesWithinDir(targetRoot.Dir, abs); err != nil {
 		return "", "", err
 	}
-	return abs, filepath.ToSlash(rel), nil
+	virtRel := filepath.ToSlash(rel)
+	if multi {
+		virtRel = targetRoot.Name + "/" + virtRel
+	}
+	return abs, virtRel, nil
 }
 
-// ensureParentResolvesWithinRoot rejects paths whose parent directory chain escapes
-// the workspace through a symlink (e.g. `link -> /outside` makes `link/x` lexically
+// ensureParentResolvesWithinDir rejects paths whose parent directory chain escapes
+// rootDir through a symlink (e.g. `link -> /outside` makes `link/x` lexically
 // "inside" but physically outside). Only the parent chain is resolved: the final
 // element is left alone so renaming or deleting a symlink entry affects just the link.
 // Both sides are resolved so roots behind symlinks (macOS /var -> /private/var) match.
-func (e *Engine) ensureParentResolvesWithinRoot(abs string) error {
-	realRoot, err := filepath.EvalSymlinks(e.rootDir)
+func ensureParentResolvesWithinDir(rootDir, abs string) error {
+	realRoot, err := filepath.EvalSymlinks(rootDir)
 	if err != nil {
 		return fmt.Errorf("无法解析工作区根目录: %w", err)
 	}
@@ -224,11 +279,7 @@ func (e *Engine) RenamePath(oldRel, newRel string) (string, error) {
 		if k != oldAbs {
 			suffix := strings.TrimPrefix(k, oldPrefix)
 			targetAbs = filepath.Clean(filepath.Join(newAbs, suffix))
-			if rel, rErr := filepath.Rel(e.rootDir, targetAbs); rErr == nil {
-				targetRel = filepath.ToSlash(rel)
-			} else {
-				targetRel = targetAbs
-			}
+			targetRel = e.VirtualRelPath(targetAbs)
 		}
 		wasActive := e.activeFile == k
 		toMove = append(toMove, movedDoc{
@@ -353,16 +404,28 @@ func (e *Engine) ClearAgentEdited(absPath string) {
 	clean := filepath.Clean(absPath)
 	e.mu.Lock()
 	delete(e.aiEdited, clean)
+	delete(e.aiBaselines, clean)
 	e.mu.Unlock()
 	e.notifyChange()
 }
 
-// RevertAgentEdit restores doc.Buffer back to its baseline Original content and clears the AI badge.
+// RevertAgentEdit restores absPath back to its pre-AI snapshot (preserving any
+// unsaved user edits that existed before AI ran, or removing files created by AI)
+// and clears the AI badge. Falls back to doc.Original if no snapshot was captured.
 func (e *Engine) RevertAgentEdit(absPath string) error {
 	clean := filepath.Clean(absPath)
 	e.mu.RLock()
+	snap := e.aiBaselines[clean]
 	doc, ok := e.docs[clean]
 	e.mu.RUnlock()
+	if snap != nil {
+		sc := *snap
+		if err := e.restoreFileSnapshot(&sc); err != nil {
+			return err
+		}
+		e.notifyChange()
+		return nil
+	}
 	if !ok {
 		return errors.New("document not open")
 	}
@@ -392,6 +455,7 @@ func (e *Engine) AcceptAllAgentEdits() int {
 	e.mu.Lock()
 	n := len(e.aiEdited)
 	e.aiEdited = make(map[string]bool)
+	e.aiBaselines = make(map[string]*FileSnapshot)
 	e.mu.Unlock()
 	if n > 0 {
 		e.notifyChange()
@@ -416,8 +480,9 @@ func (e *Engine) RevertAllAgentEdits() (int, error) {
 }
 
 // AgentEditedLineRanges computes exact contiguous 0-based line spans in doc.Buffer
-// that were inserted or modified relative to doc.Original (using prefix/suffix trim
-// + LCS line diff so shifted unchanged lines below an insertion are NOT highlighted).
+// that were inserted or modified relative to the pre-AI snapshot baseline (falling
+// back to doc.Original when no snapshot exists), so user's own unsaved edits are
+// never confused with AI changes.
 func (e *Engine) AgentEditedLineRanges(absPath string) [][2]int {
 	clean := filepath.Clean(absPath)
 	e.mu.RLock()
@@ -426,12 +491,21 @@ func (e *Engine) AgentEditedLineRanges(absPath string) [][2]int {
 		return nil
 	}
 	doc, ok := e.docs[clean]
+	snap := e.aiBaselines[clean]
 	e.mu.RUnlock()
-	if !ok || doc == nil || doc.Original == nil {
+	if !ok || doc == nil {
+		return nil
+	}
+	var baseline string
+	if snap != nil {
+		baseline = snap.PreContent
+	} else if doc.Original != nil {
+		baseline = doc.Original.String()
+	} else {
 		return nil
 	}
 	return diffChangedNewLineSpans(
-		strings.Split(doc.Original.String(), "\n"),
+		strings.Split(baseline, "\n"),
 		strings.Split(doc.Buffer.String(), "\n"),
 	)
 }
