@@ -539,6 +539,31 @@ func (r *Repo) Fetch(ctx context.Context) error {
 	return err
 }
 
+// HasRemotes reports whether this repository has at least one configured Git remote.
+func (r *Repo) HasRemotes(ctx context.Context) bool {
+	out, err := r.run(ctx, "remote")
+	return err == nil && strings.TrimSpace(out) != ""
+}
+
+// FetchNonInteractive runs `git fetch --all --prune` with interactive prompts
+// disabled so background auto-fetch can never hang waiting for credentials.
+// Returns (false, nil) immediately when no remote is configured; stdout/stderr
+// are captured internally and never written to process logs.
+func (r *Repo) FetchNonInteractive(ctx context.Context) (bool, error) {
+	if !r.HasRemotes(ctx) {
+		return false, nil
+	}
+	env := []string{
+		"GIT_TERMINAL_PROMPT=0",
+		"GCM_INTERACTIVE=never",
+	}
+	if os.Getenv("GIT_SSH_COMMAND") == "" {
+		env = append(env, "GIT_SSH_COMMAND=ssh -o BatchMode=yes")
+	}
+	_, err := r.runWithEnv(ctx, env, "fetch", "--all", "--prune")
+	return true, err
+}
+
 func (r *Repo) Pull(ctx context.Context) error {
 	_, err := r.run(ctx, "pull")
 	return err

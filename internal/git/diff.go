@@ -320,6 +320,26 @@ func (r *Repo) StashDiff(ctx context.Context, stashRef string) (string, []FileDi
 	return out, parseMultiFileDiff(out, false), nil
 }
 
+// CompareRefsDiff returns parsed per-file diffs comparing baseRef to targetRef
+// (`git diff baseRef..targetRef`), used for IDEA-style "Compare with Current".
+func (r *Repo) CompareRefsDiff(ctx context.Context, baseRef, targetRef string, ignoreWS bool) ([]FileDiffData, error) {
+	baseRef = strings.TrimSpace(baseRef)
+	targetRef = strings.TrimSpace(targetRef)
+	if baseRef == "" || targetRef == "" {
+		return nil, fmt.Errorf("both base and target refs are required")
+	}
+	args := []string{"-c", "core.quotepath=false", "diff", "-U3", "--no-color"}
+	if ignoreWS {
+		args = append(args, "-w")
+	}
+	args = append(args, baseRef+".."+targetRef, "--")
+	out, err := r.run(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	return parseMultiFileDiff(out, false), nil
+}
+
 func (r *Repo) synthesizeUntrackedDiff(rel string) (FileDiffResult, bool) {
 	abs := filepath.Join(r.root, filepath.FromSlash(rel))
 	info, err := os.Stat(abs)
