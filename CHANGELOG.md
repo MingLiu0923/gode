@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.6.1 (2026-12-08)
+
+- **Large-Project LSP Navigation Reliability & Progress Feedback**: Removed forced `GOGC=50` and raised default `GOMEMLIMIT` from `300MiB` to `2GiB` on `gopls` to eliminate GC thrashing during initial workspace loading, widened LSP startup/navigation/refactor timeouts (`60s` start, `45s` jump/implementations/usages/rename, `30s` peek), added LSP `$/cancelRequest` + latest-wins navigation cancellation (`navSeq`/`navCancel`), wired `$/progress` work-done tracking into the status bar spinner & tooltip, bounded `vendor/` checks with context timeouts, and replaced raw `context deadline exceeded` errors with localized indexing feedback.
+- **Virtualized Multi-File & Single-File Diff Rendering**: Added pixel-exact file-, hunk-, and line-level viewport virtualization across both Split (with pinned gutters & horizontal scroll) and Inline Diff views (including All Changes, Stash, and expanded unchanged lines), raised the syntax-token cache cap from `2048` to `8192`, switched Diff Blame lookup to O(1) index/binary search, coalesced dense overview-bar ticks, eliminated redundant `Join`+`Split` copying in multi-file diff parsing, and added stale-load guarding with wider timeouts for large working trees.
+
 ## v0.6.0 (2026-12-08)
 
 - **Native AI Agent Sidebar, Pre-Turn Checkpoints & Inline Hunk Review**: Added a right-docked native AI Agent Island (`⌘I` / `Ctrl+I`, `⇧⌘L` send selection, Tests & gopls Quick Fix AI Fix) with per-turn Engine checkpoints (`↺ 回到此处`, preserving unsaved user edits), inline editor per-hunk `✓ 接受 / ✕ 撤销` controls, collapsible Review Tray, Sticky Approval Card (`review` / `auto` / `bypass` / `dontAsk`), `/` slash command palette (built-in + `.claude/commands/*.md` + `.agents/skills/*/SKILL.md` + live CLI/ACP commands), `@` IDE context chips (files, selection, LSP diagnostics, failing tests, Git diff, Delve paused stack/locals), full reasoning effort controls (`minimal`–`ultra`/`max`), ⚡ Fast Mode, and orthogonal Plan Mode (`⇧Tab`).
