@@ -42,6 +42,7 @@ jobs:
       - name: Run core tests with race detector
         run: |
           go test -race -count=1 \
+            ./internal/ai/... \
             ./internal/buildinfo/... \
             ./internal/cli/... \
             ./internal/config/... \
@@ -62,6 +63,7 @@ jobs:
       - name: Run core tests without race detector
         run: |
           go test -count=1 \
+            ./internal/ai/... \
             ./internal/buildinfo/... \
             ./internal/cli/... \
             ./internal/config/... \
@@ -96,7 +98,7 @@ jobs:
       - name: Run UI & core tests
         run: |
           CGO_ENABLED=0 go test -count=1 ./internal/ui/...
-          go test -race -count=1 ./internal/buildinfo/... ./internal/config/... ./internal/docfmt/... ./internal/engine/... ./internal/git/... ./internal/ipc/... ./internal/keymap/... ./internal/mcpserver/...
+          go test -race -count=1 ./internal/ai/... ./internal/buildinfo/... ./internal/config/... ./internal/docfmt/... ./internal/engine/... ./internal/git/... ./internal/ipc/... ./internal/keymap/... ./internal/mcpserver/...
 
       - name: Verify MyGo Linux build
         run: go tool mygo build -platform linux/amd64
@@ -124,7 +126,7 @@ jobs:
         shell: pwsh
         run: |
           $env:CGO_ENABLED = "0"
-          go test -count=1 ./internal/buildinfo/... ./internal/config/... ./internal/docfmt/... ./internal/keymap/... ./internal/theme/... ./internal/ui/...
+          go test -count=1 ./internal/ai/... ./internal/buildinfo/... ./internal/config/... ./internal/docfmt/... ./internal/keymap/... ./internal/theme/... ./internal/ui/...
 
       - name: Verify MyGo Windows build
         shell: pwsh

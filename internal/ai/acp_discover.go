@@ -432,7 +432,7 @@ func canonicalRealPath(path string) string {
 }
 
 func probeBinaryHelp(ctx context.Context, binPath, needle string) bool {
-	pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	pctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(pctx, binPath, "--help")
 	var buf bytes.Buffer

@@ -192,7 +192,7 @@ func (a *App) probeACPCLIsAsync(force bool) {
 	}
 	mgr := a.ai.mgr
 	run := func() []ai.DiscoveredACP {
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
 		return ai.DiscoverACPCLIs(ctx, ai.DiscoverACPOptions{
 			CustomACPs:   customs,

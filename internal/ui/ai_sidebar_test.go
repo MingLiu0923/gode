@@ -144,18 +144,19 @@ func TestAISidebarTogglePopoversAndSmallScreenAutoCollapse(t *testing.T) {
 	cleanupTestApp(t, app)
 	app.openFileTab(mainPath)
 
-	// Narrow window (< 1360px): opening AI sidebar via ⌘I should auto-collapse left file tree!
+	// Narrow window (< 1360px): opening AI sidebar via ToggleAI shortcut should auto-collapse left file tree!
 	tt := ui.NewTester(app.view, 1240, 820)
 	tt.Frame()
 	if !app.showSidebar {
 		t.Fatal("expected file tree sidebar open initially")
 	}
 
-	tt.Key(ui.Cmd, ui.KeyI)
+	aiMods, aiKey := testActionStroke(t, app, keymap.ActionToggleAI)
+	tt.Key(aiMods, aiKey)
 	tt.Advance(300 * time.Millisecond)
 	tt.Frame()
 	if !app.ai.show {
-		t.Fatal("expected ⌘I to open AI Agent sidebar")
+		t.Fatalf("expected %s to open AI Agent sidebar", keymap.FormatStroke(aiMods, aiKey))
 	}
 	if app.showSidebar {
 		t.Fatal("expected narrow window (<1360px) to auto-collapse left file tree when opening AI sidebar")
@@ -473,11 +474,12 @@ func TestAIGodeEntriesSelectionTestsQuickFixAndSettings(t *testing.T) {
 	tt.Advance(300 * time.Millisecond)
 	tt.Frame()
 
-	// 1. ⇧⌘L sends active selection/line as @ chip to AI sidebar!
-	tt.Key(ui.Cmd|ui.Shift, ui.KeyL)
+	// 1. SendSelectionToAI sends active selection/line as @ chip to AI sidebar!
+	selMods, selKey := testActionStroke(t, app, keymap.ActionSendSelectionToAI)
+	tt.Key(selMods, selKey)
 	tt.Frame()
 	if !app.ai.show || len(app.ai.attachments) == 0 {
-		t.Fatalf("expected ⇧⌘L to open AI sidebar and attach selection chip; show=%v att=%v", app.ai.show, app.ai.attachments)
+		t.Fatalf("expected %s to open AI sidebar and attach selection chip; show=%v att=%v", keymap.FormatStroke(selMods, selKey), app.ai.show, app.ai.attachments)
 	}
 
 	// 2. Failing test -> "AI 修复" button in Tests panel attaches failure context!
