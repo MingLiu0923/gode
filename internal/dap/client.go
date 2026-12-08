@@ -120,6 +120,10 @@ type Client struct {
 	// paused-state refresh that started before the resume is discarded as stale.
 	resumeSeq uint64
 
+	// attached reports an attach session: the debuggee is not ours, so disconnect
+	// detaches from it instead of terminating it.
+	attached bool
+
 	onChange func(Snapshot)
 	closing  atomic.Bool
 	closed   atomic.Bool
@@ -430,6 +434,7 @@ func newClient(absRoot string, cfg LaunchConfig, cmd *exec.Cmd, conn net.Conn, t
 		reader:        bufio.NewReaderSize(conn, 64*1024),
 		pending:       make(map[int]chan pendingResp),
 		initializedCh: make(chan struct{}),
+		attached:      cfg.Mode == "attach" || cfg.ProcessID > 0,
 		onChange:      onChange,
 		done:          make(chan struct{}),
 		// "starting" until Delve has built the program and let it run (markLaunched).
@@ -891,14 +896,15 @@ func (c *Client) ExpandVariable(ctx context.Context, varRef int) ([]Variable, er
 	return out, nil
 }
 
-// Close terminates the debug session gracefully by sending a DAP disconnect
-// request before marking the client closed and reaping the dlv subprocess.
+// Close ends the debug session gracefully by sending a DAP disconnect request (which
+// terminates a launched debuggee but only detaches from an attached process) before
+// marking the client closed and reaping the dlv subprocess.
 func (c *Client) Close() error {
 	if !c.closing.CompareAndSwap(false, true) {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-	_, _ = c.request(ctx, "disconnect", map[string]any{"terminateDebuggee": true})
+	_, _ = c.request(ctx, "disconnect", map[string]any{"terminateDebuggee": !c.attached})
 	cancel()
 
 	c.closed.Store(true)

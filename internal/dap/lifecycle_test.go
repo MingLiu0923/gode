@@ -2,7 +2,9 @@ package dap
 
 import (
 	"context"
+	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -87,6 +89,88 @@ func TestStartReportsStartingWhileBuilding(t *testing.T) {
 	defer waitCancel()
 	if snap := client.WaitUntilStopped(waitCtx); snap.State != "exited" {
 		t.Fatalf("expected program to run to exit, got %q", snap.State)
+	}
+}
+
+// TestCloseTerminatesOnlyLaunchedDebuggees: stopping (or restarting) an attach session
+// must detach and leave the attached process alive; only processes Delve launched
+// itself are terminated on disconnect.
+func TestCloseTerminatesOnlyLaunchedDebuggees(t *testing.T) {
+	cases := []struct {
+		name          string
+		cfg           LaunchConfig
+		wantTerminate bool
+	}{
+		{"debug", LaunchConfig{Mode: "debug", Program: "."}, true},
+		{"test", LaunchConfig{Mode: "test", Program: "./pkg"}, true},
+		{"attach", LaunchConfig{Mode: "attach", ProcessID: 4242}, false},
+		{"attach by pid", LaunchConfig{ProcessID: 4242}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, f := newFakeClient(t, tc.cfg, false, nil, nil)
+			if err := c.Close(); err != nil {
+				t.Fatalf("Close: %v", err)
+			}
+			reqs := f.requests("disconnect")
+			if len(reqs) != 1 {
+				t.Fatalf("expected one disconnect request, got %d", len(reqs))
+			}
+			var args struct {
+				TerminateDebuggee *bool `json:"terminateDebuggee"`
+			}
+			if err := json.Unmarshal(reqs[0].Arguments, &args); err != nil || args.TerminateDebuggee == nil {
+				t.Fatalf("disconnect arguments %s lack terminateDebuggee (err=%v)", reqs[0].Arguments, err)
+			}
+			if *args.TerminateDebuggee != tc.wantTerminate {
+				t.Fatalf("terminateDebuggee = %v, want %v", *args.TerminateDebuggee, tc.wantTerminate)
+			}
+		})
+	}
+}
+
+// TestStopAttachSessionLeavesProcessRunning drives real Delve: after attaching to a
+// running process and closing the session, the process must still be alive so the
+// debug panel's Restart can attach to the same PID again.
+func TestStopAttachSessionLeavesProcessRunning(t *testing.T) {
+	requireDlv(t)
+	dir := writeModule(t, map[string]string{
+		"go.mod":  "module example.com/attachee\n\ngo 1.24\n",
+		"main.go": "package main\n\nimport \"time\"\n\nfunc main() {\n\tfor {\n\t\ttime.Sleep(50 * time.Millisecond)\n\t}\n}\n",
+	})
+	bin := filepath.Join(dir, "attachee")
+	build := exec.Command("go", "build", "-gcflags=all=-N -l", "-o", bin, ".")
+	build.Dir = dir
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build: %v\n%s", err, out)
+	}
+	target := exec.Command(bin)
+	if err := target.Start(); err != nil {
+		t.Fatal(err)
+	}
+	exited := make(chan struct{})
+	go func() {
+		_ = target.Wait()
+		close(exited)
+	}()
+	t.Cleanup(func() {
+		_ = target.Process.Kill()
+		<-exited
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	client, err := Start(ctx, dir, LaunchConfig{Mode: "attach", ProcessID: target.Process.Pid}, nil, nil)
+	if err != nil {
+		t.Skipf("cannot attach with Delve here: %v", err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	select {
+	case <-exited:
+		t.Fatalf("closing an attach session killed the attached process")
+	case <-time.After(700 * time.Millisecond):
 	}
 }
 
