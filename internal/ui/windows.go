@@ -154,6 +154,26 @@ func installAppMenuBar() {
 	}))
 }
 
+func syncNativeThemeSource(cfg config.Settings) {
+	switch cfg.ThemeMode {
+	case "light":
+		mygo.Theme.SetSource(mygo.ThemeLight)
+	case "dark":
+		mygo.Theme.SetSource(mygo.ThemeDark)
+	default:
+		mygo.Theme.SetSource(mygo.ThemeSystem)
+	}
+}
+
+func windowBackgroundColorForConfig(cfg config.Settings) string {
+	lightPal := theme.Resolve(theme.ID(cfg.EffectiveTheme(false)), false)
+	darkPal := theme.Resolve(theme.ID(cfg.EffectiveTheme(true)), true)
+	hexOf := func(c ui.Color) string {
+		return fmt.Sprintf("#%02x%02x%02x", c.R, c.G, c.B)
+	}
+	return fmt.Sprintf("light-dark(%s, %s)", hexOf(lightPal.FrameBg), hexOf(darkPal.FrameBg))
+}
+
 // OpenWorkspaceWindow creates and attaches a full independent Gode IDE window
 // inside the running MyGo application, enabling simultaneous multi-project editing.
 func OpenWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) {
@@ -182,14 +202,17 @@ func OpenWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) {
 		}
 	}
 
+	syncNativeThemeSource(a.cfg)
 	title := fmt.Sprintf("Gode — %s", filepath.Base(eng.RootDir()))
 	win := mygo.NewWindow(mygo.WindowOptions{
-		Title:          title,
-		Width:          winW,
-		Height:         winH,
-		TitleBarStyle:  mygo.TitleBarHiddenInset,
-		TitleBarHeight: int(theme.TopBarHeight + theme.IslandMargin),
-		Content:        ui.View(a.view),
+		Title:                title,
+		Width:                winW,
+		Height:               winH,
+		TitleBarStyle:        mygo.TitleBarHidden,
+		TrafficLightPosition: &mygo.Point{X: 14, Y: 19},
+		TitleBarHeight:       int(theme.TopBarHeight + theme.IslandMargin),
+		BackgroundColor:      windowBackgroundColorForConfig(a.cfg),
+		Content:              ui.View(a.view),
 	})
 	a.win = win
 	registerWindowApp(win, a)

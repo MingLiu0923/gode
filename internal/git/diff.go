@@ -385,6 +385,86 @@ func (r *Repo) CompareRefsDiff(ctx context.Context, baseRef, targetRef string, i
 	return parseMultiFileDiff(out, false), nil
 }
 
+// CommitFileDiff returns the parsed diff of a single file within a historical commit
+// (compared against its first parent, or the empty tree for root commits). Pass oldPath
+// when the file was renamed in that commit so git -M detects the rename cleanly.
+func (r *Repo) CommitFileDiff(ctx context.Context, sha, relPath, oldPath string, opts DiffOptions) (*FileDiffResult, error) {
+	sha = strings.TrimSpace(sha)
+	rel := filepath.ToSlash(strings.TrimSpace(relPath))
+	oldP := filepath.ToSlash(strings.TrimSpace(oldPath))
+	if sha == "" || rel == "" {
+		return nil, fmt.Errorf("commit SHA and file path are required")
+	}
+	ctxLines := opts.ContextLines
+	if ctxLines <= 0 {
+		ctxLines = 3
+	}
+	args := []string{
+		"-c", "core.quotepath=false",
+		"show", "-m", "--first-parent", "-M", "-p", "--format=",
+		fmt.Sprintf("-U%d", ctxLines), "--no-color",
+	}
+	if opts.IgnoreWhitespace {
+		args = append(args, "-w")
+	}
+	args = append(args, sha, "--", literalPathspec(rel))
+	if oldP != "" && oldP != rel {
+		args = append(args, literalPathspec(oldP))
+	}
+	out, err := r.run(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	files := parseMultiFileDiff(out, false)
+	for i := range files {
+		if files[i].RelPath == rel {
+			res := files[i]
+			if res.OldPath == "" && oldP != "" && oldP != rel {
+				res.OldPath = oldP
+			}
+			return &res, nil
+		}
+	}
+	if len(files) > 0 {
+		res := files[0]
+		if res.RelPath == "" {
+			res.RelPath = rel
+		}
+		if res.OldPath == "" && oldP != "" && oldP != rel {
+			res.OldPath = oldP
+		}
+		return &res, nil
+	}
+	st := "M"
+	if oldP != "" && oldP != rel {
+		st = "R"
+	}
+	return &FileDiffResult{RelPath: rel, OldPath: oldP, Status: st}, nil
+}
+
+// CommitDiff returns parsed per-file diffs for every changed file in a historical commit
+// (compared against its first parent, or the empty tree for root commits).
+func (r *Repo) CommitDiff(ctx context.Context, sha string, ignoreWS bool) ([]FileDiffData, error) {
+	sha = strings.TrimSpace(sha)
+	if sha == "" {
+		return nil, fmt.Errorf("commit SHA is required")
+	}
+	args := []string{
+		"-c", "core.quotepath=false",
+		"show", "-m", "--first-parent", "-M", "-p", "--format=",
+		"-U3", "--no-color",
+	}
+	if ignoreWS {
+		args = append(args, "-w")
+	}
+	args = append(args, sha)
+	out, err := r.run(ctx, args...)
+	if err != nil {
+		return nil, err
+	}
+	return parseMultiFileDiff(out, false), nil
+}
+
 func (r *Repo) synthesizeUntrackedDiff(rel string) (FileDiffResult, bool) {
 	abs := filepath.Join(r.root, filepath.FromSlash(rel))
 	info, err := os.Stat(abs)
@@ -663,8 +743,30 @@ func (r *Repo) DiscardFileExact(ctx context.Context, relPath string) error {
 
 // ShowHEADFile reads the file content from HEAD.
 func (r *Repo) ShowHEADFile(ctx context.Context, relPath string) (string, error) {
+	return r.ShowFileAtRef(ctx, "HEAD", relPath)
+}
+
+// ShowIndexFile reads the staged (index) blob for relPath (`git show :<rel>`).
+// For unstaged working-tree diffs this matches the exact left-hand base of `git diff`.
+func (r *Repo) ShowIndexFile(ctx context.Context, relPath string) (string, error) {
 	rel := filepath.ToSlash(strings.TrimPrefix(filepath.Clean(relPath), "./"))
-	return r.run(ctx, "show", "HEAD:"+rel)
+	if rel == "" || rel == "." {
+		return "", fmt.Errorf("file path is required")
+	}
+	return r.run(ctx, "show", ":"+rel)
+}
+
+// ShowFileAtRef reads the file content at a specific Git ref/commit (e.g. "HEAD", "<sha>", "<parent>").
+func (r *Repo) ShowFileAtRef(ctx context.Context, ref, relPath string) (string, error) {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "", fmt.Errorf("git ref is required")
+	}
+	rel := filepath.ToSlash(strings.TrimPrefix(filepath.Clean(relPath), "./"))
+	if rel == "" || rel == "." {
+		return "", fmt.Errorf("file path is required")
+	}
+	return r.run(ctx, "show", ref+":"+rel)
 }
 
 // RevertHunk restores a single DiffHunk in the working tree by reverse-applying a unified patch.

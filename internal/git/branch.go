@@ -14,16 +14,27 @@ import (
 	"time"
 )
 
+// BranchSortMode selects how Git branch lists and prefix trees are ordered.
+type BranchSortMode string
+
+const (
+	BranchSortName   BranchSortMode = "name"   // Natural case-insensitive A-Z (current & main/master pinned first)
+	BranchSortRecent BranchSortMode = "recent" // Most recently committed first (current pinned first)
+)
+
 // BranchInfo describes a local or remote Git branch.
 type BranchInfo struct {
-	Name         string
-	Upstream     string
-	TimeAgo      string
-	Ahead        int
-	Behind       int
-	UpstreamGone bool
-	Current      bool
-	Remote       bool
+	Name             string
+	Upstream         string
+	TimeAgo          string
+	CommitUnix       int64
+	LastCheckoutUnix int64
+	CheckoutOrder    int // 1 = current / most recently checked out, 2 = previous, ..., 0 = not in recent reflog
+	Ahead            int
+	Behind           int
+	UpstreamGone     bool
+	Current          bool
+	Remote           bool
 }
 
 // WorktreeInfo describes one git worktree entry, enriched with dirty & ahead/behind stats.
@@ -43,10 +54,21 @@ type WorktreeInfo struct {
 
 // PrefixNode builds Winc's '/' prefix-grouped Branch Tree (view/git/log/branches.rs).
 type PrefixNode struct {
-	Name     string
-	FullPath string
-	Dirs     []*PrefixNode
-	Leaves   []PrefixLeaf
+	Name              string
+	FullPath          string
+	HasCurrent        bool
+	BestCheckoutOrder int
+	MaxCommitUnix     int64
+	Dirs              []*PrefixNode
+	Leaves            []PrefixLeaf
+	Items             []PrefixItem // Unified display order (interleaving dirs & leaves)
+}
+
+// PrefixItem is either a prefix subfolder (Dir != nil) or a leaf branch (Leaf != nil)
+// in the exact display order computed by BuildSortedPrefixTree.
+type PrefixItem struct {
+	Dir  *PrefixNode
+	Leaf *PrefixLeaf
 }
 
 // PrefixLeaf is a concrete branch name at the tip of a prefix group.
@@ -58,13 +80,13 @@ type PrefixLeaf struct {
 // Branches returns local branches, remote branches, tags, and worktrees.
 func (r *Repo) Branches(ctx context.Context) (local []BranchInfo, remote []BranchInfo, tags []string, worktrees []WorktreeInfo) {
 	if out, err := r.run(ctx, "for-each-ref", "--sort=-committerdate",
-		"--format=%(HEAD)\t%(refname:short)\t%(upstream:short)\t%(committerdate:relative)\t%(upstream:track,nobracket)",
+		"--format=%(HEAD)\t%(refname:short)\t%(upstream:short)\t%(committerdate:relative)\t%(upstream:track,nobracket)\t%(committerdate:unix)",
 		"refs/heads"); err == nil {
 		for _, line := range strings.Split(strings.TrimRight(out, "\r\n"), "\n") {
 			if line == "" {
 				continue
 			}
-			parts := strings.SplitN(line, "\t", 5)
+			parts := strings.SplitN(line, "\t", 6)
 			if len(parts) < 4 {
 				continue
 			}
@@ -73,42 +95,53 @@ func (r *Repo) Branches(ctx context.Context) (local []BranchInfo, remote []Branc
 			if len(parts) >= 5 {
 				ahead, behind, gone = parseUpstreamTrack(parts[4])
 			}
+			var commitUnix int64
+			if len(parts) >= 6 {
+				commitUnix, _ = strconv.ParseInt(strings.TrimSpace(parts[5]), 10, 64)
+			}
 			local = append(local, BranchInfo{
 				Current:      strings.TrimSpace(parts[0]) == "*",
 				Name:         parts[1],
 				Upstream:     parts[2],
 				TimeAgo:      shortenRelTime(parts[3]),
+				CommitUnix:   commitUnix,
 				Ahead:        ahead,
 				Behind:       behind,
 				UpstreamGone: gone,
 			})
 		}
 	}
+	r.populateBranchCheckoutOrder(ctx, local)
 
 	if out, err := r.run(ctx, "for-each-ref", "--sort=-committerdate",
-		"--format=%(refname:short)\t%(committerdate:relative)",
+		"--format=%(refname:short)\t%(committerdate:relative)\t%(committerdate:unix)",
 		"refs/remotes"); err == nil {
 		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 			if line == "" {
 				continue
 			}
-			parts := strings.SplitN(line, "\t", 2)
+			parts := strings.SplitN(line, "\t", 3)
 			if len(parts) < 2 || strings.HasSuffix(parts[0], "/HEAD") {
 				continue
 			}
+			var commitUnix int64
+			if len(parts) >= 3 {
+				commitUnix, _ = strconv.ParseInt(strings.TrimSpace(parts[2]), 10, 64)
+			}
 			remote = append(remote, BranchInfo{
-				Name:    parts[0],
-				TimeAgo: shortenRelTime(parts[1]),
-				Remote:  true,
+				Name:       parts[0],
+				TimeAgo:    shortenRelTime(parts[1]),
+				CommitUnix: commitUnix,
+				Remote:     true,
 			})
 		}
 	}
 
-	if out, err := r.run(ctx, "tag", "--sort=-creatordate"); err == nil {
+	if out, err := r.run(ctx, "tag", "--sort=-creatordate", "--sort=-v:refname"); err == nil {
 		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 			if line != "" {
 				tags = append(tags, line)
-				if len(tags) >= 30 {
+				if len(tags) >= 100 {
 					break
 				}
 			}
@@ -461,17 +494,237 @@ func (r *Repo) DeleteTag(ctx context.Context, name string) error {
 	return err
 }
 
-// BuildPrefixTree groups branch names by '/' prefixes into a sorted tree (Winc Branch Tree).
-func BuildPrefixTree(names []string) *PrefixNode {
+// CompareNatural compares two strings using case-insensitive natural ordering
+// so numeric segments sort numerically (e.g. "YAAS-6205" < "YAAS-22907" and
+// "release/1.2" < "release/1.10"). Falls back to exact comparison for ties.
+func CompareNatural(a, b string) int {
+	ia, ib := 0, 0
+	for ia < len(a) && ib < len(b) {
+		ca, cb := a[ia], b[ib]
+		if ca >= '0' && ca <= '9' && cb >= '0' && cb <= '9' {
+			// Skip leading zeros for numeric value comparison.
+			sa, sb := ia, ib
+			for ia < len(a) && a[ia] == '0' {
+				ia++
+			}
+			for ib < len(b) && b[ib] == '0' {
+				ib++
+			}
+			da, db := ia, ib
+			for ia < len(a) && a[ia] >= '0' && a[ia] <= '9' {
+				ia++
+			}
+			for ib < len(b) && b[ib] >= '0' && b[ib] <= '9' {
+				ib++
+			}
+			na, nb := ia-da, ib-db
+			if na != nb {
+				if na < nb {
+					return -1
+				}
+				return 1
+			}
+			if cmp := strings.Compare(a[da:ia], b[db:ib]); cmp != 0 {
+				return cmp
+			}
+			// Same numeric value: shorter leading-zero run first.
+			if (ia - sa) != (ib - sb) {
+				if (ia - sa) < (ib - sb) {
+					return -1
+				}
+				return 1
+			}
+			continue
+		}
+		la, lb := ca, cb
+		if la >= 'A' && la <= 'Z' {
+			la += 'a' - 'A'
+		}
+		if lb >= 'A' && lb <= 'Z' {
+			lb += 'a' - 'A'
+		}
+		if la != lb {
+			if la < lb {
+				return -1
+			}
+			return 1
+		}
+		ia++
+		ib++
+	}
+	if ia != len(a) || ib != len(b) {
+		if len(a)-ia < len(b)-ib {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a, b)
+}
+
+func branchDefaultPriority(name string, remote bool) int {
+	short := name
+	if remote {
+		if _, rest, ok := SplitRemoteBranch(name); ok {
+			short = rest
+		}
+	}
+	switch short {
+	case "main":
+		return 0
+	case "master":
+		return 1
+	default:
+		return 2
+	}
+}
+
+func (r *Repo) populateBranchCheckoutOrder(ctx context.Context, local []BranchInfo) {
+	if len(local) == 0 {
+		return
+	}
+	idxByName := make(map[string]int, len(local))
+	curName := ""
+	for i := range local {
+		idxByName[local[i].Name] = i
+		if local[i].Current {
+			curName = local[i].Name
+		}
+	}
+
+	nextOrder := 1
+	if curName != "" {
+		local[idxByName[curName]].CheckoutOrder = nextOrder
+		nextOrder++
+	}
+
+	out, err := r.run(ctx, "log", "-g", "-n", "300", "--format=%ct%x09%gs", "HEAD")
+	if err != nil || out == "" {
+		return
+	}
+	applyCheckoutReflog(out, local, idxByName, nextOrder)
+}
+
+func applyCheckoutReflog(out string, local []BranchInfo, idxByName map[string]int, nextOrder int) {
+	record := func(name string, ts int64) {
+		idx, ok := idxByName[name]
+		if !ok {
+			return
+		}
+		if local[idx].LastCheckoutUnix == 0 && ts > 0 {
+			local[idx].LastCheckoutUnix = ts
+		}
+		if local[idx].CheckoutOrder == 0 {
+			local[idx].CheckoutOrder = nextOrder
+			nextOrder++
+		}
+	}
+
+	for _, line := range strings.Split(out, "\n") {
+		if line == "" {
+			continue
+		}
+		parts := strings.SplitN(line, "\t", 2)
+		if len(parts) < 2 {
+			continue
+		}
+		ts, _ := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
+		subj := strings.TrimSpace(parts[1])
+		const prefix = "checkout: moving from "
+		if !strings.HasPrefix(subj, prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(subj, prefix)
+		fromTo := strings.SplitN(rest, " to ", 2)
+		if len(fromTo) != 2 {
+			continue
+		}
+		toBranch := strings.TrimSpace(fromTo[1])
+		fromBranch := strings.TrimSpace(fromTo[0])
+		record(toBranch, ts)
+		record(fromBranch, ts)
+	}
+}
+
+func compareBranchInfo(a, b BranchInfo, mode BranchSortMode) int {
+	if a.Current != b.Current {
+		if a.Current {
+			return -1
+		}
+		return 1
+	}
+	if mode == BranchSortRecent {
+		if (a.CheckoutOrder > 0) != (b.CheckoutOrder > 0) {
+			if a.CheckoutOrder > 0 {
+				return -1
+			}
+			return 1
+		}
+		if a.CheckoutOrder > 0 && a.CheckoutOrder != b.CheckoutOrder {
+			if a.CheckoutOrder < b.CheckoutOrder {
+				return -1
+			}
+			return 1
+		}
+		if a.CommitUnix != b.CommitUnix {
+			if a.CommitUnix > b.CommitUnix {
+				return -1
+			}
+			return 1
+		}
+		pa := branchDefaultPriority(a.Name, a.Remote)
+		pb := branchDefaultPriority(b.Name, b.Remote)
+		if pa != pb {
+			if pa < pb {
+				return -1
+			}
+			return 1
+		}
+		return CompareNatural(a.Name, b.Name)
+	}
+
+	pa := branchDefaultPriority(a.Name, a.Remote)
+	pb := branchDefaultPriority(b.Name, b.Remote)
+	if pa != pb {
+		if pa < pb {
+			return -1
+		}
+		return 1
+	}
+	return CompareNatural(a.Name, b.Name)
+}
+
+// SortBranches returns a deterministically sorted copy of branches according to mode
+// (BranchSortRecent or BranchSortName), always pinning the current branch first.
+func SortBranches(branches []BranchInfo, mode BranchSortMode) []BranchInfo {
+	out := append([]BranchInfo(nil), branches...)
+	sort.SliceStable(out, func(i, j int) bool {
+		return compareBranchInfo(out[i], out[j], mode) < 0
+	})
+	return out
+}
+
+// BuildSortedPrefixTree groups branches by '/' prefixes and sorts BOTH directories
+// and leaves consistently according to mode (BranchSortRecent or BranchSortName).
+// The returned PrefixNode.Items gives the unified display order so the currently
+// checked-out branch (and recently checked-out branches in Recent mode) always
+// float to the very top, even when nested inside a '/' prefix folder.
+func BuildSortedPrefixTree(branches []BranchInfo, mode BranchSortMode) *PrefixNode {
+	type tmpLeaf struct {
+		leaf PrefixLeaf
+		info BranchInfo
+	}
 	type tmpNode struct {
-		name     string
-		fullPath string
-		dirs     map[string]*tmpNode
-		leaves   []PrefixLeaf
+		name              string
+		fullPath          string
+		dirs              map[string]*tmpNode
+		leaves            []tmpLeaf
+		hasCurrent        bool
+		bestCheckoutOrder int
+		maxCommitUnix     int64
 	}
 	root := &tmpNode{dirs: map[string]*tmpNode{}}
-	for _, full := range names {
-		parts := strings.Split(full, "/")
+	for _, info := range branches {
+		parts := strings.Split(info.Name, "/")
 		cur := root
 		accum := ""
 		for i := 0; i < len(parts)-1; i++ {
@@ -485,25 +738,162 @@ func BuildPrefixTree(names []string) *PrefixNode {
 				next = &tmpNode{name: parts[i], fullPath: accum, dirs: map[string]*tmpNode{}}
 				cur.dirs[parts[i]] = next
 			}
+			if info.Current {
+				next.hasCurrent = true
+			}
+			if info.CheckoutOrder > 0 && (next.bestCheckoutOrder == 0 || info.CheckoutOrder < next.bestCheckoutOrder) {
+				next.bestCheckoutOrder = info.CheckoutOrder
+			}
+			if info.CommitUnix > next.maxCommitUnix {
+				next.maxCommitUnix = info.CommitUnix
+			}
 			cur = next
 		}
-		cur.leaves = append(cur.leaves, PrefixLeaf{Leaf: parts[len(parts)-1], Full: full})
+		cur.leaves = append(cur.leaves, tmpLeaf{
+			leaf: PrefixLeaf{Leaf: parts[len(parts)-1], Full: info.Name},
+			info: info,
+		})
 	}
 
-	var toPublic func(n *tmpNode) *PrefixNode
-	toPublic = func(n *tmpNode) *PrefixNode {
-		p := &PrefixNode{Name: n.name, FullPath: n.fullPath, Leaves: n.leaves}
-		keys := make([]string, 0, len(n.dirs))
-		for k := range n.dirs {
-			keys = append(keys, k)
+	var toPublic func(n *tmpNode, depth int) *PrefixNode
+	toPublic = func(n *tmpNode, depth int) *PrefixNode {
+		sort.SliceStable(n.leaves, func(i, j int) bool {
+			return compareBranchInfo(n.leaves[i].info, n.leaves[j].info, mode) < 0
+		})
+		leaves := make([]PrefixLeaf, len(n.leaves))
+		for i, tl := range n.leaves {
+			leaves[i] = tl.leaf
 		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			p.Dirs = append(p.Dirs, toPublic(n.dirs[k]))
+
+		dirNodes := make([]*tmpNode, 0, len(n.dirs))
+		for _, dn := range n.dirs {
+			dirNodes = append(dirNodes, dn)
 		}
-		return p
+		sort.SliceStable(dirNodes, func(i, j int) bool {
+			a, b := dirNodes[i], dirNodes[j]
+			if a.hasCurrent != b.hasCurrent {
+				return a.hasCurrent
+			}
+			if mode == BranchSortRecent {
+				if (a.bestCheckoutOrder > 0) != (b.bestCheckoutOrder > 0) {
+					return a.bestCheckoutOrder > 0
+				}
+				if a.bestCheckoutOrder > 0 && a.bestCheckoutOrder != b.bestCheckoutOrder {
+					return a.bestCheckoutOrder < b.bestCheckoutOrder
+				}
+				if a.maxCommitUnix != b.maxCommitUnix {
+					return a.maxCommitUnix > b.maxCommitUnix
+				}
+			}
+			return CompareNatural(a.name, b.name) < 0
+		})
+
+		pubDirs := make([]*PrefixNode, len(dirNodes))
+		for i, dn := range dirNodes {
+			pubDirs[i] = toPublic(dn, depth+1)
+		}
+
+		// Build unified Items slice interleaving dirs & leaves cleanly.
+		type rankedItem struct {
+			item          PrefixItem
+			isDir         bool
+			hasCurrent    bool
+			checkoutOrder int
+			commitUnix    int64
+			defPrio       int
+			sortName      string
+		}
+		ranked := make([]rankedItem, 0, len(pubDirs)+len(leaves))
+		for i := range leaves {
+			info := n.leaves[i].info
+			lf := leaves[i]
+			ranked = append(ranked, rankedItem{
+				item:          PrefixItem{Leaf: &lf},
+				isDir:         false,
+				hasCurrent:    info.Current,
+				checkoutOrder: info.CheckoutOrder,
+				commitUnix:    info.CommitUnix,
+				defPrio:       branchDefaultPriority(info.Name, info.Remote),
+				sortName:      lf.Leaf,
+			})
+		}
+		for _, pd := range pubDirs {
+			ranked = append(ranked, rankedItem{
+				item:          PrefixItem{Dir: pd},
+				isDir:         true,
+				hasCurrent:    pd.HasCurrent,
+				checkoutOrder: pd.BestCheckoutOrder,
+				commitUnix:    pd.MaxCommitUnix,
+				defPrio:       2,
+				sortName:      pd.Name,
+			})
+		}
+		sort.SliceStable(ranked, func(i, j int) bool {
+			a, b := ranked[i], ranked[j]
+			// 1. Current branch (or the prefix folder containing it) ALWAYS goes to the very top!
+			if a.hasCurrent != b.hasCurrent {
+				return a.hasCurrent
+			}
+			if mode == BranchSortRecent {
+				// 2. Recently checked-out branches/folders float right beneath current in exact switch order.
+				if (a.checkoutOrder > 0) != (b.checkoutOrder > 0) {
+					return a.checkoutOrder > 0
+				}
+				if a.checkoutOrder > 0 && a.checkoutOrder != b.checkoutOrder {
+					return a.checkoutOrder < b.checkoutOrder
+				}
+				// 3. Remaining items sort by latest commit timestamp descending.
+				if a.commitUnix != b.commitUnix {
+					return a.commitUnix > b.commitUnix
+				}
+				if a.defPrio != b.defPrio {
+					return a.defPrio < b.defPrio
+				}
+				if a.isDir != b.isDir {
+					return !a.isDir
+				}
+				return CompareNatural(a.sortName, b.sortName) < 0
+			}
+
+			// Name A-Z mode: keep default branches (main/master) pinned right below current,
+			// top-level leaves above folders at root (depth 0) and folders above leaves inside nested dirs.
+			if a.defPrio != b.defPrio {
+				return a.defPrio < b.defPrio
+			}
+			if a.isDir != b.isDir {
+				if depth == 0 {
+					return !a.isDir
+				}
+				return a.isDir
+			}
+			return CompareNatural(a.sortName, b.sortName) < 0
+		})
+		items := make([]PrefixItem, len(ranked))
+		for i, r := range ranked {
+			items[i] = r.item
+		}
+
+		return &PrefixNode{
+			Name:              n.name,
+			FullPath:          n.fullPath,
+			HasCurrent:        n.hasCurrent,
+			BestCheckoutOrder: n.bestCheckoutOrder,
+			MaxCommitUnix:     n.maxCommitUnix,
+			Dirs:              pubDirs,
+			Leaves:            leaves,
+			Items:             items,
+		}
 	}
-	return toPublic(root)
+	return toPublic(root, 0)
+}
+
+// BuildPrefixTree groups branch names by '/' prefixes into a naturally sorted tree (Winc Branch Tree).
+func BuildPrefixTree(names []string) *PrefixNode {
+	branches := make([]BranchInfo, len(names))
+	for i, name := range names {
+		branches[i] = BranchInfo{Name: name}
+	}
+	return BuildSortedPrefixTree(branches, BranchSortName)
 }
 
 func shortenRelTime(s string) string {

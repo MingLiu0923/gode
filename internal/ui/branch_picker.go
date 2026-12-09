@@ -12,6 +12,44 @@ import (
 	"gode/internal/theme"
 )
 
+func (a *App) branchSortMode() git.BranchSortMode {
+	if strings.EqualFold(strings.TrimSpace(a.cfg.GitBranchSort), string(git.BranchSortName)) {
+		return git.BranchSortName
+	}
+	return git.BranchSortRecent
+}
+
+func (a *App) toggleBranchSortMode() {
+	if a.branchSortMode() == git.BranchSortRecent {
+		a.cfg.GitBranchSort = string(git.BranchSortName)
+	} else {
+		a.cfg.GitBranchSort = string(git.BranchSortRecent)
+	}
+	a.persistSettings()
+}
+
+func (a *App) expandBranchPrefixFolders(branchName string) {
+	parts := strings.Split(strings.TrimSpace(branchName), "/")
+	if len(parts) < 2 {
+		return
+	}
+	accum := ""
+	for i := 0; i < len(parts)-1; i++ {
+		if accum == "" {
+			accum = parts[i]
+		} else {
+			accum += "/" + parts[i]
+		}
+		key := "local/" + accum
+		if a.branchPickerCollapsed != nil {
+			delete(a.branchPickerCollapsed, key)
+		}
+		if a.btCollapsed != nil {
+			delete(a.btCollapsed, key)
+		}
+	}
+}
+
 func (a *App) openBranchPickerModal() {
 	a.branchPickerOpen = true
 	a.branchPickerQuery = ""
@@ -82,12 +120,14 @@ func (a *App) checkoutBranch(target string, isRemote bool) {
 		label := a.tr("检出远程分支 ", "Checkout ") + target
 		if ok {
 			label = a.tr("检出远程分支 ", "Checkout ") + localName
+			a.expandBranchPrefixFolders(localName)
 		}
 		a.runGitOp(label, func(ctx context.Context) error {
 			return a.gitRepo.CheckoutRemote(ctx, target)
 		})
 		return
 	}
+	a.expandBranchPrefixFolders(target)
 	a.runGitOp(a.tr("切换分支 ", "Checkout ")+target, func(ctx context.Context) error {
 		return a.gitRepo.Checkout(ctx, target)
 	})
@@ -390,10 +430,30 @@ func (a *App) branchPickerModal(c *ui.Context, p theme.Palette) {
 	wincFloatingCard(c, p, &a.branchPickerOpen, cardW, func() {
 		ui.Column(c).Height(500).FillWidth().Children(func() {
 			// 1. Clean single-icon Search Header (ui.SearchField renders its own magnifier!)
+			sortMode := a.branchSortMode()
 			ui.Row(c).Height(42).Padding(0, 10).Gap(6).AlignItems(ui.Center).Background(p.GroupBg).
 				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 				ui.SearchField(c.Key("bp-search"), &a.branchPickerQuery).Grow(1).MinWidth(0).AutoFocus().
 					Placeholder(a.tr("搜索分支、远程分支或标签...", "Search branches, remotes, tags..."))
+				sortLbl := a.tr("名称 A-Z", "A-Z")
+				sortTip := a.tr("当前：按名称自然排序，当前分支置顶（点击切换为按最近切换排序）", "Sorted by name with current branch pinned (click for recent)")
+				if sortMode == git.BranchSortRecent {
+					sortLbl = a.tr("最近切换", "Recent")
+					sortTip = a.tr("当前：按最近切换与提交时间排序，切换后的分支排在最上面（点击切换为按名称排序）", "Sorted by recent checkout & commit (click for name)")
+				}
+				sortBtn := ui.Row(c.Key("bp-sort")).Height(24).Padding(0, 7).Gap(4).AlignItems(ui.Center).
+					Radius(theme.RadiusRow).Background(p.CardBg).BorderWidth(1).BorderColor(p.Border).
+					Cursor(ui.CursorPointer).Shrink(0).Tooltip(sortTip).Transition(theme.HoverTransition())
+				if sortBtn.Hovered() {
+					sortBtn.Background(p.Hover).BorderColor(p.Accent.Alpha(0.45))
+				}
+				sortBtn.Children(func() {
+					theme.DrawIcon(c, iconSortOrder, 11, p.Accent)
+					ui.Text(c, sortLbl).FontSize(10.5).Bold().TextColor(p.TextMuted).SingleLine()
+				})
+				if sortBtn.Clicked() {
+					a.toggleBranchSortMode()
+				}
 				if wincIconBtn(c, p, "bp-fetch-top", theme.IconRefresh, 24, false, false, a.tr("获取远程更新 (Fetch)", "Fetch from Remote")) {
 					a.runGitOp("Git Fetch", func(ctx context.Context) error { return a.gitRepo.Fetch(ctx) })
 				}
@@ -412,24 +472,20 @@ func (a *App) branchPickerModal(c *ui.Context, p theme.Palette) {
 						a.branchPickerQuickActions(c, p)
 					}
 
-					// Build filtered local/remote lists (current branch first in local)
-					var localNames []string
+					// Build filtered local/remote lists sorted consistently (both folders & leaves)
+					var filteredLocal []git.BranchInfo
 					for _, b := range a.gitLocalBranches {
 						if q != "" && !strings.Contains(strings.ToLower(b.Name), q) {
 							continue
 						}
-						if b.Current {
-							localNames = append([]string{b.Name}, localNames...)
-						} else {
-							localNames = append(localNames, b.Name)
-						}
+						filteredLocal = append(filteredLocal, b)
 					}
-					var remoteNames []string
+					var filteredRemote []git.BranchInfo
 					for _, b := range a.gitRemoteBranches {
 						if q != "" && !strings.Contains(strings.ToLower(b.Name), q) {
 							continue
 						}
-						remoteNames = append(remoteNames, b.Name)
+						filteredRemote = append(filteredRemote, b)
 					}
 					var matchedTags []string
 					for _, tg := range a.gitTags {
@@ -442,20 +498,20 @@ func (a *App) branchPickerModal(c *ui.Context, p theme.Palette) {
 					ui.Scroll(c.Key("bp-tree-scroll")).Grow(1).FillWidth().Children(func() {
 						ui.Column(c).Padding(6).Gap(2).FillWidth().Children(func() {
 							// Local Branches Tree
-							a.branchPickerGroup(c, p, "_local", a.tr("本地分支", "Local Branches"), len(localNames), q != "", func() {
-								if len(localNames) == 0 {
+							a.branchPickerGroup(c, p, "_local", a.tr("本地分支", "Local Branches"), len(filteredLocal), q != "", func() {
+								if len(filteredLocal) == 0 {
 									ui.Text(c, a.tr("无匹配的本地分支", "No matching local branches")).
 										FontSize(11).TextColor(p.TextDim).Padding(4, 10).SingleLine()
 									return
 								}
-								a.renderBranchPickerTree(c, p, git.BuildPrefixTree(localNames), localByName, "local", 0, false, q != "")
+								a.renderBranchPickerTree(c, p, git.BuildSortedPrefixTree(filteredLocal, sortMode), localByName, "local", 0, false, q != "")
 							})
 
 							// Remote Branches Tree
-							if len(a.gitRemoteBranches) > 0 && (q == "" || len(remoteNames) > 0) {
+							if len(a.gitRemoteBranches) > 0 && (q == "" || len(filteredRemote) > 0) {
 								ui.Box(c).Height(1).FillWidth().Background(p.Border).Margin(4, 2)
-								a.branchPickerGroup(c, p, "_remote", a.tr("远程分支", "Remote Branches"), len(remoteNames), q != "", func() {
-									a.renderBranchPickerTree(c, p, git.BuildPrefixTree(remoteNames), remoteByName, "remote", 0, true, q != "")
+								a.branchPickerGroup(c, p, "_remote", a.tr("远程分支", "Remote Branches"), len(filteredRemote), q != "", func() {
+									a.renderBranchPickerTree(c, p, git.BuildSortedPrefixTree(filteredRemote, sortMode), remoteByName, "remote", 0, true, q != "")
 								})
 							}
 
@@ -705,144 +761,154 @@ func (a *App) renderBranchPickerTree(
 		return
 	}
 
-	// Render top-level leaves before folders at depth 0 (so current/main/develop sit at top like IDEA),
-	// and folders before leaves inside nested groups.
-	renderLeaves := func() {
-		for _, leaf := range node.Leaves {
-			lf := leaf
-			info, ok := infoByName[lf.Full]
-			if !ok {
-				info = git.BranchInfo{Name: lf.Full, Remote: isRemote}
-			}
-			isSel := a.branchPickerSelected == lf.Full && a.branchPickerSelRemote == isRemote
-			pad := float32(10 + depth*14)
-
-			row := ui.Row(c.Key("bpl:"+scope+":"+lf.Full)).Height(28).Padding(0, 8, 0, pad).Gap(6).
-				AlignItems(ui.Center).Radius(theme.RadiusRow).Clip().Cursor(ui.CursorPointer).
-				Transition(theme.HoverTransition()).Tooltip(lf.Full)
-			hovered := row.Hovered()
-			if isSel {
-				row.Background(p.Selected).BorderWidth(1).BorderColor(p.Accent.Alpha(0.40))
-			} else if info.Current {
-				row.Background(p.CurrentFile)
-			} else if hovered {
-				row.Background(p.Hover)
-			}
-
-			row.Children(func() {
-				if info.Current {
-					theme.DrawIcon(c, theme.IconCheck, 11, p.Accent)
-				} else if isRemote {
-					theme.DrawIcon(c, theme.IconGlobe, 11, p.TextDim)
-				} else {
-					theme.DrawIcon(c, theme.IconGit, 11, p.TextMuted)
-				}
-
-				lbl := ui.Text(c, lf.Leaf).FontSize(12).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-				if info.Current || isSel {
-					lbl.Bold().TextColor(p.Text)
-				} else if isRemote {
-					lbl.TextColor(p.TextMuted)
-				} else {
-					lbl.TextColor(p.Text)
-				}
-
-				if !isRemote && (info.Ahead > 0 || info.Behind > 0) {
-					ui.Row(c).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
-						if info.Ahead > 0 {
-							ui.Textf(c, "↑%d", info.Ahead).FontSize(10).Bold().TextColor(p.GitAdd).FontFeatures("tnum").SingleLine()
-						}
-						if info.Behind > 0 {
-							ui.Textf(c, "↓%d", info.Behind).FontSize(10).Bold().TextColor(p.Accent).FontFeatures("tnum").SingleLine()
-						}
-					})
-				}
-
-				if info.TimeAgo != "" {
-					ui.Text(c, info.TimeAgo).FontSize(10.5).TextColor(p.TextDim).Shrink(0).SingleLine()
-				}
-
-				if hovered || isSel {
-					chevCol := p.TextDim
-					if isSel {
-						chevCol = p.Accent
-					}
-					theme.DrawIcon(c, theme.IconChevR, 9.5, chevCol)
-				}
-			})
-
-			row.ContextMenu(func(m *ui.Menu) {
-				a.branchContextMenu(c, m, info, true)
-			})
-
-			// Single click selects branch & opens/switches IDEA Action Pane — NEVER checks out directly!
-			if row.Clicked() {
-				if isSel {
-					a.branchPickerSelected = ""
-					a.branchPickerSelRemote = false
-				} else {
-					a.branchPickerSelected = lf.Full
-					a.branchPickerSelRemote = isRemote
-				}
-			}
+	renderLeaf := func(lf git.PrefixLeaf) {
+		info, ok := infoByName[lf.Full]
+		if !ok {
+			info = git.BranchInfo{Name: lf.Full, Remote: isRemote}
 		}
-	}
+		isSel := a.branchPickerSelected == lf.Full && a.branchPickerSelRemote == isRemote
+		pad := float32(10 + depth*14)
 
-	renderDirs := func() {
-		for _, dir := range node.Dirs {
-			d := dir
-			key := scope + "/" + d.FullPath
-			open := forceOpen || !a.branchPickerCollapsed[key]
-			pad := float32(6 + depth*14)
-			count := countPrefixLeaves(d)
+		row := ui.Row(c.Key("bpl:"+scope+":"+lf.Full)).Height(28).Padding(0, 8, 0, pad).Gap(6).
+			AlignItems(ui.Center).Radius(theme.RadiusRow).Clip().Cursor(ui.CursorPointer).
+			Transition(theme.HoverTransition()).Tooltip(lf.Full)
+		hovered := row.Hovered()
+		if isSel {
+			row.Background(p.Selected).BorderWidth(1).BorderColor(p.Accent.Alpha(0.40))
+		} else if info.Current {
+			row.Background(p.CurrentFile)
+		} else if hovered {
+			row.Background(p.Hover)
+		}
 
-			row := ui.Row(c.Key("bpd:"+key)).Height(26).Padding(0, 8, 0, pad).Gap(5).
-				AlignItems(ui.Center).Radius(theme.RadiusRow).Clip().Cursor(ui.CursorPointer).
-				Transition(theme.HoverTransition()).Tooltip(d.FullPath + "/")
-			if row.Hovered() {
-				row.Background(p.Hover)
+		row.Children(func() {
+			if info.Current {
+				theme.DrawIcon(c, theme.IconCheck, 11, p.Accent)
+			} else if isRemote {
+				theme.DrawIcon(c, theme.IconGlobe, 11, p.TextDim)
+			} else {
+				theme.DrawIcon(c, theme.IconGit, 11, p.TextMuted)
 			}
-			row.Children(func() {
-				chev := theme.IconChevR
-				folderIc := theme.IconFolder
-				if open {
-					chev = theme.IconChevD
-					folderIc = theme.IconFolderOpen
-				}
-				theme.DrawIcon(c, chev, 8.5, p.TextDim)
-				theme.DrawIcon(c, folderIc, 11.5, p.TextMuted)
-				ui.Text(c, d.Name).FontSize(11.5).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-				ui.Textf(c, "%d", count).FontSize(10).TextColor(p.TextDim).Shrink(0).FontFeatures("tnum").SingleLine()
-			})
-			row.ContextMenu(func(m *ui.Menu) {
-				k := key
-				if open {
-					if m.Item(a.tr("折叠此分组", "Collapse Group")).Chosen() {
-						a.branchPickerCollapsed[k] = true
-					}
-				} else {
-					if m.Item(a.tr("展开此分组", "Expand Group")).Chosen() {
-						a.branchPickerCollapsed[k] = false
-					}
-				}
-			})
-			if row.Clicked() && !forceOpen {
-				a.branchPickerCollapsed[key] = open
+
+			lbl := ui.Text(c, lf.Leaf).FontSize(12).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+			if info.Current || isSel {
+				lbl.Bold().TextColor(p.Text)
+			} else if isRemote {
+				lbl.TextColor(p.TextMuted)
+			} else {
+				lbl.TextColor(p.Text)
 			}
-			if open {
-				ui.Column(c.Key("bpdb:" + key)).FillWidth().Gap(1).Children(func() {
-					a.renderBranchPickerTree(c, p, d, infoByName, scope, depth+1, isRemote, forceOpen)
+
+			if !isRemote && (info.Ahead > 0 || info.Behind > 0) {
+				ui.Row(c).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
+					if info.Ahead > 0 {
+						ui.Textf(c, "↑%d", info.Ahead).FontSize(10).Bold().TextColor(p.GitAdd).FontFeatures("tnum").SingleLine()
+					}
+					if info.Behind > 0 {
+						ui.Textf(c, "↓%d", info.Behind).FontSize(10).Bold().TextColor(p.Accent).FontFeatures("tnum").SingleLine()
+					}
 				})
 			}
+
+			if info.TimeAgo != "" {
+				ui.Text(c, info.TimeAgo).FontSize(10.5).TextColor(p.TextDim).Shrink(0).SingleLine()
+			}
+
+			if hovered || isSel {
+				chevCol := p.TextDim
+				if isSel {
+					chevCol = p.Accent
+				}
+				theme.DrawIcon(c, theme.IconChevR, 9.5, chevCol)
+			}
+		})
+
+		row.ContextMenu(func(m *ui.Menu) {
+			a.branchContextMenu(c, m, info, true)
+		})
+
+		// Single click selects branch & opens/switches IDEA Action Pane — NEVER checks out directly!
+		if row.Clicked() {
+			if isSel {
+				a.branchPickerSelected = ""
+				a.branchPickerSelRemote = false
+			} else {
+				a.branchPickerSelected = lf.Full
+				a.branchPickerSelRemote = isRemote
+			}
 		}
 	}
 
-	if depth == 0 {
-		renderLeaves()
-		renderDirs()
-	} else {
-		renderDirs()
-		renderLeaves()
+	renderDir := func(d *git.PrefixNode) {
+		key := scope + "/" + d.FullPath
+		open := forceOpen || !a.branchPickerCollapsed[key]
+		pad := float32(6 + depth*14)
+		count := countPrefixLeaves(d)
+
+		row := ui.Row(c.Key("bpd:"+key)).Height(26).Padding(0, 8, 0, pad).Gap(5).
+			AlignItems(ui.Center).Radius(theme.RadiusRow).Clip().Cursor(ui.CursorPointer).
+			Transition(theme.HoverTransition()).Tooltip(d.FullPath + "/")
+		if row.Hovered() {
+			row.Background(p.Hover)
+		}
+		row.Children(func() {
+			chev := theme.IconChevR
+			folderIc := theme.IconFolder
+			if open {
+				chev = theme.IconChevD
+				folderIc = theme.IconFolderOpen
+			}
+			theme.DrawIcon(c, chev, 8.5, p.TextDim)
+			icCol := p.TextMuted
+			if d.HasCurrent {
+				icCol = p.Accent
+			}
+			theme.DrawIcon(c, folderIc, 11.5, icCol)
+			dirTxt := ui.Text(c, d.Name).FontSize(11.5).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+			if d.HasCurrent {
+				dirTxt.Bold().TextColor(p.Text)
+			} else {
+				dirTxt.TextColor(p.TextMuted)
+			}
+			ui.Textf(c, "%d", count).FontSize(10).TextColor(p.TextDim).Shrink(0).FontFeatures("tnum").SingleLine()
+		})
+		row.ContextMenu(func(m *ui.Menu) {
+			k := key
+			if open {
+				if m.Item(a.tr("折叠此分组", "Collapse Group")).Chosen() {
+					a.branchPickerCollapsed[k] = true
+				}
+			} else {
+				if m.Item(a.tr("展开此分组", "Expand Group")).Chosen() {
+					a.branchPickerCollapsed[k] = false
+				}
+			}
+		})
+		if row.Clicked() && !forceOpen {
+			a.branchPickerCollapsed[key] = open
+		}
+		if open {
+			ui.Column(c.Key("bpdb:" + key)).FillWidth().Gap(1).Children(func() {
+				a.renderBranchPickerTree(c, p, d, infoByName, scope, depth+1, isRemote, forceOpen)
+			})
+		}
+	}
+
+	if len(node.Items) > 0 {
+		for _, it := range node.Items {
+			if it.Leaf != nil {
+				renderLeaf(*it.Leaf)
+			} else if it.Dir != nil {
+				renderDir(it.Dir)
+			}
+		}
+		return
+	}
+	for _, lf := range node.Leaves {
+		renderLeaf(lf)
+	}
+	for _, d := range node.Dirs {
+		renderDir(d)
 	}
 }
 

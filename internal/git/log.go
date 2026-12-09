@@ -77,9 +77,11 @@ type LogFilter struct {
 // CommitFile describes one changed file in a commit detail card.
 type CommitFile struct {
 	RelPath string
-	Status  string // "M", "A", "D", "R"
+	OldPath string // Non-empty for renamed/copied files
+	Status  string // "M", "A", "D", "R", "C"
 	Added   int
 	Deleted int
+	Binary  bool
 }
 
 // Log fetches commits (optionally scoped to branchFilter and search query) and
@@ -568,50 +570,158 @@ func ComputeCommitGraph(commits []Commit) []GraphRow {
 }
 
 // CommitFiles returns the changed files and +/- stats for a commit SHA.
+// Uses -z NUL-delimited output with -M rename detection so renamed files,
+// paths containing spaces/quotes/non-ASCII, root commits, and merge commits
+// are all reported accurately.
 func (r *Repo) CommitFiles(ctx context.Context, sha string) []CommitFile {
+	sha = strings.TrimSpace(sha)
 	if sha == "" {
 		return nil
 	}
-	statusMap := map[string]string{}
-	if out, err := r.run(ctx, "-c", "core.quotepath=false", "show", "-m", "--first-parent", "--name-status", "--format=", sha); err == nil {
-		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-			fields := strings.Split(line, "\t")
-			if len(fields) >= 2 {
-				st := fields[0]
-				if len(st) > 1 {
-					st = st[:1]
-				}
-				statusMap[filepath.ToSlash(fields[len(fields)-1])] = st
+	type nameStatusEntry struct {
+		status  string
+		oldPath string
+	}
+	statusMap := map[string]nameStatusEntry{}
+	var statusOrder []string
+	if out, err := r.run(ctx, "-c", "core.quotepath=false", "show", "-m", "--first-parent", "-M", "--name-status", "-z", "--format=", sha); err == nil && out != "" {
+		tokens := strings.Split(out, "\x00")
+		for i := 0; i < len(tokens); {
+			tok := strings.TrimLeft(tokens[i], "\r\n")
+			if tok == "" {
+				i++
+				continue
 			}
+			code := tok[:1]
+			if (code == "R" || code == "C") && i+2 < len(tokens) {
+				oldP := filepath.ToSlash(tokens[i+1])
+				newP := filepath.ToSlash(tokens[i+2])
+				if newP != "" {
+					if _, exists := statusMap[newP]; !exists {
+						statusOrder = append(statusOrder, newP)
+					}
+					statusMap[newP] = nameStatusEntry{status: code, oldPath: oldP}
+				}
+				i += 3
+				continue
+			}
+			if i+1 < len(tokens) {
+				p := filepath.ToSlash(tokens[i+1])
+				if p != "" {
+					if _, exists := statusMap[p]; !exists {
+						statusOrder = append(statusOrder, p)
+					}
+					statusMap[p] = nameStatusEntry{status: code}
+				}
+				i += 2
+				continue
+			}
+			i++
 		}
 	}
 
-	out, err := r.run(ctx, "-c", "core.quotepath=false", "show", "-m", "--first-parent", "--numstat", "--format=", sha)
+	out, err := r.run(ctx, "-c", "core.quotepath=false", "show", "-m", "--first-parent", "-M", "--numstat", "-z", "--format=", sha)
 	if err != nil {
-		return nil
+		if len(statusOrder) == 0 {
+			return nil
+		}
+		files := make([]CommitFile, 0, len(statusOrder))
+		for _, p := range statusOrder {
+			ns := statusMap[p]
+			st := ns.status
+			if st == "" {
+				st = "M"
+			}
+			files = append(files, CommitFile{RelPath: p, OldPath: ns.oldPath, Status: st})
+		}
+		return files
 	}
+
 	var files []CommitFile
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		if line == "" {
+	seen := make(map[string]bool, len(statusMap))
+	tokens := strings.Split(out, "\x00")
+	for i := 0; i < len(tokens); {
+		tok := strings.TrimLeft(tokens[i], "\r\n")
+		if tok == "" {
+			i++
 			continue
 		}
-		fields := strings.Split(line, "\t")
+		fields := strings.SplitN(tok, "\t", 3)
 		if len(fields) < 3 {
+			i++
 			continue
 		}
-		add, _ := strconv.Atoi(fields[0])
-		del, _ := strconv.Atoi(fields[1])
-		p := filepath.ToSlash(fields[2])
-		st := statusMap[p]
+		var add, del int
+		binary := fields[0] == "-" || fields[1] == "-"
+		if !binary {
+			add, _ = strconv.Atoi(fields[0])
+			del, _ = strconv.Atoi(fields[1])
+		}
+		var oldP, relP string
+		if fields[2] == "" {
+			// Rename/copy entry in -z numstat: "<add>\t<del>\t\0<old>\0<new>\0"
+			if i+2 < len(tokens) {
+				oldP = filepath.ToSlash(tokens[i+1])
+				relP = filepath.ToSlash(tokens[i+2])
+			}
+			i += 3
+		} else {
+			relP = filepath.ToSlash(fields[2])
+			i++
+		}
+		if relP == "" {
+			continue
+		}
+		ns := statusMap[relP]
+		st := ns.status
+		if st == "" {
+			if oldP != "" && oldP != relP {
+				st = "R"
+			} else {
+				st = "M"
+			}
+		}
+		if oldP == "" {
+			oldP = ns.oldPath
+		}
+		seen[relP] = true
+		files = append(files, CommitFile{
+			RelPath: relP,
+			OldPath: oldP,
+			Status:  st,
+			Added:   add,
+			Deleted: del,
+			Binary:  binary,
+		})
+	}
+	// Preserve any files reported by --name-status that --numstat omitted (e.g. pure mode changes).
+	for _, p := range statusOrder {
+		if seen[p] {
+			continue
+		}
+		ns := statusMap[p]
+		st := ns.status
 		if st == "" {
 			st = "M"
 		}
 		files = append(files, CommitFile{
 			RelPath: p,
+			OldPath: ns.oldPath,
 			Status:  st,
-			Added:   add,
-			Deleted: del,
 		})
 	}
 	return files
+}
+
+// CommitParentSHA returns the full SHA of commit's first parent, or "" for a root commit.
+func (r *Repo) CommitParentSHA(ctx context.Context, sha string) string {
+	sha = strings.TrimSpace(sha)
+	if sha == "" {
+		return ""
+	}
+	out, err := r.run(ctx, "rev-parse", "--verify", "--quiet", sha+"^1")
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
 }

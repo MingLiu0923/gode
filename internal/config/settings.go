@@ -90,6 +90,7 @@ type Settings struct {
 	GutterBlame             bool   `json:"gutter_blame"`
 	GitAutoFetch            bool   `json:"git_auto_fetch"`
 	GitAutoFetchIntervalSec int    `json:"git_auto_fetch_interval_sec"`
+	GitBranchSort           string `json:"git_branch_sort,omitempty"` // "name" (natural A-Z) or "recent" (latest commit)
 
 	// Passenger MCP (external MCP clients via Unix socket IPC — kept independent from Built-in AI Agent)
 	MCPMode     string `json:"mcp_mode"` // "Ask" or "Auto"
@@ -494,6 +495,12 @@ func Load(path string) Settings {
 	case "split", "inline", "unified":
 	default:
 		cfg.DiffStyle = "split"
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.GitBranchSort)) {
+	case "name", "recent":
+		cfg.GitBranchSort = strings.ToLower(strings.TrimSpace(cfg.GitBranchSort))
+	default:
+		cfg.GitBranchSort = "recent"
 	}
 	if cfg.KeymapOverrides == nil {
 		cfg.KeymapOverrides = map[string]string{}

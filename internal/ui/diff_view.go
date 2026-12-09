@@ -154,9 +154,128 @@ type diffFileLinesEntry struct {
 }
 
 type diffFileLinesKey struct {
-	root    string
-	relPath string
-	staged  bool
+	root     string
+	relPath  string
+	oldPath  string
+	leftRef  string
+	rightRef string
+	staged   bool
+}
+
+func diffFileLinesKeyForTab(root string, dt *diffTab, res *git.FileDiffResult) (diffFileLinesKey, bool) {
+	if root == "" || res == nil || res.RelPath == "" {
+		return diffFileLinesKey{}, false
+	}
+	rel := filepath.ToSlash(res.RelPath)
+	oldP := filepath.ToSlash(res.OldPath)
+	if oldP == "" {
+		oldP = rel
+	}
+	if dt != nil {
+		switch dt.Kind {
+		case diffTabCommitFile, diffTabCommit:
+			if dt.CommitSHA != "" {
+				leftRef := dt.ParentSHA
+				if leftRef == "" {
+					leftRef = "__empty__"
+				}
+				return diffFileLinesKey{
+					root:     root,
+					relPath:  rel,
+					oldPath:  oldP,
+					leftRef:  leftRef,
+					rightRef: dt.CommitSHA,
+				}, true
+			}
+		case diffTabCompareRefs:
+			if dt.CompareBase != "" && dt.CompareTarget != "" {
+				return diffFileLinesKey{
+					root:     root,
+					relPath:  rel,
+					oldPath:  oldP,
+					leftRef:  dt.CompareBase,
+					rightRef: dt.CompareTarget,
+				}, true
+			}
+		}
+	}
+	staged := res.Staged
+	if dt != nil && dt.Kind == diffTabFile {
+		staged = dt.Staged
+	}
+	return diffFileLinesKey{root: root, relPath: rel, staged: staged}, true
+}
+
+func (a *App) peekDiffFileLinesForTab(dt *diffTab, res *git.FileDiffResult) (oldLines, newLines []string, loaded bool) {
+	if a.gitRepo == nil {
+		return nil, nil, false
+	}
+	key, ok := diffFileLinesKeyForTab(a.gitRepo.Root(), dt, res)
+	if !ok {
+		return nil, nil, false
+	}
+	diffFileLinesMu.RLock()
+	e := diffFileLinesMap[key]
+	if e != nil && e.loaded {
+		oldLines, newLines, loaded = e.oldLines, e.newLines, true
+	}
+	diffFileLinesMu.RUnlock()
+	return oldLines, newLines, loaded
+}
+
+func (a *App) requestDiffFileLinesForTab(dt *diffTab, res *git.FileDiffResult) {
+	if a.gitRepo == nil || res == nil || res.RelPath == "" {
+		return
+	}
+	key, ok := diffFileLinesKeyForTab(a.gitRepo.Root(), dt, res)
+	if !ok {
+		return
+	}
+	if key.leftRef == "" && key.rightRef == "" {
+		a.requestDiffFileLines(res.RelPath, key.staged)
+		return
+	}
+
+	diffFileLinesMu.Lock()
+	if e, exists := diffFileLinesMap[key]; exists && (e.loaded || e.loading) {
+		diffFileLinesMu.Unlock()
+		return
+	}
+	if len(diffFileLinesMap) > 64 {
+		clear(diffFileLinesMap)
+	}
+	diffFileLinesMap[key] = &diffFileLinesEntry{loading: true}
+	diffFileLinesMu.Unlock()
+
+	repo := a.gitRepo
+	fetch := func() ([]string, []string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		var oldText, newText string
+		if key.leftRef != "" && key.leftRef != "__empty__" {
+			oldText, _ = repo.ShowFileAtRef(ctx, key.leftRef, key.oldPath)
+		}
+		if key.rightRef != "" {
+			newText, _ = repo.ShowFileAtRef(ctx, key.rightRef, key.relPath)
+		}
+		return splitFileLines(oldText), splitFileLines(newText)
+	}
+
+	if a.win == nil {
+		oldL, newL := fetch()
+		diffFileLinesMu.Lock()
+		diffFileLinesMap[key] = &diffFileLinesEntry{oldLines: oldL, newLines: newL, loaded: true}
+		diffFileLinesMu.Unlock()
+		return
+	}
+	win := a.win
+	go func() {
+		oldL, newL := fetch()
+		diffFileLinesMu.Lock()
+		diffFileLinesMap[key] = &diffFileLinesEntry{oldLines: oldL, newLines: newL, loaded: true}
+		diffFileLinesMu.Unlock()
+		win.Update(func() {})
+	}()
 }
 
 var (
@@ -1071,6 +1190,222 @@ func (a *App) finishDiffGitOp(dt *diffTab, relSlash, label, repoRoot string, und
 	a.notifyToast(label+a.tr("完成", " complete"), fmt.Sprintf(a.tr("按 %s 或点击 Diff 栏「撤回」可恢复更改", "Press %s or click Undo in Diff bar to restore"), keymap.DisplayStroke("⌘Z")), "info")
 }
 
+// --- IDEA-Style Live-Editable Diff Support (editor.DiffView) ---
+
+func (a *App) diffTabHasStagedEntry(relPath string) bool {
+	rel := filepath.ToSlash(strings.TrimSpace(relPath))
+	if rel == "" {
+		return false
+	}
+	for _, s := range a.gitStatus.Staged {
+		if filepath.ToSlash(s.RelPath) == rel {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) ensureEditableDiffState(dt *diffTab) bool {
+	if dt == nil || dt.Kind != diffTabFile || dt.Staged || dt.RelPath == "" || a.eng == nil {
+		return false
+	}
+	if dt.Result != nil && (dt.Result.Binary || dt.Result.Status == "D") {
+		return false
+	}
+	abs := filepath.Clean(filepath.Join(a.activeGitRootDir(), filepath.FromSlash(dt.RelPath)))
+	if dt.EditDoc == nil || filepath.Clean(dt.EditDoc.AbsPath) != abs {
+		if _, err := os.Stat(abs); err != nil {
+			return false
+		}
+		doc, err := a.eng.GetOrOpenDocument(abs)
+		if err != nil || doc == nil || doc.BinaryFile {
+			return false
+		}
+		dt.EditDoc = doc
+		dt.EditLastVer = doc.Buffer.Version()
+	}
+	if dt.EditDoc.BinaryFile {
+		return false
+	}
+	if dt.EditDiff == nil {
+		oldBuf := newDiffBaseBuffer(dt.RelPath, dt.EditBaseText)
+		dt.EditDiff = &editor.DiffState{
+			Old:           oldBuf,
+			New:           dt.EditDoc.Buffer,
+			Editable:      true,
+			HunkActions:   true,
+			Inline:        editor.DiffInlineWordAlt,
+			Indicators:    editor.DiffBars,
+			ContextLines:  3,
+			ScrollPastEnd: true,
+		}
+	} else {
+		if dt.EditDiff.New != dt.EditDoc.Buffer {
+			dt.EditDiff.New = dt.EditDoc.Buffer
+		}
+		if dt.EditDiff.Old == nil {
+			dt.EditDiff.Old = newDiffBaseBuffer(dt.RelPath, dt.EditBaseText)
+		}
+	}
+	return true
+}
+
+func newDiffBaseBuffer(relPath, text string) *editor.Buffer {
+	buf := editor.NewBuffer(text)
+	if lang := editor.LanguageForText(filepath.Base(relPath), text); lang != nil {
+		buf.SetLanguage(lang)
+	} else if lang := editor.LanguageFor(filepath.Base(relPath)); lang != nil {
+		buf.SetLanguage(lang)
+	}
+	return buf
+}
+
+func (a *App) syncEditableDiffTabBase(dt *diffTab, baseText, baseSrc string) {
+	if dt == nil || dt.Kind != diffTabFile || dt.Staged {
+		return
+	}
+	dt.EditBaseText = baseText
+	dt.EditBaseSource = baseSrc
+	dt.EditBaseLoaded = true
+	if !a.ensureEditableDiffState(dt) {
+		return
+	}
+	if dt.EditDiff.Old == nil || dt.EditDiff.Old.String() != baseText {
+		dt.EditDiff.Old = newDiffBaseBuffer(dt.RelPath, baseText)
+	}
+}
+
+func (a *App) isDiffTabEditableEligible(dt *diffTab) bool {
+	if dt == nil || dt.Kind != diffTabFile || dt.Staged || dt.RelPath == "" || a.eng == nil {
+		return false
+	}
+	if dt.Result != nil && (dt.Result.Binary || dt.Result.Status == "D") {
+		return false
+	}
+	if !dt.EditBaseLoaded {
+		return false
+	}
+	return a.ensureEditableDiffState(dt)
+}
+
+// isDiffTabEditableActive reports whether dt is currently rendering the IDEA-style
+// live-editable editor.DiffView (not PatchMode, not the zero-diff Undo CTA screen).
+func (a *App) isDiffTabEditableActive(dt *diffTab) bool {
+	if dt == nil || dt.PatchMode || !a.isDiffTabEditableEligible(dt) {
+		return false
+	}
+	if dt.EditForceShow || dt.EditDoc.Buffer.Modified() || dt.EditDiff.Comparing() {
+		return true
+	}
+	if len(dt.EditDiff.Hunks()) > 0 {
+		return true
+	}
+	if dt.Result != nil && len(dt.Result.Hunks) > 0 {
+		return true
+	}
+	return false
+}
+
+func (a *App) saveEditableDiffTabSync(dt *diffTab) error {
+	if dt == nil || dt.EditDoc == nil || a.eng == nil {
+		return nil
+	}
+	if err := a.eng.SaveFile(context.Background(), dt.EditDoc.AbsPath); err != nil {
+		a.statusMsg = a.tr("保存失败: ", "Save failed: ") + err.Error()
+		a.notifyToast(a.tr("保存失败", "Save Failed"), err.Error(), "error")
+		return err
+	}
+	dt.EditLastVer = dt.EditDoc.Buffer.Version()
+	if tab, ok := a.tabs[dt.EditDoc.AbsPath]; ok && tab != nil {
+		tab.lastVersion = dt.EditLastVer
+	}
+	a.statusMsg = a.tr("已保存 ", "Saved ") + dt.RelPath
+	a.requestFilesRefresh()
+	a.refreshGit()
+	return nil
+}
+
+func (a *App) saveEditableDiffTab(dt *diffTab) {
+	if dt == nil || dt.EditDoc == nil || a.eng == nil {
+		return
+	}
+	if a.cfg.FmtOnSave && a.win != nil {
+		doc := dt.EditDoc
+		win := a.win
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), lspFormatTimeout)
+			defer cancel()
+			_, _ = a.eng.FormatFile(ctx, doc.AbsPath)
+			saveErr := a.eng.SaveFile(ctx, doc.AbsPath)
+			win.Update(func() {
+				if saveErr != nil {
+					a.statusMsg = a.tr("保存失败: ", "Save failed: ") + saveErr.Error()
+					a.notifyToast(a.tr("保存失败", "Save Failed"), saveErr.Error(), "error")
+					return
+				}
+				dt.EditLastVer = doc.Buffer.Version()
+				if tab, ok := a.tabs[doc.AbsPath]; ok && tab != nil {
+					tab.lastVersion = dt.EditLastVer
+				}
+				a.statusMsg = a.tr("已格式化并保存 ", "Formatted & saved ") + dt.RelPath
+				a.requestFilesRefresh()
+				a.refreshGit()
+				a.loadGitDiffIntoTab(dt)
+			})
+		}()
+		return
+	}
+	if err := a.saveEditableDiffTabSync(dt); err == nil {
+		a.loadGitDiffIntoTab(dt)
+	}
+}
+
+func (a *App) configureEditableDiffView(p theme.Palette, dt *diffTab) {
+	d := dt.EditDiff
+	if d == nil || dt.EditDoc == nil {
+		return
+	}
+	d.Editable = true
+	d.HunkActions = true
+	d.Wrap = a.cfg.SoftWrap
+	d.Layout = editor.DiffLayout(a.diffLayout)
+	d.Inline = editor.DiffInlineWordAlt
+	d.Indicators = editor.DiffBars
+	d.Theme = p.BuildEditorTheme()
+	d.Font = a.diffCodeFont()
+	tabSize := a.cfg.TabSize
+	if tabSize <= 0 {
+		tabSize = 4
+	}
+	if a.eng != nil {
+		tabSize = a.eng.EditorConfigFor(dt.EditDoc.AbsPath).EffectiveTabSize(tabSize)
+	}
+	d.TabSize = tabSize
+	d.Bindings = a.editorBindings()
+	d.ExpandUnchanged = dt.ExpandedGaps["fold-all"]
+	d.RenderHunkActions = func(c *ui.Context, bar ui.Element, ha *editor.DiffHunkActions) {
+		bar.Row().Gap(4).AlignItems(ui.Center)
+		bar.Children(func() {
+			btn := ui.Row(c.Key(fmt.Sprintf("ediff-rev-%d", ha.Index))).Height(20).Padding(0, 7).Gap(4).
+				AlignItems(ui.Center).Radius(4).Background(p.PopupBg).BorderWidth(1).BorderColor(p.PopupBorder).
+				Cursor(ui.CursorPointer).
+				Tooltip(fmt.Sprintf(a.tr("将左侧基准内容还原到此改动块（%s 可撤回）", "Revert hunk to base (%s to undo)"), keymap.DisplayStroke("⌘Z"))).
+				Transition(theme.HoverTransition())
+			if btn.Hovered() {
+				btn.Background(p.Hover).BorderColor(p.Accent.Alpha(0.5))
+			}
+			btn.Children(func() {
+				ui.Text(c, "↩ "+a.tr("还原", "Revert")).FontSize(10.5).Bold().TextColor(p.Text).SingleLine()
+			})
+			if btn.Clicked() {
+				ha.Revert()
+				a.statusMsg = fmt.Sprintf(a.tr("已还原改动块（未保存，可按 %s 撤回或 %s 保存）", "Reverted hunk (unsaved — %s undo, %s save)"),
+					keymap.DisplayStroke("⌘Z"), keymap.DisplayStroke("⌘S"))
+			}
+		})
+	}
+}
+
 // --- Independent Diff Tab View (Single-File, All Changes, Stash) ---
 
 func (a *App) diffTabView(c *ui.Context, p theme.Palette, dt *diffTab) {
@@ -1084,15 +1419,35 @@ func (a *App) diffTabView(c *ui.Context, p theme.Palette, dt *diffTab) {
 		dt.SelectedLines = make(map[string]map[int]bool)
 	}
 
-	if dt.Kind == diffTabAllChanges || dt.Kind == diffTabStash || dt.Kind == diffTabCompareRefs {
+	if dt.Kind == diffTabAllChanges || dt.Kind == diffTabStash || dt.Kind == diffTabCompareRefs || dt.Kind == diffTabCommit {
 		a.renderMultiFileDiffTab(c, p, dt)
 		return
 	}
 
 	// Single-file Diff Tab
+	readOnly := dt.Kind == diffTabCommitFile || dt.Kind == diffTabCompare
 	res := dt.Result
+	editEligible := a.isDiffTabEditableEligible(dt)
+	editActive := editEligible && a.isDiffTabEditableActive(dt)
+
+	if editActive {
+		a.configureEditableDiffView(p, dt)
+		if ver := dt.EditDoc.Buffer.Version(); ver != dt.EditLastVer {
+			dt.EditLastVer = ver
+			if tab, ok := a.tabs[dt.EditDoc.AbsPath]; ok && tab != nil {
+				tab.lastVersion = ver
+			}
+			a.scheduleLSPSync(dt.EditDoc)
+		}
+	}
+
 	totalHunks := 0
-	if res != nil {
+	if editActive {
+		totalHunks = len(dt.EditDiff.Hunks())
+		if curH, _ := dt.EditDiff.CurrentHunk(); curH >= 0 && curH < totalHunks {
+			dt.FocusHunk = curH
+		}
+	} else if res != nil {
 		totalHunks = len(res.Hunks)
 	}
 	if dt.FocusHunk >= totalHunks {
@@ -1105,19 +1460,19 @@ func (a *App) diffTabView(c *ui.Context, p theme.Palette, dt *diffTab) {
 	scrollSt := a.diffScrollState(dt.Key)
 	allExpanded := dt.ExpandedGaps["fold-all"]
 
-	// Precompute hunk Y anchors so Prev/Next hunk buttons & Right-Edge Overview Bar scroll accurately.
+	// Precompute hunk Y anchors only for non-editable Bezier Ribbon rendering.
 	inlineMode := a.diffLayout == 1
 	var bands []diffRibbonBand
 	var totalH float32
 	var hunkLayouts []diffHunkPlan
-	if res != nil && len(res.Hunks) > 0 {
-		hunkLayouts, bands, totalH = a.planFileDiffLayout(dt, res, false, inlineMode)
+	if !editActive && res != nil && len(res.Hunks) > 0 {
+		hunkLayouts, bands, totalH = a.planFileDiffLayout(dt, res, readOnly, inlineMode)
 	}
 
-	// Single clean 28px Winc Diff Sub-Header (matches winc_diff_view.png!)
-	a.renderDiffSubHeader(c, p, dt, res, len(resOrEmptyHunks(res)), bands, scrollSt, allExpanded)
+	// Single clean 28px Winc/IDEA Diff Sub-Header
+	a.renderDiffSubHeader(c, p, dt, res, totalHunks, bands, scrollSt, allExpanded, editEligible, editActive)
 
-	if dt.Loading && res == nil {
+	if dt.Loading && res == nil && !editActive {
 		ui.Column(c).Grow(1).Center().Gap(6).Children(func() {
 			ui.Text(c, a.tr("正在加载差异...", "Loading diff...")).FontSize(12.5).TextColor(p.TextMuted)
 		})
@@ -1130,19 +1485,39 @@ func (a *App) diffTabView(c *ui.Context, p theme.Palette, dt *diffTab) {
 		})
 		return
 	}
+	if editActive {
+		editor.DiffView(c.Key("edit-diff:"+dt.Key), dt.EditDiff).Grow(1).FillWidth().MinHeight(0)
+		return
+	}
 	if res == nil || (len(res.Hunks) == 0 && !res.Binary) {
 		ui.Column(c).Grow(1).Center().Gap(10).Children(func() {
+			if dt.Kind == diffTabCommitFile {
+				if res != nil && res.Status == "R" && res.OldPath != "" && res.OldPath != res.RelPath {
+					ui.Text(c, a.tr("纯重命名（内容无变更）", "Pure rename (no content changes)")).FontSize(14).Bold().TextColor(p.Text)
+					ui.Text(c, res.OldPath+" → "+res.RelPath).FontSize(12).TextColor(p.TextMuted)
+				} else {
+					ui.Text(c, a.tr("此提交中该文件无文本差异", "No textual differences in this commit")).FontSize(14).Bold().TextColor(p.Text)
+					ui.Textf(c, "%s · %s", dt.CommitShort, dt.RelPath).FontSize(12).TextColor(p.TextMuted)
+				}
+				return
+			}
 			ui.Text(c, a.tr("与 HEAD 相比无差异", "No differences from HEAD")).FontSize(14).Bold().TextColor(p.Text)
 			ui.Text(c, a.tr("所有更改已提交、暂存或还原，点击左侧 Git 面板的任意文件查看差异。", "No pending changes in this file.")).
 				FontSize(12).TextColor(p.TextMuted)
-			if lastUndo, ok := a.latestDiffUndoFor(dt.RelPath); ok {
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(4, 0, 0, 0).Children(func() {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Padding(4, 0, 0, 0).Children(func() {
+				if lastUndo, ok := a.latestDiffUndoFor(dt.RelPath); ok {
 					lbl := fmt.Sprintf(a.tr("↩ 撤回「%s」(%s)", "↩ Undo %q (%s)"), lastUndo.Label, keymap.DisplayStroke("⌘Z"))
 					if wincPillBtn(c, p, "dh-empty-undo:"+dt.Key, lbl, true) {
 						a.undoDiffOp(dt)
 					}
-				})
-			}
+				}
+				if editEligible {
+					if wincPillBtn(c, p, "dh-empty-edit:"+dt.Key, a.tr("进入编辑对比", "Open Editable Diff"), false) {
+						dt.PatchMode = false
+						dt.EditForceShow = true
+					}
+				}
+			})
 		})
 		return
 	}
@@ -1161,9 +1536,9 @@ func (a *App) diffTabView(c *ui.Context, p theme.Palette, dt *diffTab) {
 		visTop, visBottom := diffScrollViewport(scrollEl, scrollSt)
 		scrollEl.Children(func() {
 			if inlineMode {
-				a.renderFileInlineDiff(c, p, dt, res, 0, hunkLayouts, false, visTop, visBottom)
+				a.renderFileInlineDiff(c, p, dt, res, 0, hunkLayouts, readOnly, visTop, visBottom)
 			} else {
-				a.renderFileSplitBezierDiff(c, p, dt, res, 0, hunkLayouts, bands, totalH, false, visTop, visBottom)
+				a.renderFileSplitBezierDiff(c, p, dt, res, 0, hunkLayouts, bands, totalH, readOnly, visTop, visBottom)
 			}
 		})
 		a.renderDiffOverviewBar(c, p, "ov:"+dt.Key, bands, totalH, dt.FocusHunk, scrollSt)
@@ -1177,9 +1552,9 @@ func resOrEmptyHunks(res *git.FileDiffResult) []git.DiffHunk {
 	return res.Hunks
 }
 
-// renderDiffSubHeader renders Winc's signature single clean 28px Diff Sub-Header:
-// Left pane: 🔒 HEAD · <shortSHA> <relPath> (or 暂存区 / 所有更改 / 储藏)
-// Right pane: 工作区 + 1/N + +Added −Deleted + crisp borderless icon toolbar.
+// renderDiffSubHeader renders Winc/IDEA's signature single clean 28px Diff Sub-Header:
+// Left pane: 🔒 HEAD · <shortSHA> <relPath> (or 暂存区 / 父提交)
+// Right pane: 工作区 (editable, with dirty dot + Save button) + 1/N + +Added −Deleted + crisp icon toolbar.
 func (a *App) renderDiffSubHeader(
 	c *ui.Context,
 	p theme.Palette,
@@ -1189,71 +1564,138 @@ func (a *App) renderDiffSubHeader(
 	bands []diffRibbonBand,
 	scrollSt *ui.ScrollState,
 	allExpanded bool,
+	editEligible bool,
+	editActive bool,
 ) {
 	rel := dt.RelPath
 	if rel == "" && res != nil {
 		rel = res.RelPath
 	}
 	added, deleted := 0, 0
-	if res != nil {
+	if editActive && dt.EditDiff != nil {
+		added, deleted = dt.EditDiff.Stats()
+	} else if res != nil {
 		added, deleted = res.Added, res.Deleted
 	}
+	isCommitFile := dt.Kind == diffTabCommitFile
+	isReadOnly := isCommitFile || dt.Kind == diffTabCompare
+	isDirty := editActive && dt.EditDoc != nil && dt.EditDoc.Buffer.Modified()
 	shortSHA := a.headShortSHA()
 
 	ui.Row(c.Key("diff-subhdr:"+dt.Key)).Height(28).FillWidth().Padding(0, 10).Gap(8).
 		AlignItems(ui.Center).Background(p.CardBg).
 		BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-		// Left half: 🔒 HEAD · <sha> <relPath>
+		// Left half: 🔒 HEAD · <sha> <relPath> (or Parent Commit / Index)
 		ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "🔒").FontSize(10.5).TextColor(p.TextDim)
-			if dt.Staged {
-				ui.Text(c, a.tr("暂存区", "Staged")).FontSize(11.5).Bold().TextColor(p.Text)
+			if isCommitFile {
+				leftRefLbl := dt.ParentShort
+				if leftRefLbl == "" {
+					leftRefLbl = a.tr("初始提交", "Initial")
+				}
+				ui.Text(c, leftRefLbl).FontSize(11.5).Bold().TextColor(p.Text).FontFeatures("tnum").SingleLine()
+				leftPath := dt.OldPath
+				if leftPath == "" && res != nil && res.OldPath != "" {
+					leftPath = res.OldPath
+				}
+				if leftPath == "" {
+					leftPath = rel
+				}
+				if leftPath != "" {
+					ui.Text(c, leftPath).FontSize(11).TextColor(p.TextDim).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				}
+			} else if dt.Kind == diffTabCompare {
+				leftName := ""
+				if res != nil {
+					leftName = res.OldPath
+				}
+				ui.Text(c, leftName).FontSize(11.5).Bold().TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 			} else {
-				ui.Text(c, "HEAD").FontSize(11.5).Bold().TextColor(p.Text)
-			}
-			if shortSHA != "" && shortSHA != "HEAD" {
-				ui.Text(c, "· "+shortSHA).FontSize(11).TextColor(p.TextMuted).FontFeatures("tnum")
-			}
-			if rel != "" {
-				ui.Text(c, rel).FontSize(11).TextColor(p.TextDim).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				if dt.Staged {
+					ui.Text(c, "HEAD").FontSize(11.5).Bold().TextColor(p.Text)
+				} else if dt.EditBaseSource == "index" && a.diffTabHasStagedEntry(rel) {
+					ui.Text(c, a.tr("暂存区", "Index")).FontSize(11.5).Bold().TextColor(p.Text)
+				} else {
+					ui.Text(c, "HEAD").FontSize(11.5).Bold().TextColor(p.Text)
+				}
+				if !(!dt.Staged && dt.EditBaseSource == "index" && a.diffTabHasStagedEntry(rel)) && shortSHA != "" && shortSHA != "HEAD" {
+					ui.Text(c, "· "+shortSHA).FontSize(11).TextColor(p.TextMuted).FontFeatures("tnum")
+				}
+				if rel != "" {
+					ui.Text(c, rel).FontSize(11).TextColor(p.TextDim).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				}
 			}
 		})
 
-		// Right half: 工作区 + hunk index + stats + borderless action icons
+		// Right half: 工作区 / Commit SHA + hunk index + stats + borderless action icons
 		ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
-			rightLabel := a.tr("工作区", "Working Tree")
-			if dt.Staged {
-				rightLabel = a.tr("暂存区", "Index")
+			if isCommitFile {
+				ui.Text(c, dt.CommitShort).FontSize(11.5).Bold().TextColor(p.Accent).FontFeatures("tnum").SingleLine()
+				if dt.CommitSubject != "" {
+					ui.Text(c, dt.CommitSubject).FontSize(11).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Tooltip(dt.CommitSubject)
+				} else {
+					ui.Box(c).Grow(1)
+				}
+				if diffMicroTextBtn(c, p, "dh-all-commit:"+dt.Key, a.tr("整次提交", "Full Commit"), false, a.tr("查看此次提交的所有文件差异", "View all changed files in this commit")) {
+					a.openCommitDiffTab(dt.CommitSHA, dt.CommitShort, dt.ParentSHA, dt.CommitSubject)
+				}
+			} else if dt.Kind == diffTabCompare {
+				ui.Text(c, filepath.Base(rel)).FontSize(11.5).Bold().TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+			} else {
+				rightLabel := a.tr("工作区", "Working Tree")
+				if dt.Staged {
+					rightLabel = a.tr("暂存区", "Index")
+				}
+				ui.Text(c, rightLabel).FontSize(11.5).Bold().TextColor(p.Text)
+				if editActive {
+					if isDirty {
+						ui.Box(c).Width(6).Height(6).Radius(3).Background(p.Warning).Shrink(0)
+					} else {
+						ui.Text(c, a.tr("可编辑", "Editable")).FontSize(10).TextColor(p.TextDim).SingleLine()
+					}
+				}
+				ui.Box(c).Grow(1)
 			}
-			ui.Text(c, rightLabel).FontSize(11.5).Bold().TextColor(p.Text)
-			ui.Box(c).Grow(1)
 
 			if totalHunks > 0 {
 				ui.Textf(c, "%d/%d", dt.FocusHunk+1, totalHunks).FontSize(11).TextColor(p.TextMuted).FontFeatures("tnum")
 			}
-			if res != nil {
+			if res != nil || editActive {
 				ui.Textf(c, "+%d", added).FontSize(11).Bold().TextColor(p.GitAdd).FontFeatures("tnum")
 				ui.Textf(c, "−%d", deleted).FontSize(11).Bold().TextColor(p.Error).FontFeatures("tnum")
 			}
 
-			// Undo / Redo diff operations (works even after the last hunk is reverted/staged!)
-			if lastUndo, ok := a.latestDiffUndoFor(rel); ok {
-				tip := fmt.Sprintf(a.tr("撤回「%s」(%s)", "Undo %q (%s)"), lastUndo.Label, keymap.DisplayStroke("⌘Z"))
-				if diffMicroTextBtn(c, p, "dh-undo:"+dt.Key, "↩ "+a.tr("撤回", "Undo"), true, tip) {
-					a.undoDiffOp(dt)
-				}
-			}
-			if _, ok := a.latestDiffHistory(a.diffRedoStack, dt); ok {
-				if diffMicroTextBtn(c, p, "dh-redo:"+dt.Key, "↪ "+a.tr("重做", "Redo"), false, fmt.Sprintf(a.tr("重做上次撤回的差异操作 (%s)", "Redo last undone diff action (%s)"), keymap.DisplayStroke("⇧⌘Z"))) {
-					a.redoDiffOp(dt)
+			// Save button when right-hand editable buffer has unsaved changes
+			if isDirty {
+				if diffMicroAccentBtn(c, p, "dh-save:"+dt.Key, a.tr("保存", "Save"), fmt.Sprintf(a.tr("保存修改 (%s)", "Save edits (%s)"), keymap.DisplayStroke("⌘S"))) {
+					a.saveEditableDiffTab(dt)
 				}
 			}
 
-			// Jump to source file
-			if rel != "" && a.eng != nil {
+			// Undo / Redo Git diff operations (for PatchMode / staged / zero-diff CTA)
+			if !isReadOnly && !editActive {
+				if lastUndo, ok := a.latestDiffUndoFor(rel); ok {
+					tip := fmt.Sprintf(a.tr("撤回「%s」(%s)", "Undo %q (%s)"), lastUndo.Label, keymap.DisplayStroke("⌘Z"))
+					if diffMicroTextBtn(c, p, "dh-undo:"+dt.Key, "↩ "+a.tr("撤回", "Undo"), true, tip) {
+						a.undoDiffOp(dt)
+					}
+				}
+				if _, ok := a.latestDiffHistory(a.diffRedoStack, dt); ok {
+					if diffMicroTextBtn(c, p, "dh-redo:"+dt.Key, "↪ "+a.tr("重做", "Redo"), false, fmt.Sprintf(a.tr("重做上次撤回的差异操作 (%s)", "Redo last undone diff action (%s)"), keymap.DisplayStroke("⇧⌘Z"))) {
+						a.redoDiffOp(dt)
+					}
+				}
+			}
+
+			// Jump to source file (when not deleted in this commit)
+			if rel != "" && a.eng != nil && (res == nil || res.Status != "D") {
 				if wincIconBtn(c, p, "dh-open:"+dt.Key, theme.IconOpenExternal, 22, false, false, a.tr("跳转到源文件", "Open source file")) {
 					abs := filepath.Clean(filepath.Join(a.activeGitRootDir(), filepath.FromSlash(rel)))
-					a.openFileTab(abs)
+					if _, statErr := os.Stat(abs); statErr == nil {
+						a.openFileTab(abs)
+					} else {
+						a.notifyToast(a.tr("文件在当前工作区不存在", "File Not Found in Working Tree"), rel, "info")
+					}
 				}
 			}
 
@@ -1261,35 +1703,68 @@ func (a *App) renderDiffSubHeader(
 			if totalHunks > 0 {
 				if diffMicroTextBtn(c, p, "dh-prev:"+dt.Key, "↑", false, a.tr("上一处改动", "Previous hunk")) {
 					dt.FocusHunk = (dt.FocusHunk - 1 + totalHunks) % totalHunks
-					if dt.FocusHunk < len(bands) {
+					if editActive && dt.EditDiff != nil {
+						dt.EditDiff.GoToHunk(dt.FocusHunk)
+						dt.EditDiff.Focus()
+					} else if dt.FocusHunk < len(bands) {
 						scrollSt.Y = max(0, bands[dt.FocusHunk].ry0-36)
 					}
 				}
 				if diffMicroTextBtn(c, p, "dh-next:"+dt.Key, "↓", false, a.tr("下一处改动", "Next hunk")) {
 					dt.FocusHunk = (dt.FocusHunk + 1) % totalHunks
-					if dt.FocusHunk < len(bands) {
+					if editActive && dt.EditDiff != nil {
+						dt.EditDiff.GoToHunk(dt.FocusHunk)
+						dt.EditDiff.Focus()
+					} else if dt.FocusHunk < len(bands) {
 						scrollSt.Y = max(0, bands[dt.FocusHunk].ry0-36)
 					}
 				}
 			}
 
 			// Fold / Expand unchanged lines toggle
-			if wincIconBtn(c, p, "dh-fold:"+dt.Key, theme.IconCollapseAll, 22, allExpanded, false, a.tr("展开/折叠未更改代码", "Expand / collapse unchanged lines")) {
-				next := !allExpanded
-				dt.ExpandedGaps["fold-all"] = next
-				if next && rel != "" {
-					a.requestDiffFileLines(rel, dt.Staged)
+			if dt.Kind != diffTabCompare {
+				if wincIconBtn(c, p, "dh-fold:"+dt.Key, theme.IconCollapseAll, 22, allExpanded, false, a.tr("展开/折叠未更改代码", "Expand / collapse unchanged lines")) {
+					next := !allExpanded
+					dt.ExpandedGaps["fold-all"] = next
+					if editActive && dt.EditDiff != nil {
+						if next {
+							dt.EditDiff.ExpandAll()
+						} else {
+							dt.EditDiff.CollapseAll()
+						}
+					} else if next && res != nil {
+						a.requestDiffFileLinesForTab(dt, res)
+					}
 				}
 			}
 
-			// Ignore Whitespace toggle (persists & reloads diff!)
-			if diffMicroTextBtn(c, p, "dh-ws:"+dt.Key, "WS", a.cfg.DiffIgnoreWhitespace, a.tr("忽略空白差异 (-w)", "Ignore whitespace (-w)")) {
-				a.cfg.DiffIgnoreWhitespace = !a.cfg.DiffIgnoreWhitespace
-				a.persistSettings()
-				if dt.Key == "__legacy__" {
-					a.loadGitDiff(rel, dt.Staged)
+			// Mode switch between IDEA Live-Editable Diff and Patch/Line-Checkbox Mode
+			if editEligible {
+				if dt.PatchMode {
+					if diffMicroTextBtn(c, p, "dh-edit-mode:"+dt.Key, a.tr("编辑模式", "Edit"), true, a.tr("切换回 IDEA 可编辑并排对比模式", "Switch to IDEA live-editable diff")) {
+						dt.PatchMode = false
+					}
 				} else {
-					a.loadGitDiffIntoTab(dt)
+					if diffMicroTextBtn(c, p, "dh-patch-mode:"+dt.Key, a.tr("逐行勾选", "Lines"), false, a.tr("切换为逐行勾选暂存 / Git Blame 视图", "Switch to line-checkbox staging & Git Blame")) {
+						if isDirty {
+							_ = a.saveEditableDiffTabSync(dt)
+						}
+						dt.PatchMode = true
+						a.loadGitDiffIntoTab(dt)
+					}
+				}
+			}
+
+			// Ignore Whitespace toggle (persists & reloads diff; applies in Patch/Commit/Staged views)
+			if dt.Kind != diffTabCompare && !editActive {
+				if diffMicroTextBtn(c, p, "dh-ws:"+dt.Key, "WS", a.cfg.DiffIgnoreWhitespace, a.tr("忽略空白差异 (-w)", "Ignore whitespace (-w)")) {
+					a.cfg.DiffIgnoreWhitespace = !a.cfg.DiffIgnoreWhitespace
+					a.persistSettings()
+					if dt.Key == "__legacy__" {
+						a.loadGitDiff(rel, dt.Staged)
+					} else {
+						a.loadGitDiffIntoTab(dt)
+					}
 				}
 			}
 
@@ -1305,29 +1780,48 @@ func (a *App) renderDiffSubHeader(
 				a.persistSettings()
 			}
 
-			// Blame toggle (persists a.cfg.GutterBlame!)
-			if diffMicroTextBtn(c, p, "dh-blame:"+dt.Key, "Blame", a.cfg.GutterBlame, a.tr("在 Diff 左侧显示 Git Blame", "Toggle Git Blame in Diff")) {
-				a.cfg.GutterBlame = !a.cfg.GutterBlame
-				a.persistSettings()
-				if a.cfg.GutterBlame && rel != "" {
-					a.ensureBlameForFile(rel)
+			// Blame toggle (working-tree/staged diffs only; switches to PatchMode when enabled from Edit mode)
+			if !isReadOnly {
+				blameActive := a.cfg.GutterBlame && !editActive
+				if diffMicroTextBtn(c, p, "dh-blame:"+dt.Key, "Blame", blameActive, a.tr("在 Diff 左侧显示 Git Blame", "Toggle Git Blame in Diff")) {
+					if editActive {
+						if isDirty {
+							_ = a.saveEditableDiffTabSync(dt)
+						}
+						dt.PatchMode = true
+						a.cfg.GutterBlame = true
+						a.persistSettings()
+						if rel != "" {
+							a.ensureBlameForFile(rel)
+						}
+						a.loadGitDiffIntoTab(dt)
+					} else {
+						a.cfg.GutterBlame = !a.cfg.GutterBlame
+						a.persistSettings()
+						if a.cfg.GutterBlame && rel != "" {
+							a.ensureBlameForFile(rel)
+						}
+					}
 				}
 			}
 
 			// Refresh
-			if wincIconBtn(c, p, "dh-ref:"+dt.Key, theme.IconRefresh, 22, false, false, a.tr("刷新差异", "Refresh diff")) {
-				if rel != "" && a.gitRepo != nil {
-					invalidateDiffFileLines(a.gitRepo.Root(), rel)
-				}
-				if dt.Key == "__legacy__" {
-					a.loadGitDiff(rel, dt.Staged)
-				} else {
-					a.loadGitDiffIntoTab(dt)
+			if dt.Kind != diffTabCompare {
+				if wincIconBtn(c, p, "dh-ref:"+dt.Key, theme.IconRefresh, 22, false, false, a.tr("刷新差异", "Refresh diff")) {
+					if rel != "" && a.gitRepo != nil && !isCommitFile {
+						invalidateDiffFileLines(a.gitRepo.Root(), rel)
+					}
+					if dt.Key == "__legacy__" {
+						a.loadGitDiff(rel, dt.Staged)
+					} else {
+						a.loadGitDiffIntoTab(dt)
+					}
 				}
 			}
 
-			// Stage / Unstage whole file
-			if rel != "" && res != nil && (len(res.Hunks) > 0 || res.Binary) {
+			// Stage / Unstage whole file (working-tree/staged diffs only)
+			hasChanges := (res != nil && (len(res.Hunks) > 0 || res.Binary)) || (editActive && (totalHunks > 0 || isDirty))
+			if !isReadOnly && rel != "" && hasChanges {
 				if dt.Staged {
 					if diffMicroTextBtn(c, p, "dh-unstage-file:"+dt.Key, a.tr("取消暂存", "Unstage"), false, a.tr("取消暂存此文件", "Unstage file")) {
 						targetRel := rel
@@ -1340,7 +1834,12 @@ func (a *App) renderDiffSubHeader(
 						})
 					}
 				} else {
-					if diffMicroAccentBtn(c, p, "dh-stage-file:"+dt.Key, a.tr("暂存", "Stage"), a.tr("暂存此文件", "Stage file")) {
+					if diffMicroAccentBtn(c, p, "dh-stage-file:"+dt.Key, a.tr("暂存", "Stage"), a.tr("暂存此文件（如有未保存编辑将先自动保存）", "Stage file (auto-saves unsaved edits first)")) {
+						if isDirty {
+							if err := a.saveEditableDiffTabSync(dt); err != nil {
+								return
+							}
+						}
 						targetRel := rel
 						var opTab *diffTab
 						if dt.Key != "__legacy__" {
@@ -1366,7 +1865,7 @@ func (a *App) renderMultiFileDiffTab(c *ui.Context, p theme.Palette, dt *diffTab
 		totalDeleted += files[i].Deleted
 		totalHunks += len(files[i].Hunks)
 	}
-	readOnly := dt.Kind == diffTabStash || dt.Kind == diffTabCompareRefs
+	readOnly := dt.Kind == diffTabStash || dt.Kind == diffTabCompareRefs || dt.Kind == diffTabCommit
 	scrollSt := a.diffScrollState(dt.Key)
 	allExpanded := dt.ExpandedGaps["fold-all"]
 
@@ -1375,7 +1874,14 @@ func (a *App) renderMultiFileDiffTab(c *ui.Context, p theme.Palette, dt *diffTab
 		AlignItems(ui.Center).Background(p.CardBg).
 		BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 		ui.Row(c).Grow(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
-			if dt.Kind == diffTabCompareRefs {
+			if dt.Kind == diffTabCommit {
+				theme.DrawIcon(c, theme.IconHistory, 12, p.Accent)
+				hdr := fmt.Sprintf("%s · %s (%d %s)", a.tr("提交", "Commit"), dt.CommitShort, len(files), a.tr("个文件", "files"))
+				if dt.CommitSubject != "" {
+					hdr = fmt.Sprintf("%s · %s · %s (%d %s)", a.tr("提交", "Commit"), dt.CommitShort, dt.CommitSubject, len(files), a.tr("个文件", "files"))
+				}
+				ui.Text(c, hdr).FontSize(11.5).Bold().TextColor(p.Text).MinWidth(0).SingleLine().Ellipsis("…").Tooltip(dt.CommitSubject)
+			} else if dt.Kind == diffTabCompareRefs {
 				theme.DrawIcon(c, theme.IconDiff, 12, p.Accent)
 				ui.Textf(c, "%s · %s ↔ %s (%d %s)", a.tr("分支对比", "Compare"), dt.CompareBase, dt.CompareTarget, len(files), a.tr("个文件", "files")).
 					FontSize(11.5).Bold().TextColor(p.Text).MinWidth(0).SingleLine().Ellipsis("…")
@@ -1406,11 +1912,11 @@ func (a *App) renderMultiFileDiffTab(c *ui.Context, p theme.Palette, dt *diffTab
 				dt.ExpandedGaps["fold-all"] = next
 				if next {
 					for i := range files {
-						a.requestDiffFileLines(files[i].RelPath, dt.Staged)
+						a.requestDiffFileLinesForTab(dt, &files[i])
 					}
 				}
 			}
-			if !readOnly {
+			if dt.Kind != diffTabStash {
 				if diffMicroTextBtn(c, p, "dm-ws:"+dt.Key, "WS", a.cfg.DiffIgnoreWhitespace, a.tr("忽略空白差异 (-w)", "Ignore whitespace (-w)")) {
 					a.cfg.DiffIgnoreWhitespace = !a.cfg.DiffIgnoreWhitespace
 					a.persistSettings()
@@ -1474,7 +1980,10 @@ func (a *App) renderMultiFileDiffTab(c *ui.Context, p theme.Palette, dt *diffTab
 	}
 	if len(files) == 0 {
 		ui.Column(c).Grow(1).Center().Gap(10).Children(func() {
-			if dt.Kind == diffTabCompareRefs {
+			if dt.Kind == diffTabCommit {
+				ui.Text(c, a.tr("此提交无文件差异", "No file differences in this commit")).FontSize(14).Bold().TextColor(p.Text)
+				ui.Textf(c, "%s · %s", dt.CommitShort, dt.CommitSubject).FontSize(12).TextColor(p.TextMuted)
+			} else if dt.Kind == diffTabCompareRefs {
 				ui.Text(c, a.tr("两个分支之间无文件差异", "No differences between branches")).FontSize(14).Bold().TextColor(p.Text)
 				ui.Textf(c, "%s ↔ %s", dt.CompareBase, dt.CompareTarget).FontSize(12).TextColor(p.TextMuted)
 			} else {
@@ -1583,15 +2092,23 @@ func (a *App) renderMultiFileDiffTab(c *ui.Context, p theme.Palette, dt *diffTab
 						statusCol := a.treeGitColor(p, statusCode, false)
 						ui.Text(c, statusCode).FontSize(10.5).Bold().TextColor(statusCol).Width(12)
 						theme.DrawFileIcon(c, filepath.Base(f.RelPath), p)
-						ui.Text(c, f.RelPath).FontSize(11.5).Bold().TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+						dispPath := f.RelPath
+						if f.OldPath != "" && f.OldPath != f.RelPath {
+							dispPath = f.OldPath + " → " + f.RelPath
+						}
+						ui.Text(c, dispPath).FontSize(11.5).Bold().TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Tooltip(dispPath)
 						ui.Textf(c, "+%d", f.Added).FontSize(10.5).Bold().TextColor(p.GitAdd).FontFeatures("tnum")
 						ui.Textf(c, "−%d", f.Deleted).FontSize(10.5).Bold().TextColor(p.Error).FontFeatures("tnum")
 
-						if a.eng != nil {
+						if a.eng != nil && f.Status != "D" {
 							if wincIconBtn(c, p, fmt.Sprintf("mf-open-%d:%s", fi, f.RelPath), theme.IconOpenExternal, 20, false, false, a.tr("跳转到源文件", "Open source file")) {
 								actClicked = true
 								abs := filepath.Clean(filepath.Join(a.activeGitRootDir(), filepath.FromSlash(f.RelPath)))
-								a.openFileTab(abs)
+								if _, statErr := os.Stat(abs); statErr == nil {
+									a.openFileTab(abs)
+								} else {
+									a.notifyToast(a.tr("文件在当前工作区不存在", "File Not Found in Working Tree"), f.RelPath, "info")
+								}
 							}
 						}
 						if dt.Kind == diffTabAllChanges {
@@ -1693,7 +2210,7 @@ func (a *App) planFileDiffLayout(dt *diffTab, res *git.FileDiffResult, readOnly 
 	var oldFileLines, newFileLines []string
 	var linesLoaded bool
 	if dt != nil && len(dt.ExpandedGaps) > 0 {
-		oldFileLines, newFileLines, linesLoaded = a.peekDiffFileLines(res.RelPath, res.Staged)
+		oldFileLines, newFileLines, linesLoaded = a.peekDiffFileLinesForTab(dt, res)
 	}
 
 	plans := make([]diffHunkPlan, len(res.Hunks))
@@ -1887,7 +2404,7 @@ func (a *App) renderFileSplitBezierDiff(
 		}
 		dt.ExpandedGaps[g.key] = next
 		if next {
-			a.requestDiffFileLines(rel, res.Staged)
+			a.requestDiffFileLinesForTab(dt, res)
 		}
 	}
 
@@ -2661,7 +3178,7 @@ func (a *App) renderFileInlineDiff(
 		}
 		dt.ExpandedGaps[g.key] = next
 		if next {
-			a.requestDiffFileLines(rel, res.Staged)
+			a.requestDiffFileLinesForTab(dt, res)
 		}
 	}
 	toggleLineSel := func(selKey string, lineIdx int) {

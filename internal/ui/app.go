@@ -77,26 +77,42 @@ const (
 	diffTabStash
 	diffTabCompare
 	diffTabCompareRefs
+	diffTabCommitFile
+	diffTabCommit
 )
 
 type diffTab struct {
-	Key           string
-	Kind          diffTabKind
-	Title         string
-	RelPath       string
-	Staged        bool
-	StashRef      string
-	CompareBase   string
-	CompareTarget string
-	Result        *git.FileDiffResult
-	MultiFiles    []git.FileDiffData
-	FocusHunk     int
-	FocusFile     int
-	ExpandedGaps  map[string]bool
-	SelectedLines map[string]map[int]bool
-	Loading       bool
-	Err           string
-	loadSeq       uint64
+	Key            string
+	Kind           diffTabKind
+	Title          string
+	RelPath        string
+	OldPath        string
+	Staged         bool
+	StashRef       string
+	CompareBase    string
+	CompareTarget  string
+	CommitSHA      string
+	CommitShort    string
+	ParentSHA      string
+	ParentShort    string
+	CommitSubject  string
+	Result         *git.FileDiffResult
+	MultiFiles     []git.FileDiffData
+	FocusHunk      int
+	FocusFile      int
+	ExpandedGaps   map[string]bool
+	SelectedLines  map[string]map[int]bool
+	PatchMode      bool              // false = IDEA live-editable editor.DiffView (working-tree file diff); true = Bezier per-line checkbox / Blame view
+	EditForceShow  bool              // true when user explicitly opens editable diff even at 0 hunks
+	EditDiff       *editor.DiffState // live side-by-side / inline editable diff state backed by EditDoc.Buffer
+	EditDoc        *engine.Document  // shared workspace Document for right-hand live editing
+	EditLastVer    uint64            // last observed EditDoc.Buffer.Version() for LSP/auto-save sync
+	EditBaseText   string            // cached base content (Index/HEAD) for EditDiff.Old
+	EditBaseLoaded bool
+	EditBaseSource string // "index", "head", or "empty"
+	Loading        bool
+	Err            string
+	loadSeq        uint64
 }
 
 // App drives the Winc-Island MyGo native GUI backed by a live engine.Engine.
@@ -1921,9 +1937,17 @@ func (a *App) maybeAutoSaveOnFocusLeave(absPath string) {
 			docs = append(docs, tab.doc)
 		}
 	} else {
+		seen := make(map[string]bool, len(a.openOrder)+len(a.diffTabs))
 		for _, abs := range a.openOrder {
 			if tab, ok := a.tabs[abs]; ok && tab != nil && tab.doc != nil && tab.doc.Buffer.Modified() && !tab.doc.BinaryFile && !tab.doc.LargeFile {
 				docs = append(docs, tab.doc)
+				seen[tab.doc.AbsPath] = true
+			}
+		}
+		for _, dt := range a.diffTabs {
+			if dt != nil && dt.EditDoc != nil && dt.EditDoc.Buffer.Modified() && !dt.EditDoc.BinaryFile && !dt.EditDoc.LargeFile && !seen[dt.EditDoc.AbsPath] {
+				docs = append(docs, dt.EditDoc)
+				seen[dt.EditDoc.AbsPath] = true
 			}
 		}
 	}
@@ -2005,6 +2029,10 @@ func (a *App) setThemeMode(mode string) {
 		a.cfg.Theme = theme.System
 	}
 	a.lastSyncedTheme = a.cfg.Theme
+	if a.win != nil {
+		syncNativeThemeSource(a.cfg)
+		_ = a.win.SetBackgroundColor(windowBackgroundColorForConfig(a.cfg))
+	}
 	a.persistSettings()
 }
 
@@ -2026,6 +2054,10 @@ func (a *App) selectTheme(id theme.ID, dark bool) {
 		a.cfg.Theme = theme.System
 	}
 	a.lastSyncedTheme = a.cfg.Theme
+	if a.win != nil {
+		syncNativeThemeSource(a.cfg)
+		_ = a.win.SetBackgroundColor(windowBackgroundColorForConfig(a.cfg))
+	}
 	a.persistSettings()
 }
 
@@ -2252,6 +2284,105 @@ func (a *App) openCompareRefsDiffTab(baseRef, targetRef string) {
 	a.loadGitDiffIntoTab(target)
 }
 
+func (a *App) openCommitFileDiffTab(sha, shortSHA, parentSHA, subject, relPath, oldPath string) {
+	sha = strings.TrimSpace(sha)
+	rel := filepath.ToSlash(strings.TrimSpace(relPath))
+	oldP := filepath.ToSlash(strings.TrimSpace(oldPath))
+	if sha == "" || rel == "" {
+		return
+	}
+	if shortSHA == "" {
+		shortSHA = shortCommitHash(sha)
+	}
+	parentSHA = strings.TrimSpace(parentSHA)
+	parentShort := ""
+	if parentSHA != "" {
+		parentShort = shortCommitHash(parentSHA)
+	}
+	key := "diff:commitfile:" + sha + ":" + rel
+	var target *diffTab
+	for _, dt := range a.diffTabs {
+		if dt.Key == key {
+			target = dt
+			break
+		}
+	}
+	if target == nil {
+		target = &diffTab{
+			Key:           key,
+			Kind:          diffTabCommitFile,
+			Title:         filepath.Base(rel) + " @ " + shortSHA,
+			RelPath:       rel,
+			OldPath:       oldP,
+			CommitSHA:     sha,
+			CommitShort:   shortSHA,
+			ParentSHA:     parentSHA,
+			ParentShort:   parentShort,
+			CommitSubject: strings.TrimSpace(subject),
+			ExpandedGaps:  make(map[string]bool),
+			SelectedLines: make(map[string]map[int]bool),
+			Loading:       true,
+		}
+		a.diffTabs = append(a.diffTabs, target)
+	} else {
+		if target.OldPath == "" && oldP != "" {
+			target.OldPath = oldP
+		}
+		if target.ParentSHA == "" && parentSHA != "" {
+			target.ParentSHA = parentSHA
+			target.ParentShort = parentShort
+		}
+		if target.CommitSubject == "" && strings.TrimSpace(subject) != "" {
+			target.CommitSubject = strings.TrimSpace(subject)
+		}
+	}
+	a.activeDiffKey = target.Key
+	a.page = 1
+	a.loadGitDiffIntoTab(target)
+}
+
+func (a *App) openCommitDiffTab(sha, shortSHA, parentSHA, subject string) {
+	sha = strings.TrimSpace(sha)
+	if sha == "" {
+		return
+	}
+	if shortSHA == "" {
+		shortSHA = shortCommitHash(sha)
+	}
+	parentSHA = strings.TrimSpace(parentSHA)
+	parentShort := ""
+	if parentSHA != "" {
+		parentShort = shortCommitHash(parentSHA)
+	}
+	key := "diff:commit:" + sha
+	var target *diffTab
+	for _, dt := range a.diffTabs {
+		if dt.Key == key {
+			target = dt
+			break
+		}
+	}
+	if target == nil {
+		target = &diffTab{
+			Key:           key,
+			Kind:          diffTabCommit,
+			Title:         a.tr("提交", "Commit") + " · " + shortSHA,
+			CommitSHA:     sha,
+			CommitShort:   shortSHA,
+			ParentSHA:     parentSHA,
+			ParentShort:   parentShort,
+			CommitSubject: strings.TrimSpace(subject),
+			ExpandedGaps:  make(map[string]bool),
+			SelectedLines: make(map[string]map[int]bool),
+			Loading:       true,
+		}
+		a.diffTabs = append(a.diffTabs, target)
+	}
+	a.activeDiffKey = target.Key
+	a.page = 1
+	a.loadGitDiffIntoTab(target)
+}
+
 func (a *App) loadGitDiffIntoTab(dt *diffTab) {
 	if dt == nil || a.gitRepo == nil {
 		return
@@ -2262,69 +2393,98 @@ func (a *App) loadGitDiffIntoTab(dt *diffTab) {
 	dt.Err = ""
 	ignoreWS := a.cfg.DiffIgnoreWhitespace
 	timeout := 10 * time.Second
-	if dt.Kind == diffTabAllChanges || dt.Kind == diffTabStash {
+	if dt.Kind == diffTabAllChanges || dt.Kind == diffTabStash || dt.Kind == diffTabCommit || dt.Kind == diffTabCompareRefs {
 		timeout = 20 * time.Second
 	}
-	run := func() (*git.FileDiffResult, []git.FileDiffData, []git.BlameLine, error) {
+	repo := a.gitRepo
+	run := func() (*git.FileDiffResult, []git.FileDiffData, []git.BlameLine, string, string, string, bool, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		switch dt.Kind {
 		case diffTabAllChanges:
-			files, err := a.gitRepo.AllChangesDiff(ctx, dt.Staged, ignoreWS)
-			return nil, files, nil, err
+			files, err := repo.AllChangesDiff(ctx, dt.Staged, ignoreWS)
+			return nil, files, nil, "", "", "", false, err
 		case diffTabStash:
-			_, files, err := a.gitRepo.StashDiff(ctx, dt.StashRef)
-			return nil, files, nil, err
+			_, files, err := repo.StashDiff(ctx, dt.StashRef)
+			return nil, files, nil, "", "", "", false, err
 		case diffTabCompareRefs:
-			files, err := a.gitRepo.CompareRefsDiff(ctx, dt.CompareBase, dt.CompareTarget, ignoreWS)
-			return nil, files, nil, err
-		default:
-			res, err := a.gitRepo.FileDiffWithOptions(ctx, dt.RelPath, dt.Staged, git.DiffOptions{
+			files, err := repo.CompareRefsDiff(ctx, dt.CompareBase, dt.CompareTarget, ignoreWS)
+			return nil, files, nil, "", "", "", false, err
+		case diffTabCommitFile:
+			parent := dt.ParentSHA
+			if parent == "" {
+				parent = repo.CommitParentSHA(ctx, dt.CommitSHA)
+			}
+			res, err := repo.CommitFileDiff(ctx, dt.CommitSHA, dt.RelPath, dt.OldPath, git.DiffOptions{
 				IgnoreWhitespace: ignoreWS,
 			})
-			blames, _ := a.gitRepo.BlameFile(ctx, dt.RelPath)
-			return res, nil, blames, err
+			return res, nil, nil, parent, "", "", false, err
+		case diffTabCommit:
+			parent := dt.ParentSHA
+			if parent == "" {
+				parent = repo.CommitParentSHA(ctx, dt.CommitSHA)
+			}
+			files, err := repo.CommitDiff(ctx, dt.CommitSHA, ignoreWS)
+			return nil, files, nil, parent, "", "", false, err
+		default:
+			res, err := repo.FileDiffWithOptions(ctx, dt.RelPath, dt.Staged, git.DiffOptions{
+				IgnoreWhitespace: ignoreWS,
+			})
+			blames, _ := repo.BlameFile(ctx, dt.RelPath)
+			var baseText, baseSrc string
+			var hasBase bool
+			if !dt.Staged && err == nil {
+				if idxTxt, iErr := repo.ShowIndexFile(ctx, dt.RelPath); iErr == nil {
+					baseText, baseSrc, hasBase = idxTxt, "index", true
+				} else if headTxt, hErr := repo.ShowHEADFile(ctx, dt.RelPath); hErr == nil {
+					baseText, baseSrc, hasBase = headTxt, "head", true
+				} else {
+					baseText, baseSrc, hasBase = "", "empty", true
+				}
+			}
+			return res, nil, blames, "", baseText, baseSrc, hasBase, err
 		}
 	}
-	if a.win == nil {
-		res, multi, blames, err := run()
+	applyResult := func(res *git.FileDiffResult, multi []git.FileDiffData, blames []git.BlameLine, parent, baseText, baseSrc string, hasBase bool, err error) {
 		dt.Loading = false
 		if err != nil {
 			dt.Err = err.Error()
 			return
 		}
+		if parent != "" && dt.ParentSHA == "" {
+			dt.ParentSHA = parent
+			dt.ParentShort = shortCommitHash(parent)
+		}
 		dt.Result = res
 		dt.MultiFiles = multi
-		if res != nil {
+		if res != nil && dt.OldPath == "" && res.OldPath != "" {
+			dt.OldPath = res.OldPath
+		}
+		if hasBase {
+			a.syncEditableDiffTabBase(dt, baseText, baseSrc)
+		}
+		if res != nil && (a.win == nil || a.activeDiffKey == dt.Key) {
 			a.gitDiffResult = res
 		}
 		if dt.RelPath != "" && len(blames) > 0 {
 			a.gitBlameByFile[dt.RelPath] = blames
 		}
+	}
+	if a.win == nil {
+		res, multi, blames, parent, baseText, baseSrc, hasBase, err := run()
+		applyResult(res, multi, blames, parent, baseText, baseSrc, hasBase, err)
 		return
 	}
+	win := a.win
 	go func() {
-		res, multi, blames, err := run()
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
+		res, multi, blames, parent, baseText, baseSrc, hasBase, err := run()
+		win.Update(func() {
 			if dt.loadSeq != seq {
 				return
 			}
-			dt.Loading = false
+			applyResult(res, multi, blames, parent, baseText, baseSrc, hasBase, err)
 			if err != nil {
-				dt.Err = err.Error()
 				a.statusMsg = a.tr("Diff 加载失败: ", "Diff load failed: ") + err.Error()
-				return
-			}
-			dt.Result = res
-			dt.MultiFiles = multi
-			if res != nil && a.activeDiffKey == dt.Key {
-				a.gitDiffResult = res
-			}
-			if dt.RelPath != "" && len(blames) > 0 {
-				a.gitBlameByFile[dt.RelPath] = blames
 			}
 		})
 	}()
@@ -2810,8 +2970,9 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	if triggered(keymap.ActionVcsPush) && a.gitStatus.IsRepo {
 		a.runGitOp("Git Push", func(ctx context.Context) error { return a.gitRepo.Push(ctx) })
 	}
-	// Diff View Undo / Redo (⌘Z / ⇧⌘Z when a Diff tab or Diff page is active)
-	if (a.activeDiffKey != "" || a.page == 1) && !a.hasBlockingModal() {
+	// Diff View Undo / Redo (⌘Z / ⇧⌘Z when a non-editable Diff tab or zero-diff CTA is active).
+	// When IDEA live-editable editor.DiffView is active, let the focused editor handle ⌘Z / ⇧⌘Z natively.
+	if (a.activeDiffKey != "" || a.page == 1) && !a.hasBlockingModal() && !a.isDiffTabEditableActive(a.activeDiffTab()) {
 		if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyZ) {
 			a.redoDiffOpKey(a.activeDiffTab(), c.ShortcutRepeated())
 		} else if c.Shortcut(ui.Cmd, ui.KeyZ) {
@@ -2852,8 +3013,10 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 			tab = a.currentTab()
 		}
 	}
-	if tab != nil {
-		if c.Shortcut(ui.Cmd, ui.KeyS) {
+	if c.Shortcut(ui.Cmd, ui.KeyS) {
+		if dt := a.activeDiffTab(); a.isDiffTabEditableActive(dt) {
+			a.saveEditableDiffTab(dt)
+		} else if tab != nil {
 			saveTab := tab
 			if a.splitOpen && a.splitEditor != nil && a.splitEditor.Focused() {
 				if stTab, ok := a.tabs[a.splitAbs]; ok && stTab != nil {
@@ -2871,6 +3034,8 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 				}
 			}
 		}
+	}
+	if tab != nil {
 		if triggered(keymap.ActionReformatCode) || triggered(keymap.ActionOptimizeImports) {
 			go a.formatTab(tab)
 		}

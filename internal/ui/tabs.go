@@ -305,9 +305,26 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				renderedAny = true
 				lastWasActive = active
 
+				dtTip := dtCur.Title
+				switch dtCur.Kind {
+				case diffTabCommitFile:
+					dtTip = dtCur.RelPath + " @ " + dtCur.CommitShort
+					if dtCur.CommitSubject != "" {
+						dtTip += " · " + dtCur.CommitSubject
+					}
+				case diffTabCommit:
+					dtTip = dtCur.CommitShort
+					if dtCur.CommitSubject != "" {
+						dtTip += " · " + dtCur.CommitSubject
+					}
+				default:
+					if dtCur.RelPath != "" {
+						dtTip = dtCur.RelPath
+					}
+				}
 				pill := ui.Row(c.Key("dtab:"+dtCur.Key)).Height(theme.TabHeight).Shrink(0).Padding(0, 6, 0, 9).Gap(5).
 					AlignItems(ui.Center).Radius(theme.RadiusTab).Cursor(ui.CursorPointer).
-					Transition(theme.HoverTransition())
+					Tooltip(dtTip).Transition(theme.HoverTransition())
 				if active && shouldRevealActive {
 					// Use instant absolute ScrollIntoView (not Smooth wheelGlide) so closing a
 					// tab while scrolled right never double-subtracts the closed tab's width.
@@ -337,6 +354,9 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					lbl := ui.Text(c, dtCur.Title).FontSize(12).TextColor(lblCol).SingleLine()
 					if active {
 						lbl.Bold()
+					}
+					if dtCur.EditDoc != nil && dtCur.EditDoc.Buffer.Modified() && !dtCur.Staged {
+						ui.Box(c).Width(6).Height(6).Radius(3).Background(p.Warning).Shrink(0)
 					}
 					closeBox := ui.Row(c.Key("dtab-close:" + dtCur.Key)).Width(16).Height(16).Center().Radius(4)
 					if closeBox.Hovered() {

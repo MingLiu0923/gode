@@ -177,14 +177,19 @@ func (a *App) clearGitLogFilters() {
 }
 
 func (a *App) selectGitCommit(sha string) {
+	changed := a.gitSelectedSHA != sha
 	a.gitSelectedSHA = sha
 	if a.gitRepo == nil || sha == "" {
+		a.gitSelectedFiles = nil
 		return
 	}
 	repo := a.gitRepo
 	if a.win == nil {
 		a.gitSelectedFiles = repo.CommitFiles(context.Background(), sha)
 		return
+	}
+	if changed {
+		a.gitSelectedFiles = nil
 	}
 	win := a.win
 	go func() {
@@ -412,13 +417,15 @@ func (a *App) gitLogFilterControls(c *ui.Context, p theme.Palette, uiSt *gitLogU
 			a.gitBranchFilter = "--remotes"
 			a.refreshGit()
 		}
+		sortMode := a.branchSortMode()
 		if len(a.gitLocalBranches) > 0 {
 			m.Separator()
-			limit := len(a.gitLocalBranches)
+			sortedLocal := git.SortBranches(a.gitLocalBranches, sortMode)
+			limit := len(sortedLocal)
 			if limit > 25 {
 				limit = 25
 			}
-			for _, b := range a.gitLocalBranches[:limit] {
+			for _, b := range sortedLocal[:limit] {
 				name := b.Name
 				if m.Item(name).Checked(a.gitBranchFilter == name).Chosen() {
 					a.gitBranchFilter = name
@@ -428,11 +435,12 @@ func (a *App) gitLogFilterControls(c *ui.Context, p theme.Palette, uiSt *gitLogU
 		}
 		if len(a.gitRemoteBranches) > 0 {
 			m.Separator()
-			limit := len(a.gitRemoteBranches)
+			sortedRemote := git.SortBranches(a.gitRemoteBranches, sortMode)
+			limit := len(sortedRemote)
 			if limit > 15 {
 				limit = 15
 			}
-			for _, b := range a.gitRemoteBranches[:limit] {
+			for _, b := range sortedRemote[:limit] {
 				name := b.Name
 				if m.Item(name).Checked(a.gitBranchFilter == name).Chosen() {
 					a.gitBranchFilter = name
@@ -670,23 +678,49 @@ func (a *App) gitLogBranchTreeCol(c *ui.Context, p theme.Palette, uiSt *gitLogUI
 
 				ui.Box(c).Height(1).FillWidth().Background(p.Border).Margin(5, 4)
 
-				// Local branches ('/' prefix tree)
-				localNames := make([]string, len(a.gitLocalBranches))
-				for i, b := range a.gitLocalBranches {
-					localNames[i] = b.Name
+				sortMode := a.branchSortMode()
+				localInfo := make(map[string]git.BranchInfo, len(a.gitLocalBranches))
+				for _, b := range a.gitLocalBranches {
+					localInfo[b.Name] = b
 				}
-				a.branchTreeGroup(c, p, "_local", a.tr("本地", "Local"), len(localNames), nil, func() {
-					a.renderPrefixTree(c, p, uiSt, git.BuildPrefixTree(localNames), "local", 1, true)
+				remoteInfo := make(map[string]git.BranchInfo, len(a.gitRemoteBranches))
+				for _, b := range a.gitRemoteBranches {
+					remoteInfo[b.Name] = b
+				}
+
+				// Compact branch sort order toggle synced with Branch Picker
+				ui.Row(c.Key("bt-sort-row")).Height(22).Padding(0, 6).Gap(4).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, a.tr("排序", "Sort")).FontSize(10).TextColor(p.TextDim).Grow(1).SingleLine()
+					lbl := a.tr("名称 A-Z", "A-Z")
+					tip := a.tr("按名称自然排序，当前分支置顶（点击切换为按最近切换）", "Sorted by name with current branch pinned (click for recent)")
+					if sortMode == git.BranchSortRecent {
+						lbl = a.tr("最近切换", "Recent")
+						tip = a.tr("按最近切换与提交时间排序，切换后的分支排在最上面（点击切换为按名称）", "Sorted by recent checkout & commit (click for name)")
+					}
+					sb := ui.Row(c.Key("bt-sort-btn")).Height(18).Padding(0, 6).Gap(3).AlignItems(ui.Center).
+						Radius(4).Background(p.CardBg).BorderWidth(1).BorderColor(p.Border).
+						Cursor(ui.CursorPointer).Shrink(0).Tooltip(tip).Transition(theme.HoverTransition())
+					if sb.Hovered() {
+						sb.Background(p.Hover).BorderColor(p.Accent.Alpha(0.4))
+					}
+					sb.Children(func() {
+						theme.DrawIcon(c, iconSortOrder, 9.5, p.Accent)
+						ui.Text(c, lbl).FontSize(9.5).Bold().TextColor(p.TextMuted).SingleLine()
+					})
+					if sb.Clicked() {
+						a.toggleBranchSortMode()
+					}
 				})
 
-				// Remote branches ('/' prefix tree)
+				// Local branches ('/' prefix tree, consistently sorted)
+				a.branchTreeGroup(c, p, "_local", a.tr("本地", "Local"), len(a.gitLocalBranches), nil, func() {
+					a.renderPrefixTree(c, p, uiSt, git.BuildSortedPrefixTree(a.gitLocalBranches, sortMode), localInfo, sortMode, "local", 1, true)
+				})
+
+				// Remote branches ('/' prefix tree, consistently sorted)
 				if len(a.gitRemoteBranches) > 0 {
-					remoteNames := make([]string, len(a.gitRemoteBranches))
-					for i, b := range a.gitRemoteBranches {
-						remoteNames[i] = b.Name
-					}
-					a.branchTreeGroup(c, p, "_remote", a.tr("远程", "Remote"), len(remoteNames), nil, func() {
-						a.renderPrefixTree(c, p, uiSt, git.BuildPrefixTree(remoteNames), "remote", 1, false)
+					a.branchTreeGroup(c, p, "_remote", a.tr("远程", "Remote"), len(a.gitRemoteBranches), nil, func() {
+						a.renderPrefixTree(c, p, uiSt, git.BuildSortedPrefixTree(a.gitRemoteBranches, sortMode), remoteInfo, sortMode, "remote", 1, false)
 					})
 				}
 
@@ -1110,6 +1144,19 @@ func (a *App) gitLogGraphCol(c *ui.Context, p theme.Palette, uiSt *gitLogUIState
 						sha := cmCopy.FullSHA
 						short := cmCopy.SHA
 						subj := cmCopy.Subject
+						firstParent := ""
+						if len(cmCopy.Parents) > 0 {
+							firstParent = cmCopy.Parents[0]
+						}
+						if m.Item(a.tr("查看此提交差异 (View Commit Diff)", "View Commit Diff")).Chosen() {
+							a.openCommitDiffTab(sha, short, firstParent, subj)
+						}
+						if pf := filepath.ToSlash(strings.TrimSpace(a.gitLogPathFilter)); pf != "" {
+							if m.Item(a.tr("查看 ", "View ") + filepath.Base(pf) + a.tr(" 在此提交的差异", " Diff in Commit")).Chosen() {
+								a.openCommitFileDiffTab(sha, short, firstParent, subj, pf, "")
+							}
+						}
+						m.Separator()
 						if m.Item(a.tr("检出此提交 (Checkout)", "Checkout Commit")).Chosen() {
 							a.runGitOp(a.tr("检出提交 ", "Checkout ")+short, func(ctx context.Context) error {
 								return a.gitRepo.Checkout(ctx, sha)
@@ -1320,6 +1367,19 @@ func (a *App) gitLogDetailCol(c *ui.Context, p theme.Palette, uiSt *gitLogUIStat
 					ui.Row(c).Height(15).Padding(0, 5).Center().Radius(7.5).Background(p.Hover).Children(func() {
 						ui.Textf(c, "%d", len(a.gitSelectedFiles)).FontSize(9.5).Bold().TextColor(p.TextMuted)
 					})
+					ui.Box(c).Grow(1)
+					if len(a.gitSelectedFiles) > 0 {
+						sha := selected.FullSHA
+						short := selected.SHA
+						subj := selected.Subject
+						parent := ""
+						if len(selected.Parents) > 0 {
+							parent = selected.Parents[0]
+						}
+						if diffMicroTextBtn(c, p, "cm-all-diff:"+short, a.tr("查看全部差异", "View All Diff"), false, a.tr("在 Diff 标签页中查看此提交的全部变更文件", "View all changed files of this commit")) {
+							a.openCommitDiffTab(sha, short, parent, subj)
+						}
+					}
 				})
 
 				ui.Column(c).FillWidth().Gap(1).Children(func() {
@@ -1328,14 +1388,24 @@ func (a *App) gitLogDetailCol(c *ui.Context, p theme.Palette, uiSt *gitLogUIStat
 							FontSize(11).TextColor(p.TextDim).Padding(4, 2)
 						return
 					}
+					firstParent := ""
+					if len(selected.Parents) > 0 {
+						firstParent = selected.Parents[0]
+					}
 					for _, cf := range a.gitSelectedFiles {
 						f := cf
 						base := filepath.Base(f.RelPath)
 						dir := formatCompactParentDir(filepath.Dir(f.RelPath))
+						tip := f.RelPath
+						if f.OldPath != "" && f.OldPath != f.RelPath {
+							tip = f.OldPath + " → " + f.RelPath
+						}
 						r := ui.Row(c.Key("cfdet:"+selected.SHA+":"+f.RelPath)).Height(25).Padding(0, 6).Gap(5).
 							AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
-							Transition(theme.HoverTransition())
-						if r.Hovered() {
+							Tooltip(tip).Transition(theme.HoverTransition())
+						if a.activeDiffKey == "diff:commitfile:"+selected.FullSHA+":"+f.RelPath {
+							r.Background(p.CurrentFile)
+						} else if r.Hovered() {
 							r.Background(p.Hover)
 						}
 						r.Children(func() {
@@ -1345,7 +1415,7 @@ func (a *App) gitLogDetailCol(c *ui.Context, p theme.Palette, uiSt *gitLogUIStat
 								col = p.GitAdd
 							case "D":
 								col = p.GitDel
-							case "R":
+							case "R", "C":
 								col = p.AIViolet
 							}
 							theme.DrawFileIcon(c, base, p)
@@ -1355,11 +1425,15 @@ func (a *App) gitLogDetailCol(c *ui.Context, p theme.Palette, uiSt *gitLogUIStat
 							} else {
 								ui.Box(c).Grow(1)
 							}
-							if f.Added > 0 {
-								ui.Textf(c, "+%d", f.Added).FontSize(10).Bold().TextColor(p.GitAdd).SingleLine()
-							}
-							if f.Deleted > 0 {
-								ui.Textf(c, "-%d", f.Deleted).FontSize(10).Bold().TextColor(p.GitDel).SingleLine()
+							if f.Binary {
+								ui.Text(c, "BIN").FontSize(9.5).Bold().TextColor(p.TextDim).SingleLine()
+							} else {
+								if f.Added > 0 {
+									ui.Textf(c, "+%d", f.Added).FontSize(10).Bold().TextColor(p.GitAdd).SingleLine()
+								}
+								if f.Deleted > 0 {
+									ui.Textf(c, "-%d", f.Deleted).FontSize(10).Bold().TextColor(p.GitDel).SingleLine()
+								}
 							}
 							ui.Row(c).Width(13).Center().Children(func() {
 								ui.Text(c, f.Status).FontSize(10).Bold().TextColor(col)
@@ -1367,12 +1441,24 @@ func (a *App) gitLogDetailCol(c *ui.Context, p theme.Palette, uiSt *gitLogUIStat
 						})
 						r.ContextMenu(func(m *ui.Menu) {
 							rel := f.RelPath
+							oldP := f.OldPath
+							sha := selected.FullSHA
+							short := selected.SHA
+							subj := selected.Subject
+							parent := firstParent
 							abs := filepath.Join(a.gitRepo.Root(), filepath.FromSlash(rel))
-							if m.Item(a.tr("查看工作区差异 (Diff)", "View Working Diff")).Chosen() {
-								a.openDiffTab(rel, false)
+							if m.Item(a.tr("查看此提交差异 (Commit Diff)", "View Commit File Diff")).Chosen() {
+								a.openCommitFileDiffTab(sha, short, parent, subj, rel, oldP)
 							}
-							if m.Item(a.tr("打开源文件", "Open Source File")).Chosen() {
+							if m.Item(a.tr("查看整次提交差异 (Full Commit)", "View Full Commit Diff")).Chosen() {
+								a.openCommitDiffTab(sha, short, parent, subj)
+							}
+							m.Separator()
+							if m.Item(a.tr("打开当前源文件", "Open Source File")).Disabled(f.Status == "D").Chosen() {
 								a.openFileTab(abs)
+							}
+							if m.Item(a.tr("查看工作区差异 (Working Diff)", "View Working Diff")).Disabled(f.Status == "D").Chosen() {
+								a.openDiffTab(rel, false)
 							}
 							if m.Item(a.tr("查看此文件提交历史", "Filter Log by This File")).Chosen() {
 								a.openFileHistory(rel)
@@ -1384,30 +1470,7 @@ func (a *App) gitLogDetailCol(c *ui.Context, p theme.Palette, uiSt *gitLogUIStat
 							}
 						})
 						if r.Clicked() {
-							hasUnstaged := false
-							for _, uf := range a.gitStatus.Unstaged {
-								if uf.RelPath == f.RelPath {
-									hasUnstaged = true
-									break
-								}
-							}
-							hasStaged := false
-							if !hasUnstaged {
-								for _, sf := range a.gitStatus.Staged {
-									if sf.RelPath == f.RelPath {
-										hasStaged = true
-										break
-									}
-								}
-							}
-							if hasUnstaged {
-								a.openDiffTab(f.RelPath, false)
-							} else if hasStaged {
-								a.openDiffTab(f.RelPath, true)
-							} else {
-								abs := filepath.Join(a.gitRepo.Root(), filepath.FromSlash(f.RelPath))
-								a.openFileTab(abs)
-							}
+							a.openCommitFileDiffTab(selected.FullSHA, selected.SHA, firstParent, selected.Subject, f.RelPath, f.OldPath)
 						}
 					}
 				})
@@ -1474,12 +1537,11 @@ func (a *App) branchTreeGroup(c *ui.Context, p theme.Palette, key, title string,
 	}
 }
 
-func (a *App) renderPrefixTree(c *ui.Context, p theme.Palette, uiSt *gitLogUIState, node *git.PrefixNode, scope string, depth int, allowCheckout bool) {
+func (a *App) renderPrefixTree(c *ui.Context, p theme.Palette, uiSt *gitLogUIState, node *git.PrefixNode, infoByName map[string]git.BranchInfo, sortMode git.BranchSortMode, scope string, depth int, allowCheckout bool) {
 	if node == nil {
 		return
 	}
-	for _, dir := range node.Dirs {
-		d := dir
+	renderDir := func(d *git.PrefixNode) {
 		key := scope + "/" + d.FullPath
 		open := !a.btCollapsed[key]
 		pad := float32(6 + depth*12)
@@ -1495,26 +1557,42 @@ func (a *App) renderPrefixTree(c *ui.Context, p theme.Palette, uiSt *gitLogUISta
 				chev = theme.IconChevD
 			}
 			theme.DrawIcon(c, chev, 8.5, p.TextDim)
-			theme.DrawIcon(c, theme.IconFolder, 11, p.TextDim)
-			ui.Text(c, d.Name).FontSize(11.5).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+			icCol := p.TextDim
+			if d.HasCurrent {
+				icCol = p.Accent
+			}
+			theme.DrawIcon(c, theme.IconFolder, 11, icCol)
+			dirTxt := ui.Text(c, d.Name).FontSize(11.5).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+			if d.HasCurrent {
+				dirTxt.Bold().TextColor(p.Text)
+			} else {
+				dirTxt.TextColor(p.TextMuted)
+			}
 		})
 		if row.Clicked() {
 			a.btCollapsed[key] = open
 		}
 		if open {
 			ui.Column(c.Key("btdb:" + key)).FillWidth().Gap(1).Transition(theme.TreeRevealTransition()).Children(func() {
-				a.renderPrefixTree(c, p, uiSt, d, scope, depth+1, allowCheckout)
+				a.renderPrefixTree(c, p, uiSt, d, infoByName, sortMode, scope, depth+1, allowCheckout)
 			})
 		}
 	}
-	for _, leaf := range node.Leaves {
-		lf := leaf
+	renderLeaf := func(lf git.PrefixLeaf) {
 		pad := float32(10 + depth*12)
 		isCur := allowCheckout && lf.Full == a.gitStatus.Branch
 		isSel := a.gitBranchFilter == lf.Full
+		info, hasInfo := infoByName[lf.Full]
+		if !hasInfo {
+			info = git.BranchInfo{
+				Name:    lf.Full,
+				Current: isCur,
+				Remote:  !allowCheckout,
+			}
+		}
 		row := ui.Row(c.Key("btl:"+scope+":"+lf.Full)).Height(23).Padding(0, 6, 0, pad).Gap(5).
 			AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
-			Transition(theme.HoverTransition())
+			Tooltip(lf.Full).Transition(theme.HoverTransition())
 		hovered := row.Hovered()
 		if isSel {
 			row.Background(p.CurrentFile)
@@ -1550,40 +1628,39 @@ func (a *App) renderPrefixTree(c *ui.Context, p theme.Palette, uiSt *gitLogUISta
 				if coBtn.Clicked() {
 					coClicked = true
 					target := lf.Full
+					a.expandBranchPrefixFolders(target)
 					a.runGitOp(a.tr("切换分支 ", "Checkout ")+target, func(ctx context.Context) error {
 						return a.gitRepo.Checkout(ctx, target)
 					})
 				}
+			} else if sortMode == git.BranchSortRecent && info.TimeAgo != "" {
+				ui.Text(c, info.TimeAgo).FontSize(9.5).TextColor(p.TextDim).Shrink(0).SingleLine()
 			}
 		})
 		row.ContextMenu(func(m *ui.Menu) {
-			target := lf.Full
-			info := git.BranchInfo{
-				Name:    target,
-				Current: isCur,
-				Remote:  !allowCheckout,
-			}
-			if allowCheckout {
-				for _, b := range a.gitLocalBranches {
-					if b.Name == target {
-						info = b
-						break
-					}
-				}
-			} else {
-				for _, b := range a.gitRemoteBranches {
-					if b.Name == target {
-						info = b
-						break
-					}
-				}
-			}
 			a.branchContextMenu(c, m, info, false)
 		})
 		if row.Clicked() && !coClicked {
 			a.gitBranchFilter = lf.Full
 			a.refreshGit()
 		}
+	}
+
+	if len(node.Items) > 0 {
+		for _, it := range node.Items {
+			if it.Leaf != nil {
+				renderLeaf(*it.Leaf)
+			} else if it.Dir != nil {
+				renderDir(it.Dir)
+			}
+		}
+		return
+	}
+	for _, lf := range node.Leaves {
+		renderLeaf(lf)
+	}
+	for _, d := range node.Dirs {
+		renderDir(d)
 	}
 }
 

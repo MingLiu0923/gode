@@ -846,3 +846,193 @@ func TestUsagesAndNavChoicesTypeFilterAndTabCycle(t *testing.T) {
 		t.Fatalf("expected Enter after typing 'mock' to jump to %s and close; open=%v active=%s", testFile, app.navChoicesOpen, app.activeAbs)
 	}
 }
+
+func TestGitLogHistoricalCommitFileDiffAndFullCommitDiff(t *testing.T) {
+	ws := t.TempDir()
+	runGitForUI(t, ws, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(ws, "a.go"), []byte("package main\n\nfunc A() int { return 1 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "b.go"), []byte("package main\n\n// B returns version.\nfunc B() string {\n\tv := \"v1\"\n\treturn v\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitForUI(t, ws, "add", "a.go", "b.go")
+	runGitForUI(t, ws, "commit", "-m", "initial commit")
+
+	// Commit 2: modify a.go and b.go
+	if err := os.WriteFile(filepath.Join(ws, "a.go"), []byte("package main\n\nfunc A() int { return 99 }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "b.go"), []byte("package main\n\n// B returns version.\nfunc B() string {\n\tv := \"v2\"\n\treturn v\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitForUI(t, ws, "add", "a.go", "b.go")
+	runGitForUI(t, ws, "commit", "-m", "update a and b")
+
+	// Commit 3: rename b.go -> b_renamed.go with 1-line edit (>80% similarity; working tree stays clean!)
+	if err := os.Remove(filepath.Join(ws, "b.go")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "b_renamed.go"), []byte("package main\n\n// B returns version.\nfunc B() string {\n\tv := \"v3\"\n\treturn v\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitForUI(t, ws, "add", "-A")
+	runGitForUI(t, ws, "commit", "-m", "rename b to b_renamed")
+
+	eng, err := engine.New(ws, "gui")
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	app := NewApp(eng, "MCP", filepath.Join(t.TempDir(), "settings.json"))
+	cleanupTestApp(t, app)
+	app.showSidebar = false
+	app.showGitLog = true
+	app.gitLogHeight = 420
+	app.refreshGit()
+	if len(app.gitCommits) < 3 {
+		t.Fatalf("expected 3 commits in git log, got %d", len(app.gitCommits))
+	}
+
+	tt := ui.NewTester(app.view, 1360, 860)
+	tt.Frame()
+
+	// Select commit 2 ("update a and b") and click b.go (which no longer exists on disk!)
+	// in Changed Files -> opens read-only diffTabCommitFile!
+	c2 := app.gitCommits[1]
+	app.selectGitCommit(c2.SHA)
+	tt.Frame()
+	if len(app.gitSelectedFiles) != 2 {
+		t.Fatalf("expected 2 changed files in c2, got %+v", app.gitSelectedFiles)
+	}
+	if err := tt.Click("b.go"); err != nil {
+		t.Fatalf("click b.go in git log detail: %v", err)
+	}
+	tt.Frame()
+
+	dt := app.activeDiffTab()
+	if dt == nil || dt.Kind != diffTabCommitFile || dt.CommitSHA != c2.FullSHA || dt.RelPath != "b.go" {
+		t.Fatalf("expected diffTabCommitFile for c2/b.go, got %+v", dt)
+	}
+	if dt.Result == nil || dt.Result.Added != 1 || dt.Result.Deleted != 1 {
+		t.Fatalf("expected 1 added / 1 deleted line in historical commit file diff, got %+v", dt.Result)
+	}
+	if dt.ParentShort == "" {
+		t.Fatalf("expected parent short SHA populated on commit file diff")
+	}
+	if tt.HasText("暂存") {
+		t.Fatalf("historical commit file diff must be read-only (no Stage button)")
+	}
+	if !tt.HasText("整次提交") {
+		t.Fatalf("expected Full Commit button in commit file diff header")
+	}
+
+	// Expanding context lines loads parent vs commit content (not HEAD vs working tree).
+	app.requestDiffFileLinesForTab(dt, dt.Result)
+	oldL, newL, loaded := app.peekDiffFileLinesForTab(dt, dt.Result)
+	if !loaded || len(oldL) < 5 || len(newL) < 5 || !strings.Contains(strings.Join(oldL, "\n"), `"v1"`) || !strings.Contains(strings.Join(newL, "\n"), `"v2"`) {
+		t.Fatalf("unexpected expanded commit lines: loaded=%v old=%v new=%v", loaded, oldL, newL)
+	}
+
+	// Click "整次提交" -> opens multi-file diffTabCommit with both a.go and b.go!
+	if err := tt.Click("整次提交"); err != nil {
+		t.Fatalf("click Full Commit button: %v", err)
+	}
+	tt.Frame()
+	dtAll := app.activeDiffTab()
+	if dtAll == nil || dtAll.Kind != diffTabCommit || len(dtAll.MultiFiles) != 2 {
+		t.Fatalf("expected diffTabCommit with 2 files, got %+v", dtAll)
+	}
+
+	// Select commit 3 (rename commit) and click b_renamed.go in Git Log detail -> opens rename diff with OldPath="b.go"!
+	c3 := app.gitCommits[0]
+	app.selectGitCommit(c3.SHA)
+	tt.Frame()
+	if err := tt.Click("b_renamed.go"); err != nil {
+		t.Fatalf("click b_renamed.go in git log detail: %v", err)
+	}
+	tt.Frame()
+	dtRen := app.activeDiffTab()
+	if dtRen == nil || dtRen.Kind != diffTabCommitFile || dtRen.OldPath != "b.go" || dtRen.RelPath != "b_renamed.go" {
+		t.Fatalf("expected rename commit file diff b.go -> b_renamed.go, got %+v", dtRen)
+	}
+}
+
+func TestBranchPickerSortToggleNaturalAndRecent(t *testing.T) {
+	ws := t.TempDir()
+	runGitForUI(t, ws, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(ws, "main.go"), []byte("package main\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitForUI(t, ws, "add", "main.go")
+	runGitForUI(t, ws, "commit", "-m", "init")
+	runGitForUI(t, ws, "branch", "alpha")
+	runGitForUI(t, ws, "branch", "hotfix/zeta")
+	runGitForUI(t, ws, "branch", "YAAS-22907/z-item")
+	runGitForUI(t, ws, "checkout", "-b", "YAAS-6205/a-item")
+
+	eng, err := engine.New(ws, "gui")
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	app := NewApp(eng, "MCP", filepath.Join(t.TempDir(), "settings.json"))
+	cleanupTestApp(t, app)
+	app.openBranchPickerModal()
+
+	tt := ui.NewTester(app.view, 1360, 860)
+	tt.Frame()
+
+	// Default mode is "recent" (最近切换): checked-out branch YAAS-6205/a-item floats to the VERY TOP above main!
+	if app.branchSortMode() != git.BranchSortRecent || !tt.HasText("最近切换") {
+		t.Fatalf("expected default branch sort mode recent (最近切换), got %q", app.branchSortMode())
+	}
+	y6205Rect, ok1 := tt.Find("YAAS-6205")
+	aItemRect, ok2 := tt.Find("a-item")
+	mainRect, ok3 := tt.Find("main")
+	y22907Rect, ok4 := tt.Find("YAAS-22907")
+	if !ok1 || !ok2 || !ok3 || !ok4 {
+		t.Fatalf("expected branch labels rendered: ok=%v,%v,%v,%v", ok1, ok2, ok3, ok4)
+	}
+	if y6205Rect.Y >= mainRect.Y || aItemRect.Y >= mainRect.Y {
+		t.Fatalf("checked-out YAAS-6205/a-item (dirY=%.1f leafY=%.1f) should sit above main (y=%.1f)", y6205Rect.Y, aItemRect.Y, mainRect.Y)
+	}
+	if mainRect.Y >= y22907Rect.Y {
+		t.Fatalf("previously checked-out main (y=%.1f) should sit above untouched YAAS-22907 (y=%.1f)", mainRect.Y, y22907Rect.Y)
+	}
+
+	// Switch to hotfix/zeta -> hotfix/zeta immediately jumps to the VERY TOP above YAAS-6205 and main!
+	runGitForUI(t, ws, "checkout", "hotfix/zeta")
+	app.refreshGit()
+	tt.Frame()
+	hotfixRect, okH := tt.Find("hotfix")
+	zetaRect, okZ := tt.Find("zeta")
+	y6205Rect, _ = tt.Find("YAAS-6205")
+	mainRect, _ = tt.Find("main")
+	if !okH || !okZ || hotfixRect.Y >= y6205Rect.Y || zetaRect.Y >= y6205Rect.Y || y6205Rect.Y >= mainRect.Y {
+		t.Fatalf("expected recent checkout order hotfix/zeta (%.1f/%.1f) < YAAS-6205 (%.1f) < main (%.1f)", hotfixRect.Y, zetaRect.Y, y6205Rect.Y, mainRect.Y)
+	}
+
+	// Click sort toggle -> switches to "name" (名称 A-Z): current branch folder hotfix stays pinned at top,
+	// main sits next, alpha before other dirs, and YAAS-6205 naturally before YAAS-22907!
+	if err := tt.Click("最近切换"); err != nil {
+		t.Fatalf("click sort toggle: %v", err)
+	}
+	tt.Frame()
+	if app.branchSortMode() != git.BranchSortName || !tt.HasText("名称 A-Z") {
+		t.Fatalf("expected branch sort mode name (名称 A-Z), got %q", app.branchSortMode())
+	}
+	hotfixRect, _ = tt.Find("hotfix")
+	mainRect, _ = tt.Find("main")
+	alphaRect, _ := tt.Find("alpha")
+	y6205Rect, _ = tt.Find("YAAS-6205")
+	y22907Rect, _ = tt.Find("YAAS-22907")
+	if hotfixRect.Y >= mainRect.Y || mainRect.Y >= alphaRect.Y {
+		t.Fatalf("in name sort, expected current hotfix (%.1f) < main (%.1f) < alpha (%.1f)", hotfixRect.Y, mainRect.Y, alphaRect.Y)
+	}
+	if y6205Rect.Y >= y22907Rect.Y {
+		t.Fatalf("in natural name sort, expected YAAS-6205 (%.1f) above YAAS-22907 (%.1f)", y6205Rect.Y, y22907Rect.Y)
+	}
+}
