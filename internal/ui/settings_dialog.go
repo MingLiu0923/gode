@@ -34,7 +34,7 @@ var settingsNavItems = []settingsNavItem{
 	{id: "editor", zhLabel: "编辑器", enLabel: "Editor", icon: theme.IconCode, keywords: "editor font size thicken ligatures minimap sticky wrap cursor tab blame inlay error lens codelens"},
 	{id: "formatting", zhLabel: "格式化", enLabel: "Formatting", icon: theme.IconSymbol, keywords: "format formatting formatter autosave auto save fmt gofmt goimports gofumpt gopls prettier biome ruff black rustfmt java imports"},
 	{id: "lsp", zhLabel: "语言服务器", enLabel: "LSP Servers", icon: theme.IconCube, keywords: "lsp gopls vtsls pyright rust jdtls language server"},
-	{id: "git", zhLabel: "Git", enLabel: "Git", icon: theme.IconGit, keywords: "git diff split unified blame whitespace"},
+	{id: "git", zhLabel: "Git", enLabel: "Git", icon: theme.IconGit, keywords: "git diff split unified blame whitespace pull merge rebase strategy sync fetch"},
 	{id: "terminal", zhLabel: "终端", enLabel: "Terminal", icon: theme.IconTerm, keywords: "terminal shell zsh bash fish venv prompt cursor blink weight debug"},
 	{id: "keymap", zhLabel: "快捷键", enLabel: "Keymap", icon: theme.IconKeyboard, keywords: "keymap shortcut idea goland vscode winc xml"},
 	{id: "modules", zhLabel: "模块", enLabel: "Modules", icon: theme.IconPanel, keywords: "modules git terminal lsp debug dap mcp enable disable"},
@@ -1482,6 +1482,25 @@ func (a *App) settingsGoLSPPage(c *ui.Context, p theme.Palette) {
 }
 
 func (a *App) settingsGitPage(c *ui.Context, p theme.Palette) {
+	settingsCard(c, p, a.tr("同步与拉取策略 (Sync & Pull)", "Sync & Pull"), func() {
+		a.settingsSegRow(c, p, "git-pull-strategy",
+			a.tr("默认拉取更新策略", "Default Pull Strategy"),
+			a.tr("执行 Git Pull 遇到本地与远程分支分叉时的默认处理方式（可随时在拉取菜单中覆盖）", "Default reconciliation when local and remote branches diverge during Git Pull (overridable from Pull menu)"),
+			a.cfg.EffectiveGitPullStrategy(),
+			[]wincSegOption{
+				{Value: "ask", Label: a.tr("分叉时询问 (推荐)", "Ask on Diverge")},
+				{Value: "merge", Label: a.tr("合并 (Merge)", "Merge")},
+				{Value: "rebase", Label: a.tr("变基 (Rebase)", "Rebase")},
+				{Value: "ff-only", Label: a.tr("仅快进 (FF)", "FF-Only")},
+			},
+			true,
+			func(v string) {
+				a.cfg.GitPullStrategy = v
+				a.persistSettings()
+			},
+		)
+	})
+
 	settingsCard(c, p, a.tr("远程自动同步 (Auto Fetch)", "Automatic Remote Fetch"), func() {
 		prevAutoFetch := a.cfg.GitAutoFetch
 		a.settingsSwitchRow(c, p, "git-autofetch",
@@ -2387,7 +2406,7 @@ func (a *App) testAIPresetDraft() {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 		msg, tErr := ai.TestOpenAIPreset(ctx, draft)
-		a.win.Update(func() {
+		a.postUI(func() {
 			a.ai.presetTestRunning = false
 			if tErr != nil {
 				a.ai.presetTestErr = tErr.Error()

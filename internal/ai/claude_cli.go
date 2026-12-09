@@ -443,6 +443,7 @@ func BuildClaudeArgs(req TurnRequest, mcpConfigPath, defaultModel string) []stri
 		// --permission-mode AND route file edits through Gode's MCP tools so live
 		// buffers, Pre-Turn Checkpoints, and Hunk review work seamlessly.
 		cliPermMode := "acceptEdits"
+		allowedTools := "mcp__gode__*"
 		switch req.Approval {
 		case ApprovalAuto:
 			cliPermMode = "auto"
@@ -450,10 +451,11 @@ func BuildClaudeArgs(req TurnRequest, mcpConfigPath, defaultModel string) []stri
 			cliPermMode = "bypassPermissions"
 		case ApprovalReadOnly:
 			cliPermMode = "dontAsk"
+			allowedTools = claudeReadOnlyAllowedTools + ",mcp__gode__editor_edit,mcp__gode__lsp_format"
 		}
 		args = append(args,
 			"--permission-mode", cliPermMode,
-			"--allowedTools", "mcp__gode__*",
+			"--allowedTools", allowedTools,
 			"--disallowedTools", claudeAgentDisallowedTools,
 		)
 	}

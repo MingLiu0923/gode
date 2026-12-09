@@ -275,6 +275,7 @@ type App struct {
 	usagesLoading       bool
 	usagesSymbol        string
 	usagesItems         []engine.UsageItem
+	usagesDataSeq       uint64
 	usagesSelIdx        int
 	usagesFilter        string
 	usagesQuery         string
@@ -282,7 +283,12 @@ type App struct {
 	usagesSeq           uint64
 	usagesCancel        context.CancelFunc
 	usagesScroll        ui.ScrollState
+	usagesScrollToSel   bool
+	usagesPanelScroll   ui.ScrollState
+	usagesPanelHandle   ui.Handle
 	usagesAnchor        popupAnchor
+	usagesCache         usagesFilterCache
+	usagePreviewCache   usagePreviewCache
 	lastPointerX        float32
 	lastPointerY        float32
 	hasLastPointer      bool
@@ -321,28 +327,31 @@ type App struct {
 	updateNeedsRelaunch bool
 	updateActionErr     string
 
-	navChoices        []engine.NavChoice
-	navChoicesOpen    bool
-	navChoicesSymbol  string
-	navChoicesParent  bool // true when results are parent interfaces of a concrete type/method
-	navChoicesSelIdx  int
-	navChoicesFilter  string
-	navChoicesQuery   string
-	navChoicesScroll  ui.ScrollState
-	navChoicesAnchor  popupAnchor
-	navBack           []navEntry
-	navForward        []navEntry
-	navigatingHistory bool
-	navSeq            uint64
-	navCancel         context.CancelFunc
-	logsFilter        string
-	lastEditLoc       *navEntry
-	zenHidden         bool
-	zenPrevSidebar    bool
-	zenPrevBottom     bool
-	zenPrevGitLog     bool
-	statusMsg         string
-	pendingClipboard  string
+	navChoices            []engine.NavChoice
+	navChoicesDataSeq     uint64
+	navChoicesOpen        bool
+	navChoicesSymbol      string
+	navChoicesParent      bool // true when results are parent interfaces of a concrete type/method
+	navChoicesSelIdx      int
+	navChoicesFilter      string
+	navChoicesQuery       string
+	navChoicesScroll      ui.ScrollState
+	navChoicesScrollToSel bool
+	navChoicesAnchor      popupAnchor
+	navChoicesCache       navChoicesFilterCache
+	navBack               []navEntry
+	navForward            []navEntry
+	navigatingHistory     bool
+	navSeq                uint64
+	navCancel             context.CancelFunc
+	logsFilter            string
+	lastEditLoc           *navEntry
+	zenHidden             bool
+	zenPrevSidebar        bool
+	zenPrevBottom         bool
+	zenPrevGitLog         bool
+	statusMsg             string
+	pendingClipboard      string
 
 	// Multi-session embedded Ghostty terminals & Debug eval input
 	termSessions        []*termSession
@@ -391,26 +400,37 @@ type App struct {
 	permTickID         string
 
 	// Phase 3: Full Git engine, Branch Tree, Branch/Worktree Picker, Bezier Diff, Blame & IDEA 3-Way Merge
-	gitRepo            *git.Repo
-	activeGitRoot      string
-	gitStatusByRoot    map[string]git.StatusSnapshot
-	gitStatus          git.StatusSnapshot
-	gitLocalBranches   []git.BranchInfo
-	gitRemoteBranches  []git.BranchInfo
-	gitTags            []string
-	gitWorktrees       []git.WorktreeInfo
-	gitCommits         []git.Commit
-	gitSelectedSHA     string
-	gitSelectedFiles   []git.CommitFile
-	gitBranchFilter    string
-	gitLogQuery        string
-	gitLogAuthorFilter string
-	gitLogDateFilter   string
-	gitLogPathFilter   string
-	gitLogAuthors      []string
-	gitNumStatStaged   map[string]git.LineStat
-	gitNumStatUnstaged map[string]git.LineStat
-	gitAIGenRunning    bool
+	gitRepo               *git.Repo
+	activeGitRoot         string
+	gitStatusByRoot       map[string]git.StatusSnapshot
+	gitStatus             git.StatusSnapshot
+	gitLocalBranches      []git.BranchInfo
+	gitRemoteBranches     []git.BranchInfo
+	gitTags               []string
+	gitWorktrees          []git.WorktreeInfo
+	gitCommits            []git.Commit
+	gitSelectedSHA        string
+	gitSelectedFiles      []git.CommitFile
+	gitSelectedBranches   []string
+	gitBranchFilter       string
+	gitLogQuery           string
+	gitLogAuthorFilter    string
+	gitLogDateFilter      string
+	gitLogPathFilter      string
+	gitLogAuthors         []string
+	gitLogHighlight       string // "", "not-in-head", "in-head", "off"
+	gitLogIncludeUpstream bool
+	gitBranchTreeQuery    string
+	gitFilterRelTarget    string
+	gitFilterRelAhead     int
+	gitFilterRelBehind    int
+	gitFilterRelValid     bool
+	gitCompareTarget      string // non-empty => IDEA Branch Compare Mode (HEAD...target)
+	gitCompareSide        string // "both", "incoming", "outgoing"
+	gitCompareResult      *git.BranchCompareResult
+	gitNumStatStaged      map[string]git.LineStat
+	gitNumStatUnstaged    map[string]git.LineStat
+	gitAIGenRunning       bool
 
 	// Inline AI Edit (⌥⌘K) & Opt-in FIM Ghost Completion
 	inlineAI              inlineAIState
@@ -435,30 +455,107 @@ type App struct {
 	newBranchBase         string
 	newBranchCheckout     bool
 	newBranchWTPath       string
-	gitDiffRelPath        string
-	gitDiffStaged         bool
-	gitDiffResult         *git.FileDiffResult
-	gitDiffFocusHunk      int
-	diffUndoStack         []diffUndoEntry
-	diffRedoStack         []diffUndoEntry
-	gitBlameByFile        map[string][]git.BlameLine
-	gitBlameLoading       map[string]bool
-	conflictsModalOpen    bool
-	cfSelectedRel         string
-	ideaMergeOpen         bool
-	ideaMergeRelPath      string
-	ideaMergeFile         *git.MergeFile
-	ideaMergeInitial      []git.MergeHunk
-	ideaMergeUndo         [][]git.MergeHunk
-	ideaMergeErr          string
-	ideaMergeFocusIdx     int
+	newBranchWTExisting   bool
+	newBranchWTPathEdited bool
+	newBranchWTPostAction string // "switch", "newwin", "none"
+
+	// IDEA / Lazygit Advanced Git Modals
+	gitPullModalOpen     bool
+	gitPullModalTarget   string
+	gitPullModalReason   string
+	gitPullModalStrategy string // "merge", "rebase", "ff-only"
+	gitPullModalRemember bool
+
+	gitPushModalOpen    bool
+	gitPushModalLoading bool
+	gitPushModalBranch  string
+	gitPushModalPreview *git.PushPreviewInfo
+	gitPushModalErr     string
+	gitPushForceLease   bool
+	gitPushTags         bool
+	gitPushSetUpstream  bool
+
+	gitStashModalOpen  bool
+	gitStashMsg        string
+	gitStashUntracked  bool
+	gitStashStagedOnly bool
+	gitStashKeepIndex  bool
+
+	gitStashBranchOpen bool
+	gitStashBranchID   string
+	gitStashBranchName string
+
+	gitRewordOpen     bool
+	gitRewordSHA      string
+	gitRewordShortSHA string
+	gitRewordMsg      string
+
+	gitReflogOpen     bool
+	gitReflogLoading  bool
+	gitReflogErr      string
+	gitReflogEntries  []git.ReflogEntry
+	gitReflogQuery    string
+	gitReflogSelected int
+
+	gitPushPreviewSeq uint64
+	gitReflogLoadSeq  uint64
+	gitRefreshSeq     uint64
+
+	gitUpstreamModalOpen bool
+	gitUpstreamBranch    string
+	gitUpstreamValue     string
+
+	wtLockOpen           bool
+	wtLockPath           string
+	wtLockName           string
+	wtLockReason         string
+	wtMoveOpen           bool
+	wtMoveSrcPath        string
+	wtMoveName           string
+	wtMoveDstPath        string
+	wtRemoveOpen         bool
+	wtRemovePath         string
+	wtRemoveName         string
+	wtRemoveBranch       string
+	wtRemoveForce        bool
+	wtRemoveDeleteBranch bool
+	wtRemoveForceBranch  bool
+
+	gitConfirmOpen     bool
+	gitConfirmTitle    string
+	gitConfirmBody     string
+	gitConfirmBtnLabel string
+	gitConfirmDanger   bool
+	gitConfirmAction   func()
+	gitDiffRelPath     string
+	gitDiffStaged      bool
+	gitDiffResult      *git.FileDiffResult
+	gitDiffFocusHunk   int
+	diffUndoStack      []diffUndoEntry
+	diffRedoStack      []diffUndoEntry
+	gitBlameByFile     map[string][]git.BlameLine
+	gitBlameLoading    map[string]bool
+	conflictsModalOpen bool
+	cfSelectedRel      string
+	ideaMergeOpen      bool
+	ideaMergeRelPath   string
+	ideaMergeFile      *git.MergeFile
+	ideaMergeInitial   []git.MergeHunk
+	ideaMergeUndo      [][]git.MergeHunk
+	ideaMergeErr       string
+	ideaMergeFocusIdx  int
 
 	syncMu                sync.Mutex
+	winMu                 sync.RWMutex
+	startupUpdateTimer    *time.Timer
 	syncTimers            map[string]*time.Timer
 	autoSaveTimers        map[string]*time.Timer
 	tabBarScroll          ui.ScrollState
+	tabStripHandle        ui.Handle
+	lastTabStripW         float32
 	lastScrolledTabKey    string
 	lastTabBarOverflow    bool
+	lastQuickQuery        string
 	formatterCustomInputs map[string]string
 	rootHandle            ui.Handle
 	ai                    aiUIState
@@ -511,7 +608,7 @@ func newApp(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit bool) *App {
 		gitBlameLoading:       make(map[string]bool),
 		gitNumStatStaged:      make(map[string]git.LineStat),
 		gitNumStatUnstaged:    make(map[string]git.LineStat),
-		gitWorktreesExpanded:  true,
+		gitWorktreesExpanded:  false,
 		gitStashesExpanded:    false,
 		expandedVars:          make(map[int]bool),
 		varChildren:           make(map[int][]dap.Variable),
@@ -601,6 +698,9 @@ func (a *App) restoreSession() bool {
 	}
 	a.showGitLog = sess.GitLogOpen
 	a.bottomTab = sess.BottomTab
+	if a.showBottom && a.showGitLog && !a.cfg.PanelDockRight {
+		a.showBottom = false
+	}
 	if sess.ShowAI != nil {
 		a.ai.show = *sess.ShowAI
 	}
@@ -800,7 +900,7 @@ func (a *App) bindEngineHooks(eng *engine.Engine) {
 				a.requestFilesRefresh()
 			}
 			if ch.GitChanged {
-				a.refreshGit()
+				a.scheduleGitRefreshFromWatcher()
 				if a.page == 1 && a.gitDiffRelPath != "" && a.gitStatus.IsRepo {
 					a.loadGitDiff(a.gitDiffRelPath, a.gitDiffStaged)
 				}
@@ -979,26 +1079,77 @@ func (a *App) gitRepoPathFor(relOrAbs string) (string, string) {
 	return a.activeGitRootDir(), filepath.ToSlash(relOrAbs)
 }
 
+// resetGitStateForRepoSwitch immediately clears all cached Git status, branches,
+// commits, and modal/log caches when switching projects or active Git roots so stale
+// state from the previous repository never lingers while the new repo loads.
+func (a *App) resetGitStateForRepoSwitch(rootDir string, preserveCachedStatus bool) {
+	rootDir = filepath.Clean(strings.TrimSpace(rootDir))
+	a.closeAllGitAdvancedModals()
+	a.branchPickerOpen = false
+	a.branchPickerSelected = ""
+	a.branchPickerSelRemote = false
+	a.newBranchOpen = false
+	a.branchRenameOpen = false
+	a.conflictsModalOpen = false
+	a.ideaMergeOpen = false
+
+	a.gitRefreshSeq++
+	uiSt := a.gitLogState()
+	uiSt.statusRefreshSeq++
+	uiSt.branchesRefreshSeq++
+	uiSt.logRefreshSeq++
+	uiSt.resetForRepoSwitch()
+	a.resetGitPushState()
+
+	a.gitStatus = git.StatusSnapshot{}
+	if preserveCachedStatus && rootDir != "" {
+		if st, ok := a.gitStatusByRoot[rootDir]; ok {
+			a.gitStatus = st
+		}
+	} else {
+		a.gitStatusByRoot = make(map[string]git.StatusSnapshot)
+	}
+	a.gitLocalBranches = nil
+	a.gitRemoteBranches = nil
+	a.gitTags = nil
+	a.gitWorktrees = nil
+	a.gitCommits = nil
+	a.gitNumStatStaged = make(map[string]git.LineStat)
+	a.gitNumStatUnstaged = make(map[string]git.LineStat)
+	a.gitLogAuthors = nil
+	a.gitBranchFilter = "ALL"
+	a.gitLogPathFilter = ""
+	a.gitLogHighlight = ""
+	a.gitLogIncludeUpstream = false
+	a.gitBranchTreeQuery = ""
+	a.gitFilterRelTarget = ""
+	a.gitFilterRelAhead = 0
+	a.gitFilterRelBehind = 0
+	a.gitFilterRelValid = false
+	a.gitCompareTarget = ""
+	a.gitCompareSide = ""
+	a.gitCompareResult = nil
+	a.gitSelectedSHA = ""
+	a.gitSelectedFiles = nil
+	a.gitSelectedBranches = nil
+	a.gitDiffRelPath = ""
+	a.gitDiffStaged = false
+	a.gitDiffResult = nil
+	a.gitBlameByFile = make(map[string][]git.BlameLine)
+	a.gitBlameLoading = make(map[string]bool)
+}
+
 func (a *App) setActiveGitRoot(rootDir string) {
 	rootDir = filepath.Clean(strings.TrimSpace(rootDir))
 	if rootDir == "" {
 		return
 	}
-	if filepath.Clean(a.activeGitRoot) == rootDir && a.gitRepo != nil {
+	if git.SamePath(a.activeGitRoot, rootDir) && a.gitRepo != nil {
 		return
 	}
 	a.activeGitRoot = rootDir
 	a.gitRepo = git.NewRepo(rootDir)
-	a.gitBranchFilter = "ALL"
-	a.gitLogPathFilter = ""
-	a.gitSelectedSHA = ""
-	a.gitSelectedFiles = nil
-	a.gitDiffResult = nil
-	a.gitBlameByFile = make(map[string][]git.BlameLine)
-	a.gitBlameLoading = make(map[string]bool)
-	if st, ok := a.gitStatusByRoot[rootDir]; ok {
-		a.gitStatus = st
-	}
+	a.resetGitStateForRepoSwitch(rootDir, true)
 	a.refreshGit()
 	a.scheduleGitAutoFetch()
 }
@@ -1616,6 +1767,7 @@ func (a *App) capturePointerAnchor(doc *engine.Document, offset int) popupAnchor
 func (a *App) openNavChoices(symbol string, isParent bool, choices []engine.NavChoice, anchor popupAnchor) {
 	a.usagesOpen = false
 	a.navChoices = choices
+	a.navChoicesDataSeq++
 	a.navChoicesOpen = len(choices) > 0
 	a.navChoicesSymbol = symbol
 	a.navChoicesParent = isParent
@@ -1623,14 +1775,19 @@ func (a *App) openNavChoices(symbol string, isParent bool, choices []engine.NavC
 	a.navChoicesFilter = "all"
 	a.navChoicesQuery = ""
 	a.navChoicesAnchor = anchor
+	a.navChoicesScroll.Y = 0
+	a.navChoicesScrollToSel = false
 }
 
 func (a *App) closeNavChoices() {
 	a.navChoices = nil
+	a.navChoicesDataSeq++
 	a.navChoicesOpen = false
 	a.navChoicesSelIdx = 0
 	a.navChoicesFilter = "all"
 	a.navChoicesQuery = ""
+	a.navChoicesScroll.Y = 0
+	a.navChoicesScrollToSel = false
 }
 
 func (a *App) smartJump(doc *engine.Document, offset int) {
@@ -1666,7 +1823,12 @@ func (a *App) smartJumpAnchored(doc *engine.Document, offset int, anchor popupAn
 			}
 			if res.IsSelfDeclaration {
 				// GoLand ergonomics: Cmd+B / Cmd+Click at a symbol's own declaration shows Find Usages!
-				a.findUsagesAnchored(doc, offset, anchor)
+				// Reuse the already-resolved definition to avoid a redundant LSP Definition round-trip.
+				var knownDefs []engine.LocationInfo
+				if res.Direct != nil {
+					knownDefs = []engine.LocationInfo{*res.Direct}
+				}
+				a.findUsagesAnchoredWithDefs(doc, offset, anchor, knownDefs)
 				return
 			}
 			if res.Direct != nil {
@@ -1894,6 +2056,76 @@ func (a *App) scheduleLSPSync(doc *engine.Document) {
 	a.syncMu.Unlock()
 }
 
+// postUI safely schedules fn on the MyGo window UI thread, dropping the
+// callback cleanly if the window has already been closed.
+func (a *App) postUI(fn func()) {
+	if fn == nil {
+		return
+	}
+	a.winMu.RLock()
+	w := a.win
+	a.winMu.RUnlock()
+	if w != nil {
+		w.Update(fn)
+	}
+}
+
+// cleanupPerAppCaches removes all package-level map entries keyed by a so
+// closing secondary workspace windows never leaks the *App object graph.
+func (a *App) cleanupPerAppCaches() {
+	diffScrollMu.Lock()
+	for k := range diffScrollMap {
+		if k.app == a {
+			delete(diffScrollMap, k)
+		}
+	}
+	diffScrollMu.Unlock()
+
+	legacyDiffTabMu.Lock()
+	delete(legacyDiffTabMap, a)
+	legacyDiffTabMu.Unlock()
+
+	treeMemoMu.Lock()
+	delete(treeMemos, a)
+	treeMemoMu.Unlock()
+
+	gitLogStateMu.Lock()
+	if st := gitLogStates[a]; st != nil {
+		if st.refreshCancel != nil {
+			st.refreshCancel()
+			st.refreshCancel = nil
+		}
+		if st.searchTimer != nil {
+			st.searchTimer.Stop()
+			st.searchTimer = nil
+		}
+		if st.watcherRefreshTimer != nil {
+			st.watcherRefreshTimer.Stop()
+			st.watcherRefreshTimer = nil
+		}
+	}
+	delete(gitLogStates, a)
+	gitLogStateMu.Unlock()
+
+	deleteGitPushState(a)
+
+	branchPickerStateMu.Lock()
+	delete(branchPickerStates, a)
+	branchPickerStateMu.Unlock()
+
+	gitOpMu.Lock()
+	delete(gitOpTrackers, a)
+	gitOpMu.Unlock()
+
+	ideaMergeStateMu.Lock()
+	delete(ideaMergeStates, a)
+	ideaMergeStateMu.Unlock()
+
+	searchTreeMu.Lock()
+	delete(searchTreeCollapsed, a)
+	searchTreeMu.Unlock()
+}
+
 func (a *App) stopAllTimers() {
 	a.cancelPendingNav()
 	a.usagesSeq++
@@ -1911,7 +2143,17 @@ func (a *App) stopAllTimers() {
 		a.searchCancel()
 		a.searchCancel = nil
 	}
+	if a.testCancel != nil {
+		a.testCancel()
+		a.testCancel = nil
+	}
+	a.clearFIMGhost()
+	a.closeInlineAIEdit()
 	a.syncMu.Lock()
+	if a.startupUpdateTimer != nil {
+		a.startupUpdateTimer.Stop()
+		a.startupUpdateTimer = nil
+	}
 	for k, t := range a.syncTimers {
 		t.Stop()
 		delete(a.syncTimers, k)
@@ -1922,6 +2164,18 @@ func (a *App) stopAllTimers() {
 	}
 	a.syncMu.Unlock()
 	a.stopGitAutoFetch()
+	gitLogStateMu.Lock()
+	if st := gitLogStates[a]; st != nil {
+		if st.refreshCancel != nil {
+			st.refreshCancel()
+			st.refreshCancel = nil
+		}
+		if st.watcherRefreshTimer != nil {
+			st.watcherRefreshTimer.Stop()
+			st.watcherRefreshTimer = nil
+		}
+	}
+	gitLogStateMu.Unlock()
 }
 
 // maybeAutoSaveOnFocusLeave saves dirty buffers when AutoSaveMode is "onFocusChange".
@@ -2085,21 +2339,40 @@ func (a *App) notifyToastSilentLog(title, desc, kind string) {
 	})
 }
 
-func (a *App) openTerminalPanel() {
+func (a *App) openBottomDock(tab int) {
 	a.showBottom = true
-	a.bottomTab = bottomTerminal
-}
-
-func (a *App) toggleGitLogPanel() {
-	a.showGitLog = !a.showGitLog
-	if a.showGitLog {
-		a.refreshGit()
+	a.bottomTab = tab
+	if !a.cfg.PanelDockRight {
+		a.showGitLog = false
+		a.gitLogMax = false
 	}
 }
 
-func (a *App) openGitLogPanel() {
+func (a *App) openGitLogDock() {
 	a.showGitLog = true
+	if !a.cfg.PanelDockRight {
+		a.showBottom = false
+		a.panelMax = false
+	}
+}
+
+func (a *App) openTerminalPanel() {
+	a.openBottomDock(bottomTerminal)
+}
+
+func (a *App) toggleGitLogPanel() {
+	if a.showGitLog {
+		a.showGitLog = false
+		a.gitLogMax = false
+		return
+	}
+	a.openGitLogPanel()
+}
+
+func (a *App) openGitLogPanel() {
+	a.openGitLogDock()
 	a.refreshGit()
+	a.maybeAutoFetchOnGitLogOpen()
 }
 
 func (a *App) openFileHistory(relPath string) {
@@ -2111,9 +2384,12 @@ func (a *App) openFileHistory(relPath string) {
 		}
 		rel = localRel
 	}
+	a.gitCompareTarget = ""
+	a.gitCompareSide = ""
+	a.gitCompareResult = nil
 	a.gitLogPathFilter = rel
-	a.showGitLog = true
-	a.refreshGit()
+	a.openGitLogDock()
+	a.refreshGitLogOnly()
 }
 
 func (a *App) activeDiffTab() *diffTab {
@@ -2149,26 +2425,122 @@ func (a *App) closeDiffTab(key string) {
 	}
 }
 
+const previewDiffTabKey = "diff:__preview__"
+
+func (a *App) isPreviewWorkingDiffShowing(relPath string, staged bool) bool {
+	dt := a.activeDiffTab()
+	return dt != nil && dt.Key == previewDiffTabKey && dt.Kind == diffTabFile && dt.RelPath == filepath.ToSlash(relPath) && dt.Staged == staged
+}
+
+func (a *App) isPreviewDiffShowing(commitFullSHA, relPath string) bool {
+	dt := a.activeDiffTab()
+	return dt != nil && dt.Key == previewDiffTabKey && dt.Kind == diffTabCommitFile && dt.CommitSHA == commitFullSHA && dt.RelPath == filepath.ToSlash(relPath)
+}
+
+func (a *App) pinPreviewDiffTab(dt *diffTab) {
+	if dt == nil || dt.Key != previewDiffTabKey {
+		return
+	}
+	var pinnedKey string
+	switch dt.Kind {
+	case diffTabFile:
+		pinnedKey = "diff:" + dt.RelPath
+		if dt.Staged {
+			pinnedKey = "diff-staged:" + dt.RelPath
+		}
+	case diffTabCommitFile:
+		pinnedKey = "diff:commitfile:" + dt.CommitSHA + ":" + dt.RelPath
+	default:
+		return
+	}
+	// If another pinned tab with the exact same key already exists, remove the duplicate preview tab.
+	for i, existing := range a.diffTabs {
+		if existing != dt && existing.Key == pinnedKey {
+			for j, cand := range a.diffTabs {
+				if cand == dt {
+					a.diffTabs = append(a.diffTabs[:j], a.diffTabs[j+1:]...)
+					break
+				}
+			}
+			_ = i
+			a.activeDiffKey = existing.Key
+			return
+		}
+	}
+	dt.Key = pinnedKey
+	a.activeDiffKey = pinnedKey
+}
+
 func (a *App) openDiffTab(relPath string, staged bool) {
+	a.openDiffTabInternal(relPath, staged, false)
+}
+
+func (a *App) openDiffTabPinned(relPath string, staged bool) {
+	a.openDiffTabInternal(relPath, staged, true)
+}
+
+func (a *App) openDiffTabInternal(relPath string, staged, pinned bool) {
 	rel := filepath.ToSlash(relPath)
 	if rel == "" {
 		return
 	}
-	key := "diff:" + rel
+	pinnedKey := "diff:" + rel
 	if staged {
-		key = "diff-staged:" + rel
+		pinnedKey = "diff-staged:" + rel
 	}
 	var target *diffTab
 	for _, dt := range a.diffTabs {
-		if dt.Key == key {
+		if dt.Key == pinnedKey {
 			target = dt
 			break
 		}
 	}
+	title := filepath.Base(rel) + " · " + a.tr("差异", "Diff")
+	if staged {
+		title = filepath.Base(rel) + " · " + a.tr("已暂存", "Staged")
+	}
+	if target == nil && !pinned {
+		// IDEA-style reusable preview Diff tab: single-clicking through 40+ changed files
+		// updates ONE preview tab instead of cluttering the editor tab bar.
+		for _, dt := range a.diffTabs {
+			if dt.Key == previewDiffTabKey {
+				if dt.Kind == diffTabFile && dt.RelPath == rel && dt.Staged == staged {
+					target = dt
+					break
+				}
+				// Never discard unsaved edits in a live-editable diff tab; auto-pin it first.
+				if dt.EditDoc != nil && dt.EditDoc.Buffer.Modified() {
+					a.pinPreviewDiffTab(dt)
+					break
+				}
+				dt.Kind = diffTabFile
+				dt.Title = title
+				dt.RelPath = rel
+				dt.OldPath = ""
+				dt.Staged = staged
+				dt.CommitSHA = ""
+				dt.CommitShort = ""
+				dt.ParentSHA = ""
+				dt.ParentShort = ""
+				dt.CommitSubject = ""
+				dt.Result = nil
+				dt.EditDiff = nil
+				dt.EditDoc = nil
+				dt.EditBaseText = ""
+				dt.EditBaseSource = ""
+				dt.FocusHunk = 0
+				dt.ExpandedGaps = make(map[string]bool)
+				dt.SelectedLines = make(map[string]map[int]bool)
+				dt.Loading = true
+				target = dt
+				break
+			}
+		}
+	}
 	if target == nil {
-		title := filepath.Base(rel) + " · " + a.tr("差异", "Diff")
-		if staged {
-			title = filepath.Base(rel) + " · " + a.tr("已暂存", "Staged")
+		key := previewDiffTabKey
+		if pinned {
+			key = pinnedKey
 		}
 		target = &diffTab{
 			Key:           key,
@@ -2181,6 +2553,8 @@ func (a *App) openDiffTab(relPath string, staged bool) {
 			Loading:       true,
 		}
 		a.diffTabs = append(a.diffTabs, target)
+	} else if pinned && target.Key == previewDiffTabKey {
+		a.pinPreviewDiffTab(target)
 	}
 	a.activeDiffKey = target.Key
 	a.gitDiffRelPath = rel
@@ -2285,6 +2659,14 @@ func (a *App) openCompareRefsDiffTab(baseRef, targetRef string) {
 }
 
 func (a *App) openCommitFileDiffTab(sha, shortSHA, parentSHA, subject, relPath, oldPath string) {
+	a.openCommitFileDiffTabInternal(sha, shortSHA, parentSHA, subject, relPath, oldPath, false)
+}
+
+func (a *App) openCommitFileDiffTabPinned(sha, shortSHA, parentSHA, subject, relPath, oldPath string) {
+	a.openCommitFileDiffTabInternal(sha, shortSHA, parentSHA, subject, relPath, oldPath, true)
+}
+
+func (a *App) openCommitFileDiffTabInternal(sha, shortSHA, parentSHA, subject, relPath, oldPath string, pinned bool) {
 	sha = strings.TrimSpace(sha)
 	rel := filepath.ToSlash(strings.TrimSpace(relPath))
 	oldP := filepath.ToSlash(strings.TrimSpace(oldPath))
@@ -2299,15 +2681,54 @@ func (a *App) openCommitFileDiffTab(sha, shortSHA, parentSHA, subject, relPath, 
 	if parentSHA != "" {
 		parentShort = shortCommitHash(parentSHA)
 	}
-	key := "diff:commitfile:" + sha + ":" + rel
+	pinnedKey := "diff:commitfile:" + sha + ":" + rel
 	var target *diffTab
 	for _, dt := range a.diffTabs {
-		if dt.Key == key {
+		if dt.Key == pinnedKey {
 			target = dt
 			break
 		}
 	}
+	if target == nil && !pinned {
+		for _, dt := range a.diffTabs {
+			if dt.Key == previewDiffTabKey {
+				if dt.Kind == diffTabCommitFile && dt.CommitSHA == sha && dt.RelPath == rel {
+					target = dt
+					break
+				}
+				if dt.EditDoc != nil && dt.EditDoc.Buffer.Modified() {
+					a.pinPreviewDiffTab(dt)
+					break
+				}
+				dt.Kind = diffTabCommitFile
+				dt.Title = filepath.Base(rel) + " @ " + shortSHA
+				dt.RelPath = rel
+				dt.OldPath = oldP
+				dt.Staged = false
+				dt.CommitSHA = sha
+				dt.CommitShort = shortSHA
+				dt.ParentSHA = parentSHA
+				dt.ParentShort = parentShort
+				dt.CommitSubject = strings.TrimSpace(subject)
+				dt.Result = nil
+				dt.EditDiff = nil
+				dt.EditDoc = nil
+				dt.EditBaseText = ""
+				dt.EditBaseSource = ""
+				dt.FocusHunk = 0
+				dt.ExpandedGaps = make(map[string]bool)
+				dt.SelectedLines = make(map[string]map[int]bool)
+				dt.Loading = true
+				target = dt
+				break
+			}
+		}
+	}
 	if target == nil {
+		key := previewDiffTabKey
+		if pinned {
+			key = pinnedKey
+		}
 		target = &diffTab{
 			Key:           key,
 			Kind:          diffTabCommitFile,
@@ -2334,6 +2755,9 @@ func (a *App) openCommitFileDiffTab(sha, shortSHA, parentSHA, subject, relPath, 
 		}
 		if target.CommitSubject == "" && strings.TrimSpace(subject) != "" {
 			target.CommitSubject = strings.TrimSpace(subject)
+		}
+		if pinned && target.Key == previewDiffTabKey {
+			a.pinPreviewDiffTab(target)
 		}
 	}
 	a.activeDiffKey = target.Key
@@ -2504,9 +2928,16 @@ func (a *App) focusedEditor(tab *editorTab) (*editorTab, *editor.State) {
 }
 
 func (a *App) hasBlockingModal() bool {
+	tagOpen := false
+	gitLogStateMu.Lock()
+	if st := gitLogStates[a]; st != nil {
+		tagOpen = st.tagOpen
+	}
+	gitLogStateMu.Unlock()
 	return a.quickOpen || a.cmdPaletteOpen || a.symbolPickerOpen || a.renameOpen ||
 		a.quickFixOpen || a.projectPickerOpen || a.searchDialogOpen || a.usagesOpen || a.navChoicesOpen ||
 		a.branchPickerOpen || a.newBranchOpen || a.branchRenameOpen || a.conflictsModalOpen || a.ideaMergeOpen ||
+		a.hasGitAdvancedModalOpen() || tagOpen || a.inlineAI.open ||
 		a.tabSwitcherOpen || a.settingsOpen || a.dirtyCloseOpen || a.gotoLineOpen ||
 		a.smartStepOpen || a.breakpointsOpen || a.aiReviewOpen || a.ai.importOpen || a.wsSymbolsOpen || a.bookmarksOpen ||
 		a.runConfigOpen || a.recentFilesOpen || a.peekDefOpen || a.treeDeleteConfirm
@@ -2913,16 +3344,14 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 		if a.showBottom && a.bottomTab == bottomDebug {
 			a.showBottom = false
 		} else {
-			a.showBottom = true
-			a.bottomTab = bottomDebug
+			a.openBottomDock(bottomDebug)
 		}
 	}
 	if triggered(keymap.ActionToggleProblems) {
 		if a.showBottom && a.bottomTab == bottomProblems {
 			a.showBottom = false
 		} else {
-			a.showBottom = true
-			a.bottomTab = bottomProblems
+			a.openBottomDock(bottomProblems)
 		}
 	}
 	if triggered(keymap.ActionToggleOutline) {
@@ -2938,8 +3367,7 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 		if a.showBottom && a.bottomTab == bottomTerminal {
 			a.showBottom = false
 		} else {
-			a.showBottom = true
-			a.bottomTab = bottomTerminal
+			a.openBottomDock(bottomTerminal)
 		}
 	}
 	if triggered(keymap.ActionHideAllWindows) {
@@ -2965,10 +3393,10 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 		a.refreshGit()
 	}
 	if triggered(keymap.ActionVcsPull) && a.gitStatus.IsRepo {
-		a.runGitOp("Git Pull", func(ctx context.Context) error { return a.gitRepo.Pull(ctx) })
+		a.triggerGitPull("", git.PullStrategyAuto)
 	}
 	if triggered(keymap.ActionVcsPush) && a.gitStatus.IsRepo {
-		a.runGitOp("Git Push", func(ctx context.Context) error { return a.gitRepo.Push(ctx) })
+		a.openGitPushDialog("")
 	}
 	// Diff View Undo / Redo (⌘Z / ⇧⌘Z when a non-editable Diff tab or zero-diff CTA is active).
 	// When IDEA live-editable editor.DiffView is active, let the focused editor handle ⌘Z / ⇧⌘Z natively.
@@ -3392,8 +3820,19 @@ func (a *App) view(c *ui.Context) {
 	c.SetMenuPresentation(ui.PopoverMenus)
 
 	tab := a.currentTab()
-	if !a.settingsOpen {
+	if !a.hasBlockingModal() {
 		tab = a.handleShortcuts(c, tab)
+	} else {
+		// When a modal is open, suppress global background shortcuts (⌘W, ⌘S, ⌘O, etc.)
+		// so they never mutate the hidden editor underneath; only allow toggle-closing
+		// the currently active launcher modal with its own shortcut.
+		if a.quickOpen && c.Shortcut(ui.Cmd, ui.KeyP) {
+			a.quickOpen = false
+		} else if a.cmdPaletteOpen && (c.Shortcut(ui.Cmd|ui.Shift, ui.KeyP) || c.Shortcut(ui.Cmd|ui.Shift, ui.KeyA)) {
+			a.cmdPaletteOpen = false
+		} else if a.recentFilesOpen && (c.Shortcut(ui.Cmd, ui.KeyE) || c.Shortcut(ui.Cmd|ui.Shift, ui.KeyE)) {
+			a.recentFilesOpen = false
+		}
 	}
 
 	// Root window container on recessed Winc FrameBg with Finder Drag & Drop support
@@ -3411,12 +3850,63 @@ func (a *App) view(c *ui.Context) {
 	root.Children(func() {
 		ui.Column(c).Fill().Children(func() {
 			showGitLog := a.showGitLog && a.cfg.ModuleEnabled("git")
+			winHidden := c.WindowHidden()
+
+			// Compute vertical height budget so dual bottom panels (Tools + Git Log)
+			// never crush the code editor below a comfortable readable height.
+			winH := a.rootHandle.Bounds(c).H
+			if winH <= 0 {
+				_, winH = c.Size()
+			}
+			effGitLogH := a.gitLogHeight
+			effBottomH := a.bottomHeight
+			gitLogMaxSash := float32(620)
+			bottomMaxSash := float32(560)
+			if winH > 0 {
+				editorMinH := max(float32(240), winH*0.35)
+				sashBudget := float32(0)
+				if showGitLog && !a.gitLogMax {
+					sashBudget += 6
+				}
+				if a.showBottom && !a.panelMax && !a.cfg.PanelDockRight {
+					sashBudget += 6
+				}
+				availPanelsH := max(float32(140), winH-theme.StatusBarHeight-theme.IslandMargin-sashBudget-editorMinH)
+				bothBottom := showGitLog && !a.gitLogMax && a.showBottom && !a.panelMax && !a.cfg.PanelDockRight
+				if bothBottom {
+					totalWant := effGitLogH + effBottomH
+					if totalWant > availPanelsH && totalWant > 0 {
+						scale := availPanelsH / totalWant
+						effGitLogH = max(float32(150), effGitLogH*scale)
+						effBottomH = max(float32(130), effBottomH*scale)
+						if effGitLogH+effBottomH > availPanelsH {
+							effBottomH = max(float32(110), availPanelsH-effGitLogH)
+						}
+					}
+					gitLogMaxSash = min(gitLogMaxSash, max(float32(180), availPanelsH-130))
+					bottomMaxSash = min(bottomMaxSash, max(float32(140), availPanelsH-150))
+				} else {
+					if showGitLog && !a.gitLogMax {
+						gitLogMaxSash = min(gitLogMaxSash, max(float32(180), availPanelsH))
+						if effGitLogH > gitLogMaxSash {
+							effGitLogH = gitLogMaxSash
+						}
+					}
+					if a.showBottom && !a.panelMax && !a.cfg.PanelDockRight {
+						bottomMaxSash = min(bottomMaxSash, max(float32(140), availPanelsH))
+						if effBottomH > bottomMaxSash {
+							effBottomH = bottomMaxSash
+						}
+					}
+				}
+			}
+
 			if !(showGitLog && a.gitLogMax) {
 				// Main Island Stage (Sidebar + Workspace/Editor/Terminal Island)
 				ui.Row(c.Key("main-stage")).Grow(1).FillWidth().MinHeight(0).
 					Padding(theme.IslandMargin, theme.IslandMargin, 0, theme.IslandMargin).Children(func() {
 					sbTrans := theme.SidebarTransition()
-					if a.draggingSidebar {
+					if a.draggingSidebar || winHidden {
 						sbTrans = theme.NoTransition()
 					}
 					if a.showSidebar {
@@ -3429,15 +3919,23 @@ func (a *App) view(c *ui.Context) {
 					} else {
 						a.draggingSidebar = false
 					}
-					ui.Box(c.Key("workspace-col")).Grow(1).MinWidth(0).FillHeight().
-						Transition(sbTrans).Children(func() {
+					// Grow(1) flex container intentionally omits width/position Transition so
+					// it always takes exact flex geometry immediately (no overlap, no 60fps
+					// editor relayout, and no stuck blank void on occluded/background windows).
+					ui.Box(c.Key("workspace-col")).Grow(1).MinWidth(0).FillHeight().Children(func() {
 						tab = a.currentTab()
-						a.workspaceColumn(c, p, tab)
+						a.workspaceColumn(c, p, tab, effBottomH, bottomMaxSash, winHidden)
 					})
 
 					// Right-docked Native AI Agent Island (v2)
-					aiTrans := theme.SidebarTransition()
-					if a.ai.dragging {
+					aiTrans := ui.ElementTransition{
+						Duration: theme.DurSidebar,
+						Ease:     ui.EaseOut,
+						Width:    true,
+						Enter:    &ui.Motion{XPercent: 100, Opacity: 0},
+						Exit:     &ui.Motion{XPercent: 100, Opacity: 0},
+					}
+					if a.ai.dragging || winHidden {
 						aiTrans = theme.NoTransition()
 					}
 					if a.ai.show {
@@ -3456,12 +3954,12 @@ func (a *App) view(c *ui.Context) {
 			// Independent Full-Width Bottom Git Log Island (coexists with Terminal Island!)
 			if showGitLog {
 				glTrans := theme.PanelTransition()
-				if a.draggingGitLog {
+				if a.draggingGitLog || winHidden {
 					glTrans = theme.NoTransition()
 				}
 				if !a.gitLogMax {
 					a.draggingGitLog = wincHorizontalSash(c, p, "gitlog-sash", &a.gitLogHeight,
-						180, 620, 330, true)
+						180, gitLogMaxSash, 330, true)
 				} else {
 					a.draggingGitLog = false
 				}
@@ -3475,7 +3973,7 @@ func (a *App) view(c *ui.Context) {
 				if a.gitLogMax {
 					glBox.Grow(1).MinHeight(0)
 				} else {
-					glBox.Height(a.gitLogHeight).Shrink(0)
+					glBox.Height(effGitLogH).Shrink(0)
 				}
 				glBox.Children(func() {
 					a.gitLogIslandView(c, p)
@@ -3602,6 +4100,7 @@ func (a *App) view(c *ui.Context) {
 	if a.ideaMergeOpen {
 		a.ideaMergeModal(c, p)
 	}
+	a.renderAllGitAdvancedModals(c, p)
 	if a.tabSwitcherOpen {
 		a.tabSwitcherModal(c, p)
 	}
@@ -3655,16 +4154,15 @@ func (a *App) view(c *ui.Context) {
 	}
 }
 
-func (a *App) workspaceColumn(c *ui.Context, p theme.Palette, tab *editorTab) {
+func (a *App) workspaceColumn(c *ui.Context, p theme.Palette, tab *editorTab, effBottomH, bottomMaxSash float32, winHidden bool) {
 	if a.cfg.PanelDockRight {
 		trans := theme.SidebarTransition()
-		if a.draggingRight {
+		if a.draggingRight || winHidden {
 			trans = theme.NoTransition()
 		}
 		ui.Row(c.Key("ws-dock-right")).Fill().Children(func() {
 			if !(a.showBottom && a.panelMax) {
-				ui.Box(c.Key("editor-island")).Grow(1).MinWidth(0).FillHeight().
-					Transition(trans).Children(func() {
+				ui.Box(c.Key("editor-island")).Grow(1).MinWidth(0).FillHeight().Children(func() {
 					a.editorIslandCard(c, p, tab)
 				})
 			}
@@ -3692,20 +4190,19 @@ func (a *App) workspaceColumn(c *ui.Context, p theme.Palette, tab *editorTab) {
 	}
 
 	trans := theme.PanelTransition()
-	if a.draggingBottom {
+	if a.draggingBottom || winHidden {
 		trans = theme.NoTransition()
 	}
 	ui.Column(c.Key("ws-dock-bottom")).Fill().Children(func() {
 		if !(a.showBottom && a.panelMax) {
-			ui.Box(c.Key("editor-island")).Grow(1).MinHeight(0).FillWidth().
-				Transition(trans).Children(func() {
+			ui.Box(c.Key("editor-island")).Grow(1).MinHeight(0).FillWidth().Children(func() {
 				a.editorIslandCard(c, p, tab)
 			})
 		}
 		if a.showBottom {
 			if !a.panelMax {
 				a.draggingBottom = wincHorizontalSash(c, p, "bottom-panel-sash", &a.bottomHeight,
-					140, 560, theme.PanelDefaultH, true)
+					140, bottomMaxSash, theme.PanelDefaultH, true)
 			} else {
 				a.draggingBottom = false
 			}
@@ -3713,7 +4210,7 @@ func (a *App) workspaceColumn(c *ui.Context, p theme.Palette, tab *editorTab) {
 			if a.panelMax {
 				panel.Grow(1).MinHeight(0)
 			} else {
-				panel.Height(a.bottomHeight).Shrink(0)
+				panel.Height(effBottomH).Shrink(0)
 			}
 			panel.Children(func() {
 				a.bottomDrawerView(c, p)

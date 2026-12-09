@@ -90,7 +90,8 @@ type Settings struct {
 	GutterBlame             bool   `json:"gutter_blame"`
 	GitAutoFetch            bool   `json:"git_auto_fetch"`
 	GitAutoFetchIntervalSec int    `json:"git_auto_fetch_interval_sec"`
-	GitBranchSort           string `json:"git_branch_sort,omitempty"` // "name" (natural A-Z) or "recent" (latest commit)
+	GitBranchSort           string `json:"git_branch_sort,omitempty"`   // "name" (natural A-Z) or "recent" (latest commit)
+	GitPullStrategy         string `json:"git_pull_strategy,omitempty"` // "ask", "merge", "rebase", "ff-only"
 
 	// Passenger MCP (external MCP clients via Unix socket IPC — kept independent from Built-in AI Agent)
 	MCPMode     string `json:"mcp_mode"` // "Ask" or "Auto"
@@ -299,6 +300,23 @@ func (s Settings) EffectiveGitAutoFetchIntervalSec() int {
 	return sec
 }
 
+// EffectiveGitPullStrategy returns the normalized Git pull strategy:
+// "ask", "merge", "rebase", or "ff-only" (defaulting to "ask").
+func (s Settings) EffectiveGitPullStrategy() string {
+	switch strings.ToLower(strings.TrimSpace(s.GitPullStrategy)) {
+	case "merge":
+		return "merge"
+	case "rebase":
+		return "rebase"
+	case "ff-only":
+		return "ff-only"
+	case "ask":
+		return "ask"
+	default:
+		return "ask"
+	}
+}
+
 // EffectiveTheme resolves the concrete theme ID to render based on ThemeMode,
 // LightTheme, DarkTheme, legacy Theme, and the OS dark-mode flag.
 func (s Settings) EffectiveTheme(systemDark bool) string {
@@ -501,6 +519,9 @@ func Load(path string) Settings {
 		cfg.GitBranchSort = strings.ToLower(strings.TrimSpace(cfg.GitBranchSort))
 	default:
 		cfg.GitBranchSort = "recent"
+	}
+	if strings.TrimSpace(cfg.GitPullStrategy) != "" {
+		cfg.GitPullStrategy = cfg.EffectiveGitPullStrategy()
 	}
 	if cfg.KeymapOverrides == nil {
 		cfg.KeymapOverrides = map[string]string{}

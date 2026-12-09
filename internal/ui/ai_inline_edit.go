@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"path/filepath"
@@ -31,6 +32,7 @@ type inlineAIState struct {
 	input     string
 	running   bool
 	errMsg    string
+	seq       uint64
 	cancel    context.CancelFunc
 }
 
@@ -193,16 +195,25 @@ func (a *App) submitInlineAIEdit() {
 	backendID := a.activeUtilityAIBackendID()
 	mgr := a.ai.mgr
 
+	if a.inlineAI.cancel != nil {
+		a.inlineAI.cancel()
+		a.inlineAI.cancel = nil
+	}
+	a.inlineAI.seq++
+	reqSeq := a.inlineAI.seq
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	a.inlineAI.cancel = cancel
 	a.inlineAI.running = true
 	a.inlineAI.errMsg = ""
 
 	applyResult := func(replacement string, err error) {
+		if a.inlineAI.seq != reqSeq {
+			return
+		}
 		a.inlineAI.running = false
 		a.inlineAI.cancel = nil
 		if err != nil {
-			if ctx.Err() == nil {
+			if !errors.Is(ctx.Err(), context.Canceled) {
 				a.inlineAI.errMsg = err.Error()
 			}
 			return
@@ -239,11 +250,12 @@ func (a *App) submitInlineAIEdit() {
 		applyResult(out, err)
 		return
 	}
+	win := a.win
 	go func() {
 		defer cancel()
 		out, err := ai.RequestInlineEdit(ctx, mgr, backendID, req)
-		a.win.Update(func() {
-			if !a.inlineAI.open || a.inlineAI.absPath != doc.AbsPath {
+		win.Update(func() {
+			if a.inlineAI.seq != reqSeq || !a.inlineAI.open || a.inlineAI.absPath != doc.AbsPath {
 				return
 			}
 			applyResult(out, err)
@@ -286,7 +298,7 @@ func (a *App) inlineAIEditBar(c *ui.Context, p theme.Palette, tab *editorTab) {
 		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 			inp := ui.TextInput(c.Key("inline-ai-input"), &a.inlineAI.input).Grow(1).AutoFocus().
 				Placeholder(a.tr("描述要做的改动，回车生成并进入逐块审阅…", "Describe the edit, Enter to generate & review hunks…"))
-			if inp.Focused() && !a.inlineAI.running && (c.Shortcut(0, ui.KeyEnter) || c.Shortcut(ui.Cmd, ui.KeyEnter)) {
+			if !a.inlineAI.running && (inp.Submitted() || (inp.Focused() && c.Shortcut(ui.Cmd, ui.KeyEnter))) {
 				a.submitInlineAIEdit()
 			}
 			if a.inlineAI.running {
@@ -300,8 +312,10 @@ func (a *App) inlineAIEditBar(c *ui.Context, p theme.Palette, tab *editorTab) {
 					ui.Text(c, a.tr("停止", "Stop")).FontSize(11).Bold().TextColor(p.Error).SingleLine()
 				})
 				if stopBtn.Clicked() {
+					a.inlineAI.seq++
 					if a.inlineAI.cancel != nil {
 						a.inlineAI.cancel()
+						a.inlineAI.cancel = nil
 					}
 					a.inlineAI.running = false
 				}
@@ -415,7 +429,7 @@ func (a *App) activeFIMGhostInlay(tab *editorTab) *editor.Inlay {
 		if strings.TrimSpace(disp) == "" {
 			disp = strings.TrimSpace(lines[1])
 		}
-		disp = fmt.Sprintf("%s  (+%d 行 · Tab)", disp, len(lines)-1)
+		disp = fmt.Sprintf(a.tr("%s  (+%d 行 · Tab)", "%s  (+%d lines · Tab)"), disp, len(lines)-1)
 	}
 	if disp == "" {
 		return nil
@@ -458,7 +472,8 @@ func (a *App) scheduleAIFIM(tab *editorTab) {
 	if !a.cfg.AI.FIMEnabled || a.win == nil || tab == nil || tab.doc == nil || tab.editor == nil {
 		return
 	}
-	if tab.doc.BinaryFile || tab.doc.LargeFile || a.inlineAI.open || tab.compOpen {
+	inlineHere := a.inlineAI.open && a.inlineAI.absPath == tab.doc.AbsPath
+	if tab.doc.BinaryFile || tab.doc.LargeFile || inlineHere || tab.compOpen {
 		return
 	}
 	if _, ok := a.fimPreset(); !ok {
@@ -553,17 +568,19 @@ func (a *App) triggerAIFIMNow(tab *editorTab) {
 		applyFIM(out, err)
 		return
 	}
+	win := a.win
 	go func() {
 		defer cancel()
 		out, err := ai.RequestFIMCompletionWithClient(ctx, preset, req, cli)
-		a.win.Update(func() {
+		win.Update(func() {
 			applyFIM(out, err)
 		})
 	}()
 }
 
 func (a *App) fimGhostHintPill(c *ui.Context, p theme.Palette, tab *editorTab) {
-	if a.findBarOpen || a.inlineAI.open {
+	inlineHere := a.inlineAI.open && tab != nil && tab.doc != nil && a.inlineAI.absPath == tab.doc.AbsPath
+	if a.findBarOpen || inlineHere {
 		return
 	}
 	ui.Row(c.Key("fim-ghost-hint")).Absolute().Top(10).Right(14).Height(24).Padding(0, 8).Gap(6).

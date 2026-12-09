@@ -600,15 +600,15 @@ func (a *App) diffCodeFont() ui.Font {
 }
 
 func (a *App) headShortSHA() string {
+	if sha := strings.TrimSpace(a.gitStatus.HeadSHA); sha != "" {
+		return sha
+	}
 	for _, cm := range a.gitCommits {
 		for _, d := range cm.Decorations {
 			if d.IsHead || d.Kind == "head" {
 				return cm.SHA
 			}
 		}
-	}
-	if len(a.gitCommits) > 0 && a.gitCommits[0].SHA != "" {
-		return a.gitCommits[0].SHA
 	}
 	return "HEAD"
 }
@@ -1687,6 +1687,83 @@ func (a *App) renderDiffSubHeader(
 				}
 			}
 
+			// Prev / Next File stepper (IDEA-style review across changed files in the same Diff tab!)
+			var fileCurIdx, fileTotal int
+			var stepDiffFile func(delta int)
+			if dt.Kind == diffTabFile && rel != "" {
+				var bucket []git.FileStatus
+				if dt.Staged {
+					bucket = a.gitStatus.Staged
+				} else {
+					var tracked, untracked []git.FileStatus
+					for _, f := range a.gitStatus.Unstaged {
+						if f.Code == "U" || f.Code == "?" {
+							untracked = append(untracked, f)
+						} else {
+							tracked = append(tracked, f)
+						}
+					}
+					bucket = append(tracked, untracked...)
+				}
+				fileCurIdx = -1
+				for i, f := range bucket {
+					if filepath.ToSlash(f.RelPath) == rel {
+						fileCurIdx = i
+						break
+					}
+				}
+				if fileCurIdx >= 0 && len(bucket) > 1 {
+					fileTotal = len(bucket)
+					stagedFlag := dt.Staged
+					stepDiffFile = func(delta int) {
+						next := (fileCurIdx + delta + len(bucket)) % len(bucket)
+						a.openDiffTab(bucket[next].RelPath, stagedFlag)
+					}
+				}
+			} else if isCommitFile && rel != "" && len(a.gitSelectedFiles) > 1 &&
+				(a.gitSelectedSHA == dt.CommitShort || a.gitSelectedSHA == dt.CommitSHA) {
+				files := a.gitSelectedFiles
+				fileCurIdx = -1
+				for i, f := range files {
+					if filepath.ToSlash(f.RelPath) == rel {
+						fileCurIdx = i
+						break
+					}
+				}
+				if fileCurIdx >= 0 {
+					fileTotal = len(files)
+					sha, short, parent, subj := dt.CommitSHA, dt.CommitShort, dt.ParentSHA, dt.CommitSubject
+					stepDiffFile = func(delta int) {
+						next := (fileCurIdx + delta + len(files)) % len(files)
+						nf := files[next]
+						a.openCommitFileDiffTab(sha, short, parent, subj, nf.RelPath, nf.OldPath)
+					}
+				}
+			}
+			if stepDiffFile != nil && fileTotal > 1 {
+				if c.Shortcut(ui.Cmd|ui.Alt, ui.KeyBracketLeft) {
+					stepDiffFile(-1)
+				} else if c.Shortcut(ui.Cmd|ui.Alt, ui.KeyBracketRight) {
+					stepDiffFile(1)
+				}
+				ui.Row(c.Key("dh-filenav:" + dt.Key)).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
+					if diffMicroTextBtn(c, p, "dh-fprev:"+dt.Key, "◀", false, a.tr("上一个变更文件 (⌥⌘[)", "Previous Changed File (⌥⌘[)")) {
+						stepDiffFile(-1)
+					}
+					ui.Textf(c, "%d/%d", fileCurIdx+1, fileTotal).FontSize(10.5).TextColor(p.TextDim).FontFeatures("tnum").SingleLine()
+					if diffMicroTextBtn(c, p, "dh-fnext:"+dt.Key, "▶", false, a.tr("下一个变更文件 (⌥⌘])", "Next Changed File (⌥⌘])")) {
+						stepDiffFile(1)
+					}
+				})
+			}
+
+			// Pin preview Diff tab if desired (double-clicking a file also opens pinned directly)
+			if dt.Key == previewDiffTabKey {
+				if diffMicroTextBtn(c, p, "dh-pin:"+dt.Key, a.tr("固定", "Pin"), false, a.tr("固定此差异标签页，避免切文件时复用覆盖", "Pin this diff tab so clicking another file keeps it open")) {
+					a.pinPreviewDiffTab(dt)
+				}
+			}
+
 			// Jump to source file (when not deleted in this commit)
 			if rel != "" && a.eng != nil && (res == nil || res.Status != "D") {
 				if wincIconBtn(c, p, "dh-open:"+dt.Key, theme.IconOpenExternal, 22, false, false, a.tr("跳转到源文件", "Open source file")) {
@@ -2491,7 +2568,7 @@ func (a *App) renderFileSplitBezierDiff(
 			})
 		}
 		renderNum := func() {
-			ui.Row(c).Width(36).Shrink(0).Padding(0, 5).Justify(ui.End).Children(func() {
+			ui.Row(c).Width(48).Shrink(0).Padding(0, 4).Justify(ui.End).Children(func() {
 				if dl.Num > 0 {
 					numCol := p.Gutter
 					if kind != "" {
@@ -3255,7 +3332,7 @@ func (a *App) renderFileInlineDiff(
 					onToggle()
 				}
 			})
-			ui.Row(c).Width(36).Shrink(0).Padding(0, 5).Justify(ui.End).Children(func() {
+			ui.Row(c).Width(48).Shrink(0).Padding(0, 4).Justify(ui.End).Children(func() {
 				if dl.Num > 0 {
 					numCol := p.Gutter
 					if kind != "" {
@@ -3681,13 +3758,13 @@ func (a *App) diffSyntaxCodeRow(
 	}
 
 	renderNum := func() {
-		ui.Row(c).Width(36).Shrink(0).Padding(0, 5).Justify(ui.End).Children(func() {
+		ui.Row(c).Width(48).Shrink(0).Padding(0, 4).Justify(ui.End).Children(func() {
 			if dl.Num > 0 {
 				numCol := p.Gutter
 				if kind != "" {
 					numCol = p.GutterCur
 				}
-				ui.Textf(c, "%d", dl.Num).FontSize(10.5).TextColor(numCol).FontFeatures("tnum")
+				ui.Textf(c, "%d", dl.Num).FontSize(10.5).TextColor(numCol).FontFeatures("tnum").SingleLine()
 			}
 		})
 	}

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // WordSpan marks a sub-range within a line that changed (word/char level diff).
@@ -87,23 +88,48 @@ const (
 // NumStat returns per-file added/deleted line counts for staged (index vs HEAD)
 // and unstaged (working tree vs index, plus capped untracked text files) changes.
 func (r *Repo) NumStat(ctx context.Context) (staged map[string]LineStat, unstaged map[string]LineStat, err error) {
-	staged = make(map[string]LineStat)
-	unstaged = make(map[string]LineStat)
+	var (
+		stagedOut   string
+		stagedErr   error
+		unstagedOut string
+		unstagedErr error
+		lsOut       string
+		lsErr       error
+		wg          sync.WaitGroup
+	)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		stagedOut, stagedErr = r.run(ctx, "-c", "core.quotepath=false", "diff", "--cached", "--numstat", "-z")
+	}()
+	go func() {
+		defer wg.Done()
+		unstagedOut, unstagedErr = r.run(ctx, "-c", "core.quotepath=false", "diff", "--numstat", "-z")
+	}()
+	go func() {
+		defer wg.Done()
+		lsOut, lsErr = r.run(ctx, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z")
+	}()
+	wg.Wait()
 
-	if out, sErr := r.run(ctx, "-c", "core.quotepath=false", "diff", "--cached", "--numstat", "-z"); sErr == nil {
-		staged = parseNumStatZ(out)
+	if stagedErr == nil {
+		staged = parseNumStatZ(stagedOut)
 	} else {
-		err = sErr
+		staged = make(map[string]LineStat)
+		err = stagedErr
 	}
 
-	if out, uErr := r.run(ctx, "-c", "core.quotepath=false", "diff", "--numstat", "-z"); uErr == nil {
-		unstaged = parseNumStatZ(out)
-	} else if err == nil {
-		err = uErr
+	if unstagedErr == nil {
+		unstaged = parseNumStatZ(unstagedOut)
+	} else {
+		unstaged = make(map[string]LineStat)
+		if err == nil {
+			err = unstagedErr
+		}
 	}
 
 	// Include untracked files in unstaged stats, capped so large/binary files never stall.
-	if lsOut, lErr := r.run(ctx, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z"); lErr == nil && lsOut != "" {
+	if lsErr == nil && lsOut != "" {
 		count := 0
 		for _, raw := range strings.Split(lsOut, "\x00") {
 			if raw == "" {
@@ -289,13 +315,23 @@ func (r *Repo) RawDiff(ctx context.Context, staged bool) (string, error) {
 		count++
 		rel := filepath.ToSlash(raw)
 		fmt.Fprintf(&sb, "diff --git a/%s b/%s\nnew file\n--- /dev/null\n+++ b/%s\n", rel, rel, rel)
-		if data, rErr := os.ReadFile(filepath.Join(r.root, filepath.FromSlash(rel))); rErr == nil {
-			preview := string(data)
-			if len(preview) > 1500 {
-				preview = preview[:1500] + "\n..."
-			}
-			for _, ln := range strings.Split(preview, "\n") {
-				sb.WriteString("+" + ln + "\n")
+		if abs, pErr := safeRepoFilePath(r.root, rel); pErr == nil {
+			if f, oErr := os.Open(abs); oErr == nil {
+				buf := make([]byte, 8192)
+				n, _ := f.Read(buf)
+				_ = f.Close()
+				chunk := buf[:n]
+				if isBinaryData(chunk) {
+					sb.WriteString("Binary files /dev/null and b/" + rel + " differ\n")
+				} else {
+					preview := string(chunk)
+					if runes := []rune(preview); len(runes) > 1500 {
+						preview = string(runes[:1500]) + "\n..."
+					}
+					for _, ln := range strings.Split(preview, "\n") {
+						sb.WriteString("+" + ln + "\n")
+					}
+				}
 			}
 		}
 	}
@@ -935,7 +971,13 @@ func (r *Repo) RevertLines(ctx context.Context, relPath string, hunkIdx int, sel
 				restored = append(restored, l.Text)
 			}
 		}
-		abs := filepath.Join(r.root, filepath.FromSlash(rel))
+		abs, err := safeRepoFilePath(r.root, rel)
+		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+			return err
+		}
 		content := strings.Join(restored, "\n")
 		if len(restored) > 0 && !h.LeftNoNewline {
 			content += "\n"
@@ -1396,8 +1438,17 @@ func parseUnifiedDiffLines(rawLines []string) []DiffHunk {
 }
 
 func parseHunkHeader(h string) (oldStart, newStart int) {
-	// Format: @@ -138,4 +138,6 @@ ...
-	parts := strings.Fields(h)
+	// Format: @@ -138,4 +138,6 @@ optional function context
+	// Restrict parsing strictly to the range between the opening and closing "@@"
+	// so "-" or "+" tokens inside the trailing function context never corrupt line numbers.
+	rangePart := h
+	if strings.HasPrefix(rangePart, "@@") {
+		rest := rangePart[2:]
+		if end := strings.Index(rest, "@@"); end >= 0 {
+			rangePart = rest[:end]
+		}
+	}
+	parts := strings.Fields(rangePart)
 	for _, p := range parts {
 		if strings.HasPrefix(p, "-") {
 			s := strings.Split(p[1:], ",")[0]

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -89,6 +90,7 @@ func (s RepoOpState) InProgress() bool {
 type StatusSnapshot struct {
 	IsRepo    bool
 	Branch    string
+	HeadSHA   string
 	Upstream  string
 	Ahead     int
 	Behind    int
@@ -270,21 +272,47 @@ func shortSHA(s string) string {
 // Status collects branch, ahead/behind, staged, unstaged, conflicts, operation state, and stashes.
 func (r *Repo) Status(ctx context.Context) StatusSnapshot {
 	snap := StatusSnapshot{Ignored: make(map[string]bool)}
-	if !r.IsRepo(ctx) {
+
+	var (
+		out      string
+		err      error
+		opState  RepoOpState
+		stashes  []StashEntry
+		statusWG sync.WaitGroup
+	)
+	statusWG.Add(3)
+	go func() {
+		defer statusWG.Done()
+		out, err = r.run(ctx, "-c", "core.quotepath=false", "status", "--porcelain=v2", "--branch", "--ignored=matching")
+	}()
+	go func() {
+		defer statusWG.Done()
+		opState = r.RepoState(ctx)
+	}()
+	go func() {
+		defer statusWG.Done()
+		stashes = r.StashList(ctx)
+	}()
+	statusWG.Wait()
+
+	if err != nil {
+		if r.IsRepo(ctx) {
+			snap.IsRepo = true
+		}
 		return snap
 	}
 	snap.IsRepo = true
-
-	out, err := r.run(ctx, "-c", "core.quotepath=false", "status", "--porcelain=v2", "--branch", "--ignored=matching")
-	if err != nil {
-		return snap
-	}
 
 	for _, line := range strings.Split(out, "\n") {
 		if line == "" {
 			continue
 		}
 		switch {
+		case strings.HasPrefix(line, "# branch.oid "):
+			oid := strings.TrimSpace(strings.TrimPrefix(line, "# branch.oid "))
+			if oid != "" && oid != "(initial)" {
+				snap.HeadSHA = shortSHA(oid)
+			}
 		case strings.HasPrefix(line, "# branch.head "):
 			snap.Branch = strings.TrimSpace(strings.TrimPrefix(line, "# branch.head "))
 		case strings.HasPrefix(line, "# branch.upstream "):
@@ -354,11 +382,11 @@ func (r *Repo) Status(ctx context.Context) StatusSnapshot {
 		}
 	}
 
-	snap.OpState = r.RepoState(ctx)
+	snap.OpState = opState
 	if snap.OpState.Merging {
 		snap.Merging = true
 	}
-	snap.Stashes = r.StashList(ctx)
+	snap.Stashes = stashes
 	return snap
 }
 
@@ -564,9 +592,57 @@ func (r *Repo) FetchNonInteractive(ctx context.Context) (bool, error) {
 	return true, err
 }
 
+// PullStrategy selects how `git pull` reconciles upstream changes with local commits.
+type PullStrategy string
+
+const (
+	PullStrategyAuto   PullStrategy = ""
+	PullStrategyMerge  PullStrategy = "merge"
+	PullStrategyRebase PullStrategy = "rebase"
+	PullStrategyFFOnly PullStrategy = "ff-only"
+)
+
+// IsDivergentPullError reports whether err represents a Git divergent-branch
+// or non-fast-forward pull failure that requires choosing merge vs rebase.
+func IsDivergentPullError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"reconcile divergent branches",
+		"diverging branches",
+		"not possible to fast-forward",
+		"cannot fast-forward",
+		"non-fast-forward",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+// PullWithStrategy pulls from the configured upstream using the requested reconciliation strategy.
+func (r *Repo) PullWithStrategy(ctx context.Context, strategy PullStrategy) error {
+	switch PullStrategy(strings.ToLower(strings.TrimSpace(string(strategy)))) {
+	case PullStrategyMerge:
+		_, err := r.run(ctx, "pull", "--no-rebase")
+		return err
+	case PullStrategyRebase:
+		_, err := r.run(ctx, "pull", "--rebase", "--autostash")
+		return err
+	case PullStrategyFFOnly:
+		_, err := r.run(ctx, "pull", "--ff-only")
+		return err
+	default:
+		_, err := r.run(ctx, "pull")
+		return err
+	}
+}
+
 func (r *Repo) Pull(ctx context.Context) error {
-	_, err := r.run(ctx, "pull")
-	return err
+	return r.PullWithStrategy(ctx, PullStrategyAuto)
 }
 
 func (r *Repo) Push(ctx context.Context) error {
@@ -574,14 +650,55 @@ func (r *Repo) Push(ctx context.Context) error {
 	return err
 }
 
+func validateGitArg(kind, val string) (string, error) {
+	v := strings.TrimSpace(val)
+	if v == "" {
+		return "", fmt.Errorf("%s is empty", kind)
+	}
+	if strings.HasPrefix(v, "-") || strings.ContainsAny(v, "\x00\n\r") {
+		return "", fmt.Errorf("invalid %s %q", kind, v)
+	}
+	return v, nil
+}
+
+func safeRepoFilePath(root, relPath string) (string, error) {
+	rel := strings.TrimSpace(relPath)
+	if rel == "" || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("invalid repository relative path %q", relPath)
+	}
+	cleanRoot := filepath.Clean(root)
+	abs := filepath.Clean(filepath.Join(cleanRoot, filepath.FromSlash(rel)))
+	r, err := filepath.Rel(cleanRoot, abs)
+	if err != nil || r == "." || r == ".." || strings.HasPrefix(r, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("path %q escapes repository root", relPath)
+	}
+	return abs, nil
+}
+
 func (r *Repo) CherryPick(ctx context.Context, sha string) error {
-	_, err := r.run(ctx, "cherry-pick", sha)
+	sha, err := validateGitArg("commit sha", sha)
+	if err != nil {
+		return err
+	}
+	_, err = r.runWithEnv(ctx, []string{"GIT_EDITOR=true"}, "-c", "core.editor=true", "cherry-pick", sha)
+	return err
+}
+
+// CherryPickContinue continues an in-progress cherry-pick non-interactively after conflicts are resolved.
+func (r *Repo) CherryPickContinue(ctx context.Context) error {
+	_, err := r.runWithEnv(ctx, []string{"GIT_EDITOR=true"}, "-c", "core.editor=true", "cherry-pick", "--continue")
 	return err
 }
 
 // CherryPickAbort aborts an in-progress cherry-pick operation.
 func (r *Repo) CherryPickAbort(ctx context.Context) error {
 	_, err := r.run(ctx, "cherry-pick", "--abort")
+	return err
+}
+
+// MergeContinue completes an in-progress merge non-interactively after conflicts are resolved.
+func (r *Repo) MergeContinue(ctx context.Context) error {
+	_, err := r.runWithEnv(ctx, []string{"GIT_EDITOR=true"}, "-c", "core.editor=true", "merge", "--continue")
 	return err
 }
 
@@ -593,11 +710,11 @@ func (r *Repo) MergeAbort(ctx context.Context) error {
 
 // Rebase replays commits from the current branch onto the specified ref.
 func (r *Repo) Rebase(ctx context.Context, onto string) error {
-	onto = strings.TrimSpace(onto)
-	if onto == "" {
-		return fmt.Errorf("rebase target is empty")
+	onto, err := validateGitArg("rebase target", onto)
+	if err != nil {
+		return err
 	}
-	_, err := r.run(ctx, "rebase", onto)
+	_, err = r.run(ctx, "rebase", onto)
 	return err
 }
 
@@ -613,6 +730,12 @@ func (r *Repo) RebaseContinue(ctx context.Context) error {
 	return err
 }
 
+// RebaseSkip skips the current conflicting commit during an in-progress rebase.
+func (r *Repo) RebaseSkip(ctx context.Context) error {
+	_, err := r.runWithEnv(ctx, []string{"GIT_EDITOR=true"}, "-c", "core.editor=true", "rebase", "--skip")
+	return err
+}
+
 // Reset resets HEAD to ref using mode ("soft", "mixed", or "hard").
 func (r *Repo) Reset(ctx context.Context, ref string, mode string) error {
 	mode = strings.ToLower(strings.TrimSpace(mode))
@@ -624,6 +747,12 @@ func (r *Repo) Reset(ctx context.Context, ref string, mode string) error {
 	ref = strings.TrimSpace(ref)
 	if ref == "" {
 		ref = "HEAD"
+	} else {
+		var err error
+		ref, err = validateGitArg("reset ref", ref)
+		if err != nil {
+			return err
+		}
 	}
 	// The trailing "--" forces ref to be a revision: a missing ref must never
 	// be reinterpreted as a path to reset.
@@ -633,10 +762,22 @@ func (r *Repo) Reset(ctx context.Context, ref string, mode string) error {
 
 // RevertCommit creates a new commit reverting the changes introduced by hash.
 func (r *Repo) RevertCommit(ctx context.Context, hash string) error {
-	hash = strings.TrimSpace(hash)
-	if hash == "" {
-		return fmt.Errorf("commit hash is empty")
+	hash, err := validateGitArg("commit hash", hash)
+	if err != nil {
+		return err
 	}
-	_, err := r.run(ctx, "revert", "--no-edit", hash)
+	_, err = r.run(ctx, "revert", "--no-edit", hash)
+	return err
+}
+
+// RevertContinue continues an in-progress revert non-interactively after conflicts are resolved.
+func (r *Repo) RevertContinue(ctx context.Context) error {
+	_, err := r.runWithEnv(ctx, []string{"GIT_EDITOR=true"}, "-c", "core.editor=true", "revert", "--continue")
+	return err
+}
+
+// RevertAbort aborts an in-progress revert operation.
+func (r *Repo) RevertAbort(ctx context.Context) error {
+	_, err := r.run(ctx, "revert", "--abort")
 	return err
 }

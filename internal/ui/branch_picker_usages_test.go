@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1034,5 +1035,157 @@ func TestBranchPickerSortToggleNaturalAndRecent(t *testing.T) {
 	}
 	if y6205Rect.Y >= y22907Rect.Y {
 		t.Fatalf("in natural name sort, expected YAAS-6205 (%.1f) above YAAS-22907 (%.1f)", y6205Rect.Y, y22907Rect.Y)
+	}
+}
+
+func TestUsagesModalAndPanelVirtualizationAndLazyPreview(t *testing.T) {
+	ws := t.TempDir()
+	targetPath := filepath.Join(ws, "pkg", "caller_0000.go")
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	targetSrc := "package pkg\n\nfunc run0() {\n\t// before-context-line\n\tProcessOrder(42)\n\t// after-context-line\n}\n"
+	if err := os.WriteFile(targetPath, []byte(targetSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := engine.New(ws, "gui")
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	app := NewApp(eng, "MCP", filepath.Join(t.TempDir(), "settings.json"))
+	cleanupTestApp(t, app)
+
+	const total = 2000
+	items := make([]engine.UsageItem, total)
+	for i := 0; i < total; i++ {
+		kind := "call"
+		name := fmt.Sprintf("caller_%04d.go", i)
+		path := filepath.Join(ws, "pkg", name)
+		line := 10 + (i % 50)
+		if i == 0 {
+			path = targetPath
+			line = 5
+		} else if i == total-1 {
+			kind = "decl"
+			name = fmt.Sprintf("decl_%04d.go", i)
+			path = filepath.Join(ws, "pkg", name)
+		} else if i >= 1500 {
+			kind = "test"
+			name = fmt.Sprintf("caller_%04d_test.go", i)
+			path = filepath.Join(ws, "pkg", name)
+		}
+		items[i] = engine.UsageItem{
+			Kind: kind,
+			Location: engine.LocationInfo{
+				Path:    path,
+				RelPath: "pkg/" + name,
+				Line:    line,
+				Col:     2,
+				Preview: fmt.Sprintf("ProcessOrder(%d)", i),
+			},
+			// Intentionally nil to verify lazy on-demand preview loading!
+			Preview: nil,
+		}
+	}
+
+	app.usagesOpen = true
+	app.usagesSymbol = "ProcessOrder"
+	app.usagesItems = items
+	app.usagesDataSeq++
+	app.usagesSelIdx = 0
+	app.usagesFilter = "all"
+	app.usagesQuery = ""
+	app.usagesAnchor = popupAnchor{X: 300, TopY: 200, BottomY: 220, Valid: true}
+
+	calls, tests, decls := app.cachedUsageCounts()
+	if calls != 1500 || tests != 499 || decls != 1 {
+		t.Fatalf("unexpected cachedUsageCounts: calls=%d tests=%d decls=%d", calls, tests, decls)
+	}
+
+	tt := ui.NewTester(app.view, 1360, 860)
+	tt.Frame()
+
+	// Virtualization check: top rows are rendered, far-away row 1200 is culled.
+	if !tt.HasText("caller_0001.go") {
+		t.Fatalf("expected top usage row caller_0001.go to be rendered")
+	}
+	if tt.HasText("caller_1200.go") {
+		t.Fatalf("expected off-screen usage row caller_1200.go to be virtualized (not rendered)")
+	}
+
+	// Keyboard Up from index 0 wraps to last item (1999) and scrolls it into the visible window immediately!
+	tt.Key(0, ui.KeyUp)
+	tt.Frame()
+	if app.usagesSelIdx != total-1 {
+		t.Fatalf("expected KeyUp from 0 to wrap to %d, got %d", total-1, app.usagesSelIdx)
+	}
+	if !tt.HasText("caller_1998_test.go") || !tt.HasText("decl_1999.go") {
+		t.Fatalf("expected wrapped bottom items caller_1998_test.go / decl_1999.go to scroll into view (scrollY=%.1f)", app.usagesScroll.Y)
+	}
+	if tt.HasText("caller_0001.go") {
+		t.Fatalf("expected top item caller_0001.go to be culled after scrolling to bottom")
+	}
+	// Verify the scroll position persists on the subsequent frame too!
+	tt.Frame()
+	if !tt.HasText("caller_1998_test.go") || tt.HasText("caller_0001.go") {
+		t.Fatalf("expected caller_1998_test.go to stay visible and caller_0001.go culled on next frame (scrollY=%.1f)", app.usagesScroll.Y)
+	}
+
+	// Filtering narrows 2,000 items to 1 and resets scroll back to top.
+	app.usagesQuery = "caller_0777"
+	app.usagesSelIdx = 0
+	app.usagesScroll.Y = 0
+	tt.Frame()
+	if len(app.filteredUsages()) != 1 {
+		t.Fatalf("expected 1 filtered usage for caller_0777, got %d", len(app.filteredUsages()))
+	}
+	if !tt.HasText("caller_0777.go") {
+		t.Fatalf("expected filtered row caller_0777.go to be rendered")
+	}
+
+	// Docked bottom usages panel: virtualizes 2,000 rows AND lazily loads context preview for row 0.
+	app.usagesOpen = false
+	app.usagesQuery = ""
+	app.usagesSelIdx = 0
+	app.usagesPanelScroll.Y = 0
+	app.showBottom = true
+	app.bottomTab = bottomUsages
+	tt.Frame()
+
+	if !tt.HasText("pkg/caller_0000.go:5") {
+		t.Fatalf("expected docked usages panel to render top row pkg/caller_0000.go:5")
+	}
+	if tt.HasText("pkg/caller_1200.go") {
+		t.Fatalf("expected docked usages panel to virtualize off-screen row caller_1200.go")
+	}
+	if !tt.HasText("// before-context-line") || !tt.HasText("// after-context-line") {
+		t.Fatalf("expected usagePreviewPane to lazily load surrounding context lines from disk")
+	}
+
+	// navChoicesModal also virtualizes large implementation lists.
+	app.showBottom = false
+	choices := make([]engine.NavChoice, 1000)
+	for i := range choices {
+		choices[i] = engine.NavChoice{
+			Kind: "impl",
+			Location: engine.LocationInfo{
+				Path:    filepath.Join(ws, fmt.Sprintf("impl_%04d.go", i)),
+				RelPath: fmt.Sprintf("impl_%04d.go", i),
+				Line:    i + 1,
+				Col:     1,
+				Preview: fmt.Sprintf("func (*Impl%04d) Do()", i),
+			},
+		}
+	}
+	app.openNavChoices("Do", false, choices, popupAnchor{X: 300, TopY: 200, BottomY: 220, Valid: true})
+	tt.Frame()
+	if !tt.HasText("impl_0000.go") {
+		t.Fatalf("expected navChoicesModal to render impl_0000.go")
+	}
+	if tt.HasText("impl_0800.go") {
+		t.Fatalf("expected navChoicesModal to virtualize off-screen impl_0800.go")
 	}
 }

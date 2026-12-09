@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"gode/internal/config"
+	"gode/internal/engine"
 )
 
 func TestBuildClaudeArgsPermissionsEffortAndDefaultModel(t *testing.T) {
@@ -159,5 +160,80 @@ func TestFetchOpenAIModelsAndRecommendedModels(t *testing.T) {
 	}
 	if !strings.Contains(sentBody, `"reasoning_effort":"xhigh"`) || !strings.Contains(sentBody, `"service_tier":"priority"`) {
 		t.Fatalf("expected reasoning_effort=xhigh and service_tier=priority in payload, got %s", sentBody)
+	}
+}
+
+type mockClosingBackend struct {
+	closedSession string
+}
+
+func (m *mockClosingBackend) ID() string                        { return "mock-acp" }
+func (m *mockClosingBackend) Name() string                      { return "Mock ACP" }
+func (m *mockClosingBackend) Kind() BackendKind                 { return BackendACP }
+func (m *mockClosingBackend) Capabilities() BackendCapabilities { return BackendCapabilities{} }
+func (m *mockClosingBackend) RunTurn(_ context.Context, _ TurnRequest, emit func(Event)) error {
+	emit(Event{Kind: EventTextDelta, Text: "ok"})
+	return nil
+}
+func (m *mockClosingBackend) CloseSession(sid string) { m.closedSession = sid }
+
+func TestBatch3AISandboxSessionCloseAndConcurrentSave(t *testing.T) {
+	// 1. ScopeRoot traversal bypass must be blocked.
+	editMeta := ClassifyTool("editor_edit", `{"path":"beta/../alpha/main.go"}`)
+	req := TurnRequest{
+		Mode:           ModeAgent,
+		Approval:       ApprovalAuto,
+		ScopeRoot:      "beta",
+		WorkspaceRoots: []engine.WorkspaceRoot{{Name: "alpha", Dir: "/tmp/alpha"}, {Name: "beta", Dir: "/tmp/beta"}},
+	}
+	if need, _ := needsBuiltInApproval(req, editMeta, "beta/../alpha/main.go"); !need {
+		t.Fatalf("expected ScopeRoot path traversal beta/../alpha/main.go to require approval")
+	}
+
+	// 2. Claude CLI under ApprovalReadOnly (dontAsk) must not pass mcp__gode__*.
+	args := BuildClaudeArgs(TurnRequest{
+		Mode:     ModeAgent,
+		Approval: ApprovalReadOnly,
+		Prompt:   "check",
+	}, "", "")
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--allowedTools" && args[i+1] == "mcp__gode__*" {
+			t.Fatalf("BuildClaudeArgs must not grant wildcard mcp__gode__* under ApprovalReadOnly: %v", args)
+		}
+	}
+
+	// 3. runSingleShotBackend must close ephemeral ACP sessions to prevent subprocess leaks.
+	mb := &mockClosingBackend{}
+	out, err := runSingleShotBackend(context.Background(), mb, TurnRequest{SessionID: "inline-edit-ephemeral-1"})
+	if err != nil || out != "ok" {
+		t.Fatalf("runSingleShotBackend = (%q, %v)", out, err)
+	}
+	if mb.closedSession != "inline-edit-ephemeral-1" {
+		t.Fatalf("expected CloseSession called for ephemeral session, got %q", mb.closedSession)
+	}
+
+	// 4. Concurrent SessionStore.Save calls on the same session must never race or corrupt JSON.
+	store := NewSessionStore(t.TempDir())
+	ws := t.TempDir()
+	errCh := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		go func(idx int) {
+			s := &Session{
+				ID:            "same-sess",
+				WorkspaceRoot: ws,
+				Title:         "concurrent",
+				Messages:      []Message{{Role: "user", Text: "hello"}},
+			}
+			errCh <- store.Save(s)
+		}(i)
+	}
+	for i := 0; i < 8; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent Save failed: %v", err)
+		}
+	}
+	loaded, err := store.Load(ws, "same-sess")
+	if err != nil || loaded.ID != "same-sess" {
+		t.Fatalf("Load after concurrent Save failed: (%+v, %v)", loaded, err)
 	}
 }

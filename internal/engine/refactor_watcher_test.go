@@ -167,3 +167,60 @@ func TestFSWatcherHotReloadsCleanBufferAndPreservesDirty(t *testing.T) {
 	}
 	mu.Unlock()
 }
+
+func TestBatch3SandboxCRLFAndUnicodeIdentHardening(t *testing.T) {
+	ws := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("original\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	crlfFile := filepath.Join(ws, "crlf.go")
+	if err := os.WriteFile(crlfFile, []byte("package demo\r\nfunc hi() {}\r\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := New(ws, "gui")
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	defer eng.Close()
+
+	ctx := context.Background()
+	if _, err := eng.EditFile(ctx, EditRequest{Path: outsideFile, FullFile: true, NewText: "pwned"}); err == nil {
+		t.Fatalf("expected EditFile to reject path outside workspace")
+	}
+	if err := eng.SaveFile(ctx, outsideFile); err == nil {
+		t.Fatalf("expected SaveFile to reject path outside workspace")
+	}
+	if _, err := eng.ApplyWorkspaceEdit(ctx, &lsp.WorkspaceEdit{
+		Changes: map[string][]lsp.TextEdit{
+			lsp.PathToURI(outsideFile): {{NewText: "pwned"}},
+		},
+	}); err == nil {
+		t.Fatalf("expected ApplyWorkspaceEdit to reject URI outside workspace")
+	}
+	if _, err := eng.RunGoCheck(ctx, "build", "-toolexec=sh -c echo", ""); err == nil {
+		t.Fatalf("expected RunGoCheck to reject leading '-' package flag injection")
+	}
+
+	// Clean CRLF file must not trigger spurious reload in hotReloadCleanBuffer.
+	doc, err := eng.GetOrOpenDocument(crlfFile)
+	if err != nil {
+		t.Fatalf("GetOrOpenDocument: %v", err)
+	}
+	verBefore := doc.Buffer.Version()
+	if rel := eng.hotReloadCleanBuffer(crlfFile); rel != "" {
+		t.Fatalf("expected CRLF file not to spuriously reload, got %q", rel)
+	}
+	if doc.Buffer.Version() != verBefore {
+		t.Fatalf("expected buffer version unchanged on clean CRLF check")
+	}
+
+	// identifierAtOffset must stay UTF-8 safe next to Chinese comments.
+	src := "// 中文注释\nfunc 计算Total() {}"
+	off := strings.Index(src, "Total")
+	if got := identifierAtOffset(src, off); got != "计算Total" {
+		t.Fatalf("identifierAtOffset UTF-8 = %q, want %q", got, "计算Total")
+	}
+}

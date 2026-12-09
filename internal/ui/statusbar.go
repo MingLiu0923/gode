@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
+	"gode/internal/git"
 	"gode/internal/keymap"
 	"gode/internal/theme"
 )
@@ -518,10 +519,10 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 
 			// Worktree chip (matching Winc `📁 主工作树 ⌄`, shown when repo has >1 worktree)
 			if a.cfg.ModuleEnabled("git") && a.gitStatus.IsRepo && len(a.gitWorktrees) > 1 {
-				curRoot := filepath.Clean(a.activeGitRootDir())
+				curRoot := a.activeGitRootDir()
 				wtLabel := a.tr("主工作树", "Main Worktree")
 				for _, wt := range a.gitWorktrees {
-					if filepath.Clean(wt.Path) == curRoot {
+					if git.SamePath(wt.Path, curRoot) {
 						if !wt.Main {
 							if wt.Name != "" {
 								wtLabel = wt.Name
@@ -544,6 +545,7 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					theme.DrawIcon(c, theme.IconChevD, 12, p.TextDim)
 				})
 				wtBtn.ContextMenu(func(m *ui.Menu) {
+					hasPrunable := false
 					for _, wt := range a.gitWorktrees {
 						w := wt
 						name := w.Name
@@ -554,10 +556,40 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 						}
 						if w.Branch != "" {
 							name += " (" + w.Branch + ")"
+						} else if w.Detached {
+							name += " (" + a.tr("游离 HEAD", "detached") + ")"
 						}
-						isCur := filepath.Clean(w.Path) == curRoot
-						if m.Item(name).Checked(isCur).Chosen() && !isCur {
-							a.switchWorkspace(w.Path)
+						var hints []string
+						if w.DirtyCount > 0 {
+							hints = append(hints, fmt.Sprintf("•%d", w.DirtyCount))
+						}
+						if w.Ahead > 0 {
+							hints = append(hints, fmt.Sprintf("↑%d", w.Ahead))
+						}
+						if w.Behind > 0 {
+							hints = append(hints, fmt.Sprintf("↓%d", w.Behind))
+						}
+						if w.Locked {
+							hints = append(hints, a.tr("🔒 已锁定", "🔒 locked"))
+						}
+						if w.Prunable {
+							hasPrunable = true
+							hints = append(hints, a.tr("⚠ 已失效", "⚠ prunable"))
+						}
+						if len(hints) > 0 {
+							name += "  " + strings.Join(hints, " ")
+						}
+						isCur := git.SamePath(w.Path, curRoot)
+						if m.Item(name).Checked(isCur).Disabled(w.Prunable).Chosen() && !isCur && !w.Prunable {
+							a.openWorkspaceInNewWindow(w.Path)
+						}
+					}
+					if hasPrunable {
+						m.Separator()
+						if m.Item(a.tr("清理无效工作树 (Prune)", "Prune Stale Worktrees")).Chosen() {
+							a.runGitOp(a.tr("清理无效工作树", "Prune Worktrees"), func(ctx context.Context) error {
+								return a.gitRepo.PruneWorktrees(ctx)
+							})
 						}
 					}
 					m.Separator()
@@ -566,7 +598,7 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					}
 				})
 				if wtBtn.Clicked() {
-					a.openBranchPickerModal()
+					a.openBranchPickerAt("statusbar")
 				}
 			}
 
@@ -598,20 +630,33 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				})
 				brBtn.ContextMenu(func(m *ui.Menu) {
 					if m.Item(a.tr("切换分支 / Worktree...", "Switch Branch / Worktree...")).Chosen() {
-						a.openBranchPickerModal()
+						a.openBranchPickerAt("statusbar")
 					}
 					if m.Item(a.tr("新建分支...", "New Branch...")).Chosen() {
 						a.openNewBranchForm(false)
 					}
 					m.Separator()
 					if m.Item(a.tr("拉取远程 (Git Pull)", "Git Pull")).Chosen() {
-						a.runGitOp("Git Pull", func(ctx context.Context) error { return a.gitRepo.Pull(ctx) })
+						a.triggerGitPull("", git.PullStrategyAuto)
 					}
-					if m.Item(a.tr("推送远程 (Git Push)", "Git Push")).Chosen() {
-						a.runGitOp("Git Push", func(ctx context.Context) error { return a.gitRepo.Push(ctx) })
+					m.Submenu(a.tr("按策略拉取 (Pull Strategy)", "Pull Strategy"), func(sub *ui.Menu) {
+						a.pullStrategyMenu(sub, "")
+					})
+					if m.Item(a.tr("推送预览 (Git Push...)", "Git Push Preview...")).Chosen() {
+						a.openGitPushDialog("")
+					}
+					if m.Item(a.tr("快速推送 (Quick Push)", "Quick Push")).Chosen() {
+						a.pushCurrentBranchQuick()
 					}
 					if m.Item(a.tr("获取更新 (Git Fetch)", "Git Fetch")).Chosen() {
 						a.runGitOp("Git Fetch", func(ctx context.Context) error { return a.gitRepo.Fetch(ctx) })
+					}
+					m.Separator()
+					if m.Item(a.tr("命名储藏 (Stash Changes...)", "Stash Changes...")).Chosen() {
+						a.openGitStashDialog()
+					}
+					if m.Item(a.tr("操作历史 (Reflog)...", "Operation History (Reflog)...")).Chosen() {
+						a.openGitReflogModal()
 					}
 					m.Separator()
 					if m.Item(a.tr("打开全宽 Git Log 提交历史", "Open Git Log History")).Chosen() {
@@ -622,7 +667,7 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					}
 				})
 				if brBtn.Clicked() {
-					a.openBranchPickerModal()
+					a.openBranchPickerAt("statusbar")
 				}
 			}
 

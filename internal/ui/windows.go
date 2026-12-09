@@ -217,6 +217,10 @@ func OpenWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) {
 	a.win = win
 	registerWindowApp(win, a)
 
+	win.OnFocus(func() {
+		a.refreshGitOnWindowFocus()
+	})
+
 	win.OnBlur(func() {
 		a.maybeAutoSaveOnFocusLeave("")
 	})
@@ -229,20 +233,24 @@ func OpenWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) {
 			a.ai.mgr.Close()
 		}
 		unregisterWindowApp(win)
+		a.winMu.Lock()
 		a.win = nil
+		a.winMu.Unlock()
+		a.cleanupPerAppCaches()
 		if a.onWindowClosed != nil {
 			a.onWindowClosed()
 		}
 	})
 
 	// Populate file tree and Git state off the UI thread so every window opens immediately.
+	initEng := a.eng
 	go func() {
-		files, err := a.eng.ListFiles(context.Background(), "")
-		dirs := a.eng.ListWorkspaceDirs()
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
+		files, err := initEng.ListFiles(context.Background(), "")
+		dirs := initEng.ListWorkspaceDirs()
+		a.postUI(func() {
+			if a.eng != initEng {
+				return
+			}
 			if err == nil {
 				a.files = files
 			}
@@ -256,11 +264,11 @@ func OpenWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) {
 	}()
 	a.refreshGit()
 	a.scheduleGitAutoFetch()
-	time.AfterFunc(2500*time.Millisecond, func() {
-		if a.win != nil {
-			a.win.Update(func() {
-				a.checkForUpdatesAsync(false)
-			})
-		}
+	a.syncMu.Lock()
+	a.startupUpdateTimer = time.AfterFunc(2500*time.Millisecond, func() {
+		a.postUI(func() {
+			a.checkForUpdatesAsync(false)
+		})
 	})
+	a.syncMu.Unlock()
 }

@@ -137,7 +137,10 @@ func (a *App) editorIslandCard(c *ui.Context, p theme.Palette, tab *editorTab) {
 				a.mediaPreviewPane(c, p, tab)
 			} else if isMarkdownFile(tab.doc.AbsPath) {
 				ms := a.mediaState()
-				mdText := tab.doc.Buffer.String()
+				var mdText string
+				if a.mdPreviewMode != 0 {
+					mdText = tab.doc.Buffer.String()
+				}
 				ui.Row(c).Height(34).Shrink(0).Padding(0, 12).Gap(8).AlignItems(ui.Center).
 					Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 					ui.Text(c, filepath.Base(tab.doc.RelPath)).FontSize(12.5).Bold().TextColor(p.Text).SingleLine().Ellipsis("…")
@@ -734,10 +737,6 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 // editorGutterBlameView renders a dedicated left-docked Git Blame annotation column
 // aligned pixel-for-pixel with visible editor lines (independent of InlineBlame).
 func (a *App) editorGutterBlameView(c *ui.Context, p theme.Palette, tab *editorTab, st *editor.State, blames []git.BlameLine) {
-	byLine := make(map[int]git.BlameLine, len(blames))
-	for _, bl := range blames {
-		byLine[bl.Line] = bl
-	}
 	visFirst, visLast := st.VisibleLines()
 	lineCount := tab.doc.Buffer.LineCount()
 	if visLast >= lineCount {
@@ -753,11 +752,12 @@ func (a *App) editorGutterBlameView(c *ui.Context, p theme.Palette, tab *editorT
 		Background(p.GroupBg).BorderWidth(0, 1, 0, 0).BorderColor(p.Border).Clip().Children(func() {
 		prevSHA := ""
 		for ln := visFirst; ln <= visLast; ln++ {
-			bl, ok := byLine[ln+1]
-			if !ok {
+			blPtr := lookupBlameLine(blames, ln+1)
+			if blPtr == nil {
 				prevSHA = ""
 				continue
 			}
+			bl := *blPtr
 			off := tab.doc.Buffer.Offset(editor.Pos{Line: ln, Col: 0})
 			rect, hasRect := st.Rect(off)
 			if !hasRect {
@@ -798,9 +798,8 @@ func (a *App) editorGutterBlameView(c *ui.Context, p theme.Palette, tab *editorT
 				}
 			})
 			if row.Clicked() && bl.SHA != "" {
-				a.gitSelectedSHA = bl.SHA
-				a.showBottom = true
-				a.bottomTab = bottomGitLog
+				a.openGitLogPanel()
+				a.selectGitCommit(bl.SHA)
 				a.statusMsg = fmt.Sprintf("Blame %s · %s: %s", bl.SHA, bl.Author, bl.Summary)
 			}
 		}

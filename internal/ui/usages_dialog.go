@@ -13,6 +13,47 @@ import (
 	"gode/internal/theme"
 )
 
+type usagesFilterCache struct {
+	dataSeq  uint64
+	firstPtr *engine.UsageItem
+	count    int
+	filter   string
+	query    string
+	items    []engine.UsageItem
+
+	countsSeq      uint64
+	countsFirstPtr *engine.UsageItem
+	countsLen      int
+	calls          int
+	tests          int
+	decls          int
+}
+
+type navChoicesFilterCache struct {
+	dataSeq  uint64
+	firstPtr *engine.NavChoice
+	count    int
+	filter   string
+	query    string
+	items    []engine.NavChoice
+
+	countsSeq      uint64
+	countsFirstPtr *engine.NavChoice
+	countsLen      int
+	impls          int
+	tests          int
+	ifaces         int
+}
+
+type usagePreviewCache struct {
+	valid   bool
+	dataSeq uint64
+	path    string
+	line    int
+	docVer  uint64
+	lines   []engine.SearchPreviewLine
+}
+
 // findUsages queries gopls textDocument/references off the UI thread and opens
 // Winc's lightweight floating Places/Usages peek card anchored beside the mouse
 // (or editor caret when invoked via keyboard shortcuts via findUsagesAnchored).
@@ -21,7 +62,15 @@ func (a *App) findUsages(doc *engine.Document, offset int) {
 }
 
 func (a *App) findUsagesAnchored(doc *engine.Document, offset int, anchor popupAnchor) {
+	a.findUsagesAnchoredWithDefs(doc, offset, anchor, nil)
+}
+
+func (a *App) findUsagesAnchoredWithDefs(doc *engine.Document, offset int, anchor popupAnchor, knownDefs []engine.LocationInfo) {
 	if doc == nil {
+		return
+	}
+	eng := a.eng
+	if eng == nil {
 		return
 	}
 	a.closeNavChoices()
@@ -40,15 +89,15 @@ func (a *App) findUsagesAnchored(doc *engine.Document, offset int, anchor popupA
 	a.usagesFilter = "all"
 	a.usagesQuery = ""
 	a.usagesAnchor = anchor
+	a.usagesScroll.Y = 0
+	a.usagesPanelScroll.Y = 0
+	a.usagesScrollToSel = false
 	a.statusMsg = a.tr("正在通过语言服务器查找用法...", "Finding usages via LSP...")
 
 	go func() {
 		defer cancel()
-		res, err := a.eng.ReferencesAtOffset(ctx, doc, offset, true)
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
+		res, err := eng.ReferencesAtOffsetWithDefs(ctx, doc, offset, true, knownDefs)
+		a.postUI(func() {
 			if seq != a.usagesSeq {
 				return
 			}
@@ -61,12 +110,19 @@ func (a *App) findUsagesAnchored(doc *engine.Document, offset int, anchor popupA
 				msg := a.formatNavError(doc, err)
 				a.usagesErr = msg
 				a.usagesItems = nil
+				a.usagesDataSeq++
+				a.usagePreviewCache.valid = false
 				a.statusMsg = "Find Usages 失败: " + msg
 				return
 			}
 			a.usagesSymbol = res.Symbol
 			a.usagesItems = res.Items
+			a.usagesDataSeq++
+			a.usagePreviewCache.valid = false
 			a.usagesSelIdx = 0
+			a.usagesScroll.Y = 0
+			a.usagesPanelScroll.Y = 0
+			a.usagesScrollToSel = false
 			if len(res.Items) == 0 {
 				a.statusMsg = fmt.Sprintf("未找到 %s 的其他引用", res.Symbol)
 			} else {
@@ -74,6 +130,63 @@ func (a *App) findUsagesAnchored(doc *engine.Document, offset int, anchor popupA
 			}
 		})
 	}()
+}
+
+// windowedRowRange computes the visible half-open slice range [first, last)
+// for a virtualized fixed-stride list inside a scrollable viewport.
+func windowedRowRange(scrollY, viewH, padTop, stride float32, total, overscan int) (first, last int) {
+	if total <= 0 || stride <= 0 {
+		return 0, 0
+	}
+	if viewH <= 0 {
+		viewH = 320
+	}
+	visTop := scrollY - padTop - float32(overscan)*stride
+	if visTop < 0 {
+		visTop = 0
+	}
+	visBottom := scrollY - padTop + viewH + float32(overscan)*stride
+	first, last = visibleRowRange(0, stride, total, visTop, visBottom)
+	if last <= first {
+		// Guard against stale scrollY beyond the end of a freshly filtered list.
+		maxRows := int(viewH/stride) + overscan + 2
+		if maxRows < 1 {
+			maxRows = 1
+		}
+		return 0, min(total, maxRows)
+	}
+	return first, last
+}
+
+// ensureVirtualRowVisible scrolls st just enough so row idx is inside the
+// viewport and returns the effective scrollY to use during the current frame.
+func ensureVirtualRowVisible(st *ui.ScrollState, idx int, padTop, stride, viewH float32) float32 {
+	if st == nil {
+		return 0
+	}
+	sy := st.Y
+	if idx < 0 || stride <= 0 || viewH <= 0 {
+		return sy
+	}
+	rowTop := padTop + float32(idx)*stride
+	rowBottom := rowTop + stride
+	if rowTop < sy {
+		target := rowTop - padTop
+		if target < 0 {
+			target = 0
+		}
+		st.Y = target
+		return target
+	}
+	if rowBottom > sy+viewH {
+		target := rowBottom - viewH + padTop
+		if target < 0 {
+			target = 0
+		}
+		st.Y = target
+		return target
+	}
+	return sy
 }
 
 func matchesLocationQuery(relPath, preview, query string) bool {
@@ -111,6 +224,19 @@ func (a *App) filteredUsages() []engine.UsageItem {
 	if (filter == "" || filter == "all") && query == "" {
 		return a.usagesItems
 	}
+	var firstPtr *engine.UsageItem
+	if len(a.usagesItems) > 0 {
+		firstPtr = &a.usagesItems[0]
+	}
+	if a.usagesCache.dataSeq == a.usagesDataSeq &&
+		a.usagesCache.firstPtr == firstPtr &&
+		a.usagesCache.count == len(a.usagesItems) &&
+		a.usagesCache.filter == filter &&
+		a.usagesCache.query == query &&
+		a.usagesCache.items != nil {
+		return a.usagesCache.items
+	}
+	tokens := strings.Fields(strings.ToLower(query))
 	out := make([]engine.UsageItem, 0, len(a.usagesItems))
 	for _, it := range a.usagesItems {
 		if filter == "call" && it.Kind != "call" {
@@ -119,12 +245,51 @@ func (a *App) filteredUsages() []engine.UsageItem {
 		if filter == "test" && it.Kind != "test" {
 			continue
 		}
-		if query != "" && !matchesLocationQuery(it.Location.RelPath, it.Location.Preview, query) {
+		if len(tokens) > 0 && !matchesLocationTokens(it.Location.RelPath, it.Location.Preview, tokens) {
 			continue
 		}
 		out = append(out, it)
 	}
+	a.usagesCache.dataSeq = a.usagesDataSeq
+	a.usagesCache.firstPtr = firstPtr
+	a.usagesCache.count = len(a.usagesItems)
+	a.usagesCache.filter = filter
+	a.usagesCache.query = query
+	a.usagesCache.items = out
 	return out
+}
+
+func matchesLocationTokens(relPath, preview string, tokens []string) bool {
+	if len(tokens) == 0 {
+		return true
+	}
+	hay := strings.ToLower(relPath + " " + preview)
+	for _, tok := range tokens {
+		if !strings.Contains(hay, tok) {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *App) cachedUsageCounts() (calls, tests, decls int) {
+	var firstPtr *engine.UsageItem
+	if len(a.usagesItems) > 0 {
+		firstPtr = &a.usagesItems[0]
+	}
+	if a.usagesCache.countsSeq == a.usagesDataSeq &&
+		a.usagesCache.countsFirstPtr == firstPtr &&
+		a.usagesCache.countsLen == len(a.usagesItems) {
+		return a.usagesCache.calls, a.usagesCache.tests, a.usagesCache.decls
+	}
+	calls, tests, decls = usageCounts(a.usagesItems)
+	a.usagesCache.countsSeq = a.usagesDataSeq
+	a.usagesCache.countsFirstPtr = firstPtr
+	a.usagesCache.countsLen = len(a.usagesItems)
+	a.usagesCache.calls = calls
+	a.usagesCache.tests = tests
+	a.usagesCache.decls = decls
+	return calls, tests, decls
 }
 
 func usageCounts(items []engine.UsageItem) (calls, tests, decls int) {
@@ -165,7 +330,7 @@ func (a *App) usagesModal(c *ui.Context, p theme.Palette) {
 	if a.usagesSelIdx >= len(items) {
 		a.usagesSelIdx = 0
 	}
-	calls, tests, _ := usageCounts(a.usagesItems)
+	calls, tests, _ := a.cachedUsageCounts()
 	var filterKeys []string
 	if calls > 0 && tests > 0 {
 		filterKeys = []string{"all", "call", "test"}
@@ -176,6 +341,8 @@ func (a *App) usagesModal(c *ui.Context, p theme.Palette) {
 		}
 		a.usagesFilter = cycleFilterKey(a.usagesFilter, filterKeys, delta)
 		a.usagesSelIdx = 0
+		a.usagesScroll.Y = 0
+		a.usagesScrollToSel = false
 	}
 
 	// Auto-hugging list height (up to 9 rows max, bounded by viewport height so it never clips!)
@@ -196,6 +363,8 @@ func (a *App) usagesModal(c *ui.Context, p theme.Palette) {
 
 	wincAnchoredFloatingCard(c, p, "usages", &a.usagesOpen, 700, estH, a.usagesAnchor, winW, winH, func(cardW float32) {
 		leftColW := min(float32(220), cardW*0.44)
+		prevQuery := a.usagesQuery
+		prevFilter := a.usagesFilter
 		// Compact 34px Winc header row
 		ui.Row(c).Height(34).Padding(0, 10, 0, 12).Gap(6).AlignItems(ui.Center).
 			BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
@@ -241,8 +410,7 @@ func (a *App) usagesModal(c *ui.Context, p theme.Palette) {
 
 		// Slim 30px auto-focused instant keyword filter bar (type directly to filter; Tab cycles pills!)
 		handledKey := false
-		prevQuery := a.usagesQuery
-		prevFilter := a.usagesFilter
+		resetScroll := false
 		ui.Row(c).Height(30).Padding(0, 10, 0, 11).Gap(6).AlignItems(ui.Center).
 			Background(p.GroupBg.Alpha(0.55)).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 			theme.DrawIcon(c, theme.IconSearch, 11.5, p.TextDim)
@@ -272,12 +440,14 @@ func (a *App) usagesModal(c *ui.Context, p theme.Palette) {
 						handledKey = true
 						if len(items) > 0 {
 							a.usagesSelIdx = (a.usagesSelIdx + 1) % len(items)
+							a.usagesScrollToSel = true
 						}
 						return true
 					case k.Key == ui.KeyUp && k.Mods == 0:
 						handledKey = true
 						if len(items) > 0 {
 							a.usagesSelIdx = (a.usagesSelIdx - 1 + len(items)) % len(items)
+							a.usagesScrollToSel = true
 						}
 						return true
 					case k.Key == ui.KeyEnter && k.Mods == 0:
@@ -302,6 +472,8 @@ func (a *App) usagesModal(c *ui.Context, p theme.Palette) {
 		})
 		if a.usagesQuery != prevQuery || a.usagesFilter != prevFilter {
 			a.usagesSelIdx = 0
+			a.usagesScroll.Y = 0
+			resetScroll = true
 			items = a.filteredUsages()
 		}
 
@@ -310,18 +482,24 @@ func (a *App) usagesModal(c *ui.Context, p theme.Palette) {
 			if len(filterKeys) >= 2 {
 				if c.Shortcut(ui.Shift, ui.KeyTab) {
 					cycleUsageTab(-1)
+					a.usagesScroll.Y = 0
+					resetScroll = true
 					items = a.filteredUsages()
 				} else if c.Shortcut(0, ui.KeyTab) {
 					cycleUsageTab(1)
+					a.usagesScroll.Y = 0
+					resetScroll = true
 					items = a.filteredUsages()
 				}
 			}
 			if len(items) > 0 {
 				if c.Shortcut(0, ui.KeyDown) {
 					a.usagesSelIdx = (a.usagesSelIdx + 1) % len(items)
+					a.usagesScrollToSel = true
 				}
 				if c.Shortcut(0, ui.KeyUp) {
 					a.usagesSelIdx = (a.usagesSelIdx - 1 + len(items)) % len(items)
+					a.usagesScrollToSel = true
 				}
 				if c.Shortcut(0, ui.KeyEnter) {
 					idx := min(a.usagesSelIdx, len(items)-1)
@@ -334,8 +512,23 @@ func (a *App) usagesModal(c *ui.Context, p theme.Palette) {
 			}
 		}
 
+		const (
+			usageRowH      float32 = 28
+			usageRowGap    float32 = 1
+			usageRowStride float32 = usageRowH + usageRowGap
+			usagePadTop    float32 = 4
+		)
+		scrollY := a.usagesScroll.Y
+		if resetScroll {
+			scrollY = 0
+			a.usagesScrollToSel = false
+		} else if a.usagesScrollToSel && len(items) > 0 {
+			scrollY = ensureVirtualRowVisible(&a.usagesScroll, a.usagesSelIdx, usagePadTop, usageRowStride, listH)
+			a.usagesScrollToSel = false
+		}
+
 		ui.Scroll(c.Key("usages-scroll")).Height(listH).FillWidth().TrackScroll(&a.usagesScroll).Children(func() {
-			ui.Column(c).Padding(4, 5).Gap(1).FillWidth().Children(func() {
+			ui.Column(c).Padding(usagePadTop, 5).Gap(usageRowGap).FillWidth().Children(func() {
 				if a.usagesLoading {
 					ui.Text(c, "正在通过 gopls 检索跨包引用...").FontSize(11.5).TextColor(p.TextDim).Padding(5, 8)
 					return
@@ -352,17 +545,21 @@ func (a *App) usagesModal(c *ui.Context, p theme.Palette) {
 					ui.Text(c, emptyMsg).FontSize(11.5).TextColor(p.TextDim).Padding(5, 8)
 					return
 				}
-				for i, it := range items {
+				first, last := windowedRowRange(scrollY, listH, usagePadTop, usageRowStride, len(items), 4)
+				if first > 0 {
+					ui.Box(c.Key("usg-top-spacer")).Height(float32(first)*usageRowStride - usageRowGap).Shrink(0).FillWidth()
+				}
+				for i := first; i < last; i++ {
+					it := items[i]
 					sel := i == a.usagesSelIdx
 					loc := it.Location
 					row := ui.Row(c.Key(fmt.Sprintf("usg:%s:%d:%d", loc.RelPath, loc.Line, i))).
-						Height(28).Padding(0, 8).Gap(8).AlignItems(ui.Center).Radius(theme.RadiusRow).
+						Height(usageRowH).Padding(0, 8).Gap(8).AlignItems(ui.Center).Radius(theme.RadiusRow).
 						Clip().Cursor(ui.CursorPointer).Tooltip(strings.TrimSpace(loc.Preview))
 					if sel {
 						row.Background(p.Selected)
 					} else if row.Hovered() {
 						row.Background(p.Hover)
-						a.usagesSelIdx = i
 					}
 					row.Children(func() {
 						// Left column: file icon + filename:line + subtle TEST/DECL badge
@@ -385,6 +582,9 @@ func (a *App) usagesModal(c *ui.Context, p theme.Palette) {
 						return
 					}
 				}
+				if last < len(items) {
+					ui.Box(c.Key("usg-bot-spacer")).Height(float32(len(items)-last)*usageRowStride - usageRowGap).Shrink(0).FillWidth()
+				}
 			})
 		})
 
@@ -406,17 +606,56 @@ func (a *App) filteredNavChoices() []engine.NavChoice {
 	if (filter == "" || filter == "all") && query == "" {
 		return a.navChoices
 	}
+	var firstPtr *engine.NavChoice
+	if len(a.navChoices) > 0 {
+		firstPtr = &a.navChoices[0]
+	}
+	if a.navChoicesCache.dataSeq == a.navChoicesDataSeq &&
+		a.navChoicesCache.firstPtr == firstPtr &&
+		a.navChoicesCache.count == len(a.navChoices) &&
+		a.navChoicesCache.filter == filter &&
+		a.navChoicesCache.query == query &&
+		a.navChoicesCache.items != nil {
+		return a.navChoicesCache.items
+	}
+	tokens := strings.Fields(strings.ToLower(query))
 	out := make([]engine.NavChoice, 0, len(a.navChoices))
 	for _, ch := range a.navChoices {
 		if filter != "" && filter != "all" && ch.Kind != filter {
 			continue
 		}
-		if query != "" && !matchesLocationQuery(ch.Location.RelPath, ch.Location.Preview, query) {
+		if len(tokens) > 0 && !matchesLocationTokens(ch.Location.RelPath, ch.Location.Preview, tokens) {
 			continue
 		}
 		out = append(out, ch)
 	}
+	a.navChoicesCache.dataSeq = a.navChoicesDataSeq
+	a.navChoicesCache.firstPtr = firstPtr
+	a.navChoicesCache.count = len(a.navChoices)
+	a.navChoicesCache.filter = filter
+	a.navChoicesCache.query = query
+	a.navChoicesCache.items = out
 	return out
+}
+
+func (a *App) cachedNavChoiceCounts() (impls, tests, ifaces int) {
+	var firstPtr *engine.NavChoice
+	if len(a.navChoices) > 0 {
+		firstPtr = &a.navChoices[0]
+	}
+	if a.navChoicesCache.countsSeq == a.navChoicesDataSeq &&
+		a.navChoicesCache.countsFirstPtr == firstPtr &&
+		a.navChoicesCache.countsLen == len(a.navChoices) {
+		return a.navChoicesCache.impls, a.navChoicesCache.tests, a.navChoicesCache.ifaces
+	}
+	impls, tests, ifaces = navChoiceCounts(a.navChoices)
+	a.navChoicesCache.countsSeq = a.navChoicesDataSeq
+	a.navChoicesCache.countsFirstPtr = firstPtr
+	a.navChoicesCache.countsLen = len(a.navChoices)
+	a.navChoicesCache.impls = impls
+	a.navChoicesCache.tests = tests
+	a.navChoicesCache.ifaces = ifaces
+	return impls, tests, ifaces
 }
 
 func navChoiceCounts(items []engine.NavChoice) (impls, tests, ifaces int) {
@@ -457,7 +696,7 @@ func (a *App) navChoicesModal(c *ui.Context, p theme.Palette) {
 	if a.navChoicesSelIdx >= len(items) {
 		a.navChoicesSelIdx = 0
 	}
-	impls, tests, ifaces := navChoiceCounts(a.navChoices)
+	impls, tests, ifaces := a.cachedNavChoiceCounts()
 	var filterKeys []string
 	kindBuckets := 0
 	if impls > 0 {
@@ -487,6 +726,8 @@ func (a *App) navChoicesModal(c *ui.Context, p theme.Palette) {
 		}
 		a.navChoicesFilter = cycleFilterKey(a.navChoicesFilter, filterKeys, delta)
 		a.navChoicesSelIdx = 0
+		a.navChoicesScroll.Y = 0
+		a.navChoicesScrollToSel = false
 	}
 
 	winW, winH := a.viewportSize(c)
@@ -506,6 +747,8 @@ func (a *App) navChoicesModal(c *ui.Context, p theme.Palette) {
 
 	wincAnchoredFloatingCard(c, p, "nav-choices", &a.navChoicesOpen, 700, estH, a.navChoicesAnchor, winW, winH, func(cardW float32) {
 		leftColW := min(float32(220), cardW*0.44)
+		prevQuery := a.navChoicesQuery
+		prevFilter := a.navChoicesFilter
 		// Compact 34px Winc header row
 		ui.Row(c).Height(34).Padding(0, 10, 0, 12).Gap(6).AlignItems(ui.Center).
 			BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
@@ -562,8 +805,7 @@ func (a *App) navChoicesModal(c *ui.Context, p theme.Palette) {
 
 		// Slim 30px auto-focused instant keyword filter bar (type directly to filter; Tab cycles pills!)
 		handledKey := false
-		prevQuery := a.navChoicesQuery
-		prevFilter := a.navChoicesFilter
+		resetScroll := false
 		ui.Row(c).Height(30).Padding(0, 10, 0, 11).Gap(6).AlignItems(ui.Center).
 			Background(p.GroupBg.Alpha(0.55)).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 			theme.DrawIcon(c, theme.IconSearch, 11.5, p.TextDim)
@@ -593,12 +835,14 @@ func (a *App) navChoicesModal(c *ui.Context, p theme.Palette) {
 						handledKey = true
 						if len(items) > 0 {
 							a.navChoicesSelIdx = (a.navChoicesSelIdx + 1) % len(items)
+							a.navChoicesScrollToSel = true
 						}
 						return true
 					case k.Key == ui.KeyUp && k.Mods == 0:
 						handledKey = true
 						if len(items) > 0 {
 							a.navChoicesSelIdx = (a.navChoicesSelIdx - 1 + len(items)) % len(items)
+							a.navChoicesScrollToSel = true
 						}
 						return true
 					case k.Key == ui.KeyEnter && k.Mods == 0:
@@ -624,6 +868,8 @@ func (a *App) navChoicesModal(c *ui.Context, p theme.Palette) {
 		})
 		if a.navChoicesQuery != prevQuery || a.navChoicesFilter != prevFilter {
 			a.navChoicesSelIdx = 0
+			a.navChoicesScroll.Y = 0
+			resetScroll = true
 			items = a.filteredNavChoices()
 		}
 
@@ -632,18 +878,24 @@ func (a *App) navChoicesModal(c *ui.Context, p theme.Palette) {
 			if len(filterKeys) >= 2 {
 				if c.Shortcut(ui.Shift, ui.KeyTab) {
 					cycleNavTab(-1)
+					a.navChoicesScroll.Y = 0
+					resetScroll = true
 					items = a.filteredNavChoices()
 				} else if c.Shortcut(0, ui.KeyTab) {
 					cycleNavTab(1)
+					a.navChoicesScroll.Y = 0
+					resetScroll = true
 					items = a.filteredNavChoices()
 				}
 			}
 			if len(items) > 0 {
 				if c.Shortcut(0, ui.KeyDown) {
 					a.navChoicesSelIdx = (a.navChoicesSelIdx + 1) % len(items)
+					a.navChoicesScrollToSel = true
 				}
 				if c.Shortcut(0, ui.KeyUp) {
 					a.navChoicesSelIdx = (a.navChoicesSelIdx - 1 + len(items)) % len(items)
+					a.navChoicesScrollToSel = true
 				}
 				if c.Shortcut(0, ui.KeyEnter) {
 					idx := min(a.navChoicesSelIdx, len(items)-1)
@@ -657,23 +909,42 @@ func (a *App) navChoicesModal(c *ui.Context, p theme.Palette) {
 			}
 		}
 
+		const (
+			navRowH      float32 = 28
+			navRowGap    float32 = 1
+			navRowStride float32 = navRowH + navRowGap
+			navPadTop    float32 = 4
+		)
+		scrollY := a.navChoicesScroll.Y
+		if resetScroll {
+			scrollY = 0
+			a.navChoicesScrollToSel = false
+		} else if a.navChoicesScrollToSel && len(items) > 0 {
+			scrollY = ensureVirtualRowVisible(&a.navChoicesScroll, a.navChoicesSelIdx, navPadTop, navRowStride, listH)
+			a.navChoicesScrollToSel = false
+		}
+
 		ui.Scroll(c.Key("nav-choices-scroll")).Height(listH).FillWidth().TrackScroll(&a.navChoicesScroll).Children(func() {
-			ui.Column(c).Padding(4, 5).Gap(1).FillWidth().Children(func() {
+			ui.Column(c).Padding(navPadTop, 5).Gap(navRowGap).FillWidth().Children(func() {
 				if len(items) == 0 {
 					ui.Text(c, "当前筛选下无匹配结果").FontSize(11.5).TextColor(p.TextDim).Padding(5, 8)
 					return
 				}
-				for i, ch := range items {
+				first, last := windowedRowRange(scrollY, listH, navPadTop, navRowStride, len(items), 4)
+				if first > 0 {
+					ui.Box(c.Key("navc-top-spacer")).Height(float32(first)*navRowStride - navRowGap).Shrink(0).FillWidth()
+				}
+				for i := first; i < last; i++ {
+					ch := items[i]
 					sel := i == a.navChoicesSelIdx
 					loc := ch.Location
 					row := ui.Row(c.Key(fmt.Sprintf("navc:%s:%d:%d", loc.RelPath, loc.Line, i))).
-						Height(28).Padding(0, 8).Gap(8).AlignItems(ui.Center).Radius(theme.RadiusRow).
+						Height(navRowH).Padding(0, 8).Gap(8).AlignItems(ui.Center).Radius(theme.RadiusRow).
 						Clip().Cursor(ui.CursorPointer).Tooltip(strings.TrimSpace(loc.Preview))
 					if sel {
 						row.Background(p.Selected)
 					} else if row.Hovered() {
 						row.Background(p.Hover)
-						a.navChoicesSelIdx = i
 					}
 					row.Children(func() {
 						// Left column: file icon + filename:line + subtle TEST / IFACE badge
@@ -696,6 +967,9 @@ func (a *App) navChoicesModal(c *ui.Context, p theme.Palette) {
 						a.closeNavChoices()
 						return
 					}
+				}
+				if last < len(items) {
+					ui.Box(c.Key("navc-bot-spacer")).Height(float32(len(items)-last)*navRowStride - navRowGap).Shrink(0).FillWidth()
 				}
 			})
 		})
@@ -783,7 +1057,7 @@ func (a *App) usagesPanelView(c *ui.Context, p theme.Palette) {
 	if a.usagesSelIdx >= len(items) {
 		a.usagesSelIdx = 0
 	}
-	calls, tests, _ := usageCounts(a.usagesItems)
+	calls, tests, _ := a.cachedUsageCounts()
 
 	ui.Row(c).Grow(1).FillWidth().AlignItems(ui.Stretch).Children(func() {
 		ui.Column(c).Grow(1).MinWidth(0).BorderWidth(0, 1, 0, 0).BorderColor(p.Border).Children(func() {
@@ -797,23 +1071,41 @@ func (a *App) usagesPanelView(c *ui.Context, p theme.Palette) {
 				if searchOptChip(c, p, "up-all", "全部", a.usagesFilter == "all" || a.usagesFilter == "", "全部") {
 					a.usagesFilter = "all"
 					a.usagesSelIdx = 0
+					a.usagesPanelScroll.Y = 0
 				}
 				if searchOptChip(c, p, "up-call", fmt.Sprintf("生产 %d", calls), a.usagesFilter == "call", "生产调用") {
 					a.usagesFilter = "call"
 					a.usagesSelIdx = 0
+					a.usagesPanelScroll.Y = 0
 				}
 				if searchOptChip(c, p, "up-test", fmt.Sprintf("测试 %d", tests), a.usagesFilter == "test", "测试") {
 					a.usagesFilter = "test"
 					a.usagesSelIdx = 0
+					a.usagesPanelScroll.Y = 0
 				}
 			})
-			ui.Scroll(c).Grow(1).FillWidth().Children(func() {
-				ui.Column(c).Padding(4, 6).Gap(2).Children(func() {
-					for i, it := range items {
+			const (
+				panelRowH      float32 = 26
+				panelRowGap    float32 = 2
+				panelRowStride float32 = panelRowH + panelRowGap
+				panelPadTop    float32 = 4
+			)
+			panelViewH := a.usagesPanelHandle.Bounds(c).H
+			if panelViewH < 80 {
+				panelViewH = 320
+			}
+			ui.Scroll(c.Key("usages-panel-scroll")).Bind(&a.usagesPanelHandle).TrackScroll(&a.usagesPanelScroll).Grow(1).FillWidth().Children(func() {
+				ui.Column(c).Padding(panelPadTop, 6).Gap(panelRowGap).FillWidth().Children(func() {
+					first, last := windowedRowRange(a.usagesPanelScroll.Y, panelViewH, panelPadTop, panelRowStride, len(items), 5)
+					if first > 0 {
+						ui.Box(c.Key("up-top-spacer")).Height(float32(first)*panelRowStride - panelRowGap).Shrink(0).FillWidth()
+					}
+					for i := first; i < last; i++ {
+						it := items[i]
 						sel := i == a.usagesSelIdx
 						loc := it.Location
 						row := ui.Row(c.Key(fmt.Sprintf("up:%s:%d:%d", loc.RelPath, loc.Line, i))).
-							Height(26).Padding(0, 8).Gap(6).AlignItems(ui.Center).Radius(theme.RadiusRow).Clip().
+							Height(panelRowH).Padding(0, 8).Gap(6).AlignItems(ui.Center).Radius(theme.RadiusRow).Clip().
 							Cursor(ui.CursorPointer).Tooltip(strings.TrimSpace(loc.Preview))
 						if sel {
 							row.Background(p.Selected)
@@ -833,6 +1125,9 @@ func (a *App) usagesPanelView(c *ui.Context, p theme.Palette) {
 							a.navigateTo(loc.Path, loc.Line, loc.Col)
 						}
 					}
+					if last < len(items) {
+						ui.Box(c.Key("up-bot-spacer")).Height(float32(len(items)-last)*panelRowStride - panelRowGap).Shrink(0).FillWidth()
+					}
 				})
 			})
 		})
@@ -841,6 +1136,33 @@ func (a *App) usagesPanelView(c *ui.Context, p theme.Palette) {
 			a.usagePreviewPane(c, p, items)
 		})
 	})
+}
+
+func (a *App) cachedUsagePreviewLines(cur engine.UsageItem) []engine.SearchPreviewLine {
+	if len(cur.Preview) > 0 {
+		return cur.Preview
+	}
+	if a.eng == nil || cur.Location.Path == "" || cur.Location.Line < 1 {
+		return nil
+	}
+	docVer := a.eng.OpenDocVersion(cur.Location.Path)
+	if a.usagePreviewCache.valid &&
+		a.usagePreviewCache.dataSeq == a.usagesDataSeq &&
+		a.usagePreviewCache.path == cur.Location.Path &&
+		a.usagePreviewCache.line == cur.Location.Line &&
+		a.usagePreviewCache.docVer == docVer {
+		return a.usagePreviewCache.lines
+	}
+	lines := a.eng.PreviewLinesAt(cur.Location.Path, cur.Location.Line, 4, 5)
+	a.usagePreviewCache = usagePreviewCache{
+		valid:   true,
+		dataSeq: a.usagesDataSeq,
+		path:    cur.Location.Path,
+		line:    cur.Location.Line,
+		docVer:  docVer,
+		lines:   lines,
+	}
+	return lines
 }
 
 func (a *App) usagePreviewPane(c *ui.Context, p theme.Palette, items []engine.UsageItem) {
@@ -853,13 +1175,14 @@ func (a *App) usagePreviewPane(c *ui.Context, p theme.Palette, items []engine.Us
 		}
 		cur := items[a.usagesSelIdx]
 		loc := cur.Location
+		previewLines := a.cachedUsagePreviewLines(cur)
 		ui.Row(c).Height(28).Padding(0, 12).AlignItems(ui.Center).Background(p.GroupBg).
 			BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 			ui.Textf(c, "%s · 第 %d 行", loc.RelPath, loc.Line).FontSize(11).TextColor(p.TextMuted).Grow(1)
 		})
 		ui.Scroll(c).Grow(1).FillWidth().Children(func() {
 			ui.Column(c).Padding(6, 0).FillWidth().Children(func() {
-				for _, pl := range cur.Preview {
+				for _, pl := range previewLines {
 					lrow := ui.Row(c.Key(fmt.Sprintf("uprev:%d", pl.Line))).Height(22).Padding(0, 12, 0, 0).AlignItems(ui.Center).Clip()
 					if pl.IsHit {
 						lrow.Background(p.CurrentLine).BorderWidth(0, 0, 0, 2).BorderColor(p.Accent)

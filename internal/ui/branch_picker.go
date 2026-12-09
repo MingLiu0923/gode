@@ -4,13 +4,43 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 
+	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 
 	"gode/internal/git"
 	"gode/internal/theme"
 )
+
+type bpFlatItem struct {
+	Name   string
+	Remote bool
+}
+
+type branchPickerUIState struct {
+	anchor      string // "center", "statusbar", "sidebar"
+	focusName   string
+	focusRemote bool
+}
+
+var (
+	branchPickerStateMu sync.Mutex
+	branchPickerStates  = map[*App]*branchPickerUIState{}
+)
+
+func (a *App) branchPickerState() *branchPickerUIState {
+	branchPickerStateMu.Lock()
+	defer branchPickerStateMu.Unlock()
+	st, ok := branchPickerStates[a]
+	if !ok {
+		st = &branchPickerUIState{anchor: "center"}
+		branchPickerStates[a] = st
+	}
+	return st
+}
 
 func (a *App) branchSortMode() git.BranchSortMode {
 	if strings.EqualFold(strings.TrimSpace(a.cfg.GitBranchSort), string(git.BranchSortName)) {
@@ -51,6 +81,17 @@ func (a *App) expandBranchPrefixFolders(branchName string) {
 }
 
 func (a *App) openBranchPickerModal() {
+	a.openBranchPickerAt("center")
+}
+
+func (a *App) openBranchPickerAt(anchor string) {
+	if anchor == "" {
+		anchor = "center"
+	}
+	st := a.branchPickerState()
+	st.anchor = anchor
+	st.focusName = strings.TrimSpace(a.gitStatus.Branch)
+	st.focusRemote = false
 	a.branchPickerOpen = true
 	a.branchPickerQuery = ""
 	a.branchPickerSelected = ""
@@ -71,6 +112,150 @@ func (a *App) openNewBranchForm(isWorktree bool) {
 	a.openNewBranchFormFrom(base, isWorktree, "")
 }
 
+func sanitizeWTSuffix(name string) string {
+	s := strings.TrimSpace(name)
+	if s == "" {
+		return "wt"
+	}
+	var b strings.Builder
+	prevDash := false
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-' {
+			if r == '-' {
+				if !prevDash && b.Len() > 0 {
+					b.WriteRune('-')
+					prevDash = true
+				}
+				continue
+			}
+			b.WriteRune(r)
+			prevDash = false
+		} else {
+			if !prevDash && b.Len() > 0 {
+				b.WriteRune('-')
+				prevDash = true
+			}
+		}
+	}
+	out := strings.Trim(b.String(), "-.")
+	if out == "" {
+		return "wt"
+	}
+	return out
+}
+
+func (a *App) defaultWorktreePath(branch string) string {
+	suffix := strings.TrimSpace(branch)
+	for _, rb := range a.gitRemoteBranches {
+		if rb.Name == suffix {
+			if _, short, ok := git.SplitRemoteBranch(suffix); ok {
+				suffix = short
+			}
+			break
+		}
+	}
+	wtSuffix := sanitizeWTSuffix(suffix)
+	gitRoot := ""
+	if a.gitRepo != nil {
+		gitRoot = a.gitRepo.Root()
+	}
+	if gitRoot == "" && a.eng != nil {
+		gitRoot = a.eng.RootDir()
+	}
+	baseDir := filepath.Base(gitRoot)
+	if baseDir == "" || baseDir == "." || baseDir == string(filepath.Separator) {
+		baseDir = "repo"
+	}
+	return filepath.Join("..", baseDir+"-"+wtSuffix)
+}
+
+func (a *App) worktreeTooltip(w git.WorktreeInfo) string {
+	parts := []string{w.Path}
+	if w.Branch != "" {
+		parts = append(parts, a.tr("分支: ", "Branch: ")+w.Branch)
+	} else if w.Detached && w.HeadSHA != "" {
+		parts = append(parts, a.tr("游离 HEAD: ", "Detached HEAD: ")+w.HeadSHA)
+	}
+	if w.Locked {
+		lockTxt := a.tr("已锁定", "Locked")
+		if strings.TrimSpace(w.LockReason) != "" {
+			lockTxt += ": " + strings.TrimSpace(w.LockReason)
+		}
+		parts = append(parts, lockTxt)
+	}
+	if w.Prunable {
+		pruneTxt := a.tr("目录已失效 (可清理)", "Prunable (missing directory)")
+		if strings.TrimSpace(w.PruneReason) != "" {
+			pruneTxt += ": " + strings.TrimSpace(w.PruneReason)
+		}
+		parts = append(parts, pruneTxt)
+	}
+	return strings.Join(parts, "\n")
+}
+
+func (a *App) worktreeContextMenu(c *ui.Context, m *ui.Menu, w git.WorktreeInfo, isCur, closePicker bool) {
+	done := func() {
+		if closePicker {
+			a.branchPickerOpen = false
+		}
+	}
+	wt := w
+	if m.Item(a.tr("在新窗口打开", "Open in New Window")).Disabled(wt.Prunable).Chosen() {
+		done()
+		a.openWorkspaceInNewWindow(wt.Path)
+	}
+	if m.Item(a.tr("在当前窗口切换", "Switch in Current Window")).Disabled(isCur || wt.Prunable).Chosen() {
+		done()
+		a.switchWorkspace(wt.Path)
+	}
+	m.Separator()
+	revealLabel := a.tr("在文件管理器中显示", "Reveal in File Manager")
+	if runtime.GOOS == "darwin" {
+		revealLabel = a.tr("在访达中显示", "Reveal in Finder")
+	}
+	if m.Item(revealLabel).Disabled(wt.Prunable).Chosen() {
+		done()
+		a.openWorktreeInFinder(wt.Path)
+	}
+	if m.Item(a.tr("在终端中打开", "Open in Terminal")).Disabled(wt.Prunable).Chosen() {
+		done()
+		a.openWorktreeInTerminal(wt.Path)
+	}
+	if m.Item(a.tr("复制路径", "Copy Path")).Chosen() {
+		c.WriteClipboard(wt.Path)
+		a.notifyToast(a.tr("已复制路径", "Path Copied"), wt.Path, "info")
+	}
+	m.Separator()
+	if wt.Locked {
+		if m.Item(a.tr("解锁工作树 (Unlock)", "Unlock Worktree")).Disabled(wt.Main).Chosen() {
+			done()
+			a.runGitOp(a.tr("解锁工作树 ", "Unlock Worktree ")+wt.Name, func(ctx context.Context) error {
+				return a.gitRepo.UnlockWorktree(ctx, wt.Path)
+			})
+		}
+	} else {
+		if m.Item(a.tr("锁定工作树... (Lock)", "Lock Worktree...")).Disabled(wt.Main || wt.Prunable).Chosen() {
+			done()
+			a.openWorktreeLockModal(wt)
+		}
+	}
+	if m.Item(a.tr("移动工作树路径... (Move)", "Move Worktree...")).Disabled(wt.Main || isCur || wt.Prunable).Chosen() {
+		done()
+		a.openWorktreeMoveModal(wt)
+	}
+	if m.Item(a.tr("清理无效工作树 (Prune)", "Prune Worktrees")).Chosen() {
+		done()
+		a.runGitOp(a.tr("清理无效工作树", "Prune Worktrees"), func(ctx context.Context) error {
+			return a.gitRepo.PruneWorktrees(ctx)
+		})
+	}
+	m.Separator()
+	if m.Item(a.tr("移除工作树... (Remove)", "Remove Worktree...")).Disabled(wt.Main || isCur).Danger().Chosen() {
+		done()
+		a.openWorktreeRemoveModal(wt)
+	}
+}
+
 func (a *App) openNewBranchFormFrom(base string, isWorktree bool, suggestedName string) {
 	a.branchPickerOpen = false
 	a.newBranchOpen = true
@@ -85,18 +270,18 @@ func (a *App) openNewBranchFormFrom(base string, isWorktree bool, suggestedName 
 	}
 	a.newBranchBase = base
 	a.newBranchCheckout = true
-	wtSuffix := "wt"
-	if a.newBranchName != "" {
-		wtSuffix = strings.ReplaceAll(a.newBranchName, "/", "-")
-	}
-	gitRoot := ""
-	if a.gitRepo != nil {
-		gitRoot = a.gitRepo.Root()
-	}
-	if gitRoot == "" && a.eng != nil {
-		gitRoot = a.eng.RootDir()
-	}
-	a.newBranchWTPath = filepath.Join("..", filepath.Base(gitRoot)+"-"+wtSuffix)
+	a.newBranchWTExisting = false
+	a.newBranchWTPathEdited = false
+	a.newBranchWTPostAction = "newwin"
+	a.newBranchWTPath = a.defaultWorktreePath(a.newBranchName)
+}
+
+func (a *App) openNewWorktreeFormForBranch(branch string, existing bool) {
+	branch = strings.TrimSpace(branch)
+	a.openNewBranchFormFrom(branch, true, branch)
+	a.newBranchWTExisting = existing
+	a.newBranchWTPathEdited = false
+	a.newBranchWTPath = a.defaultWorktreePath(branch)
 }
 
 func (a *App) openRenameBranchModal(target string) {
@@ -138,11 +323,16 @@ func (a *App) runGitConflictAwareOp(label string, fn func(ctx context.Context) e
 		err := fn(ctx)
 		if err != nil && a.gitRepo != nil {
 			st := a.gitRepo.Status(ctx)
-			if len(st.Conflicts) > 0 && a.win != nil {
-				a.win.Update(func() {
+			if len(st.Conflicts) > 0 {
+				if a.win != nil {
+					a.win.Update(func() {
+						a.gitStatus = st
+						a.openConflictsDialog()
+					})
+				} else {
 					a.gitStatus = st
 					a.openConflictsDialog()
-				})
+				}
 				return fmt.Errorf(a.tr("发现 %d 个冲突文件，请解决冲突", "Found %d conflicted file(s); please resolve conflicts"), len(st.Conflicts))
 			}
 		}
@@ -157,6 +347,22 @@ func (a *App) mergeBranchIntoCurrent(target string) {
 	}
 	a.runGitConflictAwareOp(a.tr("合并 ", "Merge ")+target, func(ctx context.Context) error {
 		return a.gitRepo.Merge(ctx, target)
+	})
+}
+
+func (a *App) mergeBranchWithOptions(target string, noFF, squash bool) {
+	target = strings.TrimSpace(target)
+	if target == "" || a.gitRepo == nil {
+		return
+	}
+	label := a.tr("合并 ", "Merge ") + target
+	if squash {
+		label = a.tr("压缩合并 ", "Squash Merge ") + target
+	} else if noFF {
+		label = a.tr("非快进合并 ", "Merge --no-ff ") + target
+	}
+	a.runGitConflictAwareOp(label, func(ctx context.Context) error {
+		return a.gitRepo.MergeWithOptions(ctx, target, noFF, squash)
 	})
 }
 
@@ -186,9 +392,7 @@ func (a *App) updateBranch(target string) {
 	if target == "" || a.gitRepo == nil {
 		return
 	}
-	a.runGitOp(a.tr("拉取更新 ", "Update ")+target, func(ctx context.Context) error {
-		return a.gitRepo.UpdateBranch(ctx, target)
-	})
+	a.triggerGitPull(target, git.PullStrategyAuto)
 }
 
 func (a *App) pushBranch(target string) {
@@ -196,9 +400,7 @@ func (a *App) pushBranch(target string) {
 	if target == "" || a.gitRepo == nil {
 		return
 	}
-	a.runGitOp(a.tr("推送分支 ", "Push ")+target, func(ctx context.Context) error {
-		return a.gitRepo.PushBranch(ctx, target)
-	})
+	a.openGitPushDialog(target)
 }
 
 func (a *App) compareBranchWithCurrent(target string) {
@@ -220,10 +422,11 @@ func (a *App) showBranchInGitLog(target string) {
 		return
 	}
 	a.branchPickerOpen = false
-	a.showBottom = true
-	a.bottomTab = bottomGitLog
+	a.gitCompareTarget = ""
+	a.gitCompareSide = ""
+	a.gitCompareResult = nil
 	a.gitBranchFilter = target
-	a.refreshGit()
+	a.openGitLogPanel()
 }
 
 func (a *App) deleteLocalBranch(target string, force bool) {
@@ -237,8 +440,34 @@ func (a *App) deleteLocalBranch(target string, force bool) {
 		})
 		return
 	}
+	repo := a.gitRepo
+	win := a.win
 	a.runGitOp(a.tr("删除分支 ", "Delete ")+target, func(ctx context.Context) error {
-		return a.gitRepo.DeleteBranch(ctx, target)
+		err := repo.DeleteBranch(ctx, target)
+		if err != nil && git.IsBranchNotFullyMergedError(err) {
+			openPrompt := func() {
+				a.openGitConfirmModal(
+					a.tr("分支尚未完全合入 — 是否强制删除？", "Branch Not Fully Merged — Force Delete?"),
+					fmt.Sprintf(
+						a.tr("分支 '%s' 包含尚未合入当前分支的提交（如果该分支已通过 Squash / Rebase Merge 合入主干，可安全强制删除）。是否改为执行强制删除 (git branch -D)？",
+							"Branch '%s' has commits not merged into the current branch (safe to force-delete if already merged via Squash/Rebase). Force delete with `git branch -D`?"),
+						target,
+					),
+					a.tr("强制删除 (-D)", "Force Delete (-D)"),
+					true,
+					func() {
+						a.deleteLocalBranch(target, true)
+					},
+				)
+			}
+			if win != nil {
+				win.Update(openPrompt)
+			} else {
+				openPrompt()
+			}
+			return fmt.Errorf(a.tr("分支 '%s' 包含未合入提交，请在弹窗中确认是否强制删除 (-D)", "Branch '%s' is not fully merged; confirm force delete (-D) in the dialog"), target)
+		}
+		return err
 	})
 }
 
@@ -270,13 +499,38 @@ func (a *App) branchContextMenu(c *ui.Context, m *ui.Menu, info git.BranchInfo, 
 	}
 
 	if !info.Remote {
-		if m.Item(a.tr("检出分支 (Checkout)", "Checkout")).Disabled(isCur).Chosen() {
-			done()
-			a.checkoutBranch(target, false)
-		}
-		if m.Item(fmt.Sprintf(a.tr("检出并变基到 '%s'", "Checkout and Rebase onto '%s'"), curLabel)).Disabled(isCur || curBranch == "").Chosen() {
-			done()
-			a.checkoutAndRebaseBranchOntoCurrent(target)
+		inOtherWT := info.WorktreePath != "" && a.gitRepo != nil && !git.SamePath(info.WorktreePath, a.gitRepo.Root())
+		if inOtherWT {
+			wtPath := info.WorktreePath
+			if m.Item(a.tr("在新窗口打开所在工作树", "Open Worktree in New Window")).Chosen() {
+				done()
+				a.openWorkspaceInNewWindow(wtPath)
+			}
+			if m.Item(a.tr("在当前窗口切换到所在工作树", "Switch to Worktree in Current Window")).Chosen() {
+				done()
+				a.switchWorkspace(wtPath)
+			}
+			if wtInfo, ok := a.findWorktreeByPath(wtPath); ok {
+				if m.Item(a.tr("移除所在工作树...", "Remove Worktree...")).Danger().Chosen() {
+					done()
+					a.openWorktreeRemoveModal(wtInfo)
+				}
+			}
+			m.Separator()
+		} else if !isCur {
+			if m.Item(a.tr("检出分支 (Checkout)", "Checkout")).Chosen() {
+				done()
+				a.checkoutBranch(target, false)
+			}
+			if curBranch != "" {
+				if m.Item(fmt.Sprintf(a.tr("检出并变基到 '%s'", "Checkout and Rebase onto '%s'"), curLabel)).Chosen() {
+					done()
+					a.checkoutAndRebaseBranchOntoCurrent(target)
+				}
+			}
+			if m.Item(a.tr("检出此分支到新工作树...", "Checkout in New Worktree...")).Chosen() {
+				a.openNewWorktreeFormForBranch(target, true)
+			}
 		}
 		if m.Item(a.tr("基于此分支新建分支...", "New Branch from Here...")).Chosen() {
 			a.openNewBranchFormFrom(target, false, "")
@@ -286,28 +540,57 @@ func (a *App) branchContextMenu(c *ui.Context, m *ui.Menu, info git.BranchInfo, 
 		}
 		m.Separator()
 		canUpdate := isCur || strings.TrimSpace(info.Upstream) != ""
-		if m.Item(a.tr("拉取更新 (Update / Pull)", "Update / Pull")).Disabled(!canUpdate).Chosen() {
+		if canUpdate {
+			if m.Item(a.tr("拉取更新 (Update / Pull)", "Update / Pull")).Chosen() {
+				done()
+				a.updateBranch(target)
+			}
+			if isCur {
+				m.Submenu(a.tr("按策略拉取", "Pull with Strategy"), func(sub *ui.Menu) {
+					a.pullStrategyMenu(sub, target)
+				})
+			}
+		}
+		if m.Item(a.tr("推送到远程 (Push...)", "Push...")).Chosen() {
 			done()
-			a.updateBranch(target)
+			a.openGitPushDialog(target)
 		}
-		if m.Item(a.tr("推送到远程 (Push)", "Push")).Chosen() {
+		if m.Item(a.tr("设置上游分支...", "Set Upstream...")).Chosen() {
 			done()
-			a.pushBranch(target)
+			a.openGitSetUpstreamModal(target, info.Upstream)
 		}
-		m.Separator()
-		if m.Item(fmt.Sprintf(a.tr("合并到 '%s' (Merge)", "Merge into '%s'"), curLabel)).Disabled(isCur).Chosen() {
-			done()
-			a.mergeBranchIntoCurrent(target)
+		if !isCur {
+			m.Separator()
+			if m.Item(fmt.Sprintf(a.tr("合并到 '%s' (Merge)", "Merge into '%s'"), curLabel)).Chosen() {
+				done()
+				a.mergeBranchIntoCurrent(target)
+			}
+			m.Submenu(a.tr("合并选项", "Merge Options"), func(sub *ui.Menu) {
+				if sub.Item(a.tr("--no-ff 保留合并记录", "Merge (--no-ff)")).Chosen() {
+					done()
+					a.mergeBranchWithOptions(target, true, false)
+				}
+				if sub.Item(a.tr("--squash 压缩合并", "Squash Merge (--squash)")).Chosen() {
+					done()
+					a.mergeBranchWithOptions(target, false, true)
+				}
+			})
+			if m.Item(fmt.Sprintf(a.tr("变基 '%s' 到此分支 (Rebase)", "Rebase '%s' onto Here"), curLabel)).Chosen() {
+				done()
+				a.rebaseCurrentOnto(target)
+			}
+			if m.Item(fmt.Sprintf(a.tr("与 '%s' 对比提交 (Compare Commits)", "Compare Commits with '%s'"), curLabel)).Chosen() {
+				done()
+				a.openGitBranchCompare(target, "incoming")
+			}
+			if m.Item(fmt.Sprintf(a.tr("与 '%s' 对比文件差异 (Compare Files)", "Compare Files with '%s'"), curLabel)).Chosen() {
+				a.compareBranchWithCurrent(target)
+			}
 		}
-		if m.Item(fmt.Sprintf(a.tr("变基 '%s' 到此分支 (Rebase)", "Rebase '%s' onto Here"), curLabel)).Disabled(isCur).Chosen() {
-			done()
-			a.rebaseCurrentOnto(target)
-		}
-		if m.Item(fmt.Sprintf(a.tr("与 '%s' 对比差异 (Compare)", "Compare with '%s'"), curLabel)).Disabled(isCur).Chosen() {
-			a.compareBranchWithCurrent(target)
-		}
-		if m.Item(a.tr("在 Git Log 中查看历史", "Show in Git Log")).Chosen() {
-			a.showBranchInGitLog(target)
+		if closePicker {
+			if m.Item(a.tr("在 Git Log 中查看历史", "Show in Git Log")).Chosen() {
+				a.showBranchInGitLog(target)
+			}
 		}
 		m.Separator()
 		if m.Item(a.tr("重命名分支...", "Rename...")).Chosen() {
@@ -317,14 +600,16 @@ func (a *App) branchContextMenu(c *ui.Context, m *ui.Menu, info git.BranchInfo, 
 			c.WriteClipboard(target)
 			a.notifyToast(a.tr("已复制分支名", "Branch Copied"), target, "info")
 		}
-		m.Separator()
-		if m.Item(a.tr("删除本地分支 (Delete)", "Delete Branch")).Disabled(isCur).Chosen() {
-			done()
-			a.deleteLocalBranch(target, false)
-		}
-		if m.Item(a.tr("强制删除分支 (Force Delete)", "Force Delete Branch")).Disabled(isCur).Danger().Chosen() {
-			done()
-			a.deleteLocalBranch(target, true)
+		if !isCur && !inOtherWT {
+			m.Separator()
+			if m.Item(a.tr("删除本地分支 (Delete)", "Delete Branch")).Chosen() {
+				done()
+				a.deleteLocalBranch(target, false)
+			}
+			if m.Item(a.tr("强制删除分支 (Force Delete)", "Force Delete Branch")).Danger().Chosen() {
+				done()
+				a.deleteLocalBranch(target, true)
+			}
 		}
 		return
 	}
@@ -338,6 +623,9 @@ func (a *App) branchContextMenu(c *ui.Context, m *ui.Menu, info git.BranchInfo, 
 	if m.Item(a.tr("检出为新本地分支...", "New Branch from Here...")).Chosen() {
 		a.openNewBranchFormFrom(target, false, shortName)
 	}
+	if m.Item(a.tr("检出远程分支到新工作树...", "Checkout Remote in New Worktree...")).Chosen() {
+		a.openNewWorktreeFormForBranch(target, true)
+	}
 	if m.Item(a.tr("基于此分支新建工作树...", "New Worktree from Here...")).Chosen() {
 		a.openNewBranchFormFrom(target, true, shortName)
 	}
@@ -346,15 +634,31 @@ func (a *App) branchContextMenu(c *ui.Context, m *ui.Menu, info git.BranchInfo, 
 		done()
 		a.mergeBranchIntoCurrent(target)
 	}
+	m.Submenu(a.tr("合并选项", "Merge Options"), func(sub *ui.Menu) {
+		if sub.Item(a.tr("--no-ff 保留合并记录", "Merge (--no-ff)")).Chosen() {
+			done()
+			a.mergeBranchWithOptions(target, true, false)
+		}
+		if sub.Item(a.tr("--squash 压缩合并", "Squash Merge (--squash)")).Chosen() {
+			done()
+			a.mergeBranchWithOptions(target, false, true)
+		}
+	})
 	if m.Item(fmt.Sprintf(a.tr("变基 '%s' 到此分支 (Rebase)", "Rebase '%s' onto Here"), curLabel)).Chosen() {
 		done()
 		a.rebaseCurrentOnto(target)
 	}
-	if m.Item(fmt.Sprintf(a.tr("与 '%s' 对比差异 (Compare)", "Compare with '%s'"), curLabel)).Chosen() {
+	if m.Item(fmt.Sprintf(a.tr("与 '%s' 对比提交 (Compare Commits)", "Compare Commits with '%s'"), curLabel)).Chosen() {
+		done()
+		a.openGitBranchCompare(target, "incoming")
+	}
+	if m.Item(fmt.Sprintf(a.tr("与 '%s' 对比文件差异 (Compare Files)", "Compare Files with '%s'"), curLabel)).Chosen() {
 		a.compareBranchWithCurrent(target)
 	}
-	if m.Item(a.tr("在 Git Log 中查看历史", "Show in Git Log")).Chosen() {
-		a.showBranchInGitLog(target)
+	if closePicker {
+		if m.Item(a.tr("在 Git Log 中查看历史", "Show in Git Log")).Chosen() {
+			a.showBranchInGitLog(target)
+		}
 	}
 	m.Separator()
 	if m.Item(a.tr("复制分支名", "Copy Branch Name")).Chosen() {
@@ -422,15 +726,223 @@ func (a *App) branchPickerModal(c *ui.Context, p theme.Palette) {
 		}
 	}
 
-	cardW := float32(430)
-	if hasSelection {
-		cardW = 690
+	bpSt := a.branchPickerState()
+	sortMode := a.branchSortMode()
+	q := strings.ToLower(strings.TrimSpace(a.branchPickerQuery))
+
+	// Build filtered local/remote lists & trees once for both keyboard navigation and rendering.
+	var filteredLocal []git.BranchInfo
+	for _, b := range a.gitLocalBranches {
+		if q != "" && !strings.Contains(strings.ToLower(b.Name), q) {
+			continue
+		}
+		filteredLocal = append(filteredLocal, b)
+	}
+	var filteredRemote []git.BranchInfo
+	for _, b := range a.gitRemoteBranches {
+		if q != "" && !strings.Contains(strings.ToLower(b.Name), q) {
+			continue
+		}
+		filteredRemote = append(filteredRemote, b)
+	}
+	var matchedTags []string
+	for _, tg := range a.gitTags {
+		if q != "" && !strings.Contains(strings.ToLower(tg), q) {
+			continue
+		}
+		matchedTags = append(matchedTags, tg)
+	}
+	localTree := git.BuildSortedPrefixTree(filteredLocal, sortMode)
+	remoteTree := git.BuildSortedPrefixTree(filteredRemote, sortMode)
+
+	// Flatten visible branch order for silky IDEA ↑/↓/→/←/Enter keyboard flow.
+	var visibleBranches []bpFlatItem
+	var collectFlat func(node *git.PrefixNode, scope string, isRemote bool)
+	collectFlat = func(node *git.PrefixNode, scope string, isRemote bool) {
+		if node == nil {
+			return
+		}
+		emitDir := func(d *git.PrefixNode) {
+			key := scope + "/" + d.FullPath
+			if q != "" || !a.branchPickerCollapsed[key] {
+				collectFlat(d, scope, isRemote)
+			}
+		}
+		if len(node.Items) > 0 {
+			for _, it := range node.Items {
+				if it.Leaf != nil {
+					visibleBranches = append(visibleBranches, bpFlatItem{Name: it.Leaf.Full, Remote: isRemote})
+				} else if it.Dir != nil {
+					emitDir(it.Dir)
+				}
+			}
+			return
+		}
+		for _, lf := range node.Leaves {
+			visibleBranches = append(visibleBranches, bpFlatItem{Name: lf.Full, Remote: isRemote})
+		}
+		for _, d := range node.Dirs {
+			emitDir(d)
+		}
+	}
+	if q != "" || !a.branchPickerCollapsed["_local"] {
+		collectFlat(localTree, "local", false)
+	}
+	if len(filteredRemote) > 0 && (q != "" || !a.branchPickerCollapsed["_remote"]) {
+		collectFlat(remoteTree, "remote", true)
 	}
 
-	wincFloatingCard(c, p, &a.branchPickerOpen, cardW, func() {
-		ui.Column(c).Height(500).FillWidth().Children(func() {
+	focusIdx := -1
+	for i, it := range visibleBranches {
+		if it.Name == bpSt.focusName && it.Remote == bpSt.focusRemote {
+			focusIdx = i
+			break
+		}
+	}
+	if focusIdx < 0 && len(visibleBranches) > 0 {
+		focusIdx = 0
+		bpSt.focusName = visibleBranches[0].Name
+		bpSt.focusRemote = visibleBranches[0].Remote
+	}
+
+	actionOnLeft := bpSt.anchor == "statusbar"
+	if len(visibleBranches) > 0 {
+		if c.Shortcut(0, ui.KeyDown) {
+			focusIdx = (focusIdx + 1) % len(visibleBranches)
+			bpSt.focusName = visibleBranches[focusIdx].Name
+			bpSt.focusRemote = visibleBranches[focusIdx].Remote
+			if hasSelection {
+				a.branchPickerSelected = bpSt.focusName
+				a.branchPickerSelRemote = bpSt.focusRemote
+			}
+		} else if c.Shortcut(0, ui.KeyUp) {
+			focusIdx = (focusIdx - 1 + len(visibleBranches)) % len(visibleBranches)
+			bpSt.focusName = visibleBranches[focusIdx].Name
+			bpSt.focusRemote = visibleBranches[focusIdx].Remote
+			if hasSelection {
+				a.branchPickerSelected = bpSt.focusName
+				a.branchPickerSelRemote = bpSt.focusRemote
+			}
+		}
+	}
+	openActionKey := ui.KeyRight
+	closeActionKey := ui.KeyLeft
+	if actionOnLeft {
+		openActionKey = ui.KeyLeft
+		closeActionKey = ui.KeyRight
+	}
+	if focusIdx >= 0 && focusIdx < len(visibleBranches) {
+		curItem := visibleBranches[focusIdx]
+		if c.Shortcut(0, openActionKey) {
+			a.branchPickerSelected = curItem.Name
+			a.branchPickerSelRemote = curItem.Remote
+		} else if c.Shortcut(0, closeActionKey) && a.branchPickerSelected != "" {
+			a.branchPickerSelected = ""
+			a.branchPickerSelRemote = false
+		} else if c.Shortcut(0, ui.KeyEnter) {
+			if a.branchPickerSelected == curItem.Name && a.branchPickerSelRemote == curItem.Remote {
+				if curItem.Remote {
+					a.branchPickerOpen = false
+					a.checkoutBranch(curItem.Name, true)
+					return
+				}
+				if info, ok := localByName[curItem.Name]; ok {
+					inOtherWT := info.WorktreePath != "" && a.gitRepo != nil && !git.SamePath(info.WorktreePath, a.gitRepo.Root())
+					if inOtherWT {
+						a.branchPickerOpen = false
+						a.openWorkspaceInNewWindow(info.WorktreePath)
+						return
+					}
+					if !info.Current {
+						a.branchPickerOpen = false
+						a.checkoutBranch(info.Name, false)
+						return
+					}
+				}
+			} else {
+				a.branchPickerSelected = curItem.Name
+				a.branchPickerSelRemote = curItem.Remote
+			}
+		}
+	}
+
+	// Re-resolve selection after keyboard updates so Action Pane opens on the same frame.
+	hasSelection = false
+	if a.branchPickerSelected != "" {
+		if a.branchPickerSelRemote {
+			if info, ok := remoteByName[a.branchPickerSelected]; ok {
+				selInfo = info
+				hasSelection = true
+			}
+		} else {
+			if info, ok := localByName[a.branchPickerSelected]; ok {
+				selInfo = info
+				hasSelection = true
+			}
+		}
+		if !hasSelection {
+			a.branchPickerSelected = ""
+			a.branchPickerSelRemote = false
+		}
+	}
+
+	// Zero-jump anchored positioning: the Branch List stays locked at the exact same X/Y
+	// whether the Action Inspector is open or closed, never yanking rows out from under the cursor!
+	winW, winH := a.viewportSize(c)
+	listW := float32(396)
+	actW := float32(256)
+	if winW < listW+actW+28 {
+		listW = max(float32(300), winW-actW-28)
+	}
+	cardW := listW
+	if hasSelection {
+		cardW = listW + actW
+	}
+	cardH := min(float32(500), max(float32(340), winH-76))
+
+	var posX, posY float32
+	switch bpSt.anchor {
+	case "statusbar":
+		rightEdge := winW - 14
+		posX = max(float32(12), rightEdge-cardW)
+		posY = max(float32(44), winH-float32(theme.StatusBarHeight)-8-cardH)
+	case "sidebar":
+		posX = 14
+		posY = min(max(float32(44), float32(104)), max(float32(44), winH-float32(theme.StatusBarHeight)-10-cardH))
+	default:
+		posX = max(float32(14), (winW-(listW+actW))/2)
+		posY = max(float32(46), (winH-cardH)*0.32)
+	}
+
+	shadowAlpha := float32(0.42)
+	tintAlpha := float32(0.90)
+	if !p.Dark {
+		shadowAlpha = 0.14
+		tintAlpha = 0.92
+	}
+
+	ui.Overlay(c, func() {
+		if c.Shortcut(0, ui.KeyEscape) {
+			if a.branchPickerSelected != "" {
+				a.branchPickerSelected = ""
+				a.branchPickerSelRemote = false
+			} else {
+				a.branchPickerOpen = false
+			}
+			return
+		}
+		backdrop := ui.Box(c.Key("bp-backdrop")).Absolute().Fill().Background(ui.Transparent)
+		if backdrop.Clicked() {
+			a.branchPickerOpen = false
+			return
+		}
+		ui.Column(c.Key("bp-card")).Absolute().Left(posX).Top(posY).Width(cardW).Height(cardH).
+			Padding(0).Radius(theme.RadiusBar).
+			Material(glass.Glass{Tint: p.PopupBg.Alpha(tintAlpha), Clarity: 0.32}).
+			BorderWidth(1).BorderColor(p.PopupBorder).Clip().
+			Shadow(0, 10, 30, 0, ui.RGBA(0, 0, 0, shadowAlpha)).
+			Transition(theme.PopupTransition()).Children(func() {
 			// 1. Clean single-icon Search Header (ui.SearchField renders its own magnifier!)
-			sortMode := a.branchSortMode()
 			ui.Row(c).Height(42).Padding(0, 10).Gap(6).AlignItems(ui.Center).Background(p.GroupBg).
 				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 				ui.SearchField(c.Key("bp-search"), &a.branchPickerQuery).Grow(1).MinWidth(0).AutoFocus().
@@ -462,37 +974,16 @@ func (a *App) branchPickerModal(c *ui.Context, p theme.Palette) {
 				}
 			})
 
-			q := strings.ToLower(strings.TrimSpace(a.branchPickerQuery))
-
-			// 2. Main Body: Left Branch Tree | Optional Right IDEA Action Inspector
+			// 2. Main Body: Branch Tree + Side Action Inspector (left side when bottom-right anchored!)
 			ui.Row(c).Grow(1).FillWidth().MinHeight(0).AlignItems(ui.Stretch).Children(func() {
-				// Left Pane: Quick Actions + Collapsible Branch Tree
-				ui.Column(c).Grow(1).MinWidth(0).FillHeight().Children(func() {
+				if hasSelection && actionOnLeft {
+					a.branchPickerActionPane(c, p, selInfo, true)
+				}
+
+				// Branch Tree Pane (always fixed width listW so rows never jump!)
+				ui.Column(c).Width(listW).Shrink(0).FillHeight().Children(func() {
 					if q == "" {
 						a.branchPickerQuickActions(c, p)
-					}
-
-					// Build filtered local/remote lists sorted consistently (both folders & leaves)
-					var filteredLocal []git.BranchInfo
-					for _, b := range a.gitLocalBranches {
-						if q != "" && !strings.Contains(strings.ToLower(b.Name), q) {
-							continue
-						}
-						filteredLocal = append(filteredLocal, b)
-					}
-					var filteredRemote []git.BranchInfo
-					for _, b := range a.gitRemoteBranches {
-						if q != "" && !strings.Contains(strings.ToLower(b.Name), q) {
-							continue
-						}
-						filteredRemote = append(filteredRemote, b)
-					}
-					var matchedTags []string
-					for _, tg := range a.gitTags {
-						if q != "" && !strings.Contains(strings.ToLower(tg), q) {
-							continue
-						}
-						matchedTags = append(matchedTags, tg)
 					}
 
 					ui.Scroll(c.Key("bp-tree-scroll")).Grow(1).FillWidth().Children(func() {
@@ -504,14 +995,14 @@ func (a *App) branchPickerModal(c *ui.Context, p theme.Palette) {
 										FontSize(11).TextColor(p.TextDim).Padding(4, 10).SingleLine()
 									return
 								}
-								a.renderBranchPickerTree(c, p, git.BuildSortedPrefixTree(filteredLocal, sortMode), localByName, "local", 0, false, q != "")
+								a.renderBranchPickerTree(c, p, localTree, localByName, "local", 0, false, q != "", bpSt)
 							})
 
 							// Remote Branches Tree
 							if len(a.gitRemoteBranches) > 0 && (q == "" || len(filteredRemote) > 0) {
 								ui.Box(c).Height(1).FillWidth().Background(p.Border).Margin(4, 2)
 								a.branchPickerGroup(c, p, "_remote", a.tr("远程分支", "Remote Branches"), len(filteredRemote), q != "", func() {
-									a.renderBranchPickerTree(c, p, git.BuildSortedPrefixTree(filteredRemote, sortMode), remoteByName, "remote", 0, true, q != "")
+									a.renderBranchPickerTree(c, p, remoteTree, remoteByName, "remote", 0, true, q != "", bpSt)
 								})
 							}
 
@@ -521,58 +1012,92 @@ func (a *App) branchPickerModal(c *ui.Context, p theme.Palette) {
 								a.branchPickerGroup(c, p, "_wt", a.tr("工作树", "Worktrees"), len(a.gitWorktrees), false, func() {
 									curRoot := ""
 									if a.gitRepo != nil {
-										curRoot = filepath.Clean(a.gitRepo.Root())
+										curRoot = a.gitRepo.Root()
 									}
 									for _, wt := range a.gitWorktrees {
 										w := wt
-										isCur := curRoot != "" && filepath.Clean(w.Path) == curRoot
+										isCur := curRoot != "" && git.SamePath(w.Path, curRoot)
 										lbl := w.Name
 										if w.Main {
 											lbl = a.tr("主工作树", "Main") + " (" + w.Name + ")"
 										}
 										row := ui.Row(c.Key("bpwt:"+w.Path)).Height(27).Padding(0, 8, 0, 14).Gap(6).
 											AlignItems(ui.Center).Radius(theme.RadiusRow).Clip().Cursor(ui.CursorPointer).
-											Tooltip(w.Path)
+											Transition(theme.HoverTransition()).Tooltip(a.worktreeTooltip(w))
 										if isCur {
 											row.Background(p.Selected)
 										} else if row.Hovered() {
 											row.Background(p.Hover)
 										}
 										row.Children(func() {
-											icCol := p.AIViolet
-											if isCur {
-												icCol = p.Accent
+											if w.Prunable {
+												theme.DrawIcon(c, theme.IconAlert, 11, p.Warning)
+											} else {
+												icCol := p.AIViolet
+												if isCur {
+													icCol = p.Accent
+												}
+												theme.DrawIcon(c, theme.IconFolder, 11, icCol)
 											}
-											theme.DrawIcon(c, theme.IconFolder, 11, icCol)
 											txt := ui.Text(c, lbl).FontSize(12).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 											if isCur {
 												txt.Bold().TextColor(p.Text)
+											} else if w.Prunable {
+												txt.TextColor(p.TextDim)
 											} else {
 												txt.TextColor(p.TextMuted)
 											}
-											if w.Branch != "" {
-												ui.Text(c, w.Branch).FontSize(10.5).TextColor(p.TextDim).Shrink(0).SingleLine()
+											if w.Prunable {
+												ui.Row(c).Height(15).Padding(0, 5).Center().Radius(3.5).
+													Background(p.Warning.Alpha(0.16)).Shrink(0).Children(func() {
+													ui.Text(c, a.tr("已失效", "Prunable")).FontSize(9).Bold().TextColor(p.Warning).SingleLine()
+												})
 											}
-										})
-										row.ContextMenu(func(m *ui.Menu) {
-											wtPath := w.Path
-											wtName := w.Name
-											if m.Item(a.tr("切换到此工作树", "Switch to Worktree")).Disabled(isCur).Chosen() {
-												a.branchPickerOpen = false
-												a.switchWorkspace(wtPath)
+											if w.Locked {
+												lockTip := a.tr("已锁定工作树", "Locked Worktree")
+												if strings.TrimSpace(w.LockReason) != "" {
+													lockTip += ": " + strings.TrimSpace(w.LockReason)
+												}
+												ui.Row(c).Height(15).Padding(0, 4).Center().Radius(3.5).
+													Background(p.Warning.Alpha(0.14)).BorderWidth(1).BorderColor(p.Warning.Alpha(0.32)).Shrink(0).Tooltip(lockTip).Children(func() {
+													ui.Text(c, a.tr("锁定", "Lock")).FontSize(8.5).Bold().TextColor(p.Warning).SingleLine()
+												})
 											}
-											if m.Item(a.tr("在新窗口打开", "Open in New Window")).Chosen() {
-												a.branchPickerOpen = false
-												a.openWorkspaceInNewWindow(wtPath)
+											refLbl := w.Branch
+											if refLbl == "" && w.Detached {
+												refLbl = w.HeadSHA
 											}
-											m.Separator()
-											if m.Item(a.tr("移除工作树", "Remove Worktree")).Disabled(w.Main || isCur).Danger().Chosen() {
-												a.branchPickerOpen = false
-												a.runGitOp(a.tr("移除工作树 ", "Remove Worktree ")+wtName, func(ctx context.Context) error {
-													return a.gitRepo.RemoveWorktree(ctx, wtPath, false)
+											if refLbl != "" {
+												ui.Text(c, refLbl).FontSize(10.5).TextColor(p.TextDim).Shrink(0).SingleLine()
+											}
+											if !w.Prunable && (w.DirtyCount > 0 || w.Ahead > 0 || w.Behind > 0) {
+												ui.Row(c).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
+													if w.DirtyCount > 0 {
+														ui.Textf(c, "•%d", w.DirtyCount).FontSize(10).TextColor(p.Warning).FontFeatures("tnum").SingleLine()
+													}
+													if w.Ahead > 0 {
+														ui.Textf(c, "↑%d", w.Ahead).FontSize(10).Bold().TextColor(p.GitAdd).FontFeatures("tnum").SingleLine()
+													}
+													if w.Behind > 0 {
+														ui.Textf(c, "↓%d", w.Behind).FontSize(10).Bold().TextColor(p.Accent).FontFeatures("tnum").SingleLine()
+													}
 												})
 											}
 										})
+										row.ContextMenu(func(m *ui.Menu) {
+											a.worktreeContextMenu(c, m, w, isCur, true)
+										})
+										if row.Clicked() {
+											if w.Prunable {
+												a.branchPickerOpen = false
+												a.runGitOp(a.tr("清理无效工作树", "Prune Worktrees"), func(ctx context.Context) error {
+													return a.gitRepo.PruneWorktrees(ctx)
+												})
+											} else if !isCur {
+												a.branchPickerOpen = false
+												a.openWorkspaceInNewWindow(w.Path)
+											}
+										}
 									}
 								})
 							}
@@ -626,13 +1151,13 @@ func (a *App) branchPickerModal(c *ui.Context, p theme.Palette) {
 					})
 				})
 
-				// Right Pane: IDEA-style Branch Actions Inspector (opens on branch click)
-				if hasSelection {
-					a.branchPickerActionPane(c, p, selInfo)
+				// Right Pane: IDEA-style Branch Actions Inspector (opens on branch click when !actionOnLeft)
+				if hasSelection && !actionOnLeft {
+					a.branchPickerActionPane(c, p, selInfo, false)
 				}
 			})
 
-			// 3. Subtle Footer Bar
+			// 3. Subtle Footer Bar with keyboard flow hints
 			ui.Row(c).Height(26).Padding(0, 10).Gap(8).AlignItems(ui.Center).Background(p.GroupBg).
 				BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
 				cur := a.gitStatus.Branch
@@ -641,7 +1166,7 @@ func (a *App) branchPickerModal(c *ui.Context, p theme.Palette) {
 				}
 				theme.DrawIcon(c, theme.IconGit, 10.5, p.Accent)
 				ui.Text(c, cur).FontSize(10.5).Bold().TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-				ui.Text(c, a.tr("单击查看操作 · 右键菜单", "Click for actions · Right-click menu")).
+				ui.Text(c, a.tr("↑↓ 选择 · ↵ 操作 · Esc 返回 · 右键菜单", "↑↓ Select · ↵ Actions · Esc Back · Right-click")).
 					FontSize(10).TextColor(p.TextDim).Shrink(0).SingleLine()
 			})
 		})
@@ -653,11 +1178,14 @@ func (a *App) branchPickerQuickActions(c *ui.Context, p theme.Palette) {
 		BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 		// Row 1: Pull / Push / Fetch compact pill bar
 		ui.Row(c).Gap(6).FillWidth().AlignItems(ui.Center).Children(func() {
-			syncBtn := func(key string, icon theme.IconSpec, label, badge string, iconCol, badgeCol ui.Color, fn func()) {
+			syncBtn := func(key string, icon theme.IconSpec, label, badge, tip string, iconCol, badgeCol ui.Color, fn func(), ctxMenu func(m *ui.Menu)) {
 				btn := ui.Row(c.Key(key)).Height(27).Grow(1).MinWidth(0).Padding(0, 8).Gap(5).
 					Center().Radius(theme.RadiusRow).Background(p.GroupBg).
 					BorderWidth(1).BorderColor(p.Border).Cursor(ui.CursorPointer).
 					Transition(theme.HoverTransition())
+				if tip != "" {
+					btn.Tooltip(tip)
+				}
 				if btn.Hovered() {
 					btn.Background(p.Hover).BorderColor(p.Accent.Alpha(0.45))
 				}
@@ -668,6 +1196,9 @@ func (a *App) branchPickerQuickActions(c *ui.Context, p theme.Palette) {
 						ui.Text(c, badge).FontSize(10.5).Bold().TextColor(badgeCol).FontFeatures("tnum").SingleLine()
 					}
 				})
+				if ctxMenu != nil {
+					btn.ContextMenu(ctxMenu)
+				}
 				if btn.Clicked() {
 					a.branchPickerOpen = false
 					fn()
@@ -682,39 +1213,80 @@ func (a *App) branchPickerQuickActions(c *ui.Context, p theme.Palette) {
 			if a.gitStatus.Ahead > 0 {
 				pushBadge = fmt.Sprintf("↑%d", a.gitStatus.Ahead)
 			}
-			syncBtn("bp-pull", theme.IconPull, a.tr("拉取", "Pull"), pullBadge, p.Accent, p.Accent, func() {
-				a.runGitOp("Git Pull", func(ctx context.Context) error { return a.gitRepo.Pull(ctx) })
-			})
-			syncBtn("bp-push", theme.IconPush, a.tr("推送", "Push"), pushBadge, p.GitAdd, p.GitAdd, func() {
-				a.runGitOp("Git Push", func(ctx context.Context) error { return a.gitRepo.Push(ctx) })
-			})
-			syncBtn("bp-fetch", theme.IconRefresh, a.tr("获取", "Fetch"), "", p.TextMuted, p.TextDim, func() {
-				a.runGitOp("Git Fetch", func(ctx context.Context) error { return a.gitRepo.Fetch(ctx) })
-			})
+			syncBtn("bp-pull", theme.IconPull, a.tr("拉取", "Pull"), pullBadge,
+				a.tr("拉取远程更新（右键选择拉取策略）", "Pull changes (right-click for pull strategy)"),
+				p.Accent, p.Accent,
+				func() {
+					a.triggerGitPull("", git.PullStrategyAuto)
+				},
+				func(m *ui.Menu) {
+					a.pullStrategyMenu(m, "")
+				},
+			)
+			syncBtn("bp-push", theme.IconPush, a.tr("推送", "Push"), pushBadge,
+				a.tr("推送预览（右键快速推送）", "Push preview (right-click for quick push)"),
+				p.GitAdd, p.GitAdd,
+				func() {
+					a.openGitPushDialog("")
+				},
+				func(m *ui.Menu) {
+					if m.Item(a.tr("推送预览 (Push...)", "Push Preview...")).Chosen() {
+						a.branchPickerOpen = false
+						a.openGitPushDialog("")
+					}
+					if m.Item(a.tr("快速推送 (Quick Push)", "Quick Push")).Chosen() {
+						a.branchPickerOpen = false
+						a.pushCurrentBranchQuick()
+					}
+				},
+			)
+			syncBtn("bp-fetch", theme.IconRefresh, a.tr("获取", "Fetch"), "",
+				a.tr("获取所有远程分支更新 (git fetch --all --prune)", "Fetch all remotes (git fetch --all --prune)"),
+				p.TextMuted, p.TextDim,
+				func() {
+					a.runGitOp("Git Fetch", func(ctx context.Context) error { return a.gitRepo.Fetch(ctx) })
+				},
+				nil,
+			)
 		})
 
-		// Row 2: New Branch / New Worktree
+		// Row 2: New Branch / New Worktree / Reflog
 		ui.Row(c).Gap(6).FillWidth().AlignItems(ui.Center).Children(func() {
-			createBtn := func(key string, icon theme.IconSpec, label string, col ui.Color, fn func()) {
-				btn := ui.Row(c.Key(key)).Height(26).Grow(1).MinWidth(0).Padding(0, 8).Gap(5).
+			createBtn := func(key string, icon theme.IconSpec, label, tip string, col ui.Color, grow bool, fn func()) {
+				btn := ui.Row(c.Key(key)).Height(26).Padding(0, 8).Gap(5).
 					AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
 					Transition(theme.HoverTransition())
+				if grow {
+					btn.Grow(1).MinWidth(0)
+				} else {
+					btn.Shrink(0)
+				}
+				if tip != "" {
+					btn.Tooltip(tip)
+				}
 				if btn.Hovered() {
 					btn.Background(p.Hover)
 				}
 				btn.Children(func() {
 					theme.DrawIcon(c, icon, 11.5, col)
-					ui.Text(c, label).FontSize(11.5).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+					txt := ui.Text(c, label).FontSize(11.5).TextColor(p.Text).SingleLine()
+					if grow {
+						txt.Grow(1).MinWidth(0).Ellipsis("…")
+					}
 				})
 				if btn.Clicked() {
 					fn()
 				}
 			}
-			createBtn("bp-new", theme.IconPlus, a.tr("新建分支...", "New Branch..."), p.Accent, func() {
+			createBtn("bp-new", theme.IconPlus, a.tr("新建分支...", "New Branch..."), "", p.Accent, true, func() {
 				a.openNewBranchForm(false)
 			})
-			createBtn("bp-wt", theme.IconFolder, a.tr("新建工作树...", "New Worktree..."), p.AIViolet, func() {
+			createBtn("bp-wt", theme.IconFolder, a.tr("新建工作树...", "New Worktree..."), "", p.AIViolet, true, func() {
 				a.openNewBranchForm(true)
+			})
+			createBtn("bp-reflog", theme.IconHistory, "Reflog", a.tr("操作历史 / 后悔药 (Reflog)", "Reflog / Recovery"), p.TextMuted, false, func() {
+				a.branchPickerOpen = false
+				a.openGitReflogModal()
 			})
 		})
 	})
@@ -756,6 +1328,7 @@ func (a *App) renderBranchPickerTree(
 	depth int,
 	isRemote bool,
 	forceOpen bool,
+	bpSt *branchPickerUIState,
 ) {
 	if node == nil {
 		return
@@ -767,14 +1340,33 @@ func (a *App) renderBranchPickerTree(
 			info = git.BranchInfo{Name: lf.Full, Remote: isRemote}
 		}
 		isSel := a.branchPickerSelected == lf.Full && a.branchPickerSelRemote == isRemote
+		isFocus := bpSt != nil && bpSt.focusName == lf.Full && bpSt.focusRemote == isRemote
+		inOtherWT := !isRemote && info.WorktreePath != "" && a.gitRepo != nil && !git.SamePath(info.WorktreePath, a.gitRepo.Root())
 		pad := float32(10 + depth*14)
 
-		row := ui.Row(c.Key("bpl:"+scope+":"+lf.Full)).Height(28).Padding(0, 8, 0, pad).Gap(6).
+		tipParts := []string{lf.Full}
+		if !info.Current {
+			if info.MergedIntoHead {
+				tipParts = append(tipParts, a.tr("✓ 已完全合入当前分支", "✓ Fully merged into current branch"))
+			} else {
+				tipParts = append(tipParts, a.tr("包含未合入提交", "Contains unmerged commits"))
+			}
+		}
+		if inOtherWT {
+			tipParts = append(tipParts, a.tr("已在工作树中检出: ", "Checked out in worktree: ")+info.WorktreePath)
+		}
+		if !isRemote && info.UpstreamGone {
+			tipParts = append(tipParts, a.tr("远端上游分支已删除 (gone)", "Remote upstream is gone"))
+		}
+
+		row := ui.Row(c.Key("bpl:"+scope+":"+lf.Full)).Height(27).Padding(0, 8, 0, pad).Gap(6).
 			AlignItems(ui.Center).Radius(theme.RadiusRow).Clip().Cursor(ui.CursorPointer).
-			Transition(theme.HoverTransition()).Tooltip(lf.Full)
+			Transition(theme.HoverTransition()).Tooltip(strings.Join(tipParts, "\n"))
 		hovered := row.Hovered()
 		if isSel {
-			row.Background(p.Selected).BorderWidth(1).BorderColor(p.Accent.Alpha(0.40))
+			row.Background(p.Selected).BorderWidth(1).BorderColor(p.Accent.Alpha(0.45))
+		} else if isFocus {
+			row.Background(p.Accent.Alpha(0.12)).BorderWidth(1).BorderColor(p.Accent.Alpha(0.28))
 		} else if info.Current {
 			row.Background(p.CurrentFile)
 		} else if hovered {
@@ -797,6 +1389,22 @@ func (a *App) renderBranchPickerTree(
 				lbl.TextColor(p.TextMuted)
 			} else {
 				lbl.TextColor(p.Text)
+			}
+
+			if inOtherWT {
+				ui.Row(c).Height(15).Padding(0, 4).Center().Radius(3.5).
+					Background(p.AIViolet.Alpha(0.14)).Shrink(0).
+					Tooltip(a.tr("已在工作树中检出: ", "Checked out in worktree: ") + info.WorktreePath).Children(func() {
+					ui.Text(c, "WT").FontSize(9).Bold().TextColor(p.AIViolet).SingleLine()
+				})
+			}
+
+			if !isRemote && info.UpstreamGone {
+				ui.Row(c).Height(15).Padding(0, 4).Center().Radius(3.5).
+					Background(p.Warning.Alpha(0.14)).Shrink(0).
+					Tooltip(a.tr("远端上游分支已删除 (gone)", "Remote upstream is gone")).Children(func() {
+					ui.Text(c, "gone").FontSize(9).TextColor(p.Warning).SingleLine()
+				})
 			}
 
 			if !isRemote && (info.Ahead > 0 || info.Behind > 0) {
@@ -829,6 +1437,10 @@ func (a *App) renderBranchPickerTree(
 
 		// Single click selects branch & opens/switches IDEA Action Pane — NEVER checks out directly!
 		if row.Clicked() {
+			if bpSt != nil {
+				bpSt.focusName = lf.Full
+				bpSt.focusRemote = isRemote
+			}
 			if isSel {
 				a.branchPickerSelected = ""
 				a.branchPickerSelRemote = false
@@ -870,6 +1482,16 @@ func (a *App) renderBranchPickerTree(
 			} else {
 				dirTxt.TextColor(p.TextMuted)
 			}
+			if !isRemote && (d.TotalAhead > 0 || d.TotalBehind > 0) {
+				ui.Row(c).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
+					if d.TotalAhead > 0 {
+						ui.Textf(c, "↑%d", d.TotalAhead).FontSize(9.5).TextColor(p.GitAdd.Alpha(0.85)).FontFeatures("tnum").SingleLine()
+					}
+					if d.TotalBehind > 0 {
+						ui.Textf(c, "↓%d", d.TotalBehind).FontSize(9.5).TextColor(p.Accent.Alpha(0.85)).FontFeatures("tnum").SingleLine()
+					}
+				})
+			}
 			ui.Textf(c, "%d", count).FontSize(10).TextColor(p.TextDim).Shrink(0).FontFeatures("tnum").SingleLine()
 		})
 		row.ContextMenu(func(m *ui.Menu) {
@@ -889,7 +1511,7 @@ func (a *App) renderBranchPickerTree(
 		}
 		if open {
 			ui.Column(c.Key("bpdb:" + key)).FillWidth().Gap(1).Children(func() {
-				a.renderBranchPickerTree(c, p, d, infoByName, scope, depth+1, isRemote, forceOpen)
+				a.renderBranchPickerTree(c, p, d, infoByName, scope, depth+1, isRemote, forceOpen, bpSt)
 			})
 		}
 	}
@@ -912,30 +1534,36 @@ func (a *App) renderBranchPickerTree(
 	}
 }
 
-// branchPickerActionPane renders the right-hand IntelliJ IDEA-style contextual
-// action panel for the selected branch so users can inspect and choose actions
-// safely without accidentally checking out on click.
-func (a *App) branchPickerActionPane(c *ui.Context, p theme.Palette, info git.BranchInfo) {
+// branchPickerActionPane renders the contextual IntelliJ IDEA-style action panel
+// for the selected branch — showing only applicable actions so Merge/Rebase/Compare/Delete
+// are immediately visible without dead grayed-out clutter.
+func (a *App) branchPickerActionPane(c *ui.Context, p theme.Palette, info git.BranchInfo, onLeft bool) {
 	target := info.Name
 	curBranch := strings.TrimSpace(a.gitStatus.Branch)
 	isCur := !info.Remote && (info.Current || (curBranch != "" && target == curBranch))
+	inOtherWT := !info.Remote && info.WorktreePath != "" && a.gitRepo != nil && !git.SamePath(info.WorktreePath, a.gitRepo.Root())
 	curLabel := curBranch
 	if curLabel == "" {
 		curLabel = "HEAD"
 	}
 
-	ui.Column(c.Key("bp-action-pane")).Width(260).Shrink(0).FillHeight().Background(p.GroupBg).
-		BorderWidth(0, 0, 0, 1).BorderColor(p.Border).Children(func() {
-		// Selected Branch Header
-		ui.Column(c).Padding(10, 12, 8, 12).Gap(4).FillWidth().
+	pane := ui.Column(c.Key("bp-action-pane")).Width(256).Shrink(0).FillHeight().Background(p.GroupBg)
+	if onLeft {
+		pane.BorderWidth(0, 1, 0, 0).BorderColor(p.Border)
+	} else {
+		pane.BorderWidth(0, 0, 0, 1).BorderColor(p.Border)
+	}
+	pane.Children(func() {
+		// Selected Branch Header (compact)
+		ui.Column(c).Padding(8, 10, 7, 10).Gap(3).FillWidth().
 			BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 			ui.Row(c).Gap(6).AlignItems(ui.Center).FillWidth().Children(func() {
 				if isCur {
-					theme.DrawIcon(c, theme.IconCheck, 12, p.Accent)
+					theme.DrawIcon(c, theme.IconCheck, 11.5, p.Accent)
 				} else if info.Remote {
-					theme.DrawIcon(c, theme.IconGlobe, 12, p.TextMuted)
+					theme.DrawIcon(c, theme.IconGlobe, 11.5, p.TextMuted)
 				} else {
-					theme.DrawIcon(c, theme.IconGit, 12, p.Accent)
+					theme.DrawIcon(c, theme.IconGit, 11.5, p.Accent)
 				}
 				kindLbl := a.tr("本地分支", "Local Branch")
 				kindCol := p.Accent
@@ -945,7 +1573,7 @@ func (a *App) branchPickerActionPane(c *ui.Context, p theme.Palette, info git.Br
 					kindLbl = a.tr("远程分支", "Remote Branch")
 					kindCol = p.TextMuted
 				}
-				ui.Text(c, kindLbl).FontSize(10.5).Bold().TextColor(kindCol).Grow(1).SingleLine()
+				ui.Text(c, kindLbl).FontSize(10).Bold().TextColor(kindCol).Grow(1).SingleLine()
 				if wincIconBtn(c, p, "bpa-close", theme.IconClose, 18, false, false, a.tr("收起操作栏", "Close Actions")) {
 					a.branchPickerSelected = ""
 					a.branchPickerSelRemote = false
@@ -966,139 +1594,203 @@ func (a *App) branchPickerActionPane(c *ui.Context, p theme.Palette, info git.Br
 				metaParts = append(metaParts, info.TimeAgo)
 			}
 			if len(metaParts) > 0 {
-				ui.Text(c, strings.Join(metaParts, " · ")).FontSize(10.5).TextColor(p.TextDim).MinWidth(0).SingleLine().Ellipsis("…")
+				ui.Text(c, strings.Join(metaParts, " · ")).FontSize(10).TextColor(p.TextDim).MinWidth(0).SingleLine().Ellipsis("…")
+			}
+
+			// Compact status pills row (merge status + worktree badge)
+			if !isCur || inOtherWT || (!info.Remote && info.UpstreamGone) {
+				ui.Row(c).Gap(4).FillWidth().Wrap().Padding(2, 0, 0, 0).Children(func() {
+					if !isCur {
+						pillCol := p.Warning
+						pillText := a.tr("含未合入", "Unmerged")
+						if info.MergedIntoHead {
+							pillCol = p.GitAdd
+							pillText = a.tr("✓ 已合入", "✓ Merged")
+						}
+						ui.Row(c).Height(17).Padding(0, 6).AlignItems(ui.Center).Radius(4).
+							Background(pillCol.Alpha(0.13)).Shrink(0).Children(func() {
+							ui.Text(c, pillText).FontSize(9.5).Bold().TextColor(pillCol).SingleLine()
+						})
+					}
+					if inOtherWT {
+						ui.Row(c).Height(17).Padding(0, 6).AlignItems(ui.Center).Radius(4).
+							Background(p.AIViolet.Alpha(0.14)).Shrink(0).Tooltip(info.WorktreePath).Children(func() {
+							ui.Text(c, "WT: "+filepath.Base(info.WorktreePath)).
+								FontSize(9.5).Bold().TextColor(p.AIViolet).MaxWidth(135).SingleLine().Ellipsis("…")
+						})
+					}
+					if !info.Remote && info.UpstreamGone {
+						ui.Row(c).Height(17).Padding(0, 5).AlignItems(ui.Center).Radius(4).
+							Background(p.Warning.Alpha(0.14)).Shrink(0).Children(func() {
+							ui.Text(c, a.tr("远端已删", "gone")).FontSize(9.5).TextColor(p.Warning).SingleLine()
+						})
+					}
+				})
 			}
 		})
 
-		// Action Items List
+		// Action Items List (only applicable actions — zero disabled clutter!)
 		ui.Scroll(c.Key("bp-action-scroll")).Grow(1).FillWidth().Children(func() {
-			ui.Column(c).Padding(6).Gap(1).FillWidth().Children(func() {
-				actionItem := func(key string, icon theme.IconSpec, label string, disabled, danger bool, fn func()) {
-					row := ui.Row(c.Key("bpa:"+key)).Height(28).Padding(0, 9).Gap(8).
-						AlignItems(ui.Center).Radius(theme.RadiusRow).Clip().
+			ui.Column(c).Padding(5, 6).Gap(1).FillWidth().Children(func() {
+				actionItem := func(key string, icon theme.IconSpec, label string, danger bool, fn func()) {
+					row := ui.Row(c.Key("bpa:"+key)).Height(25).Padding(0, 8).Gap(7).
+						AlignItems(ui.Center).Radius(theme.RadiusRow).Clip().Cursor(ui.CursorPointer).
 						Transition(theme.HoverTransition()).Tooltip(label)
-					if !disabled {
-						row.Cursor(ui.CursorPointer)
-						if row.Hovered() {
-							if danger {
-								row.Background(p.Error.Alpha(0.12))
-							} else {
-								row.Background(p.Hover)
-							}
+					if row.Hovered() {
+						if danger {
+							row.Background(p.Error.Alpha(0.12))
+						} else {
+							row.Background(p.Hover)
 						}
 					}
 					row.Children(func() {
 						icCol := p.TextMuted
 						txtCol := p.Text
-						if disabled {
-							icCol = p.TextDim.Alpha(0.55)
-							txtCol = p.TextDim.Alpha(0.65)
-						} else if danger {
+						if danger {
 							icCol = p.Error
 							txtCol = p.Error
 						}
-						theme.DrawIcon(c, icon, 12, icCol)
+						theme.DrawIcon(c, icon, 11.5, icCol)
 						ui.Text(c, label).FontSize(11.5).TextColor(txtCol).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 					})
-					if !disabled && row.Clicked() {
+					if row.Clicked() {
 						fn()
 					}
 				}
 				sep := func() {
-					ui.Box(c).Height(1).FillWidth().Background(p.Border).Margin(4, 4)
+					ui.Box(c).Height(1).FillWidth().Background(p.Border).Margin(3, 4)
 				}
 
 				if !info.Remote {
-					actionItem("checkout", theme.IconCheck, a.tr("检出分支 (Checkout)", "Checkout"), isCur, false, func() {
-						a.branchPickerOpen = false
-						a.checkoutBranch(target, false)
-					})
-					actionItem("co-rebase", theme.IconGit, fmt.Sprintf(a.tr("检出并变基到 '%s'", "Checkout & Rebase onto '%s'"), curLabel), isCur || curBranch == "", false, func() {
-						a.branchPickerOpen = false
-						a.checkoutAndRebaseBranchOntoCurrent(target)
-					})
-					actionItem("new-br", theme.IconPlus, a.tr("基于此分支新建分支...", "New Branch from Here..."), false, false, func() {
+					if inOtherWT {
+						wtPath := info.WorktreePath
+						actionItem("newwin-wt", theme.IconOpenExternal, a.tr("在新窗口打开该工作树", "Open Worktree in New Window"), false, func() {
+							a.branchPickerOpen = false
+							a.openWorkspaceInNewWindow(wtPath)
+						})
+						actionItem("switch-wt", theme.IconFolder, a.tr("在当前窗口切换到该工作树", "Switch to Worktree in Current Window"), false, func() {
+							a.branchPickerOpen = false
+							a.switchWorkspace(wtPath)
+						})
+						sep()
+					} else if !isCur {
+						actionItem("checkout", theme.IconCheck, a.tr("检出分支 (Checkout)", "Checkout"), false, func() {
+							a.branchPickerOpen = false
+							a.checkoutBranch(target, false)
+						})
+						if curBranch != "" {
+							actionItem("co-rebase", theme.IconGit, fmt.Sprintf(a.tr("检出并变基到 '%s'", "Checkout & Rebase onto '%s'"), curLabel), false, func() {
+								a.branchPickerOpen = false
+								a.checkoutAndRebaseBranchOntoCurrent(target)
+							})
+						}
+						actionItem("co-wt", theme.IconFolderOpen, a.tr("检出到新工作树...", "Checkout in New Worktree..."), false, func() {
+							a.openNewWorktreeFormForBranch(target, true)
+						})
+					}
+					actionItem("new-br", theme.IconPlus, a.tr("基于此分支新建分支...", "New Branch from Here..."), false, func() {
 						a.openNewBranchFormFrom(target, false, "")
 					})
-					actionItem("new-wt", theme.IconFolder, a.tr("基于此分支新建工作树...", "New Worktree from Here..."), false, false, func() {
+					actionItem("new-wt", theme.IconFolder, a.tr("基于此分支新建工作树...", "New Worktree from Here..."), false, func() {
 						a.openNewBranchFormFrom(target, true, "")
 					})
 					sep()
-					canUpdate := isCur || strings.TrimSpace(info.Upstream) != ""
-					actionItem("update", theme.IconPull, a.tr("拉取更新 (Update / Pull)", "Update / Pull"), !canUpdate, false, func() {
+					if !isCur {
+						actionItem("merge", theme.IconGit, fmt.Sprintf(a.tr("合并到 '%s' (Merge)", "Merge into '%s'"), curLabel), false, func() {
+							a.branchPickerOpen = false
+							a.mergeBranchIntoCurrent(target)
+						})
+						actionItem("rebase", theme.IconGit, fmt.Sprintf(a.tr("变基 '%s' 到此分支", "Rebase '%s' onto Here"), curLabel), false, func() {
+							a.branchPickerOpen = false
+							a.rebaseCurrentOnto(target)
+						})
+						actionItem("compare-commits", theme.IconHistory, a.tr("对比提交记录 (Compare Commits)", "Compare Commits"), false, func() {
+							a.branchPickerOpen = false
+							a.openGitBranchCompare(target, "incoming")
+						})
+						actionItem("compare", theme.IconDiff, fmt.Sprintf(a.tr("与 '%s' 对比差异", "Compare with '%s'"), curLabel), false, func() {
+							a.compareBranchWithCurrent(target)
+						})
+						sep()
+					}
+					if isCur || strings.TrimSpace(info.Upstream) != "" {
+						actionItem("update", theme.IconPull, a.tr("拉取更新 (Update / Pull)", "Update / Pull"), false, func() {
+							a.branchPickerOpen = false
+							a.updateBranch(target)
+						})
+					}
+					actionItem("push", theme.IconPush, a.tr("推送到远程 (Push...)", "Push..."), false, func() {
 						a.branchPickerOpen = false
-						a.updateBranch(target)
+						a.openGitPushDialog(target)
 					})
-					actionItem("push", theme.IconPush, a.tr("推送到远程 (Push)", "Push"), false, false, func() {
+					actionItem("upstream", theme.IconGlobe, a.tr("设置上游分支...", "Set Upstream..."), false, func() {
 						a.branchPickerOpen = false
-						a.pushBranch(target)
+						a.openGitSetUpstreamModal(target, info.Upstream)
 					})
-					sep()
-					actionItem("merge", theme.IconGit, fmt.Sprintf(a.tr("合并到 '%s' (Merge)", "Merge into '%s'"), curLabel), isCur, false, func() {
-						a.branchPickerOpen = false
-						a.mergeBranchIntoCurrent(target)
-					})
-					actionItem("rebase", theme.IconGit, fmt.Sprintf(a.tr("变基 '%s' 到此分支", "Rebase '%s' onto Here"), curLabel), isCur, false, func() {
-						a.branchPickerOpen = false
-						a.rebaseCurrentOnto(target)
-					})
-					actionItem("compare", theme.IconDiff, fmt.Sprintf(a.tr("与 '%s' 对比差异", "Compare with '%s'"), curLabel), isCur, false, func() {
-						a.compareBranchWithCurrent(target)
-					})
-					actionItem("log", theme.IconHistory, a.tr("在 Git Log 中查看历史", "Show in Git Log"), false, false, func() {
+					actionItem("log", theme.IconHistory, a.tr("在 Git Log 中查看历史", "Show in Git Log"), false, func() {
 						a.showBranchInGitLog(target)
 					})
 					sep()
-					actionItem("rename", theme.IconCode, a.tr("重命名分支...", "Rename Branch..."), false, false, func() {
+					actionItem("rename", theme.IconCode, a.tr("重命名分支...", "Rename Branch..."), false, func() {
 						a.openRenameBranchModal(target)
 					})
-					actionItem("copy", theme.IconCopy, a.tr("复制分支名", "Copy Branch Name"), false, false, func() {
+					actionItem("copy", theme.IconCopy, a.tr("复制分支名", "Copy Branch Name"), false, func() {
 						c.WriteClipboard(target)
 						a.notifyToast(a.tr("已复制分支名", "Branch Copied"), target, "info")
 					})
-					sep()
-					actionItem("delete", theme.IconClose, a.tr("删除本地分支 (Delete)", "Delete Branch"), isCur, false, func() {
-						a.branchPickerOpen = false
-						a.deleteLocalBranch(target, false)
-					})
-					actionItem("force-delete", theme.IconAlert, a.tr("强制删除分支 (Force Delete)", "Force Delete Branch"), isCur, true, func() {
-						a.branchPickerOpen = false
-						a.deleteLocalBranch(target, true)
-					})
+					if inOtherWT {
+						if wtInfo, ok := a.findWorktreeByPath(info.WorktreePath); ok {
+							sep()
+							actionItem("remove-wt", theme.IconAlert, a.tr("移除所在工作树...", "Remove Worktree..."), true, func() {
+								a.branchPickerOpen = false
+								a.openWorktreeRemoveModal(wtInfo)
+							})
+						}
+					} else if !isCur {
+						sep()
+						actionItem("delete", theme.IconClose, a.tr("删除本地分支 (Delete)", "Delete Branch"), true, func() {
+							a.branchPickerOpen = false
+							a.deleteLocalBranch(target, false)
+						})
+					}
 				} else {
 					_, shortName, _ := git.SplitRemoteBranch(target)
-					actionItem("checkout", theme.IconCheck, a.tr("检出为本地分支 (Checkout)", "Checkout"), false, false, func() {
+					actionItem("checkout", theme.IconCheck, a.tr("检出为本地分支 (Checkout)", "Checkout"), false, func() {
 						a.branchPickerOpen = false
 						a.checkoutBranch(target, true)
 					})
-					actionItem("new-br", theme.IconPlus, a.tr("检出为新本地分支...", "New Branch from Here..."), false, false, func() {
+					actionItem("new-br", theme.IconPlus, a.tr("检出为新本地分支...", "New Branch from Here..."), false, func() {
 						a.openNewBranchFormFrom(target, false, shortName)
 					})
-					actionItem("new-wt", theme.IconFolder, a.tr("基于此分支新建工作树...", "New Worktree from Here..."), false, false, func() {
-						a.openNewBranchFormFrom(target, true, shortName)
+					actionItem("co-wt", theme.IconFolderOpen, a.tr("检出到新工作树...", "Checkout in New Worktree..."), false, func() {
+						a.openNewWorktreeFormForBranch(target, true)
 					})
 					sep()
-					actionItem("merge", theme.IconGit, fmt.Sprintf(a.tr("合并到 '%s' (Merge)", "Merge into '%s'"), curLabel), false, false, func() {
+					actionItem("merge", theme.IconGit, fmt.Sprintf(a.tr("合并到 '%s' (Merge)", "Merge into '%s'"), curLabel), false, func() {
 						a.branchPickerOpen = false
 						a.mergeBranchIntoCurrent(target)
 					})
-					actionItem("rebase", theme.IconGit, fmt.Sprintf(a.tr("变基 '%s' 到此分支", "Rebase '%s' onto Here"), curLabel), false, false, func() {
+					actionItem("rebase", theme.IconGit, fmt.Sprintf(a.tr("变基 '%s' 到此分支", "Rebase '%s' onto Here"), curLabel), false, func() {
 						a.branchPickerOpen = false
 						a.rebaseCurrentOnto(target)
 					})
-					actionItem("compare", theme.IconDiff, fmt.Sprintf(a.tr("与 '%s' 对比差异", "Compare with '%s'"), curLabel), false, false, func() {
+					actionItem("compare-commits", theme.IconHistory, a.tr("对比提交记录 (Compare Commits)", "Compare Commits"), false, func() {
+						a.branchPickerOpen = false
+						a.openGitBranchCompare(target, "incoming")
+					})
+					actionItem("compare", theme.IconDiff, fmt.Sprintf(a.tr("与 '%s' 对比差异", "Compare with '%s'"), curLabel), false, func() {
 						a.compareBranchWithCurrent(target)
 					})
-					actionItem("log", theme.IconHistory, a.tr("在 Git Log 中查看历史", "Show in Git Log"), false, false, func() {
+					actionItem("log", theme.IconHistory, a.tr("在 Git Log 中查看历史", "Show in Git Log"), false, func() {
 						a.showBranchInGitLog(target)
 					})
 					sep()
-					actionItem("copy", theme.IconCopy, a.tr("复制分支名", "Copy Branch Name"), false, false, func() {
+					actionItem("copy", theme.IconCopy, a.tr("复制分支名", "Copy Branch Name"), false, func() {
 						c.WriteClipboard(target)
 						a.notifyToast(a.tr("已复制分支名", "Branch Copied"), target, "info")
 					})
 					sep()
-					actionItem("del-remote", theme.IconAlert, a.tr("删除远程分支 (Delete Remote)", "Delete Remote Branch"), false, true, func() {
+					actionItem("del-remote", theme.IconAlert, a.tr("删除远程分支 (Delete Remote)", "Delete Remote Branch"), true, func() {
 						a.branchPickerOpen = false
 						a.deleteRemoteBranch(target)
 					})
@@ -1157,7 +1849,11 @@ func (a *App) newBranchModal(c *ui.Context, p theme.Palette) {
 	if !a.newBranchOpen {
 		return
 	}
-	wincDialog(c, p, &a.newBranchOpen, 430, 0, true, func() {
+	dlgW := float32(430)
+	if a.newBranchIsWT {
+		dlgW = 470
+	}
+	wincDialog(c, p, &a.newBranchOpen, dlgW, 0, true, func() {
 		ui.Column(c).FillWidth().Children(func() {
 			title := a.tr("新建分支 (New Branch)", "New Branch")
 			if a.newBranchIsWT {
@@ -1172,18 +1868,235 @@ func (a *App) newBranchModal(c *ui.Context, p theme.Palette) {
 			})
 
 			ui.Column(c).Padding(16).Gap(12).FillWidth().Children(func() {
-				ui.Column(c).Gap(4).FillWidth().Children(func() {
-					ui.Text(c, a.tr("分支名称（支持 / 自动在分支树中分组，如 feat/mcp-dap）", "Branch name (use / to group in branch tree, e.g. feat/mcp-dap)")).FontSize(11.5).TextColor(p.TextMuted)
-					ui.TextInput(c, &a.newBranchName).FillWidth().AutoFocus().Placeholder("feat/my-feature")
-				})
-				ui.Column(c).Gap(4).FillWidth().Children(func() {
-					ui.Text(c, a.tr("基准分支 / Commit (Base)", "Base Branch / Commit")).FontSize(11.5).TextColor(p.TextMuted)
-					ui.TextInput(c, &a.newBranchBase).FillWidth().Placeholder("main")
-				})
+				var submitted bool
+
+				// Mode selector when creating a Worktree: New Branch vs Existing Branch
 				if a.newBranchIsWT {
+					ui.Row(c.Key("nb-wt-mode")).Height(30).Padding(3).Gap(4).FillWidth().
+						Radius(theme.RadiusRow).Background(p.GroupBg).BorderWidth(1).BorderColor(p.Border).Children(func() {
+						seg := func(key, label string, active bool, onClick func()) {
+							btn := ui.Row(c.Key(key)).Grow(1).MinWidth(0).FillHeight().Padding(0, 8).Center().
+								Radius(theme.RadiusRow - 1).Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+							if active {
+								btn.Background(p.AccentFill)
+							} else if btn.Hovered() {
+								btn.Background(p.Hover)
+							}
+							btn.Children(func() {
+								txt := ui.Text(c, label).FontSize(11).SingleLine().Ellipsis("…")
+								if active {
+									txt.Bold().TextColor(p.OnAccent)
+								} else {
+									txt.TextColor(p.TextMuted)
+								}
+							})
+							if btn.Clicked() {
+								onClick()
+							}
+						}
+						seg("nb-wt-new", a.tr("新建分支并创建工作树", "New Branch & Worktree"), !a.newBranchWTExisting, func() {
+							a.newBranchWTExisting = false
+						})
+						seg("nb-wt-existing", a.tr("检出已有分支到工作树", "Checkout Existing Branch"), a.newBranchWTExisting, func() {
+							a.newBranchWTExisting = true
+						})
+					})
+				}
+
+				prevName := a.newBranchName
+				ui.Column(c).Gap(4).FillWidth().Children(func() {
+					nameLbl := a.tr("分支名称（支持 / 自动在分支树中分组，如 feat/mcp-dap）", "Branch name (use / to group in branch tree, e.g. feat/mcp-dap)")
+					namePH := "feat/my-feature"
+					if a.newBranchIsWT && a.newBranchWTExisting {
+						nameLbl = a.tr("已有分支名称（本地或远程分支，如 origin/feat/demo）", "Existing branch name (local or remote, e.g. origin/feat/demo)")
+						namePH = "feat/existing-branch"
+					}
+					ui.Text(c, nameLbl).FontSize(11.5).TextColor(p.TextMuted)
+					nameInp := ui.TextInput(c.Key("nb-name"), &a.newBranchName).FillWidth().AutoFocus().Placeholder(namePH)
+					if nameInp.Submitted() {
+						submitted = true
+					}
+					if a.newBranchIsWT && !a.newBranchWTPathEdited && (nameInp.Changed() || a.newBranchName != prevName) {
+						a.newBranchWTPath = a.defaultWorktreePath(a.newBranchName)
+					}
+				})
+
+				// Quick selector of eligible existing branches (excluding branches active in any worktree)
+				if a.newBranchIsWT && a.newBranchWTExisting {
+					activeWTBranches := make(map[string]bool, len(a.gitWorktrees))
+					for _, wt := range a.gitWorktrees {
+						if !wt.Prunable && wt.Branch != "" {
+							activeWTBranches[wt.Branch] = true
+						}
+					}
+					if cur := strings.TrimSpace(a.gitStatus.Branch); cur != "" {
+						activeWTBranches[cur] = true
+					}
+					type candBranch struct {
+						name   string
+						remote bool
+					}
+					var allCands []candBranch
+					for _, b := range a.gitLocalBranches {
+						if b.Current || b.WorktreePath != "" || activeWTBranches[b.Name] {
+							continue
+						}
+						allCands = append(allCands, candBranch{name: b.Name, remote: false})
+					}
+					for _, b := range a.gitRemoteBranches {
+						if _, short, ok := git.SplitRemoteBranch(b.Name); ok && activeWTBranches[short] {
+							continue
+						}
+						allCands = append(allCands, candBranch{name: b.Name, remote: true})
+					}
+
+					qFilter := strings.ToLower(strings.TrimSpace(a.newBranchName))
+					var visibleCands []candBranch
+					for _, cb := range allCands {
+						if qFilter != "" && !strings.Contains(strings.ToLower(cb.name), qFilter) {
+							continue
+						}
+						visibleCands = append(visibleCands, cb)
+						if len(visibleCands) >= 6 {
+							break
+						}
+					}
+					if len(visibleCands) == 0 && len(allCands) > 0 {
+						limit := len(allCands)
+						if limit > 6 {
+							limit = 6
+						}
+						visibleCands = allCands[:limit]
+					}
+
+					selectCand := func(br string) {
+						a.newBranchName = br
+						if !a.newBranchWTPathEdited {
+							a.newBranchWTPath = a.defaultWorktreePath(br)
+						}
+					}
+
+					ui.Column(c.Key("nb-wt-cands")).Gap(5).FillWidth().Children(func() {
+						ui.Row(c).AlignItems(ui.Center).Gap(6).FillWidth().Children(func() {
+							ui.Text(c, a.tr("快速选择空闲分支", "Available Branches")).FontSize(10.5).TextColor(p.TextDim).Grow(1)
+							if len(allCands) > 0 {
+								pickBtn := ui.Row(c.Key("nb-wt-pick-menu")).Height(20).Padding(0, 7).Gap(4).
+									AlignItems(ui.Center).Radius(4).Background(p.GroupBg).
+									BorderWidth(1).BorderColor(p.Border).Cursor(ui.CursorPointer).
+									Transition(theme.HoverTransition())
+								if pickBtn.Hovered() {
+									pickBtn.Background(p.Hover)
+								}
+								pickBtn.Children(func() {
+									ui.Textf(c, a.tr("全部 (%d)", "All (%d)"), len(allCands)).FontSize(10).TextColor(p.TextMuted).SingleLine()
+									theme.DrawIcon(c, theme.IconChevD, 8.5, p.TextDim)
+								})
+								pickBtn.Menu(func(m *ui.Menu) {
+									for _, cb := range allCands {
+										cItem := cb
+										if m.Item(cItem.name).Checked(a.newBranchName == cItem.name).Chosen() {
+											selectCand(cItem.name)
+										}
+									}
+								})
+							}
+						})
+						if len(visibleCands) == 0 {
+							ui.Text(c, a.tr("暂无可检出的空闲本地/远程分支，可直接输入分支名", "No idle local/remote branches available; enter any branch name above")).
+								FontSize(10.5).TextColor(p.TextDim)
+						} else {
+							ui.Row(c).Gap(5).FillWidth().Wrap().Children(func() {
+								for _, cb := range visibleCands {
+									cItem := cb
+									active := a.newBranchName == cItem.name
+									chip := ui.Row(c.Key("nb-cand:"+cItem.name)).Height(22).Padding(0, 7).Gap(4).
+										AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+										BorderWidth(1).Transition(theme.HoverTransition()).Tooltip(cItem.name)
+									if active {
+										chip.Background(p.Selected).BorderColor(p.Accent.Alpha(0.6))
+									} else {
+										chip.Background(p.GroupBg).BorderColor(p.Border)
+										if chip.Hovered() {
+											chip.Background(p.Hover)
+										}
+									}
+									chip.Children(func() {
+										if cItem.remote {
+											theme.DrawIcon(c, theme.IconGlobe, 10, p.TextDim)
+										} else {
+											theme.DrawIcon(c, theme.IconGit, 10, p.Accent)
+										}
+										ui.Text(c, cItem.name).FontSize(10.5).TextColor(p.Text).SingleLine()
+									})
+									if chip.Clicked() {
+										selectCand(cItem.name)
+									}
+								}
+							})
+						}
+					})
+				}
+
+				if !(a.newBranchIsWT && a.newBranchWTExisting) {
+					ui.Column(c).Gap(4).FillWidth().Children(func() {
+						ui.Text(c, a.tr("基准分支 / Commit (Base)", "Base Branch / Commit")).FontSize(11.5).TextColor(p.TextMuted)
+						baseInp := ui.TextInput(c.Key("nb-base"), &a.newBranchBase).FillWidth().Placeholder("main")
+						if baseInp.Submitted() {
+							submitted = true
+						}
+					})
+				}
+
+				if a.newBranchIsWT {
+					prevPath := a.newBranchWTPath
 					ui.Column(c).Gap(4).FillWidth().Children(func() {
 						ui.Text(c, a.tr("Worktree 目录路径", "Worktree Directory Path")).FontSize(11.5).TextColor(p.TextMuted)
-						ui.TextInput(c, &a.newBranchWTPath).FillWidth().Placeholder("../repo-wt")
+						pathInp := ui.TextInput(c.Key("nb-wt-path"), &a.newBranchWTPath).FillWidth().Placeholder("../repo-wt")
+						if pathInp.Submitted() {
+							submitted = true
+						}
+						if pathInp.Changed() || a.newBranchWTPath != prevPath {
+							a.newBranchWTPathEdited = true
+						}
+					})
+
+					// Post-Creation Action selector
+					postAction := a.newBranchWTPostAction
+					if postAction == "" {
+						postAction = "switch"
+					}
+					ui.Column(c.Key("nb-wt-post")).Gap(5).FillWidth().Children(func() {
+						ui.Text(c, a.tr("创建后操作", "After Creation")).FontSize(11).TextColor(p.TextMuted)
+						ui.Row(c).Gap(6).FillWidth().AlignItems(ui.Center).Children(func() {
+							postPill := func(key, val, label string) {
+								active := postAction == val
+								pill := ui.Row(c.Key(key)).Height(24).Grow(1).MinWidth(0).Padding(0, 8).Center().
+									Radius(theme.RadiusRow).BorderWidth(1).Cursor(ui.CursorPointer).
+									Transition(theme.HoverTransition())
+								if active {
+									pill.Background(p.Accent.Alpha(0.14)).BorderColor(p.Accent.Alpha(0.55))
+								} else {
+									pill.Background(p.GroupBg).BorderColor(p.Border)
+									if pill.Hovered() {
+										pill.Background(p.Hover)
+									}
+								}
+								pill.Children(func() {
+									txt := ui.Text(c, label).FontSize(11).SingleLine().Ellipsis("…")
+									if active {
+										txt.Bold().TextColor(p.Accent)
+									} else {
+										txt.TextColor(p.TextMuted)
+									}
+								})
+								if pill.Clicked() {
+									a.newBranchWTPostAction = val
+								}
+							}
+							postPill("nb-post-newwin", "newwin", a.tr("新窗口打开", "New Window"))
+							postPill("nb-post-switch", "switch", a.tr("当前窗口切换", "Switch Here"))
+							postPill("nb-post-none", "none", a.tr("仅创建", "Create Only"))
+						})
 					})
 				} else {
 					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
@@ -1195,7 +2108,7 @@ func (a *App) newBranchModal(c *ui.Context, p theme.Palette) {
 					if wincPillBtn(c, p, "nb-cancel", a.tr("取消", "Cancel"), false) {
 						a.newBranchOpen = false
 					}
-					if wincPillBtn(c, p, "nb-ok", a.tr("创建", "Create"), true) || c.Shortcut(0, ui.KeyEnter) {
+					if wincPillBtn(c, p, "nb-ok", a.tr("创建", "Create"), true) || submitted || c.Shortcut(0, ui.KeyEnter) {
 						name := strings.TrimSpace(a.newBranchName)
 						base := strings.TrimSpace(a.newBranchBase)
 						if name == "" {
@@ -1204,16 +2117,47 @@ func (a *App) newBranchModal(c *ui.Context, p theme.Palette) {
 						}
 						isWT := a.newBranchIsWT
 						wtPath := strings.TrimSpace(a.newBranchWTPath)
+						existing := a.newBranchWTExisting
+						postAction := a.newBranchWTPostAction
+						if postAction == "" {
+							postAction = "newwin"
+						}
 						doCo := a.newBranchCheckout
 						a.newBranchOpen = false
 						if isWT {
 							if wtPath == "" {
-								wtPath = filepath.Join("..", strings.ReplaceAll(name, "/", "-"))
+								wtPath = a.defaultWorktreePath(name)
 							}
+							repo := a.gitRepo
+							win := a.win
 							a.runGitOp(a.tr("创建 Worktree ", "Create Worktree ")+name, func(ctx context.Context) error {
-								return a.gitRepo.CreateWorktree(ctx, wtPath, name, base)
+								createdAbs, err := repo.CreateWorktreeWithOptions(ctx, git.CreateWorktreeOptions{
+									DirPath:        wtPath,
+									Branch:         name,
+									Base:           base,
+									ExistingBranch: existing,
+								})
+								if err != nil {
+									return err
+								}
+								if createdAbs != "" && (postAction == "switch" || postAction == "newwin") {
+									act := func() {
+										if postAction == "switch" {
+											a.switchWorkspace(createdAbs)
+										} else if postAction == "newwin" {
+											a.openWorkspaceInNewWindow(createdAbs)
+										}
+									}
+									if win == nil {
+										act()
+									} else {
+										win.Update(act)
+									}
+								}
+								return nil
 							})
 						} else {
+							a.expandBranchPrefixFolders(name)
 							a.runGitOp(a.tr("创建分支 ", "Create Branch ")+name, func(ctx context.Context) error {
 								return a.gitRepo.CreateBranch(ctx, name, base, doCo)
 							})

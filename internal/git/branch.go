@@ -35,21 +35,26 @@ type BranchInfo struct {
 	UpstreamGone     bool
 	Current          bool
 	Remote           bool
+	MergedIntoHead   bool   // true when branch tip is an ancestor of current HEAD
+	WorktreePath     string // canonical path of the worktree where this local branch is currently checked out (if any)
 }
 
 // WorktreeInfo describes one git worktree entry, enriched with dirty & ahead/behind stats.
 type WorktreeInfo struct {
-	Path       string
-	Name       string
-	Branch     string
-	HeadSHA    string
-	Main       bool
-	Detached   bool
-	Locked     bool
-	Prunable   bool
-	DirtyCount int
-	Ahead      int
-	Behind     int
+	Path          string
+	CanonicalPath string // EvalSymlinks-normalized path (fixes macOS /var vs /private/var mismatches)
+	Name          string
+	Branch        string
+	HeadSHA       string
+	Main          bool
+	Detached      bool
+	Locked        bool
+	LockReason    string // optional reason from `locked <reason>` in porcelain output
+	Prunable      bool
+	PruneReason   string // optional reason from `prunable <reason>` in porcelain output
+	DirtyCount    int
+	Ahead         int
+	Behind        int
 }
 
 // PrefixNode builds Winc's '/' prefix-grouped Branch Tree (view/git/log/branches.rs).
@@ -59,6 +64,9 @@ type PrefixNode struct {
 	HasCurrent        bool
 	BestCheckoutOrder int
 	MaxCommitUnix     int64
+	TotalAhead        int  // sum of Ahead across descendant branches
+	TotalBehind       int  // sum of Behind across descendant branches
+	HasUnmerged       bool // true if any non-current descendant branch has !MergedIntoHead
 	Dirs              []*PrefixNode
 	Leaves            []PrefixLeaf
 	Items             []PrefixItem // Unified display order (interleaving dirs & leaves)
@@ -77,78 +85,192 @@ type PrefixLeaf struct {
 	Full string
 }
 
+// BranchUpstream returns the short upstream tracking ref for a local branch (e.g. "origin/main"),
+// or "" if the branch has no upstream configured.
+func (r *Repo) BranchUpstream(ctx context.Context, branch string) string {
+	branch = strings.TrimSpace(branch)
+	if branch == "" || strings.HasPrefix(branch, "-") {
+		return ""
+	}
+	out, err := r.run(ctx, "for-each-ref", "--format=%(upstream:short)", "refs/heads/"+branch)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(out)
+}
+
 // Branches returns local branches, remote branches, tags, and worktrees.
+// All independent Git queries execute concurrently so large multi-branch repos stay fast.
 func (r *Repo) Branches(ctx context.Context) (local []BranchInfo, remote []BranchInfo, tags []string, worktrees []WorktreeInfo) {
-	if out, err := r.run(ctx, "for-each-ref", "--sort=-committerdate",
-		"--format=%(HEAD)\t%(refname:short)\t%(upstream:short)\t%(committerdate:relative)\t%(upstream:track,nobracket)\t%(committerdate:unix)",
-		"refs/heads"); err == nil {
-		for _, line := range strings.Split(strings.TrimRight(out, "\r\n"), "\n") {
-			if line == "" {
-				continue
-			}
-			parts := strings.SplitN(line, "\t", 6)
-			if len(parts) < 4 {
-				continue
-			}
-			var ahead, behind int
-			var gone bool
-			if len(parts) >= 5 {
-				ahead, behind, gone = parseUpstreamTrack(parts[4])
-			}
-			var commitUnix int64
-			if len(parts) >= 6 {
-				commitUnix, _ = strconv.ParseInt(strings.TrimSpace(parts[5]), 10, 64)
-			}
-			local = append(local, BranchInfo{
-				Current:      strings.TrimSpace(parts[0]) == "*",
-				Name:         parts[1],
-				Upstream:     parts[2],
-				TimeAgo:      shortenRelTime(parts[3]),
-				CommitUnix:   commitUnix,
-				Ahead:        ahead,
-				Behind:       behind,
-				UpstreamGone: gone,
-			})
-		}
-	}
-	r.populateBranchCheckoutOrder(ctx, local)
+	var (
+		reflogOut    string
+		mergedLocal  = make(map[string]bool)
+		mergedRemote = make(map[string]bool)
+		wg           sync.WaitGroup
+	)
 
-	if out, err := r.run(ctx, "for-each-ref", "--sort=-committerdate",
-		"--format=%(refname:short)\t%(committerdate:relative)\t%(committerdate:unix)",
-		"refs/remotes"); err == nil {
-		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-			if line == "" {
-				continue
-			}
-			parts := strings.SplitN(line, "\t", 3)
-			if len(parts) < 2 || strings.HasSuffix(parts[0], "/HEAD") {
-				continue
-			}
-			var commitUnix int64
-			if len(parts) >= 3 {
-				commitUnix, _ = strconv.ParseInt(strings.TrimSpace(parts[2]), 10, 64)
-			}
-			remote = append(remote, BranchInfo{
-				Name:       parts[0],
-				TimeAgo:    shortenRelTime(parts[1]),
-				CommitUnix: commitUnix,
-				Remote:     true,
-			})
-		}
-	}
+	wg.Add(6)
 
-	if out, err := r.run(ctx, "tag", "--sort=-creatordate", "--sort=-v:refname"); err == nil {
-		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-			if line != "" {
-				tags = append(tags, line)
-				if len(tags) >= 100 {
-					break
+	go func() {
+		defer wg.Done()
+		if out, err := r.run(ctx, "for-each-ref", "--sort=-committerdate",
+			"--format=%(HEAD)\t%(refname:short)\t%(upstream:short)\t%(committerdate:relative)\t%(upstream:track,nobracket)\t%(committerdate:unix)",
+			"refs/heads"); err == nil {
+			for _, line := range strings.Split(strings.TrimRight(out, "\r\n"), "\n") {
+				if line == "" {
+					continue
+				}
+				parts := strings.SplitN(line, "\t", 6)
+				if len(parts) < 4 {
+					continue
+				}
+				var ahead, behind int
+				var gone bool
+				if len(parts) >= 5 {
+					ahead, behind, gone = parseUpstreamTrack(parts[4])
+				}
+				var commitUnix int64
+				if len(parts) >= 6 {
+					commitUnix, _ = strconv.ParseInt(strings.TrimSpace(parts[5]), 10, 64)
+				}
+				local = append(local, BranchInfo{
+					Current:      strings.TrimSpace(parts[0]) == "*",
+					Name:         parts[1],
+					Upstream:     parts[2],
+					TimeAgo:      shortenRelTime(parts[3]),
+					CommitUnix:   commitUnix,
+					Ahead:        ahead,
+					Behind:       behind,
+					UpstreamGone: gone,
+				})
+			}
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		if out, err := r.run(ctx, "log", "-g", "-n", "300", "--format=%ct%x09%gs", "HEAD"); err == nil {
+			reflogOut = out
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		if out, err := r.run(ctx, "for-each-ref", "--sort=-committerdate",
+			"--format=%(refname)\t%(refname:short)\t%(committerdate:relative)\t%(committerdate:unix)",
+			"refs/remotes"); err == nil {
+			for _, line := range strings.Split(strings.TrimRight(out, "\r\n"), "\n") {
+				if line == "" {
+					continue
+				}
+				parts := strings.SplitN(line, "\t", 4)
+				if len(parts) < 3 || strings.HasSuffix(parts[0], "/HEAD") || strings.HasSuffix(parts[1], "/HEAD") {
+					continue
+				}
+				var commitUnix int64
+				if len(parts) >= 4 {
+					commitUnix, _ = strconv.ParseInt(strings.TrimSpace(parts[3]), 10, 64)
+				}
+				name := strings.TrimPrefix(parts[0], "refs/remotes/")
+				if name == "" || name == parts[0] {
+					name = parts[1]
+				}
+				remote = append(remote, BranchInfo{
+					Name:       name,
+					TimeAgo:    shortenRelTime(parts[2]),
+					CommitUnix: commitUnix,
+					Remote:     true,
+				})
+			}
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		if out, err := r.run(ctx, "for-each-ref", "--merged=HEAD",
+			"--format=%(refname)%09%(refname:short)",
+			"refs/heads", "refs/remotes"); err == nil {
+			for _, line := range strings.Split(strings.TrimRight(out, "\r\n"), "\n") {
+				if line == "" {
+					continue
+				}
+				parts := strings.SplitN(line, "\t", 2)
+				fullRef := strings.TrimSpace(parts[0])
+				if fullRef == "" || strings.HasSuffix(fullRef, "/HEAD") {
+					continue
+				}
+				shortRef := ""
+				if len(parts) >= 2 {
+					shortRef = strings.TrimSpace(parts[1])
+				}
+				switch {
+				case strings.HasPrefix(fullRef, "refs/heads/"):
+					name := strings.TrimPrefix(fullRef, "refs/heads/")
+					mergedLocal[name] = true
+					if shortRef != "" {
+						mergedLocal[shortRef] = true
+					}
+				case strings.HasPrefix(fullRef, "refs/remotes/"):
+					name := strings.TrimPrefix(fullRef, "refs/remotes/")
+					mergedRemote[name] = true
+					if shortRef != "" {
+						mergedRemote[shortRef] = true
+					}
 				}
 			}
 		}
-	}
+	}()
 
-	worktrees = r.Worktrees(ctx)
+	go func() {
+		defer wg.Done()
+		if out, err := r.run(ctx, "tag", "--sort=-creatordate", "--sort=-v:refname"); err == nil {
+			for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+				if line != "" {
+					tags = append(tags, line)
+					if len(tags) >= 100 {
+						break
+					}
+				}
+			}
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		worktrees = r.Worktrees(ctx)
+	}()
+
+	wg.Wait()
+
+	applyCheckoutReflogOutput(reflogOut, local)
+	for i := range local {
+		if local[i].Current || mergedLocal[local[i].Name] {
+			local[i].MergedIntoHead = true
+		}
+	}
+	for i := range remote {
+		if mergedRemote[remote[i].Name] {
+			remote[i].MergedIntoHead = true
+		}
+	}
+	if len(worktrees) > 0 && len(local) > 0 {
+		wtByBranch := make(map[string]string, len(worktrees))
+		for _, wt := range worktrees {
+			if wt.Prunable || wt.Detached || wt.Branch == "" {
+				continue
+			}
+			p := wt.CanonicalPath
+			if p == "" {
+				p = wt.Path
+			}
+			wtByBranch[wt.Branch] = p
+		}
+		for i := range local {
+			if p, ok := wtByBranch[local[i].Name]; ok {
+				local[i].WorktreePath = p
+			}
+		}
+	}
 	return local, remote, tags, worktrees
 }
 
@@ -162,6 +284,7 @@ func (r *Repo) Worktrees(ctx context.Context) []WorktreeInfo {
 	var list []WorktreeInfo
 	var cur *WorktreeInfo
 	bare := false
+	entryIdx := 0
 	flush := func() {
 		if cur != nil {
 			if !bare {
@@ -169,21 +292,24 @@ func (r *Repo) Worktrees(ctx context.Context) []WorktreeInfo {
 			}
 			cur = nil
 			bare = false
+			entryIdx++
 		}
 	}
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
+	for _, rawLine := range strings.Split(out, "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		if strings.TrimSpace(line) == "" {
 			flush()
 			continue
 		}
 		switch {
 		case strings.HasPrefix(line, "worktree "):
+			flush()
 			p := strings.TrimPrefix(line, "worktree ")
 			cur = &WorktreeInfo{
-				Path: p,
-				Name: filepath.Base(p),
-				Main: len(list) == 0,
+				Path:          p,
+				CanonicalPath: CanonicalPath(p),
+				Name:          filepath.Base(p),
+				Main:          entryIdx == 0,
 			}
 		case cur == nil:
 			continue
@@ -197,8 +323,10 @@ func (r *Repo) Worktrees(ctx context.Context) []WorktreeInfo {
 			cur.Detached = true
 		case line == "locked" || strings.HasPrefix(line, "locked "):
 			cur.Locked = true
+			cur.LockReason = strings.TrimSpace(strings.TrimPrefix(line, "locked"))
 		case line == "prunable" || strings.HasPrefix(line, "prunable "):
 			cur.Prunable = true
+			cur.PruneReason = strings.TrimSpace(strings.TrimPrefix(line, "prunable"))
 		case line == "bare":
 			bare = true
 		}
@@ -267,9 +395,13 @@ func quickWorktreeStats(ctx context.Context, wtPath string) (dirty, ahead, behin
 }
 
 func (r *Repo) Checkout(ctx context.Context, branch string) error {
+	branch, err := validateGitArg("branch", branch)
+	if err != nil {
+		return err
+	}
 	// The trailing "--" forces branch to be a revision: a missing branch must
 	// never be reinterpreted as a path whose edits checkout would discard.
-	_, err := r.run(ctx, "checkout", branch, "--")
+	_, err = r.run(ctx, "checkout", branch, "--")
 	return err
 }
 
@@ -288,6 +420,10 @@ func SplitRemoteBranch(remoteRef string) (remote, branch string, ok bool) {
 // as a local tracking branch. If a local branch of the same short name already
 // exists it checks that out; otherwise it runs `git checkout -t <remoteRef>`.
 func (r *Repo) CheckoutRemote(ctx context.Context, remoteRef string) error {
+	remoteRef, err := validateGitArg("remote branch", remoteRef)
+	if err != nil {
+		return err
+	}
 	_, localName, ok := SplitRemoteBranch(remoteRef)
 	if !ok {
 		return fmt.Errorf("invalid remote branch %q", remoteRef)
@@ -295,7 +431,7 @@ func (r *Repo) CheckoutRemote(ctx context.Context, remoteRef string) error {
 	if _, err := r.run(ctx, "show-ref", "--verify", "--quiet", "refs/heads/"+localName); err == nil {
 		return r.Checkout(ctx, localName)
 	}
-	_, err := r.run(ctx, "checkout", "-t", remoteRef)
+	_, err = r.run(ctx, "checkout", "-t", remoteRef)
 	return err
 }
 
@@ -317,43 +453,27 @@ func (r *Repo) CheckoutAndRebaseOnto(ctx context.Context, target, onto string) e
 // branch it runs `git pull`, otherwise it fast-forwards it in place via
 // `git fetch <remote> <remoteBranch>:<branch>` without switching HEAD.
 func (r *Repo) UpdateBranch(ctx context.Context, branch string) error {
-	branch = strings.TrimSpace(branch)
-	if branch == "" {
-		return fmt.Errorf("branch name is empty")
-	}
-	if cur, err := r.run(ctx, "symbolic-ref", "--quiet", "--short", "HEAD"); err == nil && strings.TrimSpace(cur) == branch {
-		return r.Pull(ctx)
-	}
-	upOut, err := r.run(ctx, "for-each-ref", "--format=%(upstream:short)", "refs/heads/"+branch)
-	if err != nil {
-		return err
-	}
-	upstream := strings.TrimSpace(upOut)
-	if upstream == "" {
-		return fmt.Errorf("branch %q has no upstream configured", branch)
-	}
-	remote, remoteBranch, ok := SplitRemoteBranch(upstream)
-	if !ok {
-		return fmt.Errorf("invalid upstream %q", upstream)
-	}
-	_, err = r.run(ctx, "fetch", remote, remoteBranch+":"+branch)
-	return err
+	return r.UpdateBranchWithStrategy(ctx, branch, PullStrategyAuto)
 }
 
 // PushBranch pushes a local branch to its configured upstream remote (or
-// "origin" if none is configured), setting upstream tracking with -u.
+// DefaultRemote if none is configured), setting upstream tracking with -u.
 func (r *Repo) PushBranch(ctx context.Context, branch string) error {
-	branch = strings.TrimSpace(branch)
-	if branch == "" {
-		return fmt.Errorf("branch name is empty")
+	branch, err := validateGitArg("branch", branch)
+	if err != nil {
+		return err
 	}
-	remote := "origin"
+	remote := ""
 	if out, err := r.run(ctx, "config", "--get", "branch."+branch+".remote"); err == nil {
-		if v := strings.TrimSpace(out); v != "" {
-			remote = v
-		}
+		remote = strings.TrimSpace(out)
 	}
-	_, err := r.run(ctx, "push", "-u", remote, branch)
+	if remote == "" {
+		remote = r.DefaultRemote(ctx)
+	}
+	if _, err := validateGitArg("remote", remote); err != nil {
+		return err
+	}
+	_, err = r.run(ctx, "push", "-u", "--", remote, branch)
 	return err
 }
 
@@ -363,7 +483,13 @@ func (r *Repo) DeleteRemoteBranch(ctx context.Context, remoteRef string) error {
 	if !ok {
 		return fmt.Errorf("invalid remote branch %q", remoteRef)
 	}
-	_, err := r.run(ctx, "push", remote, "--delete", branch)
+	if _, err := validateGitArg("remote", remote); err != nil {
+		return err
+	}
+	if _, err := validateGitArg("branch", branch); err != nil {
+		return err
+	}
+	_, err := r.run(ctx, "push", "--delete", "--", remote, branch)
 	return err
 }
 
@@ -383,43 +509,67 @@ func parseUpstreamTrack(track string) (ahead, behind int, gone bool) {
 }
 
 func (r *Repo) CreateBranch(ctx context.Context, name, base string, checkout bool) error {
+	name, err := validateGitArg("branch name", name)
+	if err != nil {
+		return err
+	}
+	base = strings.TrimSpace(base)
+	if base != "" {
+		if base, err = validateGitArg("base ref", base); err != nil {
+			return err
+		}
+	}
 	if checkout {
 		args := []string{"checkout", "-b", name}
-		if strings.TrimSpace(base) != "" {
+		if base != "" {
 			args = append(args, base)
 		}
 		_, err := r.run(ctx, args...)
 		return err
 	}
-	args := []string{"branch", name}
-	if strings.TrimSpace(base) != "" {
+	args := []string{"branch", "--", name}
+	if base != "" {
 		args = append(args, base)
 	}
-	_, err := r.run(ctx, args...)
+	_, err = r.run(ctx, args...)
 	return err
 }
 
 func (r *Repo) CreateWorktree(ctx context.Context, dirPath, branch, base string) error {
-	args := []string{"worktree", "add", "-b", branch, dirPath}
-	if strings.TrimSpace(base) != "" {
+	branch, err := validateGitArg("branch name", branch)
+	if err != nil {
+		return err
+	}
+	dirPath, err = validateGitArg("worktree path", dirPath)
+	if err != nil {
+		return err
+	}
+	base = strings.TrimSpace(base)
+	if base != "" {
+		if base, err = validateGitArg("base ref", base); err != nil {
+			return err
+		}
+	}
+	args := []string{"worktree", "add", "-b", branch, "--", dirPath}
+	if base != "" {
 		args = append(args, base)
 	}
-	_, err := r.run(ctx, args...)
+	_, err = r.run(ctx, args...)
 	return err
 }
 
 // RemoveWorktree removes a linked worktree at path (passing --force when force is true).
 func (r *Repo) RemoveWorktree(ctx context.Context, path string, force bool) error {
-	p := strings.TrimSpace(path)
-	if p == "" {
-		return fmt.Errorf("worktree path is empty")
+	p, err := validateGitArg("worktree path", path)
+	if err != nil {
+		return err
 	}
 	args := []string{"worktree", "remove"}
 	if force {
 		args = append(args, "--force")
 	}
-	args = append(args, p)
-	_, err := r.run(ctx, args...)
+	args = append(args, "--", p)
+	_, err = r.run(ctx, args...)
 	return err
 }
 
@@ -432,65 +582,91 @@ func (r *Repo) PruneWorktrees(ctx context.Context) error {
 // Merge attempts to merge branch into HEAD. If conflicts occur, err is non-nil
 // and Status() will immediately report Conflicts.
 func (r *Repo) Merge(ctx context.Context, branch string) error {
-	_, err := r.run(ctx, "merge", branch)
+	branch, err := validateGitArg("branch", branch)
+	if err != nil {
+		return err
+	}
+	_, err = r.runWithEnv(ctx, []string{"GIT_EDITOR=true"}, "-c", "core.editor=true", "merge", "--no-edit", branch)
 	return err
 }
 
 func (r *Repo) DeleteBranch(ctx context.Context, branch string) error {
-	_, err := r.run(ctx, "branch", "-d", branch)
+	branch, err := validateGitArg("branch", branch)
+	if err != nil {
+		return err
+	}
+	_, err = r.run(ctx, "branch", "-d", "--", branch)
 	return err
 }
 
 // ForceDeleteBranch deletes a local branch even if it has unmerged commits (`git branch -D`).
 func (r *Repo) ForceDeleteBranch(ctx context.Context, name string) error {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return fmt.Errorf("branch name is empty")
+	name, err := validateGitArg("branch name", name)
+	if err != nil {
+		return err
 	}
-	_, err := r.run(ctx, "branch", "-D", name)
+	_, err = r.run(ctx, "branch", "-D", "--", name)
 	return err
+}
+
+// IsBranchNotFullyMergedError reports whether err is Git's safe-delete refusal
+// when `git branch -d` encounters a branch with unmerged commits.
+func IsBranchNotFullyMergedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "not fully merged")
 }
 
 // RenameBranch renames local branch oldName to newName (`git branch -m`).
 func (r *Repo) RenameBranch(ctx context.Context, oldName, newName string) error {
-	oldName = strings.TrimSpace(oldName)
-	newName = strings.TrimSpace(newName)
-	if oldName == "" || newName == "" {
-		return fmt.Errorf("branch names must be non-empty")
+	oldName, err := validateGitArg("old branch name", oldName)
+	if err != nil {
+		return err
 	}
-	_, err := r.run(ctx, "branch", "-m", oldName, newName)
+	newName, err = validateGitArg("new branch name", newName)
+	if err != nil {
+		return err
+	}
+	_, err = r.run(ctx, "branch", "-m", "--", oldName, newName)
 	return err
 }
 
 // CreateTag creates a lightweight tag (when message is empty) or annotated tag (when message is non-empty)
 // pointing to ref (or HEAD if ref is empty).
 func (r *Repo) CreateTag(ctx context.Context, name, ref, message string) error {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return fmt.Errorf("tag name is empty")
+	name, err := validateGitArg("tag name", name)
+	if err != nil {
+		return err
 	}
 	ref = strings.TrimSpace(ref)
+	if ref != "" {
+		if ref, err = validateGitArg("tag ref", ref); err != nil {
+			return err
+		}
+	}
 	msg := strings.TrimSpace(message)
 	var args []string
 	if msg != "" {
-		args = []string{"tag", "-a", name, "-m", msg}
+		args = []string{"tag", "-a", "-m", msg, "--", name}
 	} else {
-		args = []string{"tag", name}
+		args = []string{"tag", "--", name}
 	}
 	if ref != "" {
 		args = append(args, ref)
 	}
-	_, err := r.run(ctx, args...)
+	_, err = r.run(ctx, args...)
 	return err
 }
 
 // DeleteTag deletes a local tag (`git tag -d`).
 func (r *Repo) DeleteTag(ctx context.Context, name string) error {
-	name = strings.TrimSpace(name)
-	if name == "" {
-		return fmt.Errorf("tag name is empty")
+	name, err := validateGitArg("tag name", name)
+	if err != nil {
+		return err
 	}
-	_, err := r.run(ctx, "tag", "-d", name)
+	_, err = r.run(ctx, "tag", "-d", "--", name)
 	return err
 }
 
@@ -578,7 +754,7 @@ func branchDefaultPriority(name string, remote bool) int {
 	}
 }
 
-func (r *Repo) populateBranchCheckoutOrder(ctx context.Context, local []BranchInfo) {
+func applyCheckoutReflogOutput(out string, local []BranchInfo) {
 	if len(local) == 0 {
 		return
 	}
@@ -596,12 +772,18 @@ func (r *Repo) populateBranchCheckoutOrder(ctx context.Context, local []BranchIn
 		local[idxByName[curName]].CheckoutOrder = nextOrder
 		nextOrder++
 	}
-
-	out, err := r.run(ctx, "log", "-g", "-n", "300", "--format=%ct%x09%gs", "HEAD")
-	if err != nil || out == "" {
+	if out == "" {
 		return
 	}
 	applyCheckoutReflog(out, local, idxByName, nextOrder)
+}
+
+func (r *Repo) populateBranchCheckoutOrder(ctx context.Context, local []BranchInfo) {
+	if len(local) == 0 {
+		return
+	}
+	out, _ := r.run(ctx, "log", "-g", "-n", "300", "--format=%ct%x09%gs", "HEAD")
+	applyCheckoutReflogOutput(out, local)
 }
 
 func applyCheckoutReflog(out string, local []BranchInfo, idxByName map[string]int, nextOrder int) {
@@ -721,9 +903,18 @@ func BuildSortedPrefixTree(branches []BranchInfo, mode BranchSortMode) *PrefixNo
 		hasCurrent        bool
 		bestCheckoutOrder int
 		maxCommitUnix     int64
+		totalAhead        int
+		totalBehind       int
+		hasUnmerged       bool
 	}
 	root := &tmpNode{dirs: map[string]*tmpNode{}}
 	for _, info := range branches {
+		unmerged := !info.Current && !info.MergedIntoHead
+		root.totalAhead += info.Ahead
+		root.totalBehind += info.Behind
+		if unmerged {
+			root.hasUnmerged = true
+		}
 		parts := strings.Split(info.Name, "/")
 		cur := root
 		accum := ""
@@ -746,6 +937,11 @@ func BuildSortedPrefixTree(branches []BranchInfo, mode BranchSortMode) *PrefixNo
 			}
 			if info.CommitUnix > next.maxCommitUnix {
 				next.maxCommitUnix = info.CommitUnix
+			}
+			next.totalAhead += info.Ahead
+			next.totalBehind += info.Behind
+			if unmerged {
+				next.hasUnmerged = true
 			}
 			cur = next
 		}
@@ -879,6 +1075,9 @@ func BuildSortedPrefixTree(branches []BranchInfo, mode BranchSortMode) *PrefixNo
 			HasCurrent:        n.hasCurrent,
 			BestCheckoutOrder: n.bestCheckoutOrder,
 			MaxCommitUnix:     n.maxCommitUnix,
+			TotalAhead:        n.totalAhead,
+			TotalBehind:       n.totalBehind,
+			HasUnmerged:       n.hasUnmerged,
 			Dirs:              pubDirs,
 			Leaves:            leaves,
 			Items:             items,

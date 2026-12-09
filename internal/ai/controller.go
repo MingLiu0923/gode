@@ -597,18 +597,26 @@ func (m *Manager) SendPrompt(session *Session, backendID, prompt string, attachm
 			m.mu.Lock()
 			if asstIdx < len(session.Messages) {
 				session.Messages[asstIdx].Done = true
+				for bi := range session.Messages[asstIdx].Blocks {
+					if tb := session.Messages[asstIdx].Blocks[bi].Tool; tb != nil {
+						tb.Running = false
+					}
+				}
 			}
 			session.UpdatedAt = time.Now()
 			rt.Running = false
 			rt.cancel = nil
-			if len(rt.QueuedPrompts) > 0 && ctx.Err() == nil {
+			stillPresent := m.sessions[session.ID] == rt
+			if stillPresent && len(rt.QueuedPrompts) > 0 && ctx.Err() == nil {
 				nextQueued = rt.QueuedPrompts[0]
 				rt.QueuedPrompts = rt.QueuedPrompts[1:]
 			}
 			finalSnap := cloneSession(session)
 			m.mu.Unlock()
 
-			_ = m.store.Save(&finalSnap)
+			if stillPresent {
+				_ = m.store.Save(&finalSnap)
+			}
 			m.notify()
 
 			if nextQueued != "" {

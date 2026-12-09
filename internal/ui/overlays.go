@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"fmt"
 	"path/filepath"
 	"regexp"
@@ -10,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui/editor"
 
 	"gode/internal/engine"
+	"gode/internal/git"
 	"gode/internal/keymap"
 	"gode/internal/theme"
 )
@@ -209,6 +211,38 @@ func computeFindMatches(text, query string, caseSens, useRegex bool) ([]findMatc
 	hay := text
 	needle := query
 	if !caseSens {
+		// If text or query contains non-ASCII bytes, use Go's Unicode case-folding regex
+		// so returned byte offsets stay exact into the original buffer (avoids corruption
+		// on chars like 'İ' or 'K' whose lowercase UTF-8 byte length differs).
+		hasNonASCII := false
+		for i := 0; i < len(text); i++ {
+			if text[i] >= 0x80 {
+				hasNonASCII = true
+				break
+			}
+		}
+		if !hasNonASCII {
+			for i := 0; i < len(query); i++ {
+				if query[i] >= 0x80 {
+					hasNonASCII = true
+					break
+				}
+			}
+		}
+		if hasNonASCII {
+			re, err := regexp.Compile("(?i)" + regexp.QuoteMeta(query))
+			if err != nil {
+				return nil, err.Error()
+			}
+			locs := re.FindAllStringIndex(text, 2000)
+			out := make([]findMatchRange, 0, len(locs))
+			for _, loc := range locs {
+				if loc[1] > loc[0] {
+					out = append(out, findMatchRange{Start: loc[0], End: loc[1]})
+				}
+			}
+			return out, ""
+		}
 		hay = strings.ToLower(text)
 		needle = strings.ToLower(query)
 	}
@@ -239,6 +273,18 @@ func (a *App) openFindBar(withReplace bool) {
 
 // editorFindBar renders a sleek Winc-style floating Find & Replace card docked
 // top-right inside the editor canvas.
+type findMatchCacheEntry struct {
+	absPath  string
+	bufVer   uint64
+	query    string
+	caseSens bool
+	useRegex bool
+	matches  []findMatchRange
+	regexErr string
+}
+
+var findMatchCache findMatchCacheEntry
+
 func (a *App) editorFindBar(c *ui.Context, p theme.Palette, tab *editorTab) {
 	if !a.findBarOpen || tab == nil {
 		return
@@ -248,8 +294,29 @@ func (a *App) editorFindBar(c *ui.Context, p theme.Palette, tab *editorTab) {
 		return
 	}
 
-	text := tab.doc.Buffer.String()
-	matches, regexErr := computeFindMatches(text, a.findQuery, a.findCase, a.findRegex)
+	bufVer := tab.doc.Buffer.Version()
+	var matches []findMatchRange
+	var regexErr string
+	if findMatchCache.absPath == tab.doc.AbsPath &&
+		findMatchCache.bufVer == bufVer &&
+		findMatchCache.query == a.findQuery &&
+		findMatchCache.caseSens == a.findCase &&
+		findMatchCache.useRegex == a.findRegex {
+		matches = findMatchCache.matches
+		regexErr = findMatchCache.regexErr
+	} else {
+		text := tab.doc.Buffer.String()
+		matches, regexErr = computeFindMatches(text, a.findQuery, a.findCase, a.findRegex)
+		findMatchCache = findMatchCacheEntry{
+			absPath:  tab.doc.AbsPath,
+			bufVer:   bufVer,
+			query:    a.findQuery,
+			caseSens: a.findCase,
+			useRegex: a.findRegex,
+			matches:  matches,
+			regexErr: regexErr,
+		}
+	}
 	if len(matches) == 0 {
 		a.findMatchIdx = 0
 	} else if a.findMatchIdx >= len(matches) {
@@ -268,11 +335,14 @@ func (a *App) editorFindBar(c *ui.Context, p theme.Palette, tab *editorTab) {
 		tab.editor.Select(m.Start, m.End)
 	}
 
+	jumpedOnEnter := false
 	if len(matches) > 0 {
 		if c.Shortcut(ui.Shift, ui.KeyEnter) {
 			jumpToMatch(a.findMatchIdx - 1)
+			jumpedOnEnter = true
 		} else if c.Shortcut(0, ui.KeyEnter) {
 			jumpToMatch(a.findMatchIdx + 1)
+			jumpedOnEnter = true
 		}
 	}
 
@@ -296,12 +366,12 @@ func (a *App) editorFindBar(c *ui.Context, p theme.Palette, tab *editorTab) {
 				a.findReplaceOpen = !a.findReplaceOpen
 			}
 			prevQ := a.findQuery
-			sf := ui.SearchField(c, &a.findQuery).Grow(1).AutoFocus().Placeholder("在当前文件查找...")
-			if sf.Submitted() && len(matches) > 0 {
+			sf := ui.SearchField(c.Key("ed-find-input"), &a.findQuery).Grow(1).AutoFocus().Placeholder("在当前文件查找...")
+			if sf.Submitted() && !jumpedOnEnter && len(matches) > 0 {
 				jumpToMatch(a.findMatchIdx + 1)
 			}
 			if a.findQuery != prevQ && a.findQuery != "" {
-				nextMatches, _ := computeFindMatches(text, a.findQuery, a.findCase, a.findRegex)
+				nextMatches, _ := computeFindMatches(tab.doc.Buffer.String(), a.findQuery, a.findCase, a.findRegex)
 				if len(nextMatches) > 0 {
 					a.findMatchIdx = 0
 					tab.editor.Select(nextMatches[0].Start, nextMatches[0].End)
@@ -473,9 +543,70 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 			ID: "git-log", Category: "Git", Title: "打开 Git Log 分支树与提交图",
 			Shortcut: a.shortcutHint(keymap.ActionGitLog),
 			Run: func() {
-				a.showBottom = true
-				a.bottomTab = bottomGitLog
-				a.refreshGit()
+				a.openGitLogPanel()
+			},
+		},
+		{
+			ID: "git-pull", Category: "Git", Title: "Git 拉取更新 (Update / Pull)",
+			Shortcut: a.shortcutHint(keymap.ActionVcsPull),
+			Run: func() {
+				if a.gitStatus.IsRepo {
+					a.triggerGitPull("", git.PullStrategyAuto)
+				}
+			},
+		},
+		{
+			ID: "git-push", Category: "Git", Title: "Git 推送预览 (Push Commits...)",
+			Shortcut: a.shortcutHint(keymap.ActionVcsPush),
+			Run: func() {
+				if a.gitStatus.IsRepo {
+					a.openGitPushDialog("")
+				}
+			},
+		},
+		{
+			ID: "git-fetch", Category: "Git", Title: "Git 获取全部远程更新 (Fetch --all --prune)",
+			Shortcut: "",
+			Run: func() {
+				if a.gitStatus.IsRepo {
+					a.runGitOp("Git Fetch", func(ctx context.Context) error { return a.gitRepo.Fetch(ctx) })
+				}
+			},
+		},
+		{
+			ID: "git-stash-dialog", Category: "Git", Title: "Git 命名储藏更改 (Stash Changes...)",
+			Shortcut: "",
+			Run: func() {
+				if a.gitStatus.IsRepo {
+					a.openGitStashDialog()
+				}
+			},
+		},
+		{
+			ID: "git-undo-commit", Category: "Git", Title: "Git 撤销上次提交 (Undo Last Commit)",
+			Shortcut: "",
+			Run: func() {
+				if a.gitStatus.IsRepo {
+					a.undoLastCommitAction()
+				}
+			},
+		},
+		{
+			ID: "git-reflog", Category: "Git", Title: "Git 操作历史 / 后悔药 (Reflog)",
+			Shortcut: "",
+			Run: func() {
+				if a.gitStatus.IsRepo {
+					a.openGitReflogModal()
+				}
+			},
+		},
+		{
+			ID: "git-new-worktree", Category: "Git", Title: "新建 Git 工作树 (New Worktree...)",
+			Shortcut: "",
+			Run: func() {
+				if a.gitStatus.IsRepo {
+					a.openNewBranchForm(true)
+				}
 			},
 		},
 		{

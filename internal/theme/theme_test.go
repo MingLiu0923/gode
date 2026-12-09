@@ -124,6 +124,8 @@ func TestAll16BuiltinThemesValidAndAccessible(t *testing.T) {
 		}
 		if tt := p.BuildTerminalTheme(); tt == nil || tt.Background != p.CardBg {
 			t.Errorf("theme %q: BuildTerminalTheme invalid", tm.ID)
+		} else if cr := contrastRatio(tt.Palette[15], tt.Palette[0]); cr < 7.0 {
+			t.Errorf("theme %q: Terminal ANSI 15/0 contrast %.2f < 7.0 (WCAG AAA)", tm.ID, cr)
 		}
 	}
 }

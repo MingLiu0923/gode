@@ -1,6 +1,7 @@
 package theme
 
 import (
+	"math"
 	"strings"
 
 	"github.com/egoist/mygo/plugins/terminal"
@@ -213,10 +214,14 @@ func mixColor(fg, bg ui.Color, t float32) ui.Color {
 }
 
 func relativeLuminance(c ui.Color) float64 {
-	r := float64(c.R) / 255.0
-	g := float64(c.G) / 255.0
-	b := float64(c.B) / 255.0
-	return 0.2126*r + 0.7152*g + 0.0722*b
+	lin := func(u uint8) float64 {
+		v := float64(u) / 255.0
+		if v <= 0.03928 {
+			return v / 12.92
+		}
+		return math.Pow((v+0.055)/1.055, 2.4)
+	}
+	return 0.2126*lin(c.R) + 0.7152*lin(c.G) + 0.0722*lin(c.B)
 }
 
 func buildPalette(t wincTokens) Palette {
@@ -252,7 +257,7 @@ func buildPalette(t wincTokens) Palette {
 	}
 
 	onAccent := ui.Hex("#FFFFFF")
-	if relativeLuminance(t.accentFill) > 0.62 {
+	if relativeLuminance(t.accentFill) > 0.26 {
 		onAccent = ui.Hex("#14161A")
 	}
 
@@ -428,7 +433,7 @@ func Resolve(id ID, systemDark bool) Palette {
 	if systemDark {
 		return darkPalette()
 	}
-	return darkPalette()
+	return lightPalette()
 }
 
 // --- 8 Light Built-in Palettes ---
@@ -1067,7 +1072,7 @@ func (p Palette) BuildTerminalTheme() *terminal.Theme {
 			mixColor(ui.Hex("#000000"), p.Accent, 0.10),  // 12 bright blue
 			mixColor(ui.Hex("#000000"), p.AIViolet, 0.1), // 13 bright magenta
 			mixColor(ui.Hex("#000000"), p.SynType, 0.10), // 14 bright cyan
-			ui.Hex("#111318"), // 15 bright white
+			ui.Hex("#FAFAFA"), // 15 bright white (high contrast on ANSI black bg in vim/htop/tmux)
 		}
 	}
 	return &terminal.Theme{

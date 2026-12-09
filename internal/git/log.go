@@ -48,30 +48,42 @@ type GraphRow struct {
 
 // Commit describes one entry in the Git Log Commit Graph.
 type Commit struct {
-	SHA         string
-	FullSHA     string
-	Parents     []string
-	Children    []string        // Reverse child SHAs computed across the fetched commit set
-	Refs        []string        // Human-readable ref labels (backward-compatible)
-	Decorations []RefDecoration // Structured ref badges ("head", "local", "remote", "tag")
-	Subject     string
-	Body        string // Full commit body beyond subject
-	Author      string
-	AuthorEmail string
-	TimeAgo     string
-	DateISO     string // Author ISO-8601 timestamp
-	Lane        int    // Visual lane column index (matches Graph.Column)
-	Graph       GraphRow
+	SHA          string
+	FullSHA      string
+	Parents      []string
+	Children     []string        // Reverse child SHAs computed across the fetched commit set
+	Refs         []string        // Human-readable ref labels (backward-compatible)
+	Decorations  []RefDecoration // Structured ref badges ("head", "local", "remote", "tag")
+	Subject      string
+	Body         string // Full commit body beyond subject
+	Author       string
+	AuthorEmail  string
+	TimeAgo      string
+	DateISO      string // Author ISO-8601 timestamp
+	Lane         int    // Visual lane column index (matches Graph.Column)
+	Graph        GraphRow
+	InHead       bool   // reachable from current HEAD
+	CherryPicked bool   // patch-equivalent commit exists in current HEAD (git cherry '-')
+	Incoming     bool   // in HEAD..@{u} (remote update not yet pulled)
+	Outgoing     bool   // in @{u}..HEAD (local commit not yet pushed)
+	CherryState  string // "", "<", ">", "=" in Branch Compare mode
+}
+
+// IsMergedIntoHead reports whether this commit's changes are already present in
+// the current HEAD branch (either by direct ancestry or cherry-pick patch equivalence).
+func (c Commit) IsMergedIntoHead() bool {
+	return c.InHead || c.CherryPicked || c.CherryState == "=" || c.CherryState == "<"
 }
 
 // LogFilter configures rich commit log querying for LogFiltered.
 type LogFilter struct {
-	Query  string // Substring match against commit message or commit SHA prefix
-	Branch string // "", "ALL" = all refs; "--branches", "--remotes", "--tags", or specific branch/ref
-	Author string // Substring match against author name or email
-	Since  string // Relative or ISO date (e.g. "24 hours ago", "7 days ago", "30 days ago")
-	Path   string // Relative file or directory path filter
-	Limit  int    // Maximum number of commits (defaults to 60 if <= 0)
+	Query     string   // Substring match against commit message or commit SHA prefix
+	Branch    string   // "", "ALL" = all refs; "--branches", "--remotes", "--tags", or specific branch/ref
+	ExtraRefs []string // Additional refs to include alongside a specific Branch ref
+	Author    string   // Substring match against author name or email
+	Since     string   // Relative or ISO date (e.g. "24 hours ago", "7 days ago", "30 days ago")
+	Path      string   // Relative file or directory path filter
+	Limit     int      // Maximum number of commits (defaults to 60 if <= 0)
 }
 
 // CommitFile describes one changed file in a commit detail card.
@@ -131,10 +143,11 @@ func (r *Repo) DistinctAuthors(ctx context.Context, limit int) ([]string, error)
 	if scanLimit < 2000 {
 		scanLimit = 2000
 	}
-	out, err := r.run(ctx, "log", "--all", "-n", strconv.Itoa(scanLimit), "--format=%an")
+	out, err := r.run(ctx, "log", "--branches", "--remotes", "--tags", "HEAD", "-n", strconv.Itoa(scanLimit), "--format=%an")
 	if err != nil {
 		// Unborn repository with no commits yet is not an error for an author filter dropdown.
-		if strings.Contains(err.Error(), "does not have any commits") {
+		msg := err.Error()
+		if strings.Contains(msg, "does not have any commits") || strings.Contains(msg, "ambiguous argument 'HEAD'") {
 			return nil, nil
 		}
 		return nil, err
@@ -176,11 +189,21 @@ func (r *Repo) logInternal(ctx context.Context, filter LogFilter, follow bool) [
 	}
 
 	bf := strings.TrimSpace(filter.Branch)
+	hasExtraRefs := false
 	switch bf {
 	case "", "ALL":
-		args = append(args, "--all")
+		// Match IntelliJ IDEA's "All": include local branches, remote branches, tags, and HEAD
+		// (for detached HEAD), while excluding internal custom refs such as refs/stash,
+		// refs/notes/*, refs/original/*, or refs/agent-desk/checkpoints/*.
+		args = append(args, "--branches", "--remotes", "--tags", "HEAD")
 	default:
 		args = append(args, bf)
+		for _, extraRef := range filter.ExtraRefs {
+			if er := strings.TrimSpace(extraRef); er != "" {
+				args = append(args, er)
+				hasExtraRefs = true
+			}
+		}
 	}
 
 	hasIgnoreCase := false
@@ -208,6 +231,17 @@ func (r *Repo) logInternal(ctx context.Context, filter LogFilter, follow bool) [
 	var commits []Commit
 	if out, err := r.run(ctx, args...); err == nil {
 		commits = parseGitLogRecords(out)
+	} else if (bf == "" || bf == "ALL") && strings.Contains(err.Error(), "ambiguous argument 'HEAD'") {
+		// On an orphan/unborn HEAD where other branches exist, fall back to branches/remotes/tags without HEAD.
+		var fallbackArgs []string
+		for _, a := range args {
+			if a != "HEAD" {
+				fallbackArgs = append(fallbackArgs, a)
+			}
+		}
+		if out2, err2 := r.run(ctx, fallbackArgs...); err2 == nil {
+			commits = parseGitLogRecords(out2)
+		}
 	}
 
 	// If Query looks like a commit SHA prefix, also resolve that SHA directly so
@@ -262,6 +296,7 @@ func (r *Repo) logInternal(ctx context.Context, filter LogFilter, follow bool) [
 		commits[i].Graph = rows[i]
 		commits[i].Lane = rows[i].Column
 	}
+	r.annotateCommitStatus(ctx, commits, bf, hasExtraRefs)
 	return commits
 }
 
@@ -339,10 +374,12 @@ func parseDecorations(raw string) ([]string, []RefDecoration) {
 			name := strings.TrimPrefix(tok, "refs/tags/")
 			refs = append(refs, "tag: "+name)
 			decs = append(decs, RefDecoration{Name: name, Kind: "tag"})
+		case strings.HasPrefix(tok, "refs/"):
+			// Ignore non-branch internal namespaces (e.g. refs/stash, refs/notes/*, refs/agent-desk/*).
+			continue
 		default:
-			name := strings.TrimPrefix(tok, "refs/")
-			refs = append(refs, name)
-			decs = append(decs, RefDecoration{Name: name, Kind: "local"})
+			refs = append(refs, tok)
+			decs = append(decs, RefDecoration{Name: tok, Kind: "local"})
 		}
 	}
 	return refs, decs

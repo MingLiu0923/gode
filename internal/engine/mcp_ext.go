@@ -208,6 +208,9 @@ func (e *Engine) RunGoCheck(ctx context.Context, kind, pkg, root string) (*GoChe
 	if localPkg == "" {
 		localPkg = "./..."
 	}
+	if strings.HasPrefix(localPkg, "-") {
+		return nil, fmt.Errorf("invalid go package pattern %q", localPkg)
+	}
 	args := []string{kind}
 	if e.usesModReadonlyInDir(target.Dir) {
 		args = append(args, "-mod=readonly")

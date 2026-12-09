@@ -391,12 +391,13 @@ func (a *App) openProjectPicker() {
 
 func (a *App) pickFolderAndSwitch() {
 	a.projectPickerOpen = false
-	if a.win == nil {
+	win := a.win
+	if win == nil {
 		return
 	}
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-			Parent:      a.win,
+			Parent:      win,
 			Title:       "打开项目文件夹",
 			ButtonLabel: "打开",
 			Directory:   true,
@@ -405,7 +406,7 @@ func (a *App) pickFolderAndSwitch() {
 			return
 		}
 		target := filepath.Clean(paths[0])
-		a.win.Update(func() {
+		a.postUI(func() {
 			a.switchWorkspace(target)
 		})
 	}()
@@ -413,12 +414,13 @@ func (a *App) pickFolderAndSwitch() {
 
 func (a *App) pickFolderAndAddToWorkspace() {
 	a.projectPickerOpen = false
-	if a.win == nil {
+	win := a.win
+	if win == nil {
 		return
 	}
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-			Parent:      a.win,
+			Parent:      win,
 			Title:       a.tr("添加文件夹到当前工作区", "Add Folder to Workspace"),
 			ButtonLabel: a.tr("添加", "Add"),
 			Directory:   true,
@@ -427,7 +429,7 @@ func (a *App) pickFolderAndAddToWorkspace() {
 			return
 		}
 		target := filepath.Clean(paths[0])
-		a.win.Update(func() {
+		a.postUI(func() {
 			a.addFolderToWorkspace(target)
 		})
 	}()
@@ -599,12 +601,13 @@ func (a *App) removeFolderFromWorkspace(dir string) {
 
 func (a *App) pickFolderAndOpenNewWindow() {
 	a.projectPickerOpen = false
-	if a.win == nil {
+	win := a.win
+	if win == nil {
 		return
 	}
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-			Parent:      a.win,
+			Parent:      win,
 			Title:       "在新窗口中打开项目文件夹",
 			ButtonLabel: "新窗口打开",
 			Directory:   true,
@@ -613,7 +616,7 @@ func (a *App) pickFolderAndOpenNewWindow() {
 			return
 		}
 		target := filepath.Clean(paths[0])
-		a.win.Update(func() {
+		a.postUI(func() {
 			a.openWorkspaceInNewWindow(target)
 		})
 	}()
@@ -654,7 +657,7 @@ func (a *App) switchWorkspace(dir string) {
 		a.statusMsg = "无法打开目录: " + dir
 		return
 	}
-	if dir == filepath.Clean(a.eng.RootDir()) {
+	if a.eng != nil && git.SamePath(dir, a.eng.RootDir()) {
 		a.projectPickerOpen = false
 		return
 	}
@@ -665,6 +668,8 @@ func (a *App) switchWorkspace(dir string) {
 		return
 	}
 
+	a.stopAllTimers()
+	a.saveSession()
 	oldEng := a.eng
 	a.closeAllTerminals()
 
@@ -673,11 +678,18 @@ func (a *App) switchWorkspace(dir string) {
 	newEng.SetMCPPolicy(a.cfg.MCPMode, false)
 	a.bindEngineHooks(newEng)
 
-	// Reset workspace UI state cleanly
+	// Reset workspace UI state cleanly (including diff tabs, split pane, and Git Log state)
 	a.tabs = make(map[string]*editorTab)
 	a.openOrder = nil
 	a.tabMRU = nil
 	a.activeAbs = ""
+	a.provisionalAbs = ""
+	a.diffTabs = nil
+	a.activeDiffKey = ""
+	a.splitOpen = false
+	a.splitAbs = ""
+	a.splitOpenOrder = nil
+	a.splitEditor = nil
 	a.expandedDirs = make(map[string]bool)
 	a.treeSelectedDir = ""
 	a.treeSelected = make(map[string]bool)
@@ -698,25 +710,18 @@ func (a *App) switchWorkspace(dir string) {
 	a.renameOpen = false
 	a.quickFixOpen = false
 	a.projectPickerOpen = false
+	clear(a.mediaCache)
+	a.gitCommitMsg = ""
+	a.gitAmend = false
 	a.page = 0
 
 	a.gitRepo = git.NewRepo(dir)
-	a.activeGitRoot = dir
-	a.gitStatusByRoot = make(map[string]git.StatusSnapshot)
-	a.gitDiffResult = nil
-	a.gitBlameByFile = make(map[string][]git.BlameLine)
-	a.gitBlameLoading = make(map[string]bool)
+	a.activeGitRoot = a.gitRepo.Root()
+	a.resetGitStateForRepoSwitch(a.activeGitRoot, false)
 	a.resetAIForWorkspaceSwitch()
 
 	config.RecordRecentWorkspace(&a.cfg, dir)
 	a.persistSettings()
-
-	a.refreshFiles()
-	a.refreshGit()
-	a.scheduleGitAutoFetch()
-	if initial := pickInitialFile(a.files); initial != "" {
-		a.openFileTab(initial)
-	}
 
 	if a.win != nil {
 		a.win.SetTitle(fmt.Sprintf("Gode — %s", filepath.Base(dir)))
@@ -725,14 +730,52 @@ func (a *App) switchWorkspace(dir string) {
 		a.onWorkspaceSwitch(newEng)
 	}
 
-	// Configure multi-language LSPs (lazy on-demand start!) & FS watcher for the new
-	// workspace asynchronously; close old engine cleanly and release unused OS pages.
+	// Configure multi-language LSPs (lazy on-demand start!) before opening the initial file.
 	lspConfigs := a.cfg.BuildLSPConfigs()
 	newEng.ConfigureLSPs(lspConfigs)
 	a.applyFormatterConfig(newEng)
 	newEng.SetAutoStartLSP(true)
-	if activeTab := a.currentTab(); activeTab != nil && activeTab.doc != nil && !activeTab.doc.LargeFile && !activeTab.doc.BinaryFile {
-		newEng.EnsureLSPForDoc(activeTab.doc)
+
+	// Start progressive Git refresh immediately (Stage 1 status returns in ~30-60ms).
+	a.refreshGit()
+	a.scheduleGitAutoFetch()
+
+	// Walk workspace files off the UI thread when running with a window so large
+	// projects switch instantaneously without blocking rendering or Git updates.
+	if a.win == nil {
+		a.refreshFiles()
+		if initial := pickInitialFile(a.files); initial != "" {
+			a.openFileTab(initial)
+		}
+		if activeTab := a.currentTab(); activeTab != nil && activeTab.doc != nil && !activeTab.doc.LargeFile && !activeTab.doc.BinaryFile {
+			newEng.EnsureLSPForDoc(activeTab.doc)
+		}
+	} else {
+		a.files = nil
+		a.workspaceDirs = nil
+		invalidateTreeModTimeCache()
+		go func() {
+			files, listErr := newEng.ListFiles(context.Background(), "")
+			dirs := newEng.ListWorkspaceDirs()
+			a.postUI(func() {
+				if a.eng != newEng {
+					return
+				}
+				if listErr == nil {
+					a.files = files
+				}
+				a.workspaceDirs = dirs
+				invalidateTreeModTimeCache()
+				if len(a.openOrder) == 0 {
+					if initial := pickInitialFile(a.files); initial != "" {
+						a.openFileTab(initial)
+						if activeTab := a.currentTab(); activeTab != nil && activeTab.doc != nil && !activeTab.doc.LargeFile && !activeTab.doc.BinaryFile {
+							newEng.EnsureLSPForDoc(activeTab.doc)
+						}
+					}
+				}
+			})
+		}()
 	}
 	go func() {
 		if oldEng != nil {

@@ -195,6 +195,7 @@ type Engine struct {
 	cursorCol     int // 1-based
 
 	lspMu          sync.RWMutex
+	closed         bool
 	lspConfigs     map[string]lsp.ServerConfig
 	lspConfigOrd   []string
 	lspLangToKey   map[string]string
@@ -490,6 +491,10 @@ func (e *Engine) startLSPForEntry(ctx context.Context, cfg lsp.ServerConfig, roo
 
 	var prevClient *lsp.Client
 	e.lspMu.Lock()
+	if e.closed {
+		e.lspMu.Unlock()
+		return nil
+	}
 	if buildTags == "" {
 		if _, exists := e.lspConfigs[key]; !exists {
 			e.lspConfigOrd = append(e.lspConfigOrd, key)
@@ -827,6 +832,7 @@ func (e *Engine) Close() error {
 	}
 
 	e.lspMu.Lock()
+	e.closed = true
 	clients := make([]*lsp.Client, 0, len(e.lspEntries))
 	for _, ent := range e.lspEntries {
 		if ent.idleTimer != nil {
@@ -1980,6 +1986,9 @@ func (e *Engine) ReadFile(_ context.Context, path string, startLine, endLine int
 }
 
 func (e *Engine) EditFile(_ context.Context, req EditRequest) (*EditResult, error) {
+	if _, _, err := e.ensureWithinRoot(req.Path); err != nil {
+		return nil, err
+	}
 	doc, err := e.GetOrOpenDocument(req.Path)
 	if err != nil {
 		return nil, err
@@ -1988,9 +1997,8 @@ func (e *Engine) EditFile(_ context.Context, req EditRequest) (*EditResult, erro
 		return nil, fmt.Errorf("cannot edit binary file %s", doc.RelPath)
 	}
 
-	e.CapturePreEditSnapshot(doc.AbsPath)
-
 	if req.FullFile {
+		e.CapturePreEditSnapshot(doc.AbsPath)
 		doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: req.NewText})
 	} else {
 		if req.OldText == "" {
@@ -2001,6 +2009,7 @@ func (e *Engine) EditFile(_ context.Context, req EditRequest) (*EditResult, erro
 		if idx < 0 {
 			return nil, fmt.Errorf("old_text not found in %s", doc.RelPath)
 		}
+		e.CapturePreEditSnapshot(doc.AbsPath)
 		doc.Buffer.EditRemote(editor.Edit{
 			Start: idx,
 			End:   idx + len(req.OldText),
@@ -2028,6 +2037,9 @@ func (e *Engine) EditFile(_ context.Context, req EditRequest) (*EditResult, erro
 }
 
 func (e *Engine) SaveFile(_ context.Context, path string) error {
+	if _, _, err := e.ensureWithinRoot(path); err != nil {
+		return err
+	}
 	doc, err := e.GetOrOpenDocument(path)
 	if err != nil {
 		return err
@@ -2055,9 +2067,12 @@ func (e *Engine) saveDocument(doc *Document) error {
 	}
 	doc.Buffer.MarkSaved()
 	doc.Original.Reset(doc.Buffer.String())
+	doc.mu.Lock()
 	doc.SizeBytes = int64(sb.Len())
 	doc.LargeFile = IsLargeFile(doc.SizeBytes)
-	if !doc.LargeFile {
+	isLarge := doc.LargeFile
+	doc.mu.Unlock()
+	if !isLarge {
 		if client := e.getLSPForDoc(doc); client != nil {
 			_ = client.DidSave(doc.URI, doc.Buffer.String())
 		}
@@ -2224,7 +2239,7 @@ func (e *Engine) queryLocations(ctx context.Context, path string, line, col int,
 			RelPath: e.VirtualRelPath(abs),
 			Line:    l.Range.Start.Line + 1,
 			Col:     l.Range.Start.Character + 1,
-			Preview: readLinePreviewCached(fileLines, abs, l.Range.Start.Line),
+			Preview: e.readLinePreviewCached(fileLines, abs, l.Range.Start.Line),
 		})
 	}
 	return out, nil
@@ -3321,24 +3336,24 @@ func readLinePreview(absPath string, zeroLine int) string {
 	return strings.TrimSpace(lines[zeroLine])
 }
 
-func readLinePreviewCached(cache map[string][]string, absPath string, zeroLine int) string {
+func (e *Engine) readLinePreviewCached(cache map[string][]string, absPath string, zeroLine int) string {
 	if zeroLine < 0 {
 		return ""
 	}
 	lines, ok := cache[absPath]
 	if !ok {
-		data, err := os.ReadFile(absPath)
-		if err != nil {
+		text := e.readFileTextForSearch(absPath)
+		if text == "" {
 			cache[absPath] = nil
 			return ""
 		}
-		lines = strings.Split(string(data), "\n")
+		lines = strings.Split(text, "\n")
 		cache[absPath] = lines
 	}
 	if zeroLine >= len(lines) {
 		return ""
 	}
-	return strings.TrimSpace(lines[zeroLine])
+	return strings.TrimSpace(strings.TrimRight(lines[zeroLine], "\r"))
 }
 
 func isIgnoredBinaryExt(ext string) bool {

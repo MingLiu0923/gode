@@ -235,6 +235,17 @@ func (a *App) breakpointsModal(c *ui.Context, p theme.Palette) {
 	})
 }
 
+type bpPreviewCacheEntry struct {
+	path       string
+	line       int
+	radius     int
+	modTime    int64
+	lines      []string
+	startLine1 int
+}
+
+var bpPreviewCache bpPreviewCacheEntry
+
 func (a *App) breakpointPreviewLines(bp engine.Breakpoint, ctxRadius int) (lines []string, startLine1 int) {
 	var fullLines []string
 	if t, ok := a.tabs[bp.Path]; ok && t != nil && t.doc != nil && !t.doc.BinaryFile {
@@ -246,6 +257,13 @@ func (a *App) breakpointPreviewLines(bp engine.Breakpoint, ctxRadius int) (lines
 		}
 		return fullLines, start0 + 1
 	}
+	var mtime int64
+	if st, sErr := os.Stat(bp.Path); sErr == nil {
+		mtime = st.ModTime().UnixNano()
+	}
+	if bpPreviewCache.path == bp.Path && bpPreviewCache.line == bp.Line && bpPreviewCache.radius == ctxRadius && bpPreviewCache.modTime == mtime && len(bpPreviewCache.lines) > 0 {
+		return bpPreviewCache.lines, bpPreviewCache.startLine1
+	}
 	data, err := os.ReadFile(bp.Path)
 	if err != nil {
 		return []string{"(无法读取源文件)"}, bp.Line
@@ -253,8 +271,17 @@ func (a *App) breakpointPreviewLines(bp engine.Breakpoint, ctxRadius int) (lines
 	all := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
 	start0 := max(0, bp.Line-1-ctxRadius)
 	end0 := min(len(all)-1, bp.Line-1+ctxRadius)
+	var out []string
 	if start0 <= end0 {
-		return all[start0 : end0+1], start0 + 1
+		out = all[start0 : end0+1]
 	}
-	return nil, bp.Line
+	bpPreviewCache = bpPreviewCacheEntry{
+		path:       bp.Path,
+		line:       bp.Line,
+		radius:     ctxRadius,
+		modTime:    mtime,
+		lines:      out,
+		startLine1: start0 + 1,
+	}
+	return out, start0 + 1
 }

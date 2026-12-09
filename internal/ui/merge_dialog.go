@@ -9,6 +9,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 
 	"gode/internal/git"
@@ -17,6 +18,8 @@ import (
 )
 
 type ideaMergeUIState struct {
+	modalHandle       ui.Handle
+	needsModalFocus   bool
 	vScroll           ui.ScrollState
 	hScrollL          ui.ScrollState
 	hScrollM          ui.ScrollState
@@ -25,6 +28,8 @@ type ideaMergeUIState struct {
 	expandedGaps      map[int]bool
 	editHunk          int
 	editLine          int
+	editSaved         bool
+	redoStack         [][]git.MergeHunk
 	needsAutoScroll   bool
 }
 
@@ -73,7 +78,10 @@ func (a *App) openIdeaMergeModal(relPath string) {
 	st.expandedGaps = map[int]bool{}
 	st.editHunk = -1
 	st.editLine = -1
+	st.editSaved = false
+	st.redoStack = nil
 	st.needsAutoScroll = true
+	st.needsModalFocus = true
 	st.hScrollL.ScrollTo(0, 0, ui.Animation{})
 	st.hScrollM.ScrollTo(0, 0, ui.Animation{})
 	st.hScrollR.ScrollTo(0, 0, ui.Animation{})
@@ -125,22 +133,51 @@ func (a *App) pushIdeaMergeUndo() {
 		return
 	}
 	a.ideaMergeUndo = append(a.ideaMergeUndo, cloneMergeHunks(a.ideaMergeFile.Hunks))
-	if len(a.ideaMergeUndo) > 40 {
+	if len(a.ideaMergeUndo) > 50 {
 		a.ideaMergeUndo = a.ideaMergeUndo[1:]
 	}
+	st := a.ideaMergeState()
+	st.redoStack = nil
 }
 
 func (a *App) ideaMergeUndoStep() {
 	if a.ideaMergeFile == nil || len(a.ideaMergeUndo) == 0 {
+		a.statusMsg = a.tr("没有可撤销的合并操作", "Nothing to undo in merge")
 		return
 	}
 	st := a.ideaMergeState()
 	st.editHunk = -1
 	st.editLine = -1
+	st.editSaved = false
+	st.needsModalFocus = true
+	st.redoStack = append(st.redoStack, cloneMergeHunks(a.ideaMergeFile.Hunks))
+	if len(st.redoStack) > 50 {
+		st.redoStack = st.redoStack[1:]
+	}
 	last := a.ideaMergeUndo[len(a.ideaMergeUndo)-1]
 	a.ideaMergeUndo = a.ideaMergeUndo[:len(a.ideaMergeUndo)-1]
 	a.ideaMergeFile.Hunks = last
 	a.statusMsg = a.tr("↩ 已撤销上一步合并操作", "↩ Undid last merge action")
+}
+
+func (a *App) ideaMergeRedoStep() {
+	st := a.ideaMergeState()
+	if a.ideaMergeFile == nil || len(st.redoStack) == 0 {
+		a.statusMsg = a.tr("没有可重做的合并操作", "Nothing to redo in merge")
+		return
+	}
+	st.editHunk = -1
+	st.editLine = -1
+	st.editSaved = false
+	st.needsModalFocus = true
+	a.ideaMergeUndo = append(a.ideaMergeUndo, cloneMergeHunks(a.ideaMergeFile.Hunks))
+	if len(a.ideaMergeUndo) > 50 {
+		a.ideaMergeUndo = a.ideaMergeUndo[1:]
+	}
+	next := st.redoStack[len(st.redoStack)-1]
+	st.redoStack = st.redoStack[:len(st.redoStack)-1]
+	a.ideaMergeFile.Hunks = next
+	a.statusMsg = a.tr("↪ 已重做合并操作", "↪ Redid merge action")
 }
 
 func (a *App) ideaMergeResetAll() {
@@ -150,6 +187,8 @@ func (a *App) ideaMergeResetAll() {
 	st := a.ideaMergeState()
 	st.editHunk = -1
 	st.editLine = -1
+	st.editSaved = false
+	st.needsModalFocus = true
 	a.pushIdeaMergeUndo()
 	a.ideaMergeFile.Hunks = cloneMergeHunks(a.ideaMergeInitial)
 	a.statusMsg = a.tr("↺ 已重置中间合并结果回初始 Base 状态", "↺ Reset merge result to Base")
@@ -166,6 +205,8 @@ func (a *App) ideaMergeApplySide(hunkIdx int, side, op string) {
 	st := a.ideaMergeState()
 	st.editHunk = -1
 	st.editLine = -1
+	st.editSaved = false
+	st.needsModalFocus = true
 	a.pushIdeaMergeUndo()
 	h := &a.ideaMergeFile.Hunks[hunkIdx]
 	if op == "ignore" {
@@ -212,6 +253,8 @@ func (a *App) ideaResolveSimpleConflicts() {
 	st := a.ideaMergeState()
 	st.editHunk = -1
 	st.editLine = -1
+	st.editSaved = false
+	st.needsModalFocus = true
 	a.pushIdeaMergeUndo()
 	for i := range a.ideaMergeFile.Hunks {
 		h := &a.ideaMergeFile.Hunks[i]
@@ -246,6 +289,8 @@ func (a *App) ideaAcceptAll(side string) {
 	st := a.ideaMergeState()
 	st.editHunk = -1
 	st.editLine = -1
+	st.editSaved = false
+	st.needsModalFocus = true
 	a.pushIdeaMergeUndo()
 	for i := range a.ideaMergeFile.Hunks {
 		h := &a.ideaMergeFile.Hunks[i]
@@ -280,7 +325,27 @@ func (a *App) conflictsDialogModal(c *ui.Context, p theme.Palette) {
 		return
 	}
 	wincDialog(c, p, &a.conflictsModalOpen, 660, 0, true, func() {
-		ui.Column(c).FillWidth().Children(func() {
+		root := ui.Column(c.Key("cfd-root")).FillWidth()
+		if len(a.gitStatus.Conflicts) > 0 {
+			selIdx := 0
+			for i, cf := range a.gitStatus.Conflicts {
+				if cf.RelPath == a.cfSelectedRel {
+					selIdx = i
+					break
+				}
+			}
+			if root.OverlayShortcut(0, ui.KeyDown) {
+				selIdx = (selIdx + 1) % len(a.gitStatus.Conflicts)
+				a.cfSelectedRel = a.gitStatus.Conflicts[selIdx].RelPath
+			} else if root.OverlayShortcut(0, ui.KeyUp) {
+				selIdx = (selIdx - 1 + len(a.gitStatus.Conflicts)) % len(a.gitStatus.Conflicts)
+				a.cfSelectedRel = a.gitStatus.Conflicts[selIdx].RelPath
+			} else if root.OverlayShortcut(0, ui.KeyEnter) {
+				a.openIdeaMergeModal(a.gitStatus.Conflicts[selIdx].RelPath)
+				return
+			}
+		}
+		root.Children(func() {
 			ui.Row(c).Height(42).Padding(0, 14).Gap(8).AlignItems(ui.Center).Background(p.GroupBg).
 				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 				theme.DrawIcon(c, theme.IconAlert, 14, p.Error)
@@ -524,9 +589,6 @@ func (a *App) ideaMergeModal(c *ui.Context, p theme.Palette) {
 		return
 	}
 	st := a.ideaMergeState()
-	if st.editHunk < 0 && c.Shortcut(ui.Cmd, ui.KeyZ) {
-		a.ideaMergeUndoStep()
-	}
 
 	mf := a.ideaMergeFile
 	conflictsCnt, simpleCnt := 0, 0
@@ -585,8 +647,160 @@ func (a *App) ideaMergeModal(c *ui.Context, p theme.Palette) {
 		scrollToHunk(navHunks[0], false)
 	}
 
-	wincDialog(c, p, &a.ideaMergeOpen, 1340, 800, true, func() {
-		ui.Column(c).Fill().Background(p.CardBg).Children(func() {
+	focusedHunk := -1
+	if len(navHunks) > 0 && a.ideaMergeFocusIdx >= 0 && a.ideaMergeFocusIdx < len(navHunks) {
+		focusedHunk = navHunks[a.ideaMergeFocusIdx]
+	}
+
+	applyResolved := func() {
+		if mf == nil {
+			return
+		}
+		if conflictsCnt > 0 {
+			a.statusMsg = fmt.Sprintf(a.tr("还有 %d 处红色冲突未处理，请先采纳或忽略", "%d conflict(s) still unresolved"), conflictsCnt)
+			if len(navHunks) > 0 {
+				a.ideaMergeFocusIdx = 0
+				scrollToHunk(navHunks[0], true)
+			}
+			return
+		}
+		rel := mf.RelPath
+		content := mf.RenderResult()
+		a.ideaMergeOpen = false
+		a.runGitOp(a.tr("标记已解决 ", "Resolve ")+filepath.Base(rel), func(ctx context.Context) error {
+			return a.gitRepo.SaveResolved(ctx, rel, content)
+		})
+	}
+
+	stepConflict := func(delta int) {
+		if mf == nil || len(navHunks) == 0 {
+			return
+		}
+		st.editHunk = -1
+		st.editLine = -1
+		st.editSaved = false
+		st.needsModalFocus = true
+		a.ideaMergeFocusIdx = (a.ideaMergeFocusIdx + delta + len(navHunks)) % len(navHunks)
+		scrollToHunk(navHunks[a.ideaMergeFocusIdx], true)
+	}
+
+	// Register shortcuts INSIDE the Modal overlay (via OverlayShortcut + modalHandle.OnShortcut)
+	// because mygo's .Modal() blocks window-level c.Shortcut() outside the modal subtree, and
+	// macOS RoleEditMenu routes Cmd+Z / Shift+Cmd+Z / Cmd+C via the focused element's shortcut chain.
+	didUndo, didRedo, didCopy := false, false, false
+	doUndo := func() {
+		if !didUndo {
+			didUndo = true
+			a.ideaMergeUndoStep()
+		}
+	}
+	doRedo := func() {
+		if !didRedo {
+			didRedo = true
+			a.ideaMergeRedoStep()
+		}
+	}
+	doCopyFocused := func() {
+		if didCopy || mf == nil || focusedHunk < 0 || focusedHunk >= len(mf.Hunks) {
+			return
+		}
+		didCopy = true
+		txt := strings.Join(mf.Hunks[focusedHunk].ResultLines, "\n")
+		c.WriteClipboard(txt)
+		a.notifyToast(a.tr("已复制合并块代码", "Copied Merge Block"), fmt.Sprintf(a.tr("%d 行", "%d line(s)"), len(mf.Hunks[focusedHunk].ResultLines)), "info")
+	}
+
+	vw, vh := a.viewportSize(c)
+	dlgW := min(float32(1340), max(float32(760), vw-48))
+	dlgH := min(float32(800), max(float32(480), vh-48))
+
+	shadowAlpha := float32(0.44)
+	tintAlpha := float32(0.88)
+	if !p.Dark {
+		shadowAlpha = 0.16
+		tintAlpha = 0.90
+	}
+
+	ui.Overlay(c, func() {
+		back := ui.Box(c.Key("im-backdrop")).Absolute().Left(0).Top(0).Right(0).Bottom(0).
+			Center().Modal().Background(ui.RGBA(0, 0, 0, 0.36))
+		if back.OverlayShortcut(0, ui.KeyEscape) {
+			if st.editHunk >= 0 {
+				// First Escape exits inline line edit cleanly without discarding merge progress.
+				st.editHunk = -1
+				st.editLine = -1
+				st.editSaved = false
+				st.needsModalFocus = true
+			} else {
+				a.ideaMergeOpen = false
+				return
+			}
+		}
+		if back.OverlayShortcut(ui.Cmd, ui.KeyS) || back.OverlayShortcut(ui.Cmd, ui.KeyEnter) {
+			st.editHunk = -1
+			st.editLine = -1
+			st.editSaved = false
+			applyResolved()
+			if !a.ideaMergeOpen {
+				return
+			}
+		}
+		if st.editHunk < 0 {
+			if back.OverlayShortcut(ui.Cmd|ui.Shift, ui.KeyZ) || back.OverlayShortcut(ui.Cmd, ui.KeyY) {
+				doRedo()
+			} else if back.OverlayShortcut(ui.Cmd, ui.KeyZ) {
+				doUndo()
+			} else if back.OverlayShortcut(ui.Cmd, ui.KeyC) {
+				doCopyFocused()
+			}
+			if back.OverlayShortcut(0, ui.KeyF7) || back.OverlayShortcut(ui.Alt, ui.KeyDown) || back.OverlayShortcut(ui.Cmd, ui.KeyDown) {
+				stepConflict(1)
+			} else if back.OverlayShortcut(ui.Shift, ui.KeyF7) || back.OverlayShortcut(ui.Alt, ui.KeyUp) || back.OverlayShortcut(ui.Cmd, ui.KeyUp) {
+				stepConflict(-1)
+			}
+			if mf != nil && focusedHunk >= 0 && focusedHunk < len(mf.Hunks) {
+				fh := &mf.Hunks[focusedHunk]
+				if back.OverlayShortcut(ui.Alt, ui.KeyRight) || back.OverlayShortcut(ui.Ctrl, ui.KeyRight) {
+					if fh.LeftState == git.SidePending {
+						a.ideaMergeApplySide(focusedHunk, "left", "accept")
+					}
+				} else if back.OverlayShortcut(ui.Alt, ui.KeyLeft) || back.OverlayShortcut(ui.Ctrl, ui.KeyLeft) {
+					if fh.RightState == git.SidePending {
+						a.ideaMergeApplySide(focusedHunk, "right", "accept")
+					}
+				} else if back.OverlayShortcut(ui.Alt, ui.KeyBackspace) {
+					if fh.LeftState == git.SidePending {
+						a.ideaMergeApplySide(focusedHunk, "left", "ignore")
+					} else if fh.RightState == git.SidePending {
+						a.ideaMergeApplySide(focusedHunk, "right", "ignore")
+					}
+				}
+			}
+			if back.OverlayShortcut(ui.Cmd|ui.Alt, ui.KeyR) {
+				a.ideaResolveSimpleConflicts()
+			}
+		}
+		if back.Clicked() {
+			a.ideaMergeOpen = false
+			return
+		}
+		panel := ui.Column(c.Key("im-panel")).Bind(&st.modalHandle).Focusable().
+			Width(dlgW).Height(dlgH).Padding(0).Radius(theme.RadiusIsland).
+			Material(glass.Glass{Tint: p.PopupBg.Alpha(tintAlpha), Clarity: 0.35}).
+			BorderWidth(1).BorderColor(p.PopupBorder).Clip().
+			Shadow(0, 14, 38, 0, ui.RGBA(0, 0, 0, shadowAlpha)).
+			Transition(theme.DialogTransition()).Background(p.CardBg)
+		if st.needsModalFocus && st.editHunk < 0 {
+			st.needsModalFocus = false
+			st.modalHandle.Focus(c)
+		}
+		if st.editHunk < 0 {
+			st.modalHandle.OnShortcut(c, ui.Cmd, ui.KeyZ, doUndo)
+			st.modalHandle.OnShortcut(c, ui.Cmd|ui.Shift, ui.KeyZ, doRedo)
+			st.modalHandle.OnShortcut(c, ui.Cmd, ui.KeyY, doRedo)
+			st.modalHandle.OnShortcut(c, ui.Cmd, ui.KeyC, doCopyFocused)
+		}
+		panel.Children(func() {
 			// 1. Titlebar
 			ui.Row(c).Height(40).Padding(0, 14).Gap(8).AlignItems(ui.Center).Background(p.GroupBg).
 				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
@@ -615,7 +829,7 @@ func (a *App) ideaMergeModal(c *ui.Context, p theme.Palette) {
 				}
 			})
 
-			// 2. IDEA Top Merge Toolbar (single clean Undo/Reset, conflict jump ↑/↓, collapse unchanged)
+			// 2. IDEA Top Merge Toolbar (Magic Wand, conflict jump ↑/↓, collapse, Undo/Redo/Reset)
 			ui.Row(c).Height(36).Padding(0, 12).Gap(6).AlignItems(ui.Center).Background(p.CardBg).
 				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 				if wincPillBtn(c, p, "im-wand", a.tr("✨ 自动解决简单变更", "✨ Resolve Simple"), simpleCnt > 0) {
@@ -627,14 +841,12 @@ func (a *App) ideaMergeModal(c *ui.Context, p theme.Palette) {
 					if conflictsCnt == 0 {
 						navLabel = fmt.Sprintf(a.tr("变更 %d/%d", "Change %d/%d"), a.ideaMergeFocusIdx+1, len(navHunks))
 					}
-					if wincIconBtn(c, p, "im-prev", theme.IconPush, 22, false, len(navHunks) == 0, a.tr("上一处冲突/变更", "Previous Conflict/Change")) {
-						a.ideaMergeFocusIdx = (a.ideaMergeFocusIdx - 1 + len(navHunks)) % len(navHunks)
-						scrollToHunk(navHunks[a.ideaMergeFocusIdx], true)
+					if wincIconBtn(c, p, "im-prev", theme.IconPush, 22, false, len(navHunks) == 0, a.tr("上一处冲突/变更 (⇧F7 / ⌥↑)", "Previous Conflict/Change (⇧F7 / ⌥↑)")) {
+						stepConflict(-1)
 					}
 					ui.Text(c, navLabel).FontSize(11).Bold().TextColor(p.TextMuted).FontFeatures("tnum").SingleLine()
-					if wincIconBtn(c, p, "im-next", theme.IconPull, 22, false, len(navHunks) == 0, a.tr("下一处冲突/变更", "Next Conflict/Change")) {
-						a.ideaMergeFocusIdx = (a.ideaMergeFocusIdx + 1) % len(navHunks)
-						scrollToHunk(navHunks[a.ideaMergeFocusIdx], true)
+					if wincIconBtn(c, p, "im-next", theme.IconPull, 22, false, len(navHunks) == 0, a.tr("下一处冲突/变更 (F7 / ⌥↓)", "Next Conflict/Change (F7 / ⌥↓)")) {
+						stepConflict(1)
 					}
 					wincSep(c, p)
 				}
@@ -660,6 +872,13 @@ func (a *App) ideaMergeModal(c *ui.Context, p theme.Palette) {
 				}
 				if wincPillBtn(c, p, "im-undo-top", undoLbl, false) {
 					a.ideaMergeUndoStep()
+				}
+				redoLbl := a.tr("↪ 重做", "↪ Redo")
+				if len(st.redoStack) > 0 {
+					redoLbl = fmt.Sprintf(a.tr("↪ 重做 (%d)", "↪ Redo (%d)"), len(st.redoStack))
+				}
+				if wincPillBtn(c, p, "im-redo-top", redoLbl, false) {
+					a.ideaMergeRedoStep()
 				}
 				if wincPillBtn(c, p, "im-reset-top", a.tr("↺ 重置", "↺ Reset"), false) {
 					a.ideaMergeResetAll()
@@ -712,36 +931,28 @@ func (a *App) ideaMergeModal(c *ui.Context, p theme.Palette) {
 			})
 
 			// 4. Synchronized 3-Pane Body + Right-Edge Overview Bar
-			focusedHunk := -1
-			if len(navHunks) > 0 && a.ideaMergeFocusIdx >= 0 && a.ideaMergeFocusIdx < len(navHunks) {
-				focusedHunk = navHunks[a.ideaMergeFocusIdx]
-			}
 			a.renderIdeaMergeBody(c, p, mf, st, plan, font, focusedHunk)
 
-			// 5. Footer Bar
+			// 5. Footer Bar (status + keyboard shortcut cheatsheet + Apply button)
 			ui.Row(c).Height(44).Shrink(0).Padding(0, 14).Gap(10).AlignItems(ui.Center).Background(p.GroupBg).
 				BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
-				if conflictsCnt > 0 {
-					ui.Textf(c, a.tr("● 剩余 %d 处红色冲突（点左 » 后右侧仍可点 « 追加保留两侧，或点 × 忽略）", "● %d conflict(s) remaining (click » / « sequentially to keep both, or × to ignore)"), conflictsCnt).
-						FontSize(11.5).Bold().TextColor(p.Error).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-				} else {
-					ui.Text(c, a.tr("✓ 0 处冲突，点击右侧「应用并标记为已解决」写入文件并 git add", "✓ 0 conflicts — click Apply to write file and mark resolved")).
-						FontSize(11.5).Bold().TextColor(p.GitAdd).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-				}
+				ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+					if conflictsCnt > 0 {
+						ui.Textf(c, a.tr("● 剩余 %d 处红色冲突（点 » / « 可先后追加保留两侧，或点 × 忽略）", "● %d conflict(s) remaining (click » / « sequentially to keep both, or × to ignore)"), conflictsCnt).
+							FontSize(11).Bold().TextColor(p.Error).SingleLine().Ellipsis("…")
+					} else {
+						ui.Text(c, a.tr("✓ 0 处冲突，按 ⌘↵ / ⌘S 或点击右侧「应用」写入并标记已解决", "✓ 0 conflicts — press ⌘↵ / ⌘S or click Apply to save & resolve")).
+							FontSize(11).Bold().TextColor(p.GitAdd).SingleLine().Ellipsis("…")
+					}
+					ui.Text(c, fmt.Sprintf(a.tr("%s 撤销 · %s 重做 · F7/⇧F7 切换冲突 · ⌥→/⌥← 采纳左/右 · %s 复制当前块 · ⇧↵ 插入新行", "%s Undo · %s Redo · F7/⇧F7 Next/Prev · ⌥→/⌥← Accept L/R · %s Copy block · ⇧↵ New line"),
+						keymap.DisplayStroke("⌘Z"), keymap.DisplayStroke("⇧⌘Z"), keymap.DisplayStroke("⌘C"))).
+						FontSize(9.5).TextColor(p.TextDim).SingleLine().Ellipsis("…")
+				})
 				if wincPillBtn(c, p, "im-cancel", a.tr("取消", "Cancel"), false) {
 					a.ideaMergeOpen = false
 				}
-				if wincPillBtn(c, p, "im-apply", a.tr("应用并标记为已解决 (Apply)", "Apply & Mark Resolved"), conflictsCnt == 0) {
-					if conflictsCnt > 0 {
-						a.statusMsg = fmt.Sprintf(a.tr("还有 %d 处红色冲突未处理，请先采纳或忽略", "%d conflict(s) still unresolved"), conflictsCnt)
-						return
-					}
-					rel := mf.RelPath
-					content := mf.RenderResult()
-					a.ideaMergeOpen = false
-					a.runGitOp(a.tr("标记已解决 ", "Resolve ")+filepath.Base(rel), func(ctx context.Context) error {
-						return a.gitRepo.SaveResolved(ctx, rel, content)
-					})
+				if wincPillBtn(c, p, "im-apply", fmt.Sprintf(a.tr("应用并标记已解决 (%s)", "Apply & Resolve (%s)"), keymap.DisplayStroke("⌘↵")), conflictsCnt == 0) {
+					applyResolved()
 				}
 			})
 		})
@@ -867,7 +1078,7 @@ func (a *App) renderIdeaMergeBody(
 							renderCtxCode("mla", plan.ctxAfter, plan.lMinW)
 						})
 					})
-					ui.Column(c).Width(38).Shrink(0).BorderWidth(0, 0, 0, 1).BorderColor(p.Border.Alpha(0.5)).Children(func() {
+					ui.Column(c).Width(46).Shrink(0).BorderWidth(0, 0, 0, 1).BorderColor(p.Border.Alpha(0.5)).Children(func() {
 						ln := 1
 						for hi, h := range mf.Hunks {
 							ln = renderCtxGutter(fmt.Sprintf("mlg-%d", hi), plan.ctxBefore[hi], ln)
@@ -922,7 +1133,7 @@ func (a *App) renderIdeaMergeBody(
 
 				// 3. CENTER RESULT PANE (Left-pinned Gutter + Horizontal-scroll Syntax-highlighted / Click-to-Edit Code)
 				ui.Row(c).Grow(1.15).MinWidth(0).AlignItems(ui.Start).Children(func() {
-					ui.Column(c).Width(38).Shrink(0).BorderWidth(0, 1, 0, 0).BorderColor(p.Border.Alpha(0.5)).Children(func() {
+					ui.Column(c).Width(46).Shrink(0).BorderWidth(0, 1, 0, 0).BorderColor(p.Border.Alpha(0.5)).Children(func() {
 						ln := 1
 						for hi := range mf.Hunks {
 							h := &mf.Hunks[hi]
@@ -972,6 +1183,7 @@ func (a *App) renderIdeaMergeBody(
 										h.ResultLines = []string{""}
 										st.editHunk = hi
 										st.editLine = 0
+										st.editSaved = true
 									}
 								} else {
 									for mi := range h.ResultLines {
@@ -995,17 +1207,47 @@ func (a *App) renderIdeaMergeBody(
 													Background(ui.Transparent).BorderWidth(0).
 													Label(a.tr("编辑合并结果", "Edit merge result"))
 												if h.ResultLines[lineI] != prev {
-													snap := cloneMergeHunks(mf.Hunks)
-													snap[hunkI].ResultLines[lineI] = prev
-													a.ideaMergeUndo = append(a.ideaMergeUndo, snap)
-													if len(a.ideaMergeUndo) > 40 {
-														a.ideaMergeUndo = a.ideaMergeUndo[1:]
+													if !st.editSaved {
+														snap := cloneMergeHunks(mf.Hunks)
+														snap[hunkI].ResultLines[lineI] = prev
+														a.ideaMergeUndo = append(a.ideaMergeUndo, snap)
+														if len(a.ideaMergeUndo) > 50 {
+															a.ideaMergeUndo = a.ideaMergeUndo[1:]
+														}
+														st.redoStack = nil
+														st.editSaved = true
 													}
 													a.statusMsg = fmt.Sprintf(a.tr("已手工编辑合并结果（%s 可撤销）", "Edited merge result (%s to undo)"), keymap.DisplayStroke("⌘Z"))
 												}
-												if inp.Submitted() || c.Shortcut(0, ui.KeyEscape) {
+												if inp.Shortcut(ui.Shift, ui.KeyEnter) || row.OverlayShortcut(ui.Shift, ui.KeyEnter) {
+													a.pushIdeaMergeUndo()
+													next := make([]string, 0, len(h.ResultLines)+1)
+													next = append(next, h.ResultLines[:lineI+1]...)
+													next = append(next, "")
+													next = append(next, h.ResultLines[lineI+1:]...)
+													h.ResultLines = next
+													st.editLine = lineI + 1
+													st.editSaved = true
+												} else if (inp.Shortcut(0, ui.KeyDown) || row.OverlayShortcut(0, ui.KeyDown)) && lineI+1 < len(h.ResultLines) {
+													st.editLine = lineI + 1
+													st.editSaved = false
+												} else if (inp.Shortcut(0, ui.KeyUp) || row.OverlayShortcut(0, ui.KeyUp)) && lineI > 0 {
+													st.editLine = lineI - 1
+													st.editSaved = false
+												} else if h.ResultLines[lineI] == "" && len(h.ResultLines) > 1 && (inp.Shortcut(0, ui.KeyBackspace) || row.OverlayShortcut(0, ui.KeyBackspace)) {
+													a.pushIdeaMergeUndo()
+													h.ResultLines = append(h.ResultLines[:lineI], h.ResultLines[lineI+1:]...)
+													if lineI > 0 {
+														st.editLine = lineI - 1
+													} else {
+														st.editLine = 0
+													}
+													st.editSaved = true
+												} else if inp.Submitted() {
 													st.editHunk = -1
 													st.editLine = -1
+													st.editSaved = false
+													st.needsModalFocus = true
 												}
 											})
 										} else {
@@ -1016,9 +1258,42 @@ func (a *App) renderIdeaMergeBody(
 											row.Children(func() {
 												renderSyntaxDiffLineNamed(c, p, langName, tok, h.ResultLines[lineI], nil, ui.Transparent, font)
 											})
+											row.ContextMenu(func(m *ui.Menu) {
+												if m.Item(a.tr("编辑此行", "Edit This Line")).Chosen() {
+													st.editHunk = hunkI
+													st.editLine = lineI
+													st.editSaved = false
+												}
+												if m.Item(a.tr("在下方插入新行", "Insert Line Below")).Chosen() {
+													a.pushIdeaMergeUndo()
+													next := make([]string, 0, len(h.ResultLines)+1)
+													next = append(next, h.ResultLines[:lineI+1]...)
+													next = append(next, "")
+													next = append(next, h.ResultLines[lineI+1:]...)
+													h.ResultLines = next
+													st.editHunk = hunkI
+													st.editLine = lineI + 1
+													st.editSaved = true
+												}
+												if m.Item(a.tr("复制此块合并结果 (⌘C)", "Copy Result Block (⌘C)")).Chosen() {
+													c.WriteClipboard(strings.Join(h.ResultLines, "\n"))
+													a.notifyToast(a.tr("已复制合并块代码", "Copied Merge Block"), fmt.Sprintf(a.tr("%d 行", "%d line(s)"), len(h.ResultLines)), "info")
+												}
+												if len(h.Left) > 0 {
+													if m.Item(a.tr("复制左侧代码块", "Copy Left Block")).Chosen() {
+														c.WriteClipboard(strings.Join(h.Left, "\n"))
+													}
+												}
+												if len(h.Right) > 0 {
+													if m.Item(a.tr("复制右侧代码块", "Copy Right Block")).Chosen() {
+														c.WriteClipboard(strings.Join(h.Right, "\n"))
+													}
+												}
+											})
 											if row.Clicked() {
 												st.editHunk = hunkI
 												st.editLine = lineI
+												st.editSaved = false
 											}
 										}
 									}
@@ -1066,7 +1341,7 @@ func (a *App) renderIdeaMergeBody(
 
 				// 5. RIGHT PANE (Remote / Theirs): Left-pinned Gutter + Horizontal-scroll Code
 				ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Start).Children(func() {
-					ui.Column(c).Width(38).Shrink(0).BorderWidth(0, 1, 0, 0).BorderColor(p.Border.Alpha(0.5)).Children(func() {
+					ui.Column(c).Width(46).Shrink(0).BorderWidth(0, 1, 0, 0).BorderColor(p.Border.Alpha(0.5)).Children(func() {
 						ln := 1
 						for hi, h := range mf.Hunks {
 							ln = renderCtxGutter(fmt.Sprintf("mrg-%d", hi), plan.ctxBefore[hi], ln)

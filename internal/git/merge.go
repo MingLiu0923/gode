@@ -2,6 +2,7 @@ package git
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -288,7 +289,10 @@ func (mf *MergeFile) RenderResult() string {
 
 // SaveResolved writes mergedContent to relPath and stages it via `git add`.
 func (r *Repo) SaveResolved(ctx context.Context, relPath, mergedContent string) error {
-	abs := filepath.Join(r.root, filepath.FromSlash(relPath))
+	abs, err := safeRepoFilePath(r.root, relPath)
+	if err != nil {
+		return err
+	}
 	if err := os.WriteFile(abs, []byte(mergedContent), 0o644); err != nil {
 		return err
 	}
@@ -298,9 +302,14 @@ func (r *Repo) SaveResolved(ctx context.Context, relPath, mergedContent string) 
 // ResolveSideQuickly resolves a conflicted file directly with "ours" or "theirs"
 // (matching IDEA Conflicts dialog's Accept Yours / Accept Theirs buttons).
 func (r *Repo) ResolveSideQuickly(ctx context.Context, relPath, side string) error {
-	flag := "--ours"
-	if side == "theirs" {
+	var flag string
+	switch side {
+	case "ours":
+		flag = "--ours"
+	case "theirs":
 		flag = "--theirs"
+	default:
+		return fmt.Errorf("invalid conflict resolution side %q (must be ours or theirs)", side)
 	}
 	if _, err := r.run(ctx, "checkout", flag, "--", literalPathspec(filepath.ToSlash(relPath))); err != nil {
 		return err

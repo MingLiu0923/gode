@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo/plugins/glass"
@@ -33,17 +34,20 @@ const (
 )
 
 type aiUIState struct {
-	show          bool
-	width         float32
-	dragging      bool
-	mgr           *ai.Manager
-	activeID      string
-	forkNext      bool
-	input         string
-	composer      ui.Handle
-	attachments   []ai.ContextAttachment
-	scroll        ui.ScrollState
-	lastStreamSig string
+	show            bool
+	width           float32
+	dragging        bool
+	mgr             *ai.Manager
+	activeID        string
+	forkNext        bool
+	input           string
+	composer        ui.Handle
+	attachments     []ai.ContextAttachment
+	scroll          ui.ScrollState
+	lastStreamSig   string
+	lastScrollSess  string
+	stickyBottom    bool
+	lastScrollYSeen float32
 
 	// Interactive UI toggles
 	popover              string // "", "sessions", "backend", "settings", "slash", "at", "scope"
@@ -61,6 +65,7 @@ type aiUIState struct {
 	sessionsScope   int // 0=当前工作区, 1=全部项目
 	sessionsQuery   string
 	sessionsCache   []ai.SessionSummary
+	sessionsWSCount int
 	sessionsDirty   bool
 	sessionsScroll  ui.ScrollState
 	renamingID      string
@@ -145,14 +150,26 @@ func (a *App) initAI() {
 		storeDir = filepath.Join(filepath.Dir(a.cfgPath), "ai_sessions")
 	}
 	store := ai.NewSessionStore(storeDir)
+	var notifyPending atomic.Bool
 	a.ai.mgr = ai.NewManager(a.eng, store, func() {
-		if a.win != nil {
-			a.win.Update(func() {
+		a.winMu.RLock()
+		hasWin := a.win != nil
+		a.winMu.RUnlock()
+		if !hasWin {
+			a.ai.sessionsDirty = true
+			return
+		}
+		// Coalesce high-frequency streaming token notifications (~30fps) so each
+		// individual token doesn't trigger a full-window UI rebuild.
+		if notifyPending.Swap(true) {
+			return
+		}
+		time.AfterFunc(33*time.Millisecond, func() {
+			notifyPending.Store(false)
+			a.postUI(func() {
 				a.ai.sessionsDirty = true
 			})
-		} else {
-			a.ai.sessionsDirty = true
-		}
+		})
 	})
 	a.syncAIBackends()
 	a.ensureActiveAISession()
@@ -223,7 +240,7 @@ func (a *App) probeACPCLIsAsync(force bool) {
 	}
 	go func() {
 		found := run()
-		a.win.Update(func() {
+		a.postUI(func() {
 			a.ai.acpChecked = true
 			a.ai.acpChecking = false
 			if a.ai.mgr == mgr {
@@ -286,7 +303,7 @@ func (a *App) probeACPBackendModelsAsync(backendID string, force bool) {
 	}
 	go func() {
 		run()
-		a.win.Update(func() {
+		a.postUI(func() {
 			a.ai.acpProbing[backendID] = false
 			if a.ai.mgr == mgr {
 				mgr.AddCLISlashCommands(ab.CachedSlashCommands())
@@ -350,7 +367,7 @@ func (a *App) refreshAIImportHistoryAsync() {
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
 		items := ai.ScanExternalSessions(ctx, opts)
-		a.win.Update(func() {
+		a.postUI(func() {
 			a.ai.importItems = items
 			a.ai.importLoading = false
 		})
@@ -493,7 +510,7 @@ func (a *App) probeClaudeModelsAsync(force bool) {
 	}
 	go func() {
 		run()
-		a.win.Update(func() {
+		a.postUI(func() {
 			a.ai.claudeModelsProbing = false
 			if a.ai.mgr == mgr {
 				mgr.AddCLISlashCommands(cb.CachedSlashCommands())
@@ -612,6 +629,7 @@ func (a *App) currentAISessionSnapshot() *ai.Session {
 }
 
 func (a *App) toggleAISidebar(c *ui.Context) {
+	a.lastScrolledTabKey = ""
 	if a.ai.show {
 		a.ai.show = false
 		a.ai.popover = ""
@@ -621,6 +639,7 @@ func (a *App) toggleAISidebar(c *ui.Context) {
 }
 
 func (a *App) openAISidebar(c *ui.Context) {
+	a.lastScrolledTabKey = ""
 	a.ai.show = true
 	a.ensureActiveAISession()
 	a.probeLocalCLIsAsync(false)
@@ -1510,7 +1529,7 @@ func (a *App) fetchModelsForActivePreset(preset config.AIProviderPreset) {
 	}
 	go func() {
 		list, err := run()
-		a.win.Update(func() {
+		a.postUI(func() {
 			a.ai.fetchingModelsFor = ""
 			if err != nil {
 				a.ai.fetchModelsErr = err.Error()
@@ -1648,13 +1667,14 @@ func (a *App) resolveAICodeLink(code string) (string, bool) {
 	if a.eng == nil {
 		return "", false
 	}
-	if _, _, err := a.eng.ResolvePath(filePart); err == nil {
-		return "gode-file://" + code, true
-	}
-	// Also check basename / suffix match against indexed workspace files.
+	cleanPart := filepath.ToSlash(strings.TrimPrefix(filePart, "./"))
+	// Match against indexed workspace files (exact relative path or "/suffix" path)
+	// so dotted Go identifiers like `fmt.Println`, `ctx.Err`, or `a.ai.show` are never
+	// mistakenly turned into clickable file links.
 	for _, f := range a.files {
-		if f.RelPath == filePart || strings.HasSuffix(f.RelPath, "/"+filePart) {
-			target := f.RelPath
+		relSlash := filepath.ToSlash(f.RelPath)
+		if relSlash == cleanPart || strings.HasSuffix(relSlash, "/"+cleanPart) {
+			target := relSlash
 			if m[2] != "" {
 				target += ":" + m[2]
 				if m[3] != "" {
@@ -1662,6 +1682,15 @@ func (a *App) resolveAICodeLink(code string) (string, bool) {
 				}
 			}
 			return "gode-file://" + target, true
+		}
+	}
+	// Fall back to explicit path check only when filePart contains a path separator
+	// and actually exists on disk (e.g. files outside a.files walk cap).
+	if strings.Contains(cleanPart, "/") {
+		if abs, _, err := a.eng.ResolvePath(filePart); err == nil {
+			if info, sErr := os.Stat(abs); sErr == nil && !info.IsDir() {
+				return "gode-file://" + code, true
+			}
 		}
 	}
 	return "", false
@@ -1915,7 +1944,11 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 }
 
 func (a *App) aiHeaderBar(c *ui.Context, p theme.Palette, sess ai.Session, backendName string, running bool) {
-	ui.Row(c.Key("ai-header")).FillWidth().Height(theme.TopBarHeight).Shrink(0).Padding(0, 8, 0, 10).Gap(4).
+	rightPad := float32(8)
+	if tbRight := c.TitleBar().Right; tbRight > 0 {
+		rightPad += tbRight
+	}
+	ui.Row(c.Key("ai-header")).FillWidth().Height(theme.TopBarHeight).Shrink(0).Padding(0, rightPad, 0, 10).Gap(4).
 		AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 		// Left: Clickable Session Title opening Conversation List Popover
 		titleBtn := ui.Row(c.Key("ai-sessions-trigger")).Height(26).Padding(0, 6).Gap(5).
@@ -1987,8 +2020,7 @@ func (a *App) aiHeaderBar(c *ui.Context, p theme.Palette, sess ai.Session, backe
 			a.openSettings("mcp")
 		}
 		if wincIconBtn(c, p, "ai-close-panel", theme.IconClose, 24, false, false, a.tr("关闭 AI 侧栏", "Close AI Sidebar")) {
-			a.ai.show = false
-			a.ai.popover = ""
+			a.toggleAISidebar(c)
 		}
 	})
 }
@@ -2055,16 +2087,38 @@ func shortModelDisplay(models []ai.ModelOption, modelID string) string {
 func (a *App) aiConversationStream(c *ui.Context, p theme.Palette, sess ai.Session, running bool) {
 	mdOpts := a.ensureAIMarkdownOptions(c, p)
 
-	// Auto-scroll smoothly when new streaming content arrives.
-	streamSig := fmt.Sprintf("%s:%d:%v", sess.ID, len(sess.Messages), running)
+	// Track sticky-bottom auto-scroll across streaming text, thinking, tool, and error blocks.
+	if a.ai.lastScrollSess != sess.ID {
+		a.ai.lastScrollSess = sess.ID
+		a.ai.stickyBottom = true
+		a.ai.lastStreamSig = ""
+		a.ai.lastScrollYSeen = 0
+		a.ai.scroll.ScrollTo(0, a.ai.scroll.MaxY, ui.Animation{})
+	} else if a.ai.scroll.MaxY > 0 {
+		distFromBottom := a.ai.scroll.MaxY - a.ai.scroll.Y
+		if a.ai.scroll.Y < a.ai.lastScrollYSeen-6 && distFromBottom > 24 {
+			// User explicitly scrolled upward: pause auto-scroll until they return near bottom.
+			a.ai.stickyBottom = false
+		} else if distFromBottom <= 36 {
+			a.ai.stickyBottom = true
+		}
+		a.ai.lastScrollYSeen = a.ai.scroll.Y
+	}
+	var contentLen int
 	if n := len(sess.Messages); n > 0 {
 		last := sess.Messages[n-1]
-		streamSig += fmt.Sprintf(":%d:%d", len(last.Blocks), len(last.PlainText()))
+		for _, blk := range last.Blocks {
+			contentLen += len(blk.Text)
+			if blk.Tool != nil {
+				contentLen += len(blk.Tool.Output) + len(blk.Tool.InputJSON) + len(blk.Tool.Target)
+			}
+		}
 	}
+	streamSig := fmt.Sprintf("%s:%d:%d:%v", sess.ID, len(sess.Messages), contentLen, running)
 	if streamSig != a.ai.lastStreamSig {
 		a.ai.lastStreamSig = streamSig
-		if a.ai.scroll.MaxY > 0 && (a.ai.scroll.MaxY-a.ai.scroll.Y) < 160 {
-			a.ai.scroll.ScrollTo(0, a.ai.scroll.MaxY+400, ui.Smooth)
+		if a.ai.stickyBottom {
+			a.ai.scroll.ScrollTo(0, a.ai.scroll.MaxY+1000, ui.Animation{})
 		}
 	}
 
@@ -2395,6 +2449,7 @@ func (a *App) aiSideEffectToolCard(c *ui.Context, p theme.Palette, key string, t
 		if hdr.Hovered() {
 			hdr.Background(p.Hover)
 		}
+		jumpClicked := false
 		hdr.Children(func() {
 			if t.Running {
 				loading.Arc(c, loading.Options{Size: 11, Color: p.AIViolet})
@@ -2426,11 +2481,12 @@ func (a *App) aiSideEffectToolCard(c *ui.Context, p theme.Palette, key string, t
 					ui.Text(c, "Diff").FontSize(10).Bold().TextColor(p.AIViolet).SingleLine()
 				})
 				if jump.Clicked() {
+					jumpClicked = true
 					a.openAIFileLink(t.FilePath)
 				}
 			}
 		})
-		if hdr.Clicked() {
+		if !jumpClicked && hdr.Clicked() {
 			a.ai.expandedTools[key] = !expanded
 		}
 		if expanded && (t.Output != "" || t.InputJSON != "") {
@@ -2438,8 +2494,8 @@ func (a *App) aiSideEffectToolCard(c *ui.Context, p theme.Palette, key string, t
 			if out == "" {
 				out = strings.TrimSpace(t.InputJSON)
 			}
-			if len(out) > 1200 {
-				out = out[:1200] + "\n…"
+			if r := []rune(out); len(r) > 1200 {
+				out = string(r[:1200]) + "\n…"
 			}
 			ui.Box(c).FillWidth().Padding(6, 8).Background(p.FrameBg.Alpha(0.6)).
 				BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
@@ -2467,8 +2523,8 @@ func (a *App) aiStickyApprovalCard(c *ui.Context, p theme.Palette, req *ai.Pendi
 				if preview == "" {
 					preview = req.Target
 				}
-				if len(preview) > 260 {
-					preview = preview[:260] + "…"
+				if r := []rune(preview); len(r) > 260 {
+					preview = string(r[:260]) + "…"
 				}
 				ui.Text(c, preview).FontSize(10.5).TextColor(p.Text).Wrap()
 			})
@@ -2585,6 +2641,7 @@ func (a *App) aiReviewTray(c *ui.Context, p theme.Palette, reviews []engine.Agen
 					if row.Hovered() {
 						row.Background(p.Hover)
 					}
+					actionClicked := false
 					row.Children(func() {
 						ui.Text(c, r.RelPath).FontSize(11).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 						if r.Added > 0 {
@@ -2599,6 +2656,7 @@ func (a *App) aiReviewTray(c *ui.Context, p theme.Palette, reviews []engine.Agen
 						}
 						rej.Children(func() { theme.DrawIcon(c, theme.IconClose, 9.5, p.Error) })
 						if rej.Clicked() {
+							actionClicked = true
 							if err := a.eng.RevertAgentEdit(r.AbsPath); err == nil {
 								if tab, ok := a.tabs[r.AbsPath]; ok && tab.doc != nil {
 									a.scheduleLSPSync(tab.doc)
@@ -2612,12 +2670,13 @@ func (a *App) aiReviewTray(c *ui.Context, p theme.Palette, reviews []engine.Agen
 						}
 						acc.Children(func() { theme.DrawIcon(c, theme.IconCheck, 9.5, p.Success) })
 						if acc.Clicked() {
+							actionClicked = true
 							a.eng.ClearAgentEdited(r.AbsPath)
 							a.refreshGit()
 							a.requestFilesRefresh()
 						}
 					})
-					if row.Clicked() {
+					if !actionClicked && row.Clicked() {
 						a.openFileTab(r.AbsPath)
 					}
 				}
@@ -3345,15 +3404,17 @@ func aiSessionContextStats(sess ai.Session) (used int, winSize int, pct int, est
 
 func (a *App) aiSessionsPopover(c *ui.Context, p theme.Palette, current ai.Session) {
 	if a.ai.sessionsDirty || a.ai.sessionsCache == nil {
+		wsList := a.ai.mgr.Store().List(a.eng.RootDir(), "")
+		a.ai.sessionsWSCount = len(wsList)
 		if a.ai.sessionsScope == 0 {
-			a.ai.sessionsCache = a.ai.mgr.Store().List(a.eng.RootDir(), "")
+			a.ai.sessionsCache = wsList
 		} else {
 			a.ai.sessionsCache = a.ai.mgr.Store().List("", "")
 		}
 		a.ai.sessionsDirty = false
 	}
 
-	wsCount := len(a.ai.mgr.Store().List(a.eng.RootDir(), ""))
+	wsCount := a.ai.sessionsWSCount
 
 	ui.Box(c.Key("ai-sessions-backdrop")).Absolute().Fill().Children(func() {
 		// Dismiss area below popover

@@ -3,6 +3,7 @@ package git
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -21,7 +22,7 @@ type BlameLine struct {
 
 // BlameFile runs `git blame --porcelain` on relPath and returns per-line metadata.
 func (r *Repo) BlameFile(ctx context.Context, relPath string) ([]BlameLine, error) {
-	out, err := r.run(ctx, "blame", "--porcelain", "--", relPath)
+	out, err := r.run(ctx, "blame", "--porcelain", "--", filepath.ToSlash(relPath))
 	if err != nil {
 		return nil, err
 	}

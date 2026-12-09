@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/egoist/mygo/ui/editor"
 )
 
 func TestWorkspaceSearchAndGoOutline(t *testing.T) {
@@ -204,5 +206,54 @@ func TestWorkspaceSearchWholeWordPathGlobAndMultiMatch(t *testing.T) {
 	// 4 in app.go + 1 in app_test.go + 1 in README.md = 6
 	if len(multiGlob) != 6 {
 		t.Fatalf("expected 6 hits across *.md and internal/**/*.go, got %d", len(multiGlob))
+	}
+}
+
+func TestPreviewLinesAtAndOpenBufferCache(t *testing.T) {
+	ws := t.TempDir()
+	src := "package demo\n\nfunc Alpha() {\n\tprintln(\"line4\")\n\tprintln(\"line5\")\n\tprintln(\"line6\")\n}\n"
+	goFile := filepath.Join(ws, "alpha.go")
+	if err := os.WriteFile(goFile, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := New(ws, "test")
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer eng.Close()
+
+	// Closed file: lazy PreviewLinesAt reads context lines around line 4.
+	if v := eng.OpenDocVersion(goFile); v != 0 {
+		t.Fatalf("expected OpenDocVersion=0 for closed file, got %d", v)
+	}
+	prev := eng.PreviewLinesAt(goFile, 4, 1, 1)
+	if len(prev) != 3 || prev[1].Line != 4 || !prev[1].IsHit || prev[1].Text != "\tprintln(\"line4\")" {
+		t.Fatalf("unexpected PreviewLinesAt for closed file: %+v", prev)
+	}
+
+	// Open & mutate in memory without saving: both readLinePreviewCached and PreviewLinesAt read the live buffer.
+	doc, err := eng.GetOrOpenDocument(goFile)
+	if err != nil {
+		t.Fatalf("GetOrOpenDocument: %v", err)
+	}
+	v0 := eng.OpenDocVersion(goFile)
+	doc.Buffer.EditRemote(editor.Edit{
+		Start: 0,
+		End:   doc.Buffer.Len(),
+		Text:  "package demo\n\nfunc Alpha() {\n\tprintln(\"edited4\")\n\tprintln(\"line5\")\n}\n",
+	})
+	v1 := eng.OpenDocVersion(goFile)
+	if v1 <= v0 || doc.Buffer.Version() != v1 {
+		t.Fatalf("expected OpenDocVersion to advance after EditFile (%d -> %d)", v0, v1)
+	}
+
+	lineCache := map[string][]string{}
+	if got := eng.readLinePreviewCached(lineCache, goFile, 3); got != `println("edited4")` {
+		t.Fatalf("expected readLinePreviewCached to use live open buffer, got %q", got)
+	}
+	prevEdited := eng.PreviewLinesAt(goFile, 4, 1, 1)
+	if len(prevEdited) != 3 || prevEdited[1].Text != "\tprintln(\"edited4\")" || !prevEdited[1].IsHit {
+		t.Fatalf("expected PreviewLinesAt to reflect live open buffer, got %+v", prevEdited)
 	}
 }

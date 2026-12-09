@@ -91,3 +91,16 @@ func TestNewResultNeverOffersOlder(t *testing.T) {
 		t.Errorf("rc to stable: %+v", r)
 	}
 }
+
+func TestSelectPlatformAssetNeverInstallsWrongDarwinArch(t *testing.T) {
+	assets := []ReleaseAsset{
+		{Name: "gode-0.6.5-darwin-arm64.zip", URL: "https://example.com/arm64.zip"},
+		{Name: "SHA256SUMS.txt", URL: "https://example.com/SHA256SUMS.txt"},
+	}
+	if a, _ := selectPlatformAsset(assets, "darwin", "amd64"); a.Name != "" {
+		t.Fatalf("darwin/amd64 must not select arm64 zip, got %q", a.Name)
+	}
+	if a, _ := selectPlatformAsset(assets, "darwin", "arm64"); a.Name != "gode-0.6.5-darwin-arm64.zip" {
+		t.Fatalf("darwin/arm64 got %q, want arm64 zip", a.Name)
+	}
+}

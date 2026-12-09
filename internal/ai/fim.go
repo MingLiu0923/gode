@@ -272,6 +272,12 @@ func resolveUtilityBackend(mgr *Manager, preferredID string) Backend {
 }
 
 func runSingleShotBackend(ctx context.Context, backend Backend, req TurnRequest) (string, error) {
+	type sessionCloser interface {
+		CloseSession(sessionID string)
+	}
+	if sc, ok := backend.(sessionCloser); ok && strings.TrimSpace(req.SessionID) != "" {
+		defer sc.CloseSession(req.SessionID)
+	}
 	var (
 		sb      strings.Builder
 		lastErr string

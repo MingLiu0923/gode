@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui/editor"
 
@@ -237,6 +238,9 @@ func (e *Engine) ApplyWorkspaceEdit(ctx context.Context, wsEdit *lsp.WorkspaceEd
 	var touched []string
 	for uri, edits := range fileEdits {
 		absPath := filepath.Clean(lsp.URIToPath(uri))
+		if _, _, err := e.ensureWithinRoot(absPath); err != nil {
+			return touched, fmt.Errorf("refusing workspace edit outside workspace (%s): %w", absPath, err)
+		}
 		if e.ActiveCheckpointTurnID() != "" {
 			e.CapturePreEditSnapshot(absPath)
 		}
@@ -302,29 +306,51 @@ func applyLSPEditsToBuffer(buf *editor.Buffer, edits []lsp.TextEdit) {
 }
 
 func identifierAtOffset(src string, offset int) string {
-	if offset < 0 || offset > len(src) {
+	if offset < 0 || offset > len(src) || len(src) == 0 {
 		return ""
 	}
-	if offset == len(src) && offset > 0 {
+	isIdentRune := func(r rune) bool {
+		return r != utf8.RuneError && (r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r))
+	}
+	// Snap offset to a valid UTF-8 rune boundary.
+	for offset > 0 && offset < len(src) && !utf8.RuneStart(src[offset]) {
 		offset--
 	}
-	isIdent := func(b byte) bool {
-		r := rune(b)
-		return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
+	curStart := offset
+	if curStart == len(src) {
+		r, sz := utf8.DecodeLastRuneInString(src[:curStart])
+		if !isIdentRune(r) {
+			return ""
+		}
+		curStart -= sz
+	} else {
+		r, _ := utf8.DecodeRuneInString(src[curStart:])
+		if !isIdentRune(r) {
+			if curStart == 0 {
+				return ""
+			}
+			prevR, sz := utf8.DecodeLastRuneInString(src[:curStart])
+			if !isIdentRune(prevR) {
+				return ""
+			}
+			curStart -= sz
+		}
 	}
-	if !isIdent(src[offset]) && offset > 0 && isIdent(src[offset-1]) {
-		offset--
+	start := curStart
+	for start > 0 {
+		r, sz := utf8.DecodeLastRuneInString(src[:start])
+		if !isIdentRune(r) {
+			break
+		}
+		start -= sz
 	}
-	if !isIdent(src[offset]) {
-		return ""
-	}
-	start := offset
-	for start > 0 && isIdent(src[start-1]) {
-		start--
-	}
-	end := offset + 1
-	for end < len(src) && isIdent(src[end]) {
-		end++
+	end := curStart
+	for end < len(src) {
+		r, sz := utf8.DecodeRuneInString(src[end:])
+		if !isIdentRune(r) {
+			break
+		}
+		end += sz
 	}
 	return src[start:end]
 }
@@ -483,7 +509,7 @@ func (e *Engine) TypeDefinitionAtOffset(ctx context.Context, doc *Document, offs
 			RelPath: e.VirtualRelPath(p),
 			Line:    l.Range.Start.Line + 1,
 			Col:     l.Range.Start.Character + 1,
-			Preview: readLinePreviewCached(fileLines, p, l.Range.Start.Line),
+			Preview: e.readLinePreviewCached(fileLines, p, l.Range.Start.Line),
 		})
 	}
 	return out, nil

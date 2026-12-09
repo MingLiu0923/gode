@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -780,23 +781,21 @@ func (a *App) terminalSearchTarget(c *ui.Context, primary, secondary *termSessio
 	return primary
 }
 
-// bottomDrawerView renders Winc's floating Dockable Panel Island Card.
-// When Terminal is active, renders Winc's pure minimalist 32px zero-divider
-// Terminal Island; secondary tool panels render a refined compact tool header.
+// bottomDrawerView renders a unified Dockable Panel Island Card where the top
+// tool tab strip (Terminal, Debug, Problems, Tests, Profiler, MCP, Usages, Logs)
+// stays consistently visible across every tab so switching to Terminal never
+// hides the other tool tabs.
 func (a *App) bottomDrawerView(c *ui.Context, p theme.Palette) {
 	diags, _ := a.eng.Diagnostics(context.Background(), "")
 	dbg, _ := a.eng.DebugState(context.Background())
 
 	ui.Column(c.Key("panel-card")).Fill().Background(p.CardBg).Radius(theme.RadiusIsland).
 		BorderWidth(1).BorderColor(p.Border).Clip().Children(func() {
-		if a.bottomTab == bottomTerminal {
-			a.terminalIslandView(c, p, diags, dbg)
-			return
-		}
-
 		a.toolDrawerHeaderView(c, p, diags, dbg)
 
 		switch a.bottomTab {
+		case bottomTerminal:
+			a.terminalIslandView(c, p, diags, dbg)
 		case bottomGitLog:
 			a.gitLogPanelView(c, p)
 		case bottomDebug:
@@ -838,7 +837,7 @@ func (a *App) terminalIslandView(c *ui.Context, p theme.Palette, diags []engineD
 	primary, secondary, isSplit := a.resolveSplitSessions()
 	searchTarget := a.terminalSearchTarget(c, primary, secondary, isSplit)
 
-	termRoot := ui.Column(c.Key("term-island-root")).Fill()
+	termRoot := ui.Column(c.Key("term-island-root")).Grow(1).FillWidth().MinHeight(0)
 	if termRoot.Shortcut(ui.Cmd, ui.KeyF) {
 		wasOpen := a.termSearchOpen
 		a.termSearchOpen = true
@@ -870,23 +869,184 @@ func (a *App) terminalIslandView(c *ui.Context, p theme.Palette, diags []engineD
 	}
 
 	termRoot.Children(func() {
-		a.terminalHeaderView(c, p, diags, dbg, primary, secondary, isSplit, searchTarget)
+		if len(a.termSessions) > 1 || isSplit {
+			a.terminalSessionStripView(c, p, primary, secondary, isSplit)
+		}
 		a.terminalPanelView(c, p)
 	})
 }
 
-func (a *App) terminalHeaderView(c *ui.Context, p theme.Palette, diags []engineDiagnostic, dbg *dap.Snapshot, primary, secondary *termSession, isSplit bool, searchTarget *termSession) {
+func (a *App) terminalNewAndShellControls(c *ui.Context, p theme.Palette, primary *termSession, keyPrefix string) {
+	// Borderless "+" button
+	if wincIconBtn(c, p, keyPrefix+"-add", theme.IconPlus, 20, false, false, a.tr("新建终端", "New Terminal")) {
+		a.spawnTerminalSession("")
+	}
+
+	// Borderless "⌄" Shell Profile Picker (detected system shells + Python .venv)
+	shellBtn := ui.Row(c.Key(keyPrefix + "-shell-picker")).Width(18).Height(20).Shrink(0).
+		Center().Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+		Transition(theme.HoverTransition()).Label(a.tr("选择 Shell 配置文件", "Select Shell Profile"))
+	shellFG := p.TextMuted
+	if shellBtn.Hovered() {
+		shellBtn.Background(p.Hover)
+		shellFG = p.Text
+	}
+	shellBtn.Children(func() {
+		theme.DrawIcon(c, theme.IconChevD, 9.5, shellFG)
+	})
+	shellBtn.PopoverMenuButton(func(m *ui.Menu) {
+		shells := detectAvailableShells(a.cfg.DefaultShell)
+		defPath := ""
+		if resolved, _ := resolveShellCommand(a.cfg.DefaultShell); resolved != "" {
+			defPath = resolved
+		} else if resolved, _ := resolveShellCommand(os.Getenv("SHELL")); resolved != "" {
+			defPath = resolved
+		}
+		projRoot := a.activeProjectRoot()
+		for _, sh := range shells {
+			prof := sh
+			it := m.Item(prof.Name).Subtitle(prof.Path)
+			if defPath != "" && prof.Path == defPath {
+				it.Trailing(a.tr("默认", "Default"))
+			}
+			if it.Chosen() {
+				a.spawnTerminalSessionWithShell(prof.Name, projRoot, prof.Path)
+			}
+		}
+		if venvDir, _, venvLabel := detectProjectVenv(projRoot); venvDir != "" {
+			m.Separator()
+			if m.Item(fmt.Sprintf("Python (%s)", venvLabel)).
+				Subtitle(venvDir).
+				Trailing(a.tr("虚拟环境", "venv")).
+				Chosen() {
+				a.spawnTerminalSessionOpts("", projRoot, "", true)
+			}
+		}
+		m.Separator()
+		if m.Item(a.tr("拆分终端", "Split Terminal")).Chosen() {
+			a.toggleTerminalSplit()
+		}
+		if m.Item(a.tr("清空当前终端", "Clear Active Terminal")).
+			Disabled(primary == nil || primary.term == nil).Chosen() {
+			primary.term.ClearScreen()
+			primary.term.ClearScrollback()
+		}
+	})
+}
+
+func (a *App) terminalActionControls(c *ui.Context, p theme.Palette, searchTarget *termSession) {
 	allRunConfigs := a.mergedRunConfigs()
 	activeRC, hasRC := a.selectedTerminalRunConfig(allRunConfigs)
-	errs, warns := a.eng.DiagnosticCounts()
-	pendingPerm := a.eng.PendingPermission()
-	hasDebugPause := dbg != nil && dbg.State == "paused"
-	hasActiveRun := a.testRunning || a.isProfilingActive() || (dbg != nil && dbg.State == "running")
 
-	// Pure Winc 32px Terminal Header with zero bottom divider line (seamless CardBg)
-	ui.Row(c.Key("term-hdr")).Height(32).FillWidth().Padding(0, 8).Gap(6).
-		AlignItems(ui.Center).Children(func() {
-		// Left: Compact terminal session pills + "+" + "⌄" shell profile picker
+	// Compact Run Configuration dropdown chip
+	runLabel := a.tr("运行", "Run")
+	if hasRC {
+		runLabel = activeRC.Name
+	}
+	rcBtn := ui.Row(c.Key("term-runcfg-picker")).Height(22).Padding(0, 6).Gap(3).
+		AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+		Transition(theme.HoverTransition()).Label(a.tr("选择运行配置", "Select Run Configuration"))
+	rcFG := p.TextMuted
+	if rcBtn.Hovered() {
+		rcBtn.Background(p.Hover)
+		rcFG = p.Text
+	}
+	rcBtn.Children(func() {
+		ui.Text(c, runLabel).FontSize(11).TextColor(rcFG).MaxWidth(120).SingleLine().Ellipsis("…")
+		theme.DrawIcon(c, theme.IconChevD, 9, p.TextDim)
+	})
+	rcBtn.PopoverMenuButton(func(m *ui.Menu) {
+		if hasRC {
+			editCurLabel := fmt.Sprintf(a.tr("编辑「%s」…", "Edit %q…"), activeRC.Name)
+			if m.Item(editCurLabel).Chosen() {
+				a.openRunConfigForEdit(activeRC)
+			}
+		}
+		if m.Item(a.tr("编辑全部运行与调试配置…", "Edit Run / Debug Configurations…")).Chosen() {
+			a.openRunConfigModal(nil)
+		}
+		if m.Item(a.tr("+ 新建运行/调试配置…", "+ New Run / Debug Configuration…")).Chosen() {
+			a.newRunConfig()
+		}
+		m.Separator()
+		if len(allRunConfigs) == 0 {
+			m.Item(a.tr("未检测到项目任务", "No project tasks detected")).Disabled(true)
+		} else {
+			for _, item := range allRunConfigs {
+				rc := item
+				it := m.Item(rc.Name).Subtitle(rc.ShellCommand()).Checked(hasRC && rc.Name == activeRC.Name)
+				if rc.AutoDetected {
+					it.Trailing(a.tr("自动", "Auto"))
+				}
+				if it.Chosen() {
+					a.runConfigs.Active = rc.Name
+					if !rc.AutoDetected {
+						a.persistRunConfigs()
+					}
+				}
+			}
+		}
+	}, ui.PopoverMenuButtonOptions{At: ui.AnchorBottomEnd, Self: ui.AnchorTopEnd})
+
+	// Crisp green ▶ Run button
+	runTip := a.tr("运行项目", "Run Project")
+	if hasRC {
+		runTip = a.tr("运行: ", "Run: ") + activeRC.Name
+	}
+	if wincColoredIconBtn(c, p, "term-run-play", theme.IconPlay, 22, p.GitAdd, runTip) {
+		if hasRC {
+			a.runTaskInTerminal(activeRC)
+		} else {
+			a.runMainInTerminal(".")
+		}
+	}
+	// Crisp Debug button right beside ▶ Run
+	if !hasRC || isDelveDebuggable(activeRC) {
+		dbgHint := a.shortcutHint(keymap.ActionDebugProject)
+		dbgTip := fmt.Sprintf(a.tr("调试项目 (%s)", "Debug Project (%s)"), dbgHint)
+		if hasRC {
+			dbgTip = a.tr("调试: ", "Debug: ") + activeRC.Name
+		}
+		if wincColoredIconBtn(c, p, "term-run-debug", theme.IconDebug, 22, p.Accent, dbgTip) {
+			if hasRC && isDelveDebuggable(activeRC) {
+				a.debugRunConfig(activeRC)
+			} else {
+				a.debugDefaultProjectAction(a.currentTab())
+			}
+		}
+	}
+
+	wincSep(c, p)
+
+	// Terminal Find toggle
+	if wincIconBtn(c, p, "term-find-btn", theme.IconSearch, 22, a.termSearchOpen, false, a.withShortcutHint(a.tr("在终端中查找", "Find in Terminal"), keymap.ActionFind)) {
+		if a.termSearchOpen {
+			a.closeTerminalSearch()
+			if searchTarget != nil && searchTarget.term != nil {
+				searchTarget.viewHandle.Focus(c)
+			}
+		} else {
+			a.termSearchOpen = true
+			a.findBarOpen = false
+			if searchTarget != nil && searchTarget.term != nil && a.termSearchQuery != "" {
+				searchTarget.term.Search(a.termSearchQuery)
+				searchTarget.lastSearchQuery = a.termSearchQuery
+			}
+		}
+	}
+
+	// Split Terminal Pane toggle (◫)
+	if wincIconBtn(c, p, "term-split-btn", theme.IconSplit, 22, a.termSplitOpen, false, a.tr("拆分终端窗格", "Split Terminal Pane")) {
+		a.toggleTerminalSplit()
+	}
+}
+
+// terminalSessionStripView renders an ultra-slim 26px terminal session strip
+// ONLY when 2+ terminal sessions exist or terminal split is active.
+func (a *App) terminalSessionStripView(c *ui.Context, p theme.Palette, primary, secondary *termSession, isSplit bool) {
+	ui.Row(c.Key("term-hdr")).Height(26).FillWidth().Shrink(0).Padding(0, 8).Gap(4).
+		AlignItems(ui.Center).Background(p.GroupBg).
+		BorderWidth(0, 0, 1, 0).BorderColor(p.Border.Alpha(0.65)).Children(func() {
 		ui.ScrollHorizontal(c.Key("term-pills-scroll")).Grow(1).MinWidth(0).FillHeight().
 			Gap(3).AlignItems(ui.Center).Children(func() {
 			var activateID, closeID, closeOthersID, splitWithID int
@@ -897,8 +1057,8 @@ func (a *App) terminalHeaderView(c *ui.Context, p theme.Palette, diags []engineD
 				isPrimary := sess.id == a.activeTermID
 				isSecondary := isSplit && secondary != nil && sess.id == secondary.id
 
-				pill := ui.Row(c.Key(fmt.Sprintf("tpill:%d", sess.id))).Height(24).Shrink(0).
-					Gap(5).AlignItems(ui.Center).Radius(6).
+				pill := ui.Row(c.Key(fmt.Sprintf("tpill:%d", sess.id))).Height(20).Shrink(0).
+					Gap(4).AlignItems(ui.Center).Radius(5).
 					Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
 
 				tip := sess.name
@@ -915,9 +1075,9 @@ func (a *App) terminalHeaderView(c *ui.Context, p theme.Palette, diags []engineD
 				hovered := pill.Hovered()
 				showClose := isPrimary || isSecondary || hovered
 				if showClose {
-					pill.Padding(0, 5, 0, 8)
+					pill.Padding(0, 4, 0, 7)
 				} else {
-					pill.Padding(0, 8)
+					pill.Padding(0, 7)
 				}
 				if isPrimary {
 					pill.Background(p.TabFill)
@@ -935,14 +1095,12 @@ func (a *App) terminalHeaderView(c *ui.Context, p theme.Palette, diags []engineD
 					icCol := p.TextDim
 					if isPrimary {
 						icCol = p.Accent
-					} else if isSecondary {
-						icCol = p.TextMuted
-					} else if hovered {
+					} else if isSecondary || hovered {
 						icCol = p.TextMuted
 					}
-					theme.DrawIcon(c, theme.IconTerm, 11, icCol)
+					theme.DrawIcon(c, theme.IconTerm, 10, icCol)
 
-					lbl := ui.Text(c, sess.name).FontSize(11.5).MaxWidth(136).SingleLine().Ellipsis("…")
+					lbl := ui.Text(c, sess.name).FontSize(11).MaxWidth(132).SingleLine().Ellipsis("…")
 					if isPrimary {
 						lbl.Bold().TextColor(p.Text)
 					} else if isSecondary {
@@ -952,12 +1110,12 @@ func (a *App) terminalHeaderView(c *ui.Context, p theme.Palette, diags []engineD
 					}
 
 					if sess.venvName != "" && !strings.Contains(sess.name, sess.venvName) {
-						ui.Text(c, sess.venvName).FontSize(9.5).TextColor(p.GitAdd)
+						ui.Text(c, sess.venvName).FontSize(9).TextColor(p.GitAdd)
 					}
 
 					if showClose {
-						cb := ui.Row(c.Key(fmt.Sprintf("tpill-close:%d", sess.id))).Width(16).Height(16).
-							Center().Radius(4).Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+						cb := ui.Row(c.Key(fmt.Sprintf("tpill-close:%d", sess.id))).Width(14).Height(14).
+							Center().Radius(3.5).Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
 						cbHovered := cb.Hovered()
 						if cbHovered {
 							cb.Background(p.Hover)
@@ -967,7 +1125,7 @@ func (a *App) terminalHeaderView(c *ui.Context, p theme.Palette, diags []engineD
 							if cbHovered {
 								xCol = p.Text
 							}
-							theme.DrawIcon(c, theme.IconClose, 9, xCol)
+							theme.DrawIcon(c, theme.IconClose, 8.5, xCol)
 						})
 						if cb.Clicked() {
 							pillClosed = true
@@ -1033,314 +1191,17 @@ func (a *App) terminalHeaderView(c *ui.Context, p theme.Palette, diags []engineD
 				}
 			}
 
-			// Borderless "+" button right beside the last session pill
-			if wincIconBtn(c, p, "term-hdr-add", theme.IconPlus, 22, false, false, a.tr("新建终端", "New Terminal")) {
-				a.spawnTerminalSession("")
-			}
-
-			// Borderless "⌄" Shell Profile Picker (detected system shells + Python .venv)
-			shellBtn := ui.Row(c.Key("term-shell-picker")).Width(20).Height(22).Shrink(0).
-				Center().Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
-				Transition(theme.HoverTransition()).Label(a.tr("选择 Shell 配置文件", "Select Shell Profile"))
-			shellFG := p.TextMuted
-			if shellBtn.Hovered() {
-				shellBtn.Background(p.Hover)
-				shellFG = p.Text
-			}
-			shellBtn.Children(func() {
-				theme.DrawIcon(c, theme.IconChevD, 10, shellFG)
-			})
-			shellBtn.PopoverMenuButton(func(m *ui.Menu) {
-				shells := detectAvailableShells(a.cfg.DefaultShell)
-				defPath := ""
-				if resolved, _ := resolveShellCommand(a.cfg.DefaultShell); resolved != "" {
-					defPath = resolved
-				} else if resolved, _ := resolveShellCommand(os.Getenv("SHELL")); resolved != "" {
-					defPath = resolved
-				}
-				projRoot := a.activeProjectRoot()
-				for _, sh := range shells {
-					prof := sh
-					it := m.Item(prof.Name).Subtitle(prof.Path)
-					if defPath != "" && prof.Path == defPath {
-						it.Trailing(a.tr("默认", "Default"))
-					}
-					if it.Chosen() {
-						a.spawnTerminalSessionWithShell(prof.Name, projRoot, prof.Path)
-					}
-				}
-				if venvDir, _, venvLabel := detectProjectVenv(projRoot); venvDir != "" {
-					m.Separator()
-					if m.Item(fmt.Sprintf("Python (%s)", venvLabel)).
-						Subtitle(venvDir).
-						Trailing(a.tr("虚拟环境", "venv")).
-						Chosen() {
-						a.spawnTerminalSessionOpts("", projRoot, "", true)
-					}
-				}
-				m.Separator()
-				if m.Item(a.tr("拆分终端", "Split Terminal")).Chosen() {
-					a.toggleTerminalSplit()
-				}
-				if m.Item(a.tr("清空当前终端", "Clear Active Terminal")).
-					Disabled(primary == nil || primary.term == nil).Chosen() {
-					primary.term.ClearScreen()
-					primary.term.ClearScrollback()
-				}
-			})
-		})
-
-		// Right: Compact Run Config chip + green ▶ + Tools ⌄ + Find + Split + Max + Dock + Collapse ⌄
-		ui.Row(c.Key("term-hdr-right")).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
-			// Compact Run Configuration dropdown chip
-			runLabel := a.tr("运行", "Run")
-			if hasRC {
-				runLabel = activeRC.Name
-			}
-			rcBtn := ui.Row(c.Key("term-runcfg-picker")).Height(22).Padding(0, 6).Gap(4).
-				AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
-				Transition(theme.HoverTransition()).Label(a.tr("选择运行配置", "Select Run Configuration"))
-			rcFG := p.TextMuted
-			if rcBtn.Hovered() {
-				rcBtn.Background(p.Hover)
-				rcFG = p.Text
-			}
-			rcBtn.Children(func() {
-				ui.Text(c, runLabel).FontSize(11.5).TextColor(rcFG).MaxWidth(132).SingleLine().Ellipsis("…")
-				theme.DrawIcon(c, theme.IconChevD, 9.5, p.TextDim)
-			})
-			rcBtn.PopoverMenuButton(func(m *ui.Menu) {
-				// Put Edit / New actions at the very top (GoLand style) so they are
-				// always immediately visible even when a repo has many auto-detected targets.
-				if hasRC {
-					editCurLabel := fmt.Sprintf(a.tr("编辑「%s」…", "Edit %q…"), activeRC.Name)
-					if m.Item(editCurLabel).Chosen() {
-						a.openRunConfigForEdit(activeRC)
-					}
-				}
-				if m.Item(a.tr("编辑全部运行与调试配置…", "Edit Run / Debug Configurations…")).Chosen() {
-					a.openRunConfigModal(nil)
-				}
-				if m.Item(a.tr("+ 新建运行/调试配置…", "+ New Run / Debug Configuration…")).Chosen() {
-					a.newRunConfig()
-				}
-				m.Separator()
-				if len(allRunConfigs) == 0 {
-					m.Item(a.tr("未检测到项目任务", "No project tasks detected")).Disabled(true)
-				} else {
-					for _, item := range allRunConfigs {
-						rc := item
-						it := m.Item(rc.Name).Subtitle(rc.ShellCommand()).Checked(hasRC && rc.Name == activeRC.Name)
-						if rc.AutoDetected {
-							it.Trailing(a.tr("自动", "Auto"))
-						}
-						if it.Chosen() {
-							a.runConfigs.Active = rc.Name
-							if !rc.AutoDetected {
-								a.persistRunConfigs()
-							}
-						}
-					}
-				}
-			}, ui.PopoverMenuButtonOptions{At: ui.AnchorBottomEnd, Self: ui.AnchorTopEnd})
-
-			// Crisp green ▶ Run button
-			runTip := a.tr("运行项目", "Run Project")
-			if hasRC {
-				runTip = a.tr("运行: ", "Run: ") + activeRC.Name
-			}
-			if wincColoredIconBtn(c, p, "term-run-play", theme.IconPlay, 22, p.GitAdd, runTip) {
-				if hasRC {
-					a.runTaskInTerminal(activeRC)
-				} else {
-					a.runMainInTerminal(".")
-				}
-			}
-			// Crisp Debug button right beside ▶ Run for one-click Delve debugging of active config
-			if !hasRC || isDelveDebuggable(activeRC) {
-				dbgHint := a.shortcutHint(keymap.ActionDebugProject)
-				dbgTip := fmt.Sprintf(a.tr("调试项目 (%s)", "Debug Project (%s)"), dbgHint)
-				if hasRC {
-					dbgTip = a.tr("调试: ", "Debug: ") + activeRC.Name
-				}
-				if wincColoredIconBtn(c, p, "term-run-debug", theme.IconDebug, 22, p.Accent, dbgTip) {
-					if hasRC && isDelveDebuggable(activeRC) {
-						a.debugRunConfig(activeRC)
-					} else {
-						a.debugDefaultProjectAction(a.currentTab())
-					}
-				}
-			}
-
-			// Compact Tools ("工具 ⌄") dropdown button with subtle status dot / spinner
-			toolsBtn := ui.Row(c.Key("term-tools-picker")).Height(22).Padding(0, 6).Gap(4).
-				AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
-				Transition(theme.HoverTransition()).Label(a.tr("切换开发工具面板", "Switch Tool Panel"))
-			toolsFG := p.TextMuted
-			if toolsBtn.Hovered() {
-				toolsBtn.Background(p.Hover)
-				toolsFG = p.Text
-			}
-			toolsBtn.Children(func() {
-				if hasActiveRun {
-					loading.Arc(c, loading.Options{Size: 10, Color: p.Accent})
-				} else if errs > 0 {
-					ui.Box(c).Width(5).Height(5).Radius(2.5).Background(p.Error)
-				} else if warns > 0 || hasDebugPause || pendingPerm != nil {
-					ui.Box(c).Width(5).Height(5).Radius(2.5).Background(p.Warning)
-				}
-				ui.Text(c, a.tr("工具", "Tools")).FontSize(11).TextColor(toolsFG)
-				theme.DrawIcon(c, theme.IconChevD, 9.5, p.TextDim)
-			})
-			toolsBtn.PopoverMenuButton(func(m *ui.Menu) {
-				dbgItem := m.Item(a.tr("调试 (Debug)", "Debug"))
-				if dbg != nil && dbg.State != "" && dbg.State != "idle" && dbg.State != "exited" {
-					dbgItem.Trailing(dbg.State)
-				}
-				if dbgItem.Chosen() {
-					a.bottomTab = bottomDebug
-				}
-
-				probItem := m.Item(a.tr("问题 (Problems)", "Problems"))
-				if len(diags) > 0 {
-					probItem.Trailing(fmt.Sprintf("%d", len(diags)))
-				}
-				if probItem.Chosen() {
-					a.bottomTab = bottomProblems
-				}
-
-				testsItem := m.Item(a.tr("测试 (Tests)", "Tests"))
-				if a.testRunning {
-					testsItem.Trailing(a.tr("运行中", "Running"))
-				} else if rep := a.eng.LastTestReport(); rep != nil && len(rep.Cases) > 0 {
-					testsItem.Trailing(fmt.Sprintf("%d/%d", rep.Passed, len(rep.Cases)))
-				}
-				if testsItem.Chosen() {
-					a.bottomTab = bottomTests
-				}
-
-				profItem := m.Item(a.tr("性能 (Profiler)", "Profiler"))
-				if a.isProfilingActive() {
-					profItem.Trailing(a.tr("采样中", "Profiling"))
-				}
-				if profItem.Chosen() {
-					a.bottomTab = bottomProfiler
-				}
-
-				mcpLogs := a.eng.MCPActivity()
-				mcpItem := m.Item(a.tr("MCP 网关", "MCP"))
-				if pendingPerm != nil {
-					mcpItem.Trailing(a.tr("待审批", "Pending"))
-				} else if len(mcpLogs) > 0 {
-					mcpItem.Trailing(fmt.Sprintf("%d", len(mcpLogs)))
-				}
-				if mcpItem.Chosen() {
-					a.bottomTab = bottomMCP
-				}
-
-				usagesItem := m.Item(a.tr("用法 (Usages)", "Usages"))
-				if len(a.usagesItems) > 0 {
-					usagesItem.Trailing(fmt.Sprintf("%d", len(a.usagesItems)))
-				}
-				if usagesItem.Chosen() {
-					a.bottomTab = bottomUsages
-				}
-
-				totalLogErrs, unreadLogErrs := a.eng.ErrorLogCount()
-				logsItem := m.Item(a.tr("日志 (Logs)", "Logs"))
-				if unreadLogErrs > 0 {
-					logsItem.Trailing(fmt.Sprintf("%d", unreadLogErrs))
-				} else if totalLogErrs > 0 {
-					logsItem.Trailing(fmt.Sprintf("%d", totalLogErrs))
-				}
-				if logsItem.Chosen() {
-					a.openLogsPanel("")
-				}
-
-				m.Separator()
-				gitItem := m.Item(a.tr("Git 日志", "Git Log"))
-				if len(a.gitCommits) > 0 {
-					gitItem.Trailing(fmt.Sprintf("%d", len(a.gitCommits)))
-				}
-				if gitItem.Chosen() {
-					a.bottomTab = bottomGitLog
-					a.refreshGit()
-				}
-			}, ui.PopoverMenuButtonOptions{At: ui.AnchorBottomEnd, Self: ui.AnchorTopEnd})
-
-			wincSep(c, p)
-
-			// Terminal Find toggle
-			if wincIconBtn(c, p, "term-find-btn", theme.IconSearch, 22, a.termSearchOpen, false, a.withShortcutHint(a.tr("在终端中查找", "Find in Terminal"), keymap.ActionFind)) {
-				if a.termSearchOpen {
-					a.closeTerminalSearch()
-					if searchTarget != nil && searchTarget.term != nil {
-						searchTarget.viewHandle.Focus(c)
-					}
-				} else {
-					a.termSearchOpen = true
-					a.findBarOpen = false
-					if searchTarget != nil && searchTarget.term != nil && a.termSearchQuery != "" {
-						searchTarget.term.Search(a.termSearchQuery)
-						searchTarget.lastSearchQuery = a.termSearchQuery
-					}
-				}
-			}
-
-			// Split Terminal Pane toggle (◫)
-			if wincIconBtn(c, p, "term-split-btn", theme.IconSplit, 22, a.termSplitOpen, false, a.tr("拆分终端窗格", "Split Terminal Pane")) {
-				a.toggleTerminalSplit()
-			}
-
-			// Maximize / Restore
-			if wincIconBtn(c, p, "term-panel-max", theme.IconMax, 22, a.panelMax, false, a.tr("最大化 / 还原面板", "Maximize / Restore Panel")) {
-				a.panelMax = !a.panelMax
-			}
-
-			// Dock Bottom / Dock Right
-			dockIc := theme.IconDockR
-			if a.cfg.PanelDockRight {
-				dockIc = theme.IconPanel
-			}
-			if wincIconBtn(c, p, "term-panel-dock", dockIc, 22, a.cfg.PanelDockRight, false, a.tr("切换停靠：底部 ↔ 右侧", "Toggle Dock: Bottom ↔ Right")) {
-				a.cfg.PanelDockRight = !a.cfg.PanelDockRight
-				a.persistSettings()
-			}
-
-			// Collapse ⌄
-			if wincIconBtn(c, p, "term-panel-collapse", theme.IconChevD, 22, false, false, a.withShortcutHint(a.tr("折叠终端面板", "Collapse Panel"), keymap.ActionToggleBottomPanel)) {
-				a.showBottom = false
-				a.panelMax = false
-			}
+			a.terminalNewAndShellControls(c, p, primary, "term-hdr")
 		})
 	})
 }
 
-// toolDrawerHeaderView renders the refined single-row header for secondary tool
-// panels (Debug, Problems, Tests, Profiler, MCP, Usages, and legacy Git Log).
+// toolDrawerHeaderView renders the unified 34px single-row header shared by ALL
+// bottom drawer panels (Terminal, Debug, Problems, Tests, Profiler, MCP, Usages, Logs, Git Log).
 func (a *App) toolDrawerHeaderView(c *ui.Context, p theme.Palette, diags []engineDiagnostic, dbg *dap.Snapshot) {
-	ui.Row(c.Key("tool-hdr")).Height(34).FillWidth().Padding(0, 8, 0, 8).Gap(6).
+	ui.Row(c.Key("tool-hdr")).Height(34).FillWidth().Shrink(0).Padding(0, 8, 0, 8).Gap(6).
 		AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-		// Quick back-to-Terminal button (>_ 终端)
-		backBtn := ui.Row(c.Key("tool-back-term")).Height(22).Shrink(0).Padding(0, 7).Gap(4).
-			AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
-			Transition(theme.HoverTransition()).Label(a.tr("返回终端", "Back to Terminal"))
-		if backBtn.Hovered() {
-			backBtn.Background(p.CurrentFile)
-		} else {
-			backBtn.Background(p.Hover)
-		}
-		backBtn.Children(func() {
-			theme.DrawIcon(c, theme.IconTerm, 11.5, p.GitAdd)
-			ui.Text(c, a.tr("终端", "Terminal")).FontSize(11).Bold().TextColor(p.Text)
-		})
-		if backBtn.Clicked() {
-			a.bottomTab = bottomTerminal
-		}
-
-		wincSep(c, p)
-
-		// Tool tabs with matched-geometry sliding pill (.ZIndex(-1)) & live loading.Arc spinners
+		// Unified tool tabs (including Terminal first!) with matched-geometry sliding pill (.ZIndex(-1))
 		ui.ScrollHorizontal(c.Key("tool-tabs-scroll")).Grow(1).MinWidth(0).FillHeight().
 			Gap(2).AlignItems(ui.Center).Children(func() {
 			tabBtn := func(idx int, key string, ic theme.IconSpec, label, badge string, badgeCol ui.Color, spinning bool) {
@@ -1365,7 +1226,11 @@ func (a *App) toolDrawerHeaderView(c *ui.Context, p theme.Palette, diags []engin
 					} else {
 						icCol := p.TextMuted
 						if active {
-							icCol = p.Accent
+							if idx == bottomTerminal {
+								icCol = p.GitAdd
+							} else {
+								icCol = p.Accent
+							}
 						}
 						theme.DrawIcon(c, ic, 12, icCol)
 					}
@@ -1387,12 +1252,33 @@ func (a *App) toolDrawerHeaderView(c *ui.Context, p theme.Palette, diags []engin
 				}
 			}
 
+			termBadge := ""
+			if len(a.termSessions) > 1 {
+				termBadge = fmt.Sprintf("%d", len(a.termSessions))
+			}
+			tabBtn(bottomTerminal, "term", theme.IconTerm, a.tr("终端", "Terminal"), termBadge, p.TextMuted, false)
+
 			if a.bottomTab == bottomGitLog {
 				gitBadge := ""
 				if len(a.gitCommits) > 0 {
 					gitBadge = fmt.Sprintf("%d", len(a.gitCommits))
 				}
 				tabBtn(bottomGitLog, "git", theme.IconGit, a.tr("Git 日志", "Git Log"), gitBadge, p.TextMuted, false)
+			} else if a.cfg.ModuleEnabled("git") && a.gitStatus.IsRepo {
+				gb := ui.Row(c.Key("ptab:git-switch")).Height(24).Shrink(0).Padding(0, 8).Gap(5).
+					Radius(theme.RadiusRow).AlignItems(ui.Center).Cursor(ui.CursorPointer).
+					Tooltip(a.withShortcutHint(a.tr("切换到 Git 日志", "Switch to Git Log"), keymap.ActionGitLog)).
+					Transition(theme.HoverTransition())
+				if gb.Hovered() {
+					gb.Background(p.Hover)
+				}
+				gb.Children(func() {
+					theme.DrawIcon(c, theme.IconGit, 12, p.TextMuted)
+					ui.Text(c, "Git").FontSize(11.5).TextColor(p.TextMuted)
+				})
+				if gb.Clicked() {
+					a.openGitLogPanel()
+				}
 			}
 
 			dbgBadge := ""
@@ -1470,15 +1356,27 @@ func (a *App) toolDrawerHeaderView(c *ui.Context, p theme.Palette, diags []engin
 		})
 
 		// Contextual actions + dock/max/collapse controls
-		ui.Row(c.Key("tool-hdr-right")).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
+		ui.Row(c.Key("tool-hdr-right")).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
+			if a.bottomTab == bottomTerminal {
+				primary, secondary, isSplit := a.resolveSplitSessions()
+				searchTarget := a.terminalSearchTarget(c, primary, secondary, isSplit)
+				if len(a.termSessions) <= 1 && !isSplit {
+					a.terminalNewAndShellControls(c, p, primary, "term-top")
+					wincSep(c, p)
+				}
+				a.terminalActionControls(c, p, searchTarget)
+				wincSep(c, p)
+			}
 			if a.bottomTab == bottomGitLog && a.gitStatus.IsRepo {
+				a.gitLogSyncButtons(c, p, "panel-gl")
+				wincSep(c, p)
 				if wincIconBtn(c, p, "gitlog-bt-toggle", theme.IconSidebar, 22, a.branchTreeOpen, false, a.tr("展开/折叠分支树", "Toggle Branch Tree")) {
 					a.branchTreeOpen = !a.branchTreeOpen
 				}
 				if wincIconBtn(c, p, "gitlog-new-br", theme.IconPlus, 22, false, false, a.tr("新建分支", "New Branch")) {
 					a.openNewBranchForm(false)
 				}
-				if wincIconBtn(c, p, "gitlog-refresh", theme.IconClock, 22, false, false, a.tr("刷新提交历史", "Refresh Git Log")) {
+				if wincIconBtn(c, p, "gitlog-refresh", theme.IconRefresh, 22, false, false, a.tr("刷新提交历史", "Refresh Git Log")) {
 					a.refreshGit()
 				}
 				wincSep(c, p)
@@ -2276,16 +2174,17 @@ func (a *App) openQuickOpen() {
 
 func (a *App) quickOpenModal(c *ui.Context, p theme.Palette) {
 	wincFloatingCard(c, p, &a.quickOpen, 560, func() {
-		ui.Column(c).Height(390).FillWidth().Children(func() {
+		ui.Column(c.Key("quick-open-card")).Height(400).FillWidth().Children(func() {
 			var submitted bool
 			ui.Row(c).Padding(10, 12).Gap(8).AlignItems(ui.Center).Background(p.GroupBg).
 				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-				prevQ := a.quickQuery
-				sf := ui.SearchField(c, &a.quickQuery).Grow(1).AutoFocus().Placeholder("快速打开文件 (支持 文件名:行号)...")
+				sf := ui.SearchField(c.Key("quick-open-search"), &a.quickQuery).Grow(1).AutoFocus().
+					Placeholder(a.tr("快速打开文件 (支持 文件名:行号)...", "Quick Open file (supports file:line)..."))
 				if sf.Submitted() {
 					submitted = true
 				}
-				if a.quickQuery != prevQ {
+				if a.quickQuery != a.lastQuickQuery {
+					a.lastQuickQuery = a.quickQuery
 					a.quickSelIdx = 0
 				}
 				ui.Text(c, "ESC").FontSize(10).TextColor(p.TextDim)
@@ -2302,37 +2201,100 @@ func (a *App) quickOpenModal(c *ui.Context, p theme.Palette) {
 				}
 			}
 			q := strings.ToLower(qPart)
-			matches := make([]string, 0, 30)
-			absMap := make(map[string]string, 30)
-			for _, f := range a.files {
-				if q == "" || fuzzyMatchSubseq(strings.ToLower(f.RelPath), q) {
-					matches = append(matches, f.RelPath)
-					absMap[f.RelPath] = f.AbsPath
-					if len(matches) >= 50 {
-						break
-					}
+
+			type quickMatch struct {
+				rel   string
+				abs   string
+				score int
+			}
+
+			// Track open / MRU files so empty query and fuzzy ties prioritize active workflow files.
+			openRank := make(map[string]int, len(a.tabMRU)+len(a.openOrder))
+			for i, abs := range a.tabMRU {
+				openRank[abs] = 2000 - i*10
+			}
+			for i, abs := range a.openOrder {
+				if _, ok := openRank[abs]; !ok {
+					openRank[abs] = 1000 - i*5
 				}
 			}
 
-			if len(matches) == 0 {
+			scored := make([]quickMatch, 0, 64)
+			seenAbs := make(map[string]bool, len(a.files))
+			for _, f := range a.files {
+				relSlash := filepath.ToSlash(f.RelPath)
+				if q == "" {
+					sc := openRank[f.AbsPath]
+					if isHiddenDotPath(relSlash) {
+						sc -= 500
+					}
+					scored = append(scored, quickMatch{rel: f.RelPath, abs: f.AbsPath, score: sc})
+					seenAbs[f.AbsPath] = true
+					continue
+				}
+				sc, ok := fuzzyScorePath(relSlash, q)
+				if !ok {
+					continue
+				}
+				sc += openRank[f.AbsPath] / 20
+				scored = append(scored, quickMatch{rel: f.RelPath, abs: f.AbsPath, score: sc})
+				seenAbs[f.AbsPath] = true
+			}
+			// Include open tabs even if outside the initial file walk snapshot.
+			for _, abs := range a.tabMRU {
+				if seenAbs[abs] {
+					continue
+				}
+				t, ok := a.tabs[abs]
+				if !ok || t.doc == nil {
+					continue
+				}
+				relSlash := filepath.ToSlash(t.doc.RelPath)
+				if q == "" {
+					scored = append(scored, quickMatch{rel: t.doc.RelPath, abs: abs, score: openRank[abs]})
+					continue
+				}
+				if sc, ok := fuzzyScorePath(relSlash, q); ok {
+					scored = append(scored, quickMatch{rel: t.doc.RelPath, abs: abs, score: sc + openRank[abs]/20})
+				}
+			}
+
+			sort.Slice(scored, func(i, j int) bool {
+				if scored[i].score != scored[j].score {
+					return scored[i].score > scored[j].score
+				}
+				if len(scored[i].rel) != len(scored[j].rel) {
+					return len(scored[i].rel) < len(scored[j].rel)
+				}
+				return scored[i].rel < scored[j].rel
+			})
+			if len(scored) > 50 {
+				scored = scored[:50]
+			}
+
+			if len(scored) == 0 {
 				a.quickSelIdx = 0
-			} else if a.quickSelIdx >= len(matches) {
+			} else if a.quickSelIdx >= len(scored) {
 				a.quickSelIdx = 0
 			} else if a.quickSelIdx < 0 {
-				a.quickSelIdx = len(matches) - 1
+				a.quickSelIdx = len(scored) - 1
 			}
 
-			if len(matches) > 0 {
+			navMoved := false
+			if len(scored) > 0 {
 				if c.Shortcut(0, ui.KeyDown) {
-					a.quickSelIdx = (a.quickSelIdx + 1) % len(matches)
+					a.quickSelIdx = (a.quickSelIdx + 1) % len(scored)
+					navMoved = true
 				}
 				if c.Shortcut(0, ui.KeyUp) {
-					a.quickSelIdx = (a.quickSelIdx - 1 + len(matches)) % len(matches)
+					a.quickSelIdx = (a.quickSelIdx - 1 + len(scored)) % len(scored)
+					navMoved = true
 				}
 				if submitted || c.Shortcut(0, ui.KeyEnter) {
-					target := absMap[matches[a.quickSelIdx]]
+					target := scored[a.quickSelIdx].abs
 					a.quickOpen = false
 					a.quickQuery = ""
+					a.lastQuickQuery = ""
 					a.pushHistory()
 					if jumpLine > 0 {
 						a.navigateTo(target, jumpLine, 1)
@@ -2343,44 +2305,99 @@ func (a *App) quickOpenModal(c *ui.Context, p theme.Palette) {
 				}
 			}
 
-			ui.Scroll(c).Grow(1).FillWidth().Children(func() {
+			ui.Scroll(c.Key("quick-open-scroll")).Grow(1).FillWidth().Children(func() {
 				ui.Column(c).Padding(6).Gap(2).Children(func() {
-					if len(matches) == 0 {
-						ui.Text(c, "未找到匹配文件").FontSize(12).TextColor(p.TextMuted).Padding(12, 10)
+					if len(scored) == 0 {
+						ui.Text(c, a.tr("未找到匹配文件", "No matching files")).FontSize(12).TextColor(p.TextMuted).Padding(12, 10)
 						return
 					}
-					for i, rel := range matches {
+					for i, m := range scored {
 						idx := i
 						sel := idx == a.quickSelIdx
-						row := ui.Row(c.Key(rel)).Height(30).Padding(0, 10).Gap(8).AlignItems(ui.Center).Radius(theme.RadiusRow)
+						row := ui.Row(c.Key(m.abs)).Height(30).Padding(0, 10).Gap(8).AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer)
 						if sel {
 							row.Background(p.Selected)
+							if navMoved {
+								row.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollNearest})
+							}
 						} else if row.Hovered() {
 							row.Background(p.Hover)
 						}
 						row.Children(func() {
-							theme.DrawFileIcon(c, filepath.Base(rel), p)
-							ui.Text(c, filepath.Base(rel)).FontSize(12).Bold().TextColor(p.Text)
-							ui.Text(c, filepath.ToSlash(filepath.Dir(rel))).FontSize(11).TextColor(p.TextDim).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+							theme.DrawFileIcon(c, filepath.Base(m.rel), p)
+							ui.Text(c, filepath.Base(m.rel)).FontSize(12).Bold().TextColor(p.Text).SingleLine()
+							dir := filepath.ToSlash(filepath.Dir(m.rel))
+							if dir == "." {
+								dir = ""
+							}
+							ui.Text(c, dir).FontSize(11).TextColor(p.TextDim).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 							if jumpLine > 0 && sel {
-								ui.Textf(c, ":%d", jumpLine).FontSize(10.5).Bold().TextColor(p.Accent)
+								ui.Textf(c, ":%d", jumpLine).FontSize(10.5).Bold().TextColor(p.Accent).SingleLine()
 							}
 						})
 						if row.Clicked() {
 							a.quickOpen = false
 							a.quickQuery = ""
+							a.lastQuickQuery = ""
 							a.pushHistory()
 							if jumpLine > 0 {
-								a.navigateTo(absMap[rel], jumpLine, 1)
+								a.navigateTo(m.abs, jumpLine, 1)
 							} else {
-								a.openFileTab(absMap[rel])
+								a.openFileTab(m.abs)
 							}
 						}
 					}
 				})
 			})
+
+			ui.Row(c).Height(26).FillWidth().Padding(0, 12).Gap(10).AlignItems(ui.Center).
+				Background(p.GroupBg).BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
+				ui.Text(c, a.tr("↑↓ 导航 · Enter 打开 · Esc 关闭", "↑↓ Navigate · Enter Open · Esc Close")).
+					FontSize(10.5).TextColor(p.TextDim).Grow(1).SingleLine()
+				if len(scored) > 0 {
+					ui.Textf(c, a.tr("%d 项", "%d items"), len(scored)).FontSize(10.5).TextColor(p.TextDim).SingleLine()
+				}
+			})
 		})
 	})
+}
+
+func isHiddenDotPath(relSlash string) bool {
+	for _, seg := range strings.Split(relSlash, "/") {
+		if strings.HasPrefix(seg, ".") && seg != "." && seg != ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// fuzzyScorePath scores a workspace-relative path against a lowercased query,
+// strongly preferring filename matches (exact > prefix > substring > subsequence)
+// over incidental path subsequences, and slightly deprioritizing hidden dot-folders.
+func fuzzyScorePath(relSlash, q string) (int, bool) {
+	lowerRel := strings.ToLower(relSlash)
+	base := strings.ToLower(filepath.Base(relSlash))
+	score := 0
+	switch {
+	case base == q:
+		score = 1000
+	case strings.HasPrefix(base, q):
+		score = 800 - (len(base) - len(q))
+	case strings.Contains(base, q):
+		score = 600 - strings.Index(base, q)*3
+	case fuzzyMatchSubseq(base, q):
+		score = 400 - (len(base) - len(q))
+	case strings.Contains(lowerRel, q):
+		score = 250 - strings.Index(lowerRel, q)
+	case fuzzyMatchSubseq(lowerRel, q):
+		score = 100 - len(lowerRel)/4
+	default:
+		return 0, false
+	}
+	if isHiddenDotPath(relSlash) {
+		score -= 120
+	}
+	return score, true
 }
 
 func fuzzyMatchSubseq(text, query string) bool {

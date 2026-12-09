@@ -339,25 +339,6 @@ func executeDirectTool(
 	if (req.Mode == ModePlan || req.Mode == ModeAsk) && !meta.ReadOnly {
 		return fmt.Sprintf("tool %q is disabled in %s mode (read-only)", meta.CanonicalName, req.Mode), true, 0, 0
 	}
-	if denied, reason := isDeniedByDontAsk(req, meta, meta.FilePath); denied {
-		return reason, true, 0, 0
-	}
-
-	if needAppr, reason := needsBuiltInApproval(req, meta, meta.FilePath); needAppr && broker != nil {
-		if err := broker.Request(ctx, PendingApproval{
-			SessionID: req.SessionID,
-			ToolName:  meta.CanonicalName,
-			Category:  meta.Category,
-			Verb:      meta.Verb,
-			Target:    meta.Target,
-			Reason:    reason,
-			InputJSON: argsJSON,
-			Preview:   formatApprovalPreview(meta, argsJSON),
-		}); err != nil {
-			return err.Error(), true, 0, 0
-		}
-	}
-
 	var raw map[string]any
 	if strings.TrimSpace(argsJSON) != "" {
 		if err := json.Unmarshal([]byte(argsJSON), &raw); err != nil {
@@ -381,6 +362,46 @@ func executeDirectTool(
 			return v
 		}
 		return false
+	}
+
+	// Collect all target paths affected by this tool (e.g. both old_path and new_path for rename)
+	// so ScopeRoot confinement cannot be bypassed via the source path.
+	checkPaths := []string{meta.FilePath}
+	if meta.CanonicalName == "workspace_rename_path" {
+		if oldP := strings.TrimSpace(str("old_path")); oldP != "" {
+			checkPaths = append(checkPaths, oldP)
+		}
+	}
+	for _, tp := range checkPaths {
+		if denied, reason := isDeniedByDontAsk(req, meta, tp); denied {
+			return reason, true, 0, 0
+		}
+	}
+	// Under dontAsk (ApprovalReadOnly), disallow editor_edit with save=true (direct disk write).
+	if req.Approval == ApprovalReadOnly && meta.CanonicalName == "editor_edit" && flag("save") {
+		return "当前权限为「不询问 (dontAsk)」，已自动拦截直接落盘保存 (save=true)", true, 0, 0
+	}
+
+	needAppr, reason := false, ""
+	for _, tp := range checkPaths {
+		if n, r := needsBuiltInApproval(req, meta, tp); n {
+			needAppr, reason = true, r
+			break
+		}
+	}
+	if needAppr && broker != nil {
+		if err := broker.Request(ctx, PendingApproval{
+			SessionID: req.SessionID,
+			ToolName:  meta.CanonicalName,
+			Category:  meta.Category,
+			Verb:      meta.Verb,
+			Target:    meta.Target,
+			Reason:    reason,
+			InputJSON: argsJSON,
+			Preview:   formatApprovalPreview(meta, argsJSON),
+		}); err != nil {
+			return err.Error(), true, 0, 0
+		}
 	}
 	strSlice := func(k string) []string {
 		arr, ok := raw[k].([]any)

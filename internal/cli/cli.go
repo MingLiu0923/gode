@@ -94,13 +94,13 @@ func ParseCLIArgs(args []string) (CLIArgs, error) {
 }
 
 func configureRuntimeMemory() {
-	// Tighten Go GC for a desktop IDE so idle heap stays comparable to Rust/native IDEs
-	// while still honoring explicit GOGC / GOMEMLIMIT overrides from the user.
+	// Keep Go GC responsive for a desktop IDE with large repos, PDF/XLSX previews,
+	// and AI buffers while still honoring explicit GOGC / GOMEMLIMIT overrides.
 	if os.Getenv("GOGC") == "" {
-		debug.SetGCPercent(50)
+		debug.SetGCPercent(75)
 	}
 	if os.Getenv("GOMEMLIMIT") == "" {
-		debug.SetMemoryLimit(160 << 20)
+		debug.SetMemoryLimit(512 << 20)
 	}
 }
 

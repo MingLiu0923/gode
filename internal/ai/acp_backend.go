@@ -1259,17 +1259,18 @@ func (t *acpTurnState) handlePermissionRequest(reqCtx context.Context, raw json.
 		}
 	}
 
-	// Fast path 3: dontAsk policy denies mutating tool requests without prompting.
-	if t.approval == ApprovalReadOnly {
+	// Fast path 3: Read-only modes (Plan/Ask) and dontAsk policy auto-deny mutating
+	// tool requests without consulting prior Agent-mode session grants.
+	if t.approval == ApprovalReadOnly || t.mode == ModePlan || t.mode == ModeAsk {
 		if optID := pickACPOption(p.Options, false, false); optID != "" {
 			return acpSelectedOutcome(optID)
 		}
 		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
 	}
 
-	// Interactive approval via Gode's Sticky Approval Card.
+	// Interactive approval via Gode's Sticky Approval Card (fail-closed if broker missing).
 	if t.broker == nil {
-		if optID := pickACPOption(p.Options, true, false); optID != "" {
+		if optID := pickACPOption(p.Options, false, false); optID != "" {
 			return acpSelectedOutcome(optID)
 		}
 		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}

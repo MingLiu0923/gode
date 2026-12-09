@@ -784,6 +784,7 @@ func (e *Engine) WorkspaceSearch(ctx context.Context, req SearchRequest) ([]Sear
 
 type lineMatcher struct {
 	re            *regexp.Regexp
+	fallbackRe    *regexp.Regexp
 	needle        string
 	caseSensitive bool
 	wholeWord     bool
@@ -811,10 +812,13 @@ func compileLineMatcher(query string, caseSensitive, isRegex, wholeWord bool) (*
 		return &lineMatcher{re: re, caseSensitive: false, wholeWord: wholeWord}, nil
 	}
 	needle := query
+	var fallbackRe *regexp.Regexp
 	if !caseSensitive {
 		needle = strings.ToLower(query)
+		fallbackRe = regexp.MustCompile("(?i)" + regexp.QuoteMeta(needle))
 	}
 	return &lineMatcher{
+		fallbackRe:    fallbackRe,
 		needle:        needle,
 		caseSensitive: caseSensitive,
 		wholeWord:     wholeWord,
@@ -883,10 +887,9 @@ func (m *lineMatcher) findAll(line string) [][2]int {
 		if isASCIIString(line) {
 			hay = strings.ToLower(line)
 		} else {
-			// Fall back to case-insensitive regex on non-ASCII lines so byte
-			// offsets into `line` remain exact.
-			re := regexp.MustCompile("(?i)" + regexp.QuoteMeta(m.needle))
-			locs := re.FindAllStringIndex(line, -1)
+			// Fall back to pre-compiled case-insensitive regex on non-ASCII lines
+			// so byte offsets into `line` remain exact without per-line recompilation.
+			locs := m.fallbackRe.FindAllStringIndex(line, -1)
 			var out [][2]int
 			for _, loc := range locs {
 				if m.wholeWord && !matchesWholeWord(line, loc[0], loc[1]) {
@@ -971,13 +974,17 @@ func (e *Engine) WorkspaceReplace(ctx context.Context, req SearchRequest, replac
 		return 0, 0, fmt.Errorf("invalid regex: %w", err)
 	}
 
-	files, err := e.collectSearchFiles(ctx, req)
-	if err != nil {
-		return 0, 0, err
-	}
+	var files []FileEntry
 	onlyClean := ""
 	if onlyAbsPath != "" {
 		onlyClean = filepath.Clean(onlyAbsPath)
+		files = []FileEntry{{AbsPath: onlyClean, RelPath: e.VirtualRelPath(onlyClean)}}
+	} else {
+		var err error
+		files, err = e.collectSearchFiles(ctx, req)
+		if err != nil {
+			return 0, 0, err
+		}
 	}
 
 	for _, f := range files {
@@ -1218,50 +1225,109 @@ func mapLSPSymbolKind(k int) (string, string) {
 	}
 }
 
+// OpenDocVersion returns the current in-memory buffer version for an open
+// document (or 0 if the file is not currently open in the editor).
+func (e *Engine) OpenDocVersion(absPath string) uint64 {
+	if absPath == "" {
+		return 0
+	}
+	clean := filepath.Clean(absPath)
+	e.mu.RLock()
+	doc := e.docs[clean]
+	e.mu.RUnlock()
+	if doc == nil || doc.Buffer == nil {
+		return 0
+	}
+	return doc.Buffer.Version()
+}
+
+// PreviewLinesAt reads surrounding context lines around a 1-based line number
+// for on-demand preview panes (e.g., docked Usages preview). Reading lazily
+// keeps large cross-package Find Usages results fast instead of reading every
+// file once per hit.
+func (e *Engine) PreviewLinesAt(absPath string, line1, before, after int) []SearchPreviewLine {
+	if absPath == "" || line1 < 1 {
+		return nil
+	}
+	text := e.readFileTextForSearch(filepath.Clean(absPath))
+	if text == "" {
+		return nil
+	}
+	lines := strings.Split(text, "\n")
+	if line1-1 >= len(lines) {
+		return nil
+	}
+	return buildPreviewLines(lines, line1-1, before, after)
+}
+
 // ReferencesAtOffset queries gopls textDocument/references for the symbol at
-// offset, classifies each hit ("call" / "test" / "decl"), orders production
-// callers first, and attaches surrounding context lines for live preview.
+// offset, classifies each hit ("call" / "test" / "decl"), and orders production
+// callers first. Multi-line context previews are fetched lazily via
+// PreviewLinesAt only when a docked preview pane renders the selected item.
 func (e *Engine) ReferencesAtOffset(ctx context.Context, doc *Document, offset int, includeDecl bool) (*UsageResult, error) {
+	return e.ReferencesAtOffsetWithDefs(ctx, doc, offset, includeDecl, nil)
+}
+
+// ReferencesAtOffsetWithDefs behaves like ReferencesAtOffset, reusing knownDefs
+// when the caller already resolved the symbol's definition (for example after
+// SmartDefinitionAtOffset identifies IsSelfDeclaration) to skip a redundant
+// textDocument/definition round-trip. Otherwise Definition runs in parallel
+// with References.
+func (e *Engine) ReferencesAtOffsetWithDefs(ctx context.Context, doc *Document, offset int, includeDecl bool, knownDefs []LocationInfo) (*UsageResult, error) {
 	pos := offsetToLSPPos(doc.Buffer, offset)
 	line, col := pos.Line+1, pos.Character+1
 	sym := wordAtOffset(doc.Buffer.String(), offset)
 
+	var (
+		defCh     chan []LocationInfo
+		defCancel context.CancelFunc
+	)
+	if len(knownDefs) == 0 {
+		var defCtx context.Context
+		defCtx, defCancel = context.WithCancel(ctx)
+		defer defCancel()
+		defCh = make(chan []LocationInfo, 1)
+		go func() {
+			defs, dErr := e.Definition(defCtx, doc.AbsPath, line, col)
+			if dErr == nil {
+				defCh <- defs
+			} else {
+				defCh <- nil
+			}
+		}()
+	}
+
 	locs, err := e.References(ctx, doc.AbsPath, line, col, includeDecl)
 	if err != nil {
+		if defCancel != nil {
+			defCancel()
+		}
 		return nil, err
 	}
 
-	// Also locate definition(s) so we can badge declaration rows clearly as "decl".
-	defKeys := map[string]bool{}
-	if defs, dErr := e.Definition(ctx, doc.AbsPath, line, col); dErr == nil {
-		for _, d := range defs {
-			defKeys[fmt.Sprintf("%s:%d", filepath.Clean(d.Path), d.Line)] = true
-		}
+	defs := knownDefs
+	if defCh != nil {
+		defs = <-defCh
+	}
+
+	// Build definition line lookup so declaration rows are badged clearly as "decl".
+	defKeys := make(map[string]bool, len(defs))
+	for _, d := range defs {
+		defKeys[fmt.Sprintf("%s:%d", filepath.Clean(d.Path), d.Line)] = true
 	}
 
 	var calls, tests, decls []UsageItem
-	seen := map[string]bool{}
+	seen := make(map[string]bool, len(locs))
 	for _, loc := range locs {
-		key := fmt.Sprintf("%s:%d:%d", filepath.Clean(loc.Path), loc.Line, loc.Col)
+		cleanPath := filepath.Clean(loc.Path)
+		key := fmt.Sprintf("%s:%d:%d", cleanPath, loc.Line, loc.Col)
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
 
-		text := e.readFileTextForSearch(loc.Path)
-		var preview []SearchPreviewLine
-		if text != "" && loc.Line >= 1 {
-			lines := strings.Split(text, "\n")
-			if loc.Line-1 < len(lines) {
-				preview = buildPreviewLines(lines, loc.Line-1, 4, 5)
-				if loc.Preview == "" {
-					loc.Preview = strings.TrimSpace(strings.TrimRight(lines[loc.Line-1], "\r"))
-				}
-			}
-		}
-
-		defKey := fmt.Sprintf("%s:%d", filepath.Clean(loc.Path), loc.Line)
-		item := UsageItem{Location: loc, Preview: preview}
+		defKey := fmt.Sprintf("%s:%d", cleanPath, loc.Line)
+		item := UsageItem{Location: loc}
 		switch {
 		case defKeys[defKey]:
 			item.Kind = "decl"

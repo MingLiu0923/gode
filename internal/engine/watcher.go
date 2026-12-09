@@ -320,7 +320,7 @@ func (e *Engine) processNativeFileEventsForRoot(rootDir string, batch []mygo.Fil
 			ch.GitChanged = true
 			if !ev.IsDir {
 				if ev.OldPath != "" {
-					oldAbs := filepath.Clean(filepath.Join(e.rootDir, filepath.FromSlash(ev.OldPath)))
+					oldAbs := filepath.Clean(filepath.Join(rootDir, filepath.FromSlash(ev.OldPath)))
 					events = append(events, lsp.FileEvent{URI: lsp.PathToURI(oldAbs), Type: lsp.FileDeleted})
 				}
 				events = append(events, lsp.FileEvent{URI: lsp.PathToURI(abs), Type: lsp.FileCreated})
@@ -606,16 +606,27 @@ func (e *Engine) hotReloadCleanBuffer(absPath string) string {
 	if !ok || doc == nil || doc.BinaryFile || doc.Buffer.Modified() {
 		return ""
 	}
+	verBefore := doc.Buffer.Version()
 	data, err := os.ReadFile(absPath)
 	if err != nil || IsBinaryBytes(data) {
 		return ""
 	}
-	diskText := string(data)
-	if diskText == doc.Buffer.String() {
+	// Re-check buffer cleanliness/version after disk read so concurrent user edits
+	// typed during I/O are never silently clobbered.
+	if doc.Buffer.Modified() || doc.Buffer.Version() != verBefore {
 		return ""
 	}
+	diskText := string(data)
+	// editor.Buffer normalizes CRLF -> LF internally; compare normalized text so
+	// Windows CRLF files do not trigger spurious reload loops on every watcher event.
+	normDisk := strings.ReplaceAll(diskText, "\r\n", "\n")
+	if normDisk == doc.Buffer.String() {
+		return ""
+	}
+	doc.mu.Lock()
 	doc.SizeBytes = int64(len(data))
 	doc.LargeFile = IsLargeFile(doc.SizeBytes)
+	doc.mu.Unlock()
 	doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: diskText})
 	doc.Buffer.MarkSaved()
 	doc.Original.Reset(diskText)

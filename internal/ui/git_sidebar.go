@@ -17,12 +17,58 @@ import (
 	"gode/internal/theme"
 )
 
+// scheduleGitRefreshFromWatcher coalesces bursts of FSEvents/watcher Git changes
+// (such as git checkout updating HEAD, index, and dozens of files) into one
+// refresh so in-flight refreshes never cancel each other in a loop.
+func (a *App) scheduleGitRefreshFromWatcher() {
+	if a.gitRepo == nil {
+		return
+	}
+	if a.win == nil {
+		a.refreshGit()
+		return
+	}
+	uiSt := a.gitLogState()
+	if uiSt.watcherRefreshTimer != nil {
+		uiSt.watcherRefreshTimer.Stop()
+	}
+	repo := a.gitRepo
+	uiSt.watcherRefreshTimer = time.AfterFunc(150*time.Millisecond, func() {
+		a.postUI(func() {
+			if a.gitRepo != repo {
+				return
+			}
+			a.refreshGit()
+		})
+	})
+}
+
+// refreshGitOnWindowFocus performs a throttled Git sync when the window regains
+// focus (e.g. after switching branches in an external terminal or another worktree).
+func (a *App) refreshGitOnWindowFocus() {
+	if a.gitRepo == nil {
+		return
+	}
+	uiSt := a.gitLogState()
+	if !uiSt.lastRefreshAt.IsZero() && time.Since(uiSt.lastRefreshAt) < 1200*time.Millisecond {
+		return
+	}
+	a.refreshGit()
+}
+
 // refreshGit asynchronously updates Git status, branches, worktrees, numstat,
-// distinct authors, and filtered commit log off the UI thread and publishes via Window.Update.
+// distinct authors, and filtered commit log off the UI thread using progressive
+// parallel stages:
+//   - Stage 1 (~20-60ms): Status + NumStat publish immediately so statusbar branch,
+//     ahead/behind counters, sidebar changes, and Push Preview react instantaneously.
+//   - Stage 2 (parallel): Branches/Worktrees, Commit Log + Detail, and DistinctAuthors
+//     each run concurrently and publish independently as soon as ready.
 func (a *App) refreshGit() {
 	if a.gitRepo == nil {
 		return
 	}
+	a.gitRefreshSeq++
+	refreshSeq := a.gitRefreshSeq
 	repo := a.gitRepo
 	activeRoot := filepath.Clean(a.activeGitRootDir())
 	roots := a.eng.WorkspaceRoots()
@@ -35,64 +81,616 @@ func (a *App) refreshGit() {
 		Limit:  120,
 	}
 	curSelSHA := a.gitSelectedSHA
+	compareTarget := strings.TrimSpace(a.gitCompareTarget)
+	compareSide := strings.TrimSpace(a.gitCompareSide)
+	includeUpstream := a.gitLogIncludeUpstream
+	localSnapshot := append([]git.BranchInfo(nil), a.gitLocalBranches...)
+	uiSt := a.gitLogState()
+	if uiSt.refreshCancel != nil {
+		uiSt.refreshCancel()
+		uiSt.refreshCancel = nil
+	}
+	if uiSt.watcherRefreshTimer != nil {
+		uiSt.watcherRefreshTimer.Stop()
+		uiSt.watcherRefreshTimer = nil
+	}
+	uiSt.lastRefreshAt = time.Now()
+	uiSt.statusRefreshSeq++
+	statusSeq := uiSt.statusRefreshSeq
+	uiSt.branchesRefreshSeq++
+	branchesSeq := uiSt.branchesRefreshSeq
+	uiSt.logRefreshSeq++
+	logSeq := uiSt.logRefreshSeq
+	cachedAuthors := append([]string(nil), a.gitLogAuthors...)
+	authorsFresh := uiSt.authorsRepo == activeRoot && len(cachedAuthors) > 0 && time.Since(uiSt.authorsAt) < 30*time.Second
 
-	type gitSnapshot struct {
-		status      git.StatusSnapshot
-		byRoot      map[string]git.StatusSnapshot
-		local       []git.BranchInfo
-		remote      []git.BranchInfo
-		tags        []string
-		worktrees   []git.WorktreeInfo
-		commits     []git.Commit
-		numStaged   map[string]git.LineStat
-		numUnstaged map[string]git.LineStat
-		authors     []string
+	resolveSelected := func(commits []git.Commit, current string) string {
+		if len(commits) == 0 {
+			return ""
+		}
+		if current != "" {
+			for _, cm := range commits {
+				if cm.SHA == current || cm.FullSHA == current {
+					return cm.SHA
+				}
+			}
+		}
+		return commits[0].SHA
 	}
 
-	run := func() gitSnapshot {
-		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
-		defer cancel()
-		st := repo.Status(ctx)
-		byRoot := make(map[string]git.StatusSnapshot, len(roots))
-		byRoot[activeRoot] = st
+	fetchStage1 := func(ctx context.Context) (git.StatusSnapshot, map[string]git.StatusSnapshot, map[string]git.LineStat, map[string]git.LineStat) {
+		var (
+			st          git.StatusSnapshot
+			numStaged   map[string]git.LineStat
+			numUnstaged map[string]git.LineStat
+			byRootMu    sync.Mutex
+			byRoot      = make(map[string]git.StatusSnapshot, len(roots))
+			wg          sync.WaitGroup
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			st = repo.Status(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			numStaged, numUnstaged, _ = repo.NumStat(ctx)
+		}()
 		if len(roots) > 1 {
 			for _, r := range roots {
 				cleanDir := filepath.Clean(r.Dir)
 				if cleanDir == activeRoot {
 					continue
 				}
-				byRoot[cleanDir] = git.NewRepo(cleanDir).Status(ctx)
+				wg.Add(1)
+				go func(dir string) {
+					defer wg.Done()
+					extraSt := git.NewRepo(dir).Status(ctx)
+					byRootMu.Lock()
+					byRoot[dir] = extraSt
+					byRootMu.Unlock()
+				}(cleanDir)
 			}
 		}
-		if !st.IsRepo {
-			return gitSnapshot{
-				status:      st,
-				byRoot:      byRoot,
-				numStaged:   map[string]git.LineStat{},
-				numUnstaged: map[string]git.LineStat{},
-			}
-		}
-		local, remote, tags, wts := repo.Branches(ctx)
-		commits := repo.LogFiltered(ctx, filter)
-		numStaged, numUnstaged, _ := repo.NumStat(ctx)
+		wg.Wait()
+		byRoot[activeRoot] = st
 		if numStaged == nil {
 			numStaged = map[string]git.LineStat{}
 		}
 		if numUnstaged == nil {
 			numUnstaged = map[string]git.LineStat{}
 		}
-		authors, _ := repo.DistinctAuthors(ctx, 50)
-		return gitSnapshot{
-			status:      st,
-			byRoot:      byRoot,
-			local:       local,
-			remote:      remote,
-			tags:        tags,
-			worktrees:   wts,
-			commits:     commits,
-			numStaged:   numStaged,
-			numUnstaged: numUnstaged,
-			authors:     authors,
+		return st, byRoot, numStaged, numUnstaged
+	}
+
+	type logStageSnap struct {
+		commits        []git.Commit
+		compareRes     *git.BranchCompareResult
+		compareCleared bool
+		relTarget      string
+		relAhead       int
+		relBehind      int
+		relValid       bool
+	}
+
+	fetchLogStage := func(ctx context.Context, st git.StatusSnapshot, knownLocal []git.BranchInfo) logStageSnap {
+		var (
+			res logStageSnap
+			wg  sync.WaitGroup
+		)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if compareTarget != "" {
+				if cmpRes, err := repo.CompareBranchCommits(ctx, "HEAD", compareTarget, compareSide, 120); err == nil {
+					resCopy := cmpRes
+					filteredCompare := false
+					if q := strings.ToLower(strings.TrimSpace(filter.Query)); q != "" {
+						var matched []git.Commit
+						for _, cm := range resCopy.Commits {
+							if strings.Contains(strings.ToLower(cm.Subject), q) ||
+								strings.Contains(strings.ToLower(cm.Body), q) ||
+								strings.Contains(strings.ToLower(cm.FullSHA), q) ||
+								strings.Contains(strings.ToLower(cm.SHA), q) {
+								matched = append(matched, cm)
+							}
+						}
+						resCopy.Commits = matched
+						filteredCompare = true
+					}
+					if au := strings.ToLower(strings.TrimSpace(filter.Author)); au != "" {
+						var matched []git.Commit
+						for _, cm := range resCopy.Commits {
+							if strings.Contains(strings.ToLower(cm.Author), au) ||
+								strings.Contains(strings.ToLower(cm.AuthorEmail), au) {
+								matched = append(matched, cm)
+							}
+						}
+						resCopy.Commits = matched
+						filteredCompare = true
+					}
+					if filteredCompare && len(resCopy.Commits) > 0 {
+						rows := git.ComputeCommitGraph(resCopy.Commits)
+						cpCount := 0
+						for i := range resCopy.Commits {
+							resCopy.Commits[i].Graph = rows[i]
+							resCopy.Commits[i].Lane = rows[i].Column
+							if resCopy.Commits[i].CherryState == "=" {
+								cpCount++
+							}
+						}
+						resCopy.CherryPickedCount = cpCount
+					}
+					res.compareRes = &resCopy
+					res.commits = resCopy.Commits
+				} else {
+					// Target branch may have been deleted; gracefully fall back to normal log.
+					res.compareCleared = true
+					res.commits = repo.LogFiltered(ctx, filter)
+				}
+				return
+			}
+			logFilter := filter
+			if includeUpstream &&
+				logFilter.Branch != "" &&
+				logFilter.Branch != "ALL" &&
+				logFilter.Branch != "--branches" &&
+				logFilter.Branch != "--remotes" &&
+				logFilter.Branch != "--tags" {
+				branchLookup := logFilter.Branch
+				if branchLookup == "HEAD" {
+					branchLookup = strings.TrimSpace(st.Branch)
+				}
+				upRef := ""
+				if branchLookup != "" && branchLookup == strings.TrimSpace(st.Branch) && strings.TrimSpace(st.Upstream) != "" {
+					upRef = strings.TrimSpace(st.Upstream)
+				}
+				if upRef == "" {
+					for _, b := range knownLocal {
+						if b.Name == branchLookup && strings.TrimSpace(b.Upstream) != "" {
+							upRef = strings.TrimSpace(b.Upstream)
+							break
+						}
+					}
+				}
+				if upRef == "" && branchLookup != "" {
+					upRef = repo.BranchUpstream(ctx, branchLookup)
+				}
+				if upRef != "" {
+					logFilter.ExtraRefs = []string{upRef}
+				}
+			}
+			res.commits = repo.LogFiltered(ctx, logFilter)
+		}()
+
+		bf := strings.TrimSpace(filter.Branch)
+		if compareTarget == "" && bf != "" && bf != "ALL" && bf != "--branches" && bf != "--remotes" && bf != "--tags" && bf != "HEAD" && bf != strings.TrimSpace(st.Branch) {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if ahead, behind, ok := repo.HeadRelation(ctx, bf); ok {
+					res.relTarget = bf
+					res.relAhead = ahead
+					res.relBehind = behind
+					res.relValid = true
+				}
+			}()
+		}
+		wg.Wait()
+		return res
+	}
+
+	if a.win == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		st, byRoot, numStaged, numUnstaged := fetchStage1(ctx)
+		a.gitStatus = st
+		a.gitStatusByRoot = byRoot
+		a.gitNumStatStaged = numStaged
+		a.gitNumStatUnstaged = numUnstaged
+		if !st.IsRepo {
+			a.gitLocalBranches = nil
+			a.gitRemoteBranches = nil
+			a.gitTags = nil
+			a.gitWorktrees = nil
+			a.gitCommits = nil
+			a.gitCompareResult = nil
+			a.gitFilterRelTarget = ""
+			a.gitFilterRelAhead = 0
+			a.gitFilterRelBehind = 0
+			a.gitFilterRelValid = false
+			a.gitSelectedSHA = ""
+			a.gitSelectedFiles = nil
+			a.gitSelectedBranches = nil
+			uiSt.invalidateBranchCache()
+			invalidateTreeModTimeCache()
+			return
+		}
+		var (
+			local    []git.BranchInfo
+			remote   []git.BranchInfo
+			tags     []string
+			wts      []git.WorktreeInfo
+			logSnap  logStageSnap
+			authors  = cachedAuthors
+			gotAuth  bool
+			stage2WG sync.WaitGroup
+		)
+		stage2WG.Add(2)
+		go func() {
+			defer stage2WG.Done()
+			local, remote, tags, wts = repo.Branches(ctx)
+		}()
+		go func() {
+			defer stage2WG.Done()
+			logSnap = fetchLogStage(ctx, st, localSnapshot)
+		}()
+		if !authorsFresh {
+			stage2WG.Add(1)
+			go func() {
+				defer stage2WG.Done()
+				if fresh, err := repo.DistinctAuthors(ctx, 50); err == nil {
+					authors = fresh
+					gotAuth = true
+				}
+			}()
+		}
+		stage2WG.Wait()
+
+		a.gitLocalBranches = local
+		a.gitRemoteBranches = remote
+		a.gitTags = tags
+		a.gitWorktrees = wts
+		a.gitCommits = logSnap.commits
+		a.gitCompareResult = logSnap.compareRes
+		a.gitFilterRelTarget = logSnap.relTarget
+		a.gitFilterRelAhead = logSnap.relAhead
+		a.gitFilterRelBehind = logSnap.relBehind
+		a.gitFilterRelValid = logSnap.relValid
+		if logSnap.compareCleared {
+			a.gitCompareTarget = ""
+			a.gitCompareSide = ""
+		}
+		a.gitLogAuthors = authors
+		if gotAuth {
+			uiSt.authorsRepo = activeRoot
+			uiSt.authorsAt = time.Now()
+		}
+		uiSt.invalidateBranchCache()
+		selSHA := resolveSelected(logSnap.commits, curSelSHA)
+		a.gitSelectedSHA = selSHA
+		if selSHA != "" {
+			var detailWG sync.WaitGroup
+			detailWG.Add(2)
+			go func() {
+				defer detailWG.Done()
+				a.gitSelectedFiles = repo.CommitFiles(ctx, selSHA)
+			}()
+			go func() {
+				defer detailWG.Done()
+				a.gitSelectedBranches, _ = repo.CommitContainingBranches(ctx, selSHA)
+			}()
+			detailWG.Wait()
+			uiSt.cacheCommitDetail(activeRoot, selSHA, a.gitSelectedFiles, a.gitSelectedBranches)
+		} else {
+			a.gitSelectedFiles = nil
+			a.gitSelectedBranches = nil
+		}
+		invalidateTreeModTimeCache()
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	uiSt.refreshCancel = cancel
+	go func() {
+		defer cancel()
+
+		// Stage 1: Status + NumStat (fast, publishes immediately to statusbar & sidebar).
+		st, byRoot, numStaged, numUnstaged := fetchStage1(ctx)
+		if ctx.Err() != nil {
+			return
+		}
+		a.postUI(func() {
+			if a.gitRepo != repo || uiSt.statusRefreshSeq != statusSeq {
+				return
+			}
+			prevStatus := a.gitStatus
+			a.gitStatus = st
+			a.gitStatusByRoot = byRoot
+			a.gitNumStatStaged = numStaged
+			a.gitNumStatUnstaged = numUnstaged
+			invalidateTreeModTimeCache()
+			if !st.IsRepo {
+				a.gitLocalBranches = nil
+				a.gitRemoteBranches = nil
+				a.gitTags = nil
+				a.gitWorktrees = nil
+				a.gitCommits = nil
+				a.gitCompareResult = nil
+				a.gitFilterRelTarget = ""
+				a.gitFilterRelAhead = 0
+				a.gitFilterRelBehind = 0
+				a.gitFilterRelValid = false
+				a.gitSelectedSHA = ""
+				a.gitSelectedFiles = nil
+				a.gitSelectedBranches = nil
+				uiSt.invalidateBranchCache()
+				return
+			}
+			headChanged := prevStatus.Branch != st.Branch ||
+				prevStatus.HeadSHA != st.HeadSHA ||
+				prevStatus.Upstream != st.Upstream ||
+				prevStatus.Ahead != st.Ahead ||
+				prevStatus.Behind != st.Behind
+			if a.gitPushModalOpen && !a.gitPushModalLoading && headChanged {
+				a.reloadGitPushPreview()
+			}
+		})
+
+		if !st.IsRepo || ctx.Err() != nil {
+			return
+		}
+
+		// Stage 2: Branches/Worktrees, Commit Log + Detail, and DistinctAuthors run concurrently
+		// and each publishes immediately when ready.
+		var stage2WG sync.WaitGroup
+
+		// 2A: Branches + Tags + Worktrees
+		stage2WG.Add(1)
+		go func() {
+			defer stage2WG.Done()
+			local, remote, tags, wts := repo.Branches(ctx)
+			if ctx.Err() != nil {
+				return
+			}
+			a.postUI(func() {
+				if a.gitRepo != repo || uiSt.branchesRefreshSeq != branchesSeq {
+					return
+				}
+				a.gitLocalBranches = local
+				a.gitRemoteBranches = remote
+				a.gitTags = tags
+				a.gitWorktrees = wts
+				uiSt.invalidateBranchCache()
+			})
+		}()
+
+		// 2B: Commit Log + Selected Commit Detail
+		stage2WG.Add(1)
+		go func() {
+			defer stage2WG.Done()
+			logSnap := fetchLogStage(ctx, st, localSnapshot)
+			if ctx.Err() != nil {
+				return
+			}
+			selSHA := resolveSelected(logSnap.commits, curSelSHA)
+			cachedFiles, cachedBranches, fullCached := uiSt.lookupCommitDetail(activeRoot, selSHA)
+			warmFiles, hasWarmFiles := cachedFiles, fullCached
+			if !fullCached && selSHA != "" {
+				warmFiles, hasWarmFiles = uiSt.lookupCommitFiles(activeRoot, selSHA)
+			}
+
+			a.postUI(func() {
+				if a.gitRepo != repo || uiSt.logRefreshSeq != logSeq {
+					return
+				}
+				if strings.TrimSpace(a.gitCompareTarget) != compareTarget || strings.TrimSpace(a.gitCompareSide) != compareSide {
+					return
+				}
+				a.gitCommits = logSnap.commits
+				a.gitCompareResult = logSnap.compareRes
+				a.gitFilterRelTarget = logSnap.relTarget
+				a.gitFilterRelAhead = logSnap.relAhead
+				a.gitFilterRelBehind = logSnap.relBehind
+				a.gitFilterRelValid = logSnap.relValid
+				if logSnap.compareCleared {
+					a.gitCompareTarget = ""
+					a.gitCompareSide = ""
+				}
+				a.gitSelectedSHA = selSHA
+				if selSHA == "" {
+					a.gitSelectedFiles = nil
+					a.gitSelectedBranches = nil
+				} else if fullCached {
+					a.gitSelectedFiles = cachedFiles
+					a.gitSelectedBranches = cachedBranches
+				} else if hasWarmFiles {
+					a.gitSelectedFiles = warmFiles
+				}
+			})
+
+			if selSHA != "" && !fullCached && ctx.Err() == nil {
+				var selFiles []git.CommitFile
+				var selBranches []string
+				var detailWG sync.WaitGroup
+				if hasWarmFiles {
+					selFiles = warmFiles
+				} else {
+					detailWG.Add(1)
+					go func() {
+						defer detailWG.Done()
+						selFiles = repo.CommitFiles(ctx, selSHA)
+					}()
+				}
+				detailWG.Add(1)
+				go func() {
+					defer detailWG.Done()
+					selBranches, _ = repo.CommitContainingBranches(ctx, selSHA)
+				}()
+				detailWG.Wait()
+				if ctx.Err() != nil {
+					return
+				}
+				uiSt.cacheCommitDetail(activeRoot, selSHA, selFiles, selBranches)
+				a.postUI(func() {
+					if a.gitRepo != repo || uiSt.logRefreshSeq != logSeq || a.gitSelectedSHA != selSHA {
+						return
+					}
+					a.gitSelectedFiles = selFiles
+					a.gitSelectedBranches = selBranches
+				})
+			}
+		}()
+
+		// 2C: DistinctAuthors (only when stale/uncached)
+		if !authorsFresh {
+			stage2WG.Add(1)
+			go func() {
+				defer stage2WG.Done()
+				fresh, err := repo.DistinctAuthors(ctx, 50)
+				if err != nil || ctx.Err() != nil {
+					return
+				}
+				a.postUI(func() {
+					if a.gitRepo != repo || a.gitRefreshSeq != refreshSeq {
+						return
+					}
+					a.gitLogAuthors = fresh
+					uiSt.authorsRepo = activeRoot
+					uiSt.authorsAt = time.Now()
+				})
+			}()
+		}
+
+		stage2WG.Wait()
+	}()
+}
+
+// refreshGitLogOnly incrementally refreshes ONLY the Git Log commit list, branch compare/relation
+// summary, and selected commit detail — skipping workspace status, worktrees, branches, numstat,
+// and author scans so clicking branches or typing filters responds immediately like IntelliJ IDEA.
+func (a *App) refreshGitLogOnly() {
+	if a.gitRepo == nil {
+		return
+	}
+	if !a.gitStatus.IsRepo {
+		a.refreshGit()
+		return
+	}
+	repo := a.gitRepo
+	activeRoot := filepath.Clean(a.activeGitRootDir())
+	uiSt := a.gitLogState()
+	uiSt.logRefreshSeq++
+	logSeq := uiSt.logRefreshSeq
+	filter := git.LogFilter{
+		Query:  a.gitLogQuery,
+		Branch: a.gitBranchFilter,
+		Author: a.gitLogAuthorFilter,
+		Since:  a.gitLogDateFilter,
+		Path:   a.gitLogPathFilter,
+		Limit:  120,
+	}
+	curSelSHA := a.gitSelectedSHA
+	compareTarget := strings.TrimSpace(a.gitCompareTarget)
+	compareSide := strings.TrimSpace(a.gitCompareSide)
+	includeUpstream := a.gitLogIncludeUpstream
+	curBranch := strings.TrimSpace(a.gitStatus.Branch)
+	localSnapshot := append([]git.BranchInfo(nil), a.gitLocalBranches...)
+
+	type logSnap struct {
+		commits        []git.Commit
+		compareRes     *git.BranchCompareResult
+		compareCleared bool
+		relTarget      string
+		relAhead       int
+		relBehind      int
+		relValid       bool
+	}
+
+	run := func() logSnap {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		var commits []git.Commit
+		var compareRes *git.BranchCompareResult
+		compareCleared := false
+		if compareTarget != "" {
+			if cmpRes, err := repo.CompareBranchCommits(ctx, "HEAD", compareTarget, compareSide, 120); err == nil {
+				resCopy := cmpRes
+				filteredCompare := false
+				if q := strings.ToLower(strings.TrimSpace(filter.Query)); q != "" {
+					var matched []git.Commit
+					for _, cm := range resCopy.Commits {
+						if strings.Contains(strings.ToLower(cm.Subject), q) ||
+							strings.Contains(strings.ToLower(cm.Body), q) ||
+							strings.Contains(strings.ToLower(cm.FullSHA), q) ||
+							strings.Contains(strings.ToLower(cm.SHA), q) {
+							matched = append(matched, cm)
+						}
+					}
+					resCopy.Commits = matched
+					filteredCompare = true
+				}
+				if au := strings.ToLower(strings.TrimSpace(filter.Author)); au != "" {
+					var matched []git.Commit
+					for _, cm := range resCopy.Commits {
+						if strings.Contains(strings.ToLower(cm.Author), au) ||
+							strings.Contains(strings.ToLower(cm.AuthorEmail), au) {
+							matched = append(matched, cm)
+						}
+					}
+					resCopy.Commits = matched
+					filteredCompare = true
+				}
+				if filteredCompare && len(resCopy.Commits) > 0 {
+					rows := git.ComputeCommitGraph(resCopy.Commits)
+					cpCount := 0
+					for i := range resCopy.Commits {
+						resCopy.Commits[i].Graph = rows[i]
+						resCopy.Commits[i].Lane = rows[i].Column
+						if resCopy.Commits[i].CherryState == "=" {
+							cpCount++
+						}
+					}
+					resCopy.CherryPickedCount = cpCount
+				}
+				compareRes = &resCopy
+				commits = resCopy.Commits
+			} else {
+				compareCleared = true
+				commits = repo.LogFiltered(ctx, filter)
+			}
+		} else {
+			logFilter := filter
+			if includeUpstream &&
+				logFilter.Branch != "" &&
+				logFilter.Branch != "ALL" &&
+				logFilter.Branch != "--branches" &&
+				logFilter.Branch != "--remotes" &&
+				logFilter.Branch != "--tags" {
+				branchLookup := logFilter.Branch
+				if branchLookup == "HEAD" {
+					branchLookup = curBranch
+				}
+				for _, b := range localSnapshot {
+					if b.Name == branchLookup && strings.TrimSpace(b.Upstream) != "" {
+						logFilter.ExtraRefs = []string{b.Upstream}
+						break
+					}
+				}
+			}
+			commits = repo.LogFiltered(ctx, logFilter)
+		}
+
+		var relTarget string
+		var relAhead, relBehind int
+		var relValid bool
+		bf := strings.TrimSpace(filter.Branch)
+		if compareTarget == "" && bf != "" && bf != "ALL" && bf != "--branches" && bf != "--remotes" && bf != "--tags" && bf != "HEAD" && bf != curBranch {
+			if ahead, behind, ok := repo.HeadRelation(ctx, bf); ok {
+				relTarget = bf
+				relAhead = ahead
+				relBehind = behind
+				relValid = true
+			}
+		}
+		return logSnap{
+			commits:        commits,
+			compareRes:     compareRes,
+			compareCleared: compareCleared,
+			relTarget:      relTarget,
+			relAhead:       relAhead,
+			relBehind:      relBehind,
+			relValid:       relValid,
 		}
 	}
 
@@ -112,24 +710,33 @@ func (a *App) refreshGit() {
 
 	if a.win == nil {
 		snap := run()
-		a.gitStatus = snap.status
-		a.gitStatusByRoot = snap.byRoot
-		a.gitLocalBranches = snap.local
-		a.gitRemoteBranches = snap.remote
-		a.gitTags = snap.tags
-		a.gitWorktrees = snap.worktrees
 		a.gitCommits = snap.commits
-		a.gitNumStatStaged = snap.numStaged
-		a.gitNumStatUnstaged = snap.numUnstaged
-		a.gitLogAuthors = snap.authors
+		a.gitCompareResult = snap.compareRes
+		a.gitFilterRelTarget = snap.relTarget
+		a.gitFilterRelAhead = snap.relAhead
+		a.gitFilterRelBehind = snap.relBehind
+		a.gitFilterRelValid = snap.relValid
+		if snap.compareCleared {
+			a.gitCompareTarget = ""
+			a.gitCompareSide = ""
+		}
 		selSHA := resolveSelected(snap.commits, curSelSHA)
 		a.gitSelectedSHA = selSHA
 		if selSHA != "" {
-			a.gitSelectedFiles = repo.CommitFiles(context.Background(), selSHA)
+			if files, branches, ok := uiSt.lookupCommitDetail(activeRoot, selSHA); ok {
+				a.gitSelectedFiles = files
+				a.gitSelectedBranches = branches
+			} else {
+				ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+				defer cancel()
+				a.gitSelectedFiles = repo.CommitFiles(ctx, selSHA)
+				a.gitSelectedBranches, _ = repo.CommitContainingBranches(ctx, selSHA)
+				uiSt.cacheCommitDetail(activeRoot, selSHA, a.gitSelectedFiles, a.gitSelectedBranches)
+			}
 		} else {
 			a.gitSelectedFiles = nil
+			a.gitSelectedBranches = nil
 		}
-		invalidateTreeModTimeCache()
 		return
 	}
 
@@ -138,28 +745,173 @@ func (a *App) refreshGit() {
 		snap := run()
 		selSHA := resolveSelected(snap.commits, curSelSHA)
 		var selFiles []git.CommitFile
+		var selBranches []string
 		if selSHA != "" {
-			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-			defer cancel()
-			selFiles = repo.CommitFiles(ctx, selSHA)
+			if files, branches, ok := uiSt.lookupCommitDetail(activeRoot, selSHA); ok {
+				selFiles = files
+				selBranches = branches
+			} else {
+				ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+				defer cancel()
+				var wg sync.WaitGroup
+				wg.Add(2)
+				go func() {
+					defer wg.Done()
+					selFiles = repo.CommitFiles(ctx, selSHA)
+				}()
+				go func() {
+					defer wg.Done()
+					selBranches, _ = repo.CommitContainingBranches(ctx, selSHA)
+				}()
+				wg.Wait()
+				uiSt.cacheCommitDetail(activeRoot, selSHA, selFiles, selBranches)
+			}
 		}
 		win.Update(func() {
-			if a.gitRepo != repo {
+			if a.gitRepo != repo || uiSt.logRefreshSeq != logSeq {
+				return
+			}
+			if strings.TrimSpace(a.gitCompareTarget) != compareTarget || strings.TrimSpace(a.gitCompareSide) != compareSide {
+				return
+			}
+			a.gitCommits = snap.commits
+			a.gitCompareResult = snap.compareRes
+			a.gitFilterRelTarget = snap.relTarget
+			a.gitFilterRelAhead = snap.relAhead
+			a.gitFilterRelBehind = snap.relBehind
+			a.gitFilterRelValid = snap.relValid
+			if snap.compareCleared {
+				a.gitCompareTarget = ""
+				a.gitCompareSide = ""
+			}
+			a.gitSelectedSHA = selSHA
+			a.gitSelectedFiles = selFiles
+			a.gitSelectedBranches = selBranches
+		})
+	}()
+}
+
+// refreshGitStatusOnly incrementally refreshes ONLY working-tree status & numstat
+// (used after stage/unstage operations so checkbox toggling feels instantaneous).
+func (a *App) refreshGitStatusOnly() {
+	if a.gitRepo == nil {
+		return
+	}
+	repo := a.gitRepo
+	activeRoot := filepath.Clean(a.activeGitRootDir())
+	roots := a.eng.WorkspaceRoots()
+	uiSt := a.gitLogState()
+	uiSt.statusRefreshSeq++
+	seq := uiSt.statusRefreshSeq
+
+	type statusSnap struct {
+		status      git.StatusSnapshot
+		byRoot      map[string]git.StatusSnapshot
+		numStaged   map[string]git.LineStat
+		numUnstaged map[string]git.LineStat
+	}
+
+	run := func() statusSnap {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		var st git.StatusSnapshot
+		var numStaged, numUnstaged map[string]git.LineStat
+		byRoot := make(map[string]git.StatusSnapshot, len(roots))
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			st = repo.Status(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			numStaged, numUnstaged, _ = repo.NumStat(ctx)
+		}()
+		wg.Wait()
+		byRoot[activeRoot] = st
+		if len(roots) > 1 {
+			for _, r := range roots {
+				cleanDir := filepath.Clean(r.Dir)
+				if cleanDir == activeRoot {
+					continue
+				}
+				byRoot[cleanDir] = git.NewRepo(cleanDir).Status(ctx)
+			}
+		}
+		if numStaged == nil {
+			numStaged = map[string]git.LineStat{}
+		}
+		if numUnstaged == nil {
+			numUnstaged = map[string]git.LineStat{}
+		}
+		return statusSnap{
+			status:      st,
+			byRoot:      byRoot,
+			numStaged:   numStaged,
+			numUnstaged: numUnstaged,
+		}
+	}
+
+	if a.win == nil {
+		snap := run()
+		a.gitStatus = snap.status
+		a.gitStatusByRoot = snap.byRoot
+		a.gitNumStatStaged = snap.numStaged
+		a.gitNumStatUnstaged = snap.numUnstaged
+		invalidateTreeModTimeCache()
+		return
+	}
+	win := a.win
+	go func() {
+		snap := run()
+		win.Update(func() {
+			if a.gitRepo != repo || uiSt.statusRefreshSeq != seq {
 				return
 			}
 			a.gitStatus = snap.status
 			a.gitStatusByRoot = snap.byRoot
-			a.gitLocalBranches = snap.local
-			a.gitRemoteBranches = snap.remote
-			a.gitTags = snap.tags
-			a.gitWorktrees = snap.worktrees
-			a.gitCommits = snap.commits
 			a.gitNumStatStaged = snap.numStaged
 			a.gitNumStatUnstaged = snap.numUnstaged
-			a.gitLogAuthors = snap.authors
-			a.gitSelectedSHA = selSHA
-			a.gitSelectedFiles = selFiles
 			invalidateTreeModTimeCache()
+		})
+	}()
+}
+
+// runGitStageOp runs lightweight stage/unstage commands without noisy success toasts or
+// full branch/log/worktree rescans, giving instant checkbox responsiveness.
+func (a *App) runGitStageOp(label string, fn func(ctx context.Context) error) {
+	if a.gitRepo == nil {
+		return
+	}
+	execFn := func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		return fn(ctx)
+	}
+	if a.win == nil {
+		if err := execFn(); err != nil {
+			a.statusMsg = label + a.tr("失败: ", " failed: ") + err.Error()
+			a.notifyToast(label+a.tr(" 失败", " Failed"), err.Error(), "error")
+		} else {
+			a.statusMsg = label
+		}
+		a.refreshGitStatusOnly()
+		return
+	}
+	win := a.win
+	go func() {
+		err := execFn()
+		win.Update(func() {
+			if err != nil {
+				a.statusMsg = label + a.tr("失败: ", " failed: ") + err.Error()
+				a.notifyToast(label+a.tr(" 失败", " Failed"), err.Error(), "error")
+			} else {
+				a.statusMsg = label
+			}
+			a.refreshGitStatusOnly()
+			if dt := a.activeDiffTab(); dt != nil && (dt.Kind == diffTabFile || dt.Kind == diffTabAllChanges) {
+				a.loadGitDiffIntoTab(dt)
+			}
 		})
 	}()
 }
@@ -275,7 +1027,7 @@ func (a *App) runGitOp(label string, fn func(ctx context.Context) error) {
 				a.statusMsg = label + a.tr("完成", " done")
 				a.notifyToast(label+a.tr(" 完成", " Complete"), a.formatGitOpElapsed(elapsed), "success")
 			}
-			a.refreshFiles()
+			a.requestFilesRefresh()
 			a.refreshGit()
 			if dt := a.activeDiffTab(); dt != nil {
 				a.loadGitDiffIntoTab(dt)
@@ -309,11 +1061,14 @@ func (a *App) gitOpProgressBanner(c *ui.Context, p theme.Palette) {
 }
 
 type gitAutoFetchState struct {
-	gen     uint64
-	timer   *time.Timer
-	cancel  context.CancelFunc
-	running bool
-	stopped bool
+	gen         uint64
+	timer       *time.Timer
+	cancel      context.CancelFunc
+	running     bool
+	stopped     bool
+	firstFired  bool
+	lastFetchAt time.Time
+	repo        *git.Repo
 }
 
 var (
@@ -323,7 +1078,8 @@ var (
 
 // scheduleGitAutoFetch cancels any prior timer or in-flight background fetch
 // (e.g. after switching project/repo or changing settings) and arms a fresh
-// silent `git fetch --all --prune` cycle according to cfg.
+// silent `git fetch --all --prune` cycle according to cfg. The first cycle for
+// a newly opened repo fires after 5s; subsequent cycles use the configured interval.
 func (a *App) scheduleGitAutoFetch() {
 	enabled := a.cfg.ModuleEnabled("git") && a.cfg.GitAutoFetch
 	interval := time.Duration(a.cfg.EffectiveGitAutoFetchIntervalSec()) * time.Second
@@ -337,8 +1093,13 @@ func (a *App) scheduleGitAutoFetch() {
 			gitAutoFetchMu.Unlock()
 			return
 		}
-		st = &gitAutoFetchState{}
+		st = &gitAutoFetchState{repo: a.gitRepo}
 		gitAutoFetchStates[a] = st
+	}
+	if st.repo != a.gitRepo {
+		st.repo = a.gitRepo
+		st.firstFired = false
+		st.lastFetchAt = time.Time{}
 	}
 	st.gen++
 	myGen := st.gen
@@ -359,13 +1120,57 @@ func (a *App) scheduleGitAutoFetch() {
 		return
 	}
 	st.stopped = false
-	st.timer = time.AfterFunc(interval, func() {
+	delay := interval
+	if !st.firstFired {
+		delay = 5 * time.Second
+		if interval < delay {
+			delay = interval
+		}
+	}
+	st.timer = time.AfterFunc(delay, func() {
 		a.triggerSilentAutoFetch(myGen)
 	})
 	gitAutoFetchMu.Unlock()
 	if prevCancel != nil {
 		prevCancel()
 	}
+}
+
+// maybeAutoFetchOnGitLogOpen triggers an immediate silent background fetch
+// when Git Log is opened if auto-fetch is enabled and at least 60s have elapsed
+// since the last fetch. Strictly skipped when a.win == nil (headless tests).
+func (a *App) maybeAutoFetchOnGitLogOpen() {
+	if a.win == nil || !a.cfg.ModuleEnabled("git") || !a.cfg.GitAutoFetch || a.gitRepo == nil {
+		return
+	}
+	if !a.gitStatus.IsRepo || len(a.activeGitOps()) > 0 || a.gitStatus.OpState.InProgress() {
+		return
+	}
+	gitAutoFetchMu.Lock()
+	st, ok := gitAutoFetchStates[a]
+	if !ok {
+		st = &gitAutoFetchState{repo: a.gitRepo}
+		gitAutoFetchStates[a] = st
+	}
+	if st.stopped || st.running {
+		gitAutoFetchMu.Unlock()
+		return
+	}
+	if st.repo == a.gitRepo && !st.lastFetchAt.IsZero() && time.Since(st.lastFetchAt) < 60*time.Second {
+		gitAutoFetchMu.Unlock()
+		return
+	}
+	if st.timer != nil {
+		st.timer.Stop()
+		st.timer = nil
+	}
+	st.repo = a.gitRepo
+	st.gen++
+	myGen := st.gen
+	st.firstFired = true
+	gitAutoFetchMu.Unlock()
+
+	a.triggerSilentAutoFetch(myGen)
 }
 
 // stopGitAutoFetch cancels any pending timer and in-flight background fetch on window close.
@@ -406,6 +1211,7 @@ func (a *App) triggerSilentAutoFetch(expectedGen uint64) {
 			gitAutoFetchMu.Unlock()
 			return
 		}
+		st.firstFired = true
 		repo := a.gitRepo
 		if repo == nil || !a.gitStatus.IsRepo || len(a.activeGitOps()) > 0 || a.gitStatus.OpState.InProgress() {
 			gitAutoFetchMu.Unlock()
@@ -429,6 +1235,7 @@ func (a *App) triggerSilentAutoFetch(expectedGen uint64) {
 			if cur := gitAutoFetchStates[a]; cur != nil && !cur.stopped && cur.gen == expectedGen {
 				cur.running = false
 				cur.cancel = nil
+				cur.lastFetchAt = time.Now()
 				stale = false
 			}
 			gitAutoFetchMu.Unlock()
@@ -653,14 +1460,14 @@ func (a *App) changesSidebarBody(c *ui.Context, p theme.Palette) {
 				theme.DrawIcon(c, theme.IconChevD, 8.5, p.TextDim)
 			})
 			if brChip.Clicked() {
-				a.openBranchPickerModal()
+				a.openBranchPickerAt("sidebar")
 			}
 
 			ui.Row(c).Gap(1).AlignItems(ui.Center).Shrink(0).Children(func() {
 				// Pull icon + optional behind count
 				pullBtn := ui.Row(c.Key("git-pull")).Height(22).Padding(0, 4).Gap(2).
 					Center().Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
-					Label(a.tr("拉取远程 (Git Pull)", "Git Pull")).
+					Label(a.tr("拉取远程 (Git Pull，右键选择策略)", "Git Pull (right-click for strategy)")).
 					Transition(theme.HoverTransition())
 				if pullBtn.Hovered() {
 					pullBtn.Background(p.Hover)
@@ -675,14 +1482,17 @@ func (a *App) changesSidebarBody(c *ui.Context, p theme.Palette) {
 						ui.Textf(c, "%d", st.Behind).FontSize(9.5).Bold().TextColor(p.Accent)
 					}
 				})
+				pullBtn.ContextMenu(func(m *ui.Menu) {
+					a.pullStrategyMenu(m, "")
+				})
 				if pullBtn.Clicked() {
-					a.runGitOp("Git Pull", func(ctx context.Context) error { return a.gitRepo.Pull(ctx) })
+					a.triggerGitPull("", git.PullStrategyAuto)
 				}
 
 				// Push icon + optional ahead count
 				pushBtn := ui.Row(c.Key("git-push")).Height(22).Padding(0, 4).Gap(2).
 					Center().Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
-					Label(a.tr("推送远程 (Git Push)", "Git Push")).
+					Label(a.tr("推送远程 (Git Push...，右键快速推送)", "Git Push... (right-click for quick push)")).
 					Transition(theme.HoverTransition())
 				if pushBtn.Hovered() {
 					pushBtn.Background(p.Hover)
@@ -697,8 +1507,16 @@ func (a *App) changesSidebarBody(c *ui.Context, p theme.Palette) {
 						ui.Textf(c, "%d", st.Ahead).FontSize(9.5).Bold().TextColor(p.GitAdd)
 					}
 				})
+				pushBtn.ContextMenu(func(m *ui.Menu) {
+					if m.Item(a.tr("推送预览 (Push...)", "Push Preview...")).Chosen() {
+						a.openGitPushDialog("")
+					}
+					if m.Item(a.tr("快速推送 (Quick Push)", "Quick Push")).Chosen() {
+						a.pushCurrentBranchQuick()
+					}
+				})
 				if pushBtn.Clicked() {
-					a.runGitOp("Git Push", func(ctx context.Context) error { return a.gitRepo.Push(ctx) })
+					a.openGitPushDialog("")
 				}
 
 				if wincIconBtn(c, p, "git-fetch", theme.IconDownload, 21, false, false, a.tr("获取远程更新 (Fetch)", "Git Fetch")) {
@@ -720,7 +1538,25 @@ func (a *App) changesSidebarBody(c *ui.Context, p theme.Palette) {
 			a.gitRepoOpBanner(c, p, st)
 		}
 
-		// 3. Scrollable Changes Section (AT THE TOP, matching Winc!)
+		// Optional compact file filter input when there are many changed files (like IDEA's Commit filter).
+		uiSt := a.gitLogState()
+		totalChangedFiles := len(st.Conflicts) + len(st.Staged) + len(st.Unstaged)
+		if totalChangedFiles > 6 || strings.TrimSpace(uiSt.sidebarFilter) != "" {
+			ui.Box(c.Key("git-sb-filter-wrap")).FillWidth().Shrink(0).Padding(5, 6, 4, 6).
+				BorderWidth(0, 0, 1, 0).BorderColor(p.Border.Alpha(0.6)).Children(func() {
+				ui.SearchField(c.Key("git-sb-filter"), &uiSt.sidebarFilter).FillWidth().Height(22).
+					Placeholder(fmt.Sprintf(a.tr("筛选 %d 个变更文件...", "Filter %d changed files..."), totalChangedFiles))
+			})
+		}
+		sbQuery := strings.ToLower(strings.TrimSpace(uiSt.sidebarFilter))
+		matchFileFilter := func(rel string) bool {
+			if sbQuery == "" {
+				return true
+			}
+			return strings.Contains(strings.ToLower(rel), sbQuery)
+		}
+
+		// 3. Scrollable Changes Section (AT THE TOP, spacious like IDEA Commit panel!)
 		ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
 			ui.Column(c).Padding(4, 6, 8, 6).Gap(2).FillWidth().Children(func() {
 				// 3a. Merge Conflicts
@@ -729,8 +1565,16 @@ func (a *App) changesSidebarBody(c *ui.Context, p theme.Palette) {
 				}
 
 				// Split unstaged into tracked changes ("更改") and untracked files ("未跟踪的文件")
-				var trackedUnstaged, untracked []git.FileStatus
+				var stagedFiltered, trackedUnstaged, untracked []git.FileStatus
+				for _, f := range st.Staged {
+					if matchFileFilter(f.RelPath) {
+						stagedFiltered = append(stagedFiltered, f)
+					}
+				}
 				for _, f := range st.Unstaged {
+					if !matchFileFilter(f.RelPath) {
+						continue
+					}
 					if f.Code == "U" || f.Code == "?" {
 						untracked = append(untracked, f)
 					} else {
@@ -744,19 +1588,23 @@ func (a *App) changesSidebarBody(c *ui.Context, p theme.Palette) {
 						ui.Text(c, a.tr("工作区干净", "Working tree clean")).FontSize(12).Bold().TextColor(p.TextMuted)
 						ui.Text(c, a.tr("当前分支无未提交更改", "No uncommitted changes on this branch")).FontSize(11).TextColor(p.TextDim)
 					})
+				} else if sbQuery != "" && len(stagedFiltered) == 0 && len(trackedUnstaged) == 0 && len(untracked) == 0 {
+					ui.Column(c).FillWidth().Padding(18, 10, 14, 10).Center().Gap(4).Children(func() {
+						ui.Text(c, a.tr("无匹配的变更文件", "No matching changed files")).FontSize(11.5).TextColor(p.TextDim)
+					})
 				} else {
 					// 3b. Staged Changes ("已暂存")
-					if len(st.Staged) > 0 {
-						add, del := sumSectionNumStat(st.Staged, a.gitNumStatStaged)
-						a.gitSidebarCheckSection(c, p, "_sb_staged", a.tr("已暂存", "Staged"), true, len(st.Staged), add, del,
+					if len(stagedFiltered) > 0 {
+						add, del := sumSectionNumStat(stagedFiltered, a.gitNumStatStaged)
+						a.gitSidebarCheckSection(c, p, "_sb_staged", a.tr("已暂存", "Staged"), true, len(stagedFiltered), add, del,
 							func() {
-								a.runGitOp(a.tr("取消全部暂存", "Unstage All"), func(ctx context.Context) error {
+								a.runGitStageOp(a.tr("取消全部暂存", "Unstage All"), func(ctx context.Context) error {
 									return a.gitRepo.UnstageAll(ctx)
 								})
 							},
 							func() bool {
 								if wincIconBtn(c, p, "git-unstage-all", theme.IconMinus, 18, false, false, a.tr("取消全部暂存", "Unstage All")) {
-									a.runGitOp(a.tr("取消全部暂存", "Unstage All"), func(ctx context.Context) error {
+									a.runGitStageOp(a.tr("取消全部暂存", "Unstage All"), func(ctx context.Context) error {
 										return a.gitRepo.UnstageAll(ctx)
 									})
 									return true
@@ -764,7 +1612,7 @@ func (a *App) changesSidebarBody(c *ui.Context, p theme.Palette) {
 								return false
 							},
 							func() {
-								for _, f := range st.Staged {
+								for _, f := range stagedFiltered {
 									a.gitFileRow(c, p, f, true)
 								}
 							},
@@ -781,14 +1629,14 @@ func (a *App) changesSidebarBody(c *ui.Context, p theme.Palette) {
 						a.gitSidebarCheckSection(c, p, "_sb_unstaged", a.tr("更改", "Changes"), false, len(trackedUnstaged), add, del,
 							func() {
 								ps := append([]string(nil), paths...)
-								a.runGitOp(a.tr("暂存全部更改", "Stage Changes"), func(ctx context.Context) error {
+								a.runGitStageOp(a.tr("暂存全部更改", "Stage Changes"), func(ctx context.Context) error {
 									return a.gitRepo.Stage(ctx, ps...)
 								})
 							},
 							func() bool {
 								if wincIconBtn(c, p, "git-stage-tracked", theme.IconPlus, 18, false, false, a.tr("暂存全部更改", "Stage All Changes")) {
 									ps := append([]string(nil), paths...)
-									a.runGitOp(a.tr("暂存全部更改", "Stage Changes"), func(ctx context.Context) error {
+									a.runGitStageOp(a.tr("暂存全部更改", "Stage Changes"), func(ctx context.Context) error {
 										return a.gitRepo.Stage(ctx, ps...)
 									})
 									return true
@@ -813,14 +1661,14 @@ func (a *App) changesSidebarBody(c *ui.Context, p theme.Palette) {
 						a.gitSidebarCheckSection(c, p, "_sb_untracked", a.tr("未跟踪的文件", "Untracked"), false, len(untracked), add, del,
 							func() {
 								ps := append([]string(nil), paths...)
-								a.runGitOp(a.tr("暂存未跟踪文件", "Stage Untracked"), func(ctx context.Context) error {
+								a.runGitStageOp(a.tr("暂存未跟踪文件", "Stage Untracked"), func(ctx context.Context) error {
 									return a.gitRepo.Stage(ctx, ps...)
 								})
 							},
 							func() bool {
 								if wincIconBtn(c, p, "git-stage-untracked", theme.IconPlus, 18, false, false, a.tr("暂存全部未跟踪文件", "Stage All Untracked")) {
 									ps := append([]string(nil), paths...)
-									a.runGitOp(a.tr("暂存未跟踪文件", "Stage Untracked"), func(ctx context.Context) error {
+									a.runGitStageOp(a.tr("暂存未跟踪文件", "Stage Untracked"), func(ctx context.Context) error {
 										return a.gitRepo.Stage(ctx, ps...)
 									})
 									return true
@@ -872,16 +1720,16 @@ func (a *App) gitRepoOpBanner(c *ui.Context, p theme.Palette, st git.StatusSnaps
 		title += " · " + op.Onto
 	}
 
-	ui.Column(c.Key("git-op-banner")).FillWidth().Padding(6, 8).Gap(5).
+	ui.Column(c.Key("git-repo-op-banner")).FillWidth().Padding(6, 8).Gap(5).
 		Background(p.Warning.Alpha(0.12)).BorderWidth(0, 0, 1, 0).BorderColor(p.Warning.Alpha(0.35)).Children(func() {
 		ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
 			theme.DrawIcon(c, theme.IconAlert, 11.5, p.Warning)
 			ui.Text(c, title).FontSize(11).Bold().TextColor(p.Warning).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 		})
-		ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).Gap(4).AlignItems(ui.Center).Wrap().Children(func() {
 			pill := func(key, label string, danger bool) bool {
-				btn := ui.Row(c.Key(key)).Height(20).Padding(0, 8).Center().Radius(4).
-					Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+				btn := ui.Row(c.Key(key)).Height(20).Padding(0, 7).Center().Radius(4).
+					Cursor(ui.CursorPointer).Transition(theme.HoverTransition()).Shrink(0)
 				col := p.Warning
 				if danger {
 					col = p.Error
@@ -891,15 +1739,25 @@ func (a *App) gitRepoOpBanner(c *ui.Context, p theme.Palette, st git.StatusSnaps
 					btn.Background(col.Alpha(0.28))
 				}
 				btn.Children(func() {
-					ui.Text(c, label).FontSize(10.5).Bold().TextColor(col)
+					ui.Text(c, label).FontSize(10.5).Bold().TextColor(col).SingleLine()
 				})
 				return btn.Clicked()
 			}
 
 			if op.Rebasing {
+				if len(st.Conflicts) > 0 {
+					if pill("op-rebase-res", a.tr("解决冲突", "Resolve"), false) {
+						a.openConflictsDialog()
+					}
+				}
 				if pill("op-rebase-cont", a.tr("继续", "Continue"), false) {
-					a.runGitOp(a.tr("继续变基", "Rebase Continue"), func(ctx context.Context) error {
+					a.runGitConflictAwareOp(a.tr("继续变基", "Rebase Continue"), func(ctx context.Context) error {
 						return a.gitRepo.RebaseContinue(ctx)
+					})
+				}
+				if pill("op-rebase-skip", a.tr("跳过", "Skip"), false) {
+					a.runGitConflictAwareOp(a.tr("跳过提交", "Rebase Skip"), func(ctx context.Context) error {
+						return a.gitRepo.RebaseSkip(ctx)
 					})
 				}
 				if pill("op-rebase-abort", a.tr("中止", "Abort"), true) {
@@ -911,6 +1769,12 @@ func (a *App) gitRepoOpBanner(c *ui.Context, p theme.Palette, st git.StatusSnaps
 				if len(st.Conflicts) > 0 {
 					if pill("op-merge-res", a.tr("解决冲突", "Resolve"), false) {
 						a.openConflictsDialog()
+					}
+				} else {
+					if pill("op-merge-cont", a.tr("继续合并", "Continue"), false) {
+						a.runGitConflictAwareOp(a.tr("继续合并", "Merge Continue"), func(ctx context.Context) error {
+							return a.gitRepo.MergeContinue(ctx)
+						})
 					}
 				}
 				if pill("op-merge-abort", a.tr("中止", "Abort"), true) {
@@ -924,14 +1788,31 @@ func (a *App) gitRepoOpBanner(c *ui.Context, p theme.Palette, st git.StatusSnaps
 						a.openConflictsDialog()
 					}
 				}
+				if pill("op-cp-cont", a.tr("继续", "Continue"), false) {
+					a.runGitConflictAwareOp(a.tr("继续拣选", "Cherry-Pick Continue"), func(ctx context.Context) error {
+						return a.gitRepo.CherryPickContinue(ctx)
+					})
+				}
 				if pill("op-cp-abort", a.tr("中止", "Abort"), true) {
 					a.runGitOp(a.tr("中止拣选", "Cherry-Pick Abort"), func(ctx context.Context) error {
 						return a.gitRepo.CherryPickAbort(ctx)
 					})
 				}
-			} else if op.Reverting && len(st.Conflicts) > 0 {
-				if pill("op-rev-res", a.tr("解决冲突", "Resolve"), false) {
-					a.openConflictsDialog()
+			} else if op.Reverting {
+				if len(st.Conflicts) > 0 {
+					if pill("op-rev-res", a.tr("解决冲突", "Resolve"), false) {
+						a.openConflictsDialog()
+					}
+				}
+				if pill("op-rev-cont", a.tr("继续", "Continue"), false) {
+					a.runGitConflictAwareOp(a.tr("继续还原", "Revert Continue"), func(ctx context.Context) error {
+						return a.gitRepo.RevertContinue(ctx)
+					})
+				}
+				if pill("op-rev-abort", a.tr("中止", "Abort"), true) {
+					a.runGitOp(a.tr("中止还原", "Revert Abort"), func(ctx context.Context) error {
+						return a.gitRepo.RevertAbort(ctx)
+					})
 				}
 			}
 		})
@@ -1077,14 +1958,15 @@ func (a *App) gitFileRow(c *ui.Context, p theme.Palette, f git.FileStatus, stage
 		diffKey = "diff-staged:" + f.RelPath
 	}
 	selected := a.activeDiffKey == diffKey ||
+		(a.activeDiffKey == previewDiffTabKey && a.isPreviewWorkingDiffShowing(f.RelPath, staged)) ||
 		(a.activeDiffKey == "" && a.page == 1 && a.gitDiffRelPath == f.RelPath && a.gitDiffStaged == staged)
 
-	row := ui.Row(c.Key(prefix+f.RelPath)).Height(25).Padding(0, 6, 0, 14).Gap(5).
+	row := ui.Row(c.Key(prefix+f.RelPath)).Height(24).Padding(0, 6, 0, 14).Gap(5).
 		AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
 		Transition(theme.HoverTransition())
 	hovered := row.Hovered()
 	if selected {
-		row.Background(p.CurrentFile)
+		row.Background(p.Accent.Alpha(0.16))
 	} else if hovered {
 		row.Background(p.Hover)
 	}
@@ -1111,11 +1993,11 @@ func (a *App) gitFileRow(c *ui.Context, p theme.Palette, f git.FileStatus, stage
 			acted = true
 			rel := f.RelPath
 			if staged {
-				a.runGitOp(a.tr("取消暂存 ", "Unstage ")+base, func(ctx context.Context) error {
+				a.runGitStageOp(a.tr("取消暂存 ", "Unstage ")+base, func(ctx context.Context) error {
 					return a.gitRepo.Unstage(ctx, rel)
 				})
 			} else {
-				a.runGitOp(a.tr("暂存 ", "Stage ")+base, func(ctx context.Context) error {
+				a.runGitStageOp(a.tr("暂存 ", "Stage ")+base, func(ctx context.Context) error {
 					return a.gitRepo.Stage(ctx, rel)
 				})
 			}
@@ -1145,21 +2027,36 @@ func (a *App) gitFileRow(c *ui.Context, p theme.Palette, f git.FileStatus, stage
 			}
 		})
 
+		confirmDiscardFile := func(relPath, fileName string, isUntracked bool) {
+			desc := fmt.Sprintf(a.tr("确定要放弃 '%s' 的未暂存修改吗？此操作无法撤销。", "Discard all unstaged changes in '%s'? This cannot be undone."), relPath)
+			if isUntracked {
+				desc = fmt.Sprintf(a.tr("确定要删除未跟踪文件 '%s' 吗？此操作无法撤销。", "Delete untracked file '%s'? This cannot be undone."), relPath)
+			}
+			a.openGitConfirmModal(
+				a.tr("放弃文件更改", "Discard File Changes"),
+				desc,
+				a.tr("放弃更改", "Discard"),
+				true,
+				func() {
+					a.runDiffGitOp(nil, relPath, a.tr("放弃更改 ", "Discard ")+fileName, func(ctx context.Context) error {
+						return a.gitRepo.DiscardFileExact(ctx, relPath)
+					})
+				},
+			)
+		}
+
 		// Right slot: hover quick actions OR live +N/-M line counts, plus crisp status badge
 		ui.Row(c).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
 			if hovered {
 				if !staged {
-					if wincIconBtn(c, p, "disc:"+f.RelPath, theme.IconUndo, 18, false, false, a.tr("放弃更改 (Discard)", "Discard Changes")) {
+					if wincIconBtn(c, p, "disc:"+f.RelPath, theme.IconUndo, 18, false, false, a.tr("放弃更改 (Discard...)", "Discard Changes...")) {
 						acted = true
-						rel := f.RelPath
-						a.runDiffGitOp(nil, rel, a.tr("放弃更改 ", "Discard ")+base, func(ctx context.Context) error {
-							return a.gitRepo.DiscardFileExact(ctx, rel)
-						})
+						confirmDiscardFile(f.RelPath, base, f.Code == "U" || f.Code == "?")
 					}
 					if wincIconBtn(c, p, "stg:"+f.RelPath, theme.IconPlus, 18, false, false, a.tr("暂存文件", "Stage File")) {
 						acted = true
 						rel := f.RelPath
-						a.runGitOp(a.tr("暂存 ", "Stage ")+base, func(ctx context.Context) error {
+						a.runGitStageOp(a.tr("暂存 ", "Stage ")+base, func(ctx context.Context) error {
 							return a.gitRepo.Stage(ctx, rel)
 						})
 					}
@@ -1167,7 +2064,7 @@ func (a *App) gitFileRow(c *ui.Context, p theme.Palette, f git.FileStatus, stage
 					if wincIconBtn(c, p, "unstg:"+f.RelPath, theme.IconMinus, 18, false, false, a.tr("取消暂存", "Unstage File")) {
 						acted = true
 						rel := f.RelPath
-						a.runGitOp(a.tr("取消暂存 ", "Unstage ")+base, func(ctx context.Context) error {
+						a.runGitStageOp(a.tr("取消暂存 ", "Unstage ")+base, func(ctx context.Context) error {
 							return a.gitRepo.Unstage(ctx, rel)
 						})
 					}
@@ -1203,13 +2100,13 @@ func (a *App) gitFileRow(c *ui.Context, p theme.Palette, f git.FileStatus, stage
 		m.Separator()
 		if staged {
 			if m.Item(a.tr("取消暂存 (Unstage)", "Unstage")).Chosen() {
-				a.runGitOp(a.tr("取消暂存 ", "Unstage ")+filepath.Base(rel), func(ctx context.Context) error {
+				a.runGitStageOp(a.tr("取消暂存 ", "Unstage ")+filepath.Base(rel), func(ctx context.Context) error {
 					return a.gitRepo.Unstage(ctx, rel)
 				})
 			}
 		} else {
 			if m.Item(a.tr("暂存文件 (Stage)", "Stage")).Chosen() {
-				a.runGitOp(a.tr("暂存 ", "Stage ")+filepath.Base(rel), func(ctx context.Context) error {
+				a.runGitStageOp(a.tr("暂存 ", "Stage ")+filepath.Base(rel), func(ctx context.Context) error {
 					return a.gitRepo.Stage(ctx, rel)
 				})
 			}
@@ -1220,6 +2117,11 @@ func (a *App) gitFileRow(c *ui.Context, p theme.Palette, f git.FileStatus, stage
 			}
 		}
 		m.Separator()
+		if m.Item(a.tr("添加到 .gitignore", "Add to .gitignore")).Chosen() {
+			a.runGitOp(a.tr("添加到 .gitignore", "Add to .gitignore"), func(ctx context.Context) error {
+				return a.gitRepo.AddToGitIgnore(rel)
+			})
+		}
 		if m.Item(a.tr("查看文件提交历史", "View File History")).Chosen() {
 			a.openFileHistory(rel)
 		}
@@ -1235,7 +2137,9 @@ func (a *App) gitFileRow(c *ui.Context, p theme.Palette, f git.FileStatus, stage
 		}
 	})
 
-	if row.Clicked() && !acted {
+	if row.DoubleClicked() && !acted {
+		a.openDiffTabPinned(f.RelPath, staged)
+	} else if row.Clicked() && !acted {
 		a.openDiffTab(f.RelPath, staged)
 	}
 }
@@ -1243,7 +2147,7 @@ func (a *App) gitFileRow(c *ui.Context, p theme.Palette, f git.FileStatus, stage
 func (a *App) gitSidebarWorktreesSection(c *ui.Context, p theme.Palette) {
 	ui.Column(c.Key("git-sb-wt-sec")).FillWidth().Shrink(0).BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
 		var addClicked bool
-		head := ui.Row(c.Key("git-sb-wt-hdr")).Height(28).Padding(0, 8, 0, 8).Gap(5).
+		head := ui.Row(c.Key("git-sb-wt-hdr")).Height(24).Padding(0, 8, 0, 8).Gap(5).
 			AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
 		hovered := head.Hovered()
 		if hovered {
@@ -1270,8 +2174,11 @@ func (a *App) gitSidebarWorktreesSection(c *ui.Context, p theme.Palette) {
 		}
 
 		if a.gitWorktreesExpanded {
-			curRoot := filepath.Clean(a.gitRepo.Root())
-			engRoot := filepath.Clean(a.activeGitRootDir())
+			curRoot := ""
+			if a.gitRepo != nil {
+				curRoot = a.gitRepo.Root()
+			}
+			engRoot := a.activeGitRootDir()
 			body := func() {
 				if len(a.gitWorktrees) == 0 {
 					ui.Row(c).Height(24).Padding(0, 14).AlignItems(ui.Center).Children(func() {
@@ -1281,12 +2188,11 @@ func (a *App) gitSidebarWorktreesSection(c *ui.Context, p theme.Palette) {
 				}
 				for _, wt := range a.gitWorktrees {
 					w := wt
-					cleanWT := filepath.Clean(w.Path)
-					isCurrent := cleanWT == curRoot || (engRoot != "" && cleanWT == engRoot)
+					isCurrent := (curRoot != "" && git.SamePath(w.Path, curRoot)) || (engRoot != "" && git.SamePath(w.Path, engRoot))
 
 					r := ui.Row(c.Key("sbwt:"+w.Path)).Height(25).Padding(0, 8, 0, 10).Gap(5).
 						AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
-						Transition(theme.HoverTransition())
+						Transition(theme.HoverTransition()).Tooltip(a.worktreeTooltip(w))
 					rHover := r.Hovered()
 					if rHover {
 						r.Background(p.Hover)
@@ -1294,7 +2200,9 @@ func (a *App) gitSidebarWorktreesSection(c *ui.Context, p theme.Palette) {
 
 					var acted bool
 					r.Children(func() {
-						if isCurrent {
+						if w.Prunable {
+							theme.DrawIcon(c, theme.IconAlert, 11.5, p.Warning)
+						} else if isCurrent {
 							theme.DrawIcon(c, theme.IconGit, 11.5, p.Accent)
 						} else {
 							theme.DrawIcon(c, theme.IconFolder, 11.5, p.TextDim)
@@ -1307,6 +2215,8 @@ func (a *App) gitSidebarWorktreesSection(c *ui.Context, p theme.Palette) {
 						nameTxt := ui.Text(c, displayName).FontSize(11.5).SingleLine().Ellipsis("…")
 						if isCurrent {
 							nameTxt.Bold().TextColor(p.Text)
+						} else if w.Prunable {
+							nameTxt.TextColor(p.TextDim)
 						} else {
 							nameTxt.TextColor(p.TextMuted)
 						}
@@ -1314,8 +2224,27 @@ func (a *App) gitSidebarWorktreesSection(c *ui.Context, p theme.Palette) {
 						if isCurrent {
 							ui.Row(c).Height(15).Padding(0, 5).Center().Radius(3.5).
 								Background(p.Accent.Alpha(0.14)).Shrink(0).Children(func() {
-								ui.Text(c, a.tr("当前", "Current")).FontSize(9.5).Bold().TextColor(p.Accent)
+								ui.Text(c, a.tr("当前", "Current")).FontSize(9.5).Bold().TextColor(p.Accent).SingleLine()
 							})
+						}
+						if w.Prunable {
+							ui.Row(c).Height(15).Padding(0, 5).Center().Radius(3.5).
+								Background(p.Warning.Alpha(0.16)).Shrink(0).Children(func() {
+								ui.Text(c, a.tr("已失效", "Prunable")).FontSize(9).Bold().TextColor(p.Warning).SingleLine()
+							})
+						}
+						if w.Locked {
+							lockTip := a.tr("已锁定工作树", "Locked Worktree")
+							if strings.TrimSpace(w.LockReason) != "" {
+								lockTip += ": " + strings.TrimSpace(w.LockReason)
+							}
+							ui.Row(c).Height(15).Padding(0, 4).Center().Radius(3.5).
+								Background(p.Warning.Alpha(0.14)).BorderWidth(1).BorderColor(p.Warning.Alpha(0.32)).Shrink(0).Tooltip(lockTip).Children(func() {
+								ui.Text(c, a.tr("锁定", "Lock")).FontSize(8.5).Bold().TextColor(p.Warning).SingleLine()
+							})
+						}
+
+						if isCurrent {
 							ui.Box(c).Grow(1)
 						} else {
 							sub := w.Branch
@@ -1334,58 +2263,45 @@ func (a *App) gitSidebarWorktreesSection(c *ui.Context, p theme.Palette) {
 
 						ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
 							if rHover {
-								if wincIconBtn(c, p, "sbwt-newwin:"+w.Path, theme.IconOpenExternal, 18, false, false, a.tr("在新窗口打开", "Open in New Window")) {
-									acted = true
-									a.openWorkspaceInNewWindow(w.Path)
+								if w.Prunable {
+									if wincIconBtn(c, p, "sbwt-prune:"+w.Path, theme.IconClear, 18, false, false, a.tr("清理无效工作树 (Prune)", "Prune Worktrees")) {
+										acted = true
+										a.runGitOp(a.tr("清理无效工作树", "Prune Worktrees"), func(ctx context.Context) error {
+											return a.gitRepo.PruneWorktrees(ctx)
+										})
+									}
+								} else if !isCurrent {
+									if wincIconBtn(c, p, "sbwt-switch:"+w.Path, theme.IconFolder, 18, false, false, a.tr("在当前窗口切换", "Switch in Current Window")) {
+										acted = true
+										a.switchWorkspace(w.Path)
+									}
 								}
-							} else {
+							} else if !w.Prunable {
 								if w.DirtyCount > 0 {
-									ui.Textf(c, "•%d", w.DirtyCount).FontSize(10).TextColor(p.Warning).SingleLine()
+									ui.Textf(c, "•%d", w.DirtyCount).FontSize(10).TextColor(p.Warning).FontFeatures("tnum").SingleLine()
 								}
 								if w.Ahead > 0 {
-									ui.Textf(c, "↑%d", w.Ahead).FontSize(10).Bold().TextColor(p.Accent).SingleLine()
+									ui.Textf(c, "↑%d", w.Ahead).FontSize(10).Bold().TextColor(p.GitAdd).FontFeatures("tnum").SingleLine()
 								}
 								if w.Behind > 0 {
-									ui.Textf(c, "↓%d", w.Behind).FontSize(10).TextColor(p.TextMuted).SingleLine()
+									ui.Textf(c, "↓%d", w.Behind).FontSize(10).Bold().TextColor(p.Accent).FontFeatures("tnum").SingleLine()
 								}
 							}
 						})
 					})
 
 					r.ContextMenu(func(m *ui.Menu) {
-						wtPath := w.Path
-						wtName := w.Name
-						if m.Item(a.tr("在新窗口打开", "Open in New Window")).Chosen() {
-							a.openWorkspaceInNewWindow(wtPath)
-						}
-						if m.Item(a.tr("切换到此工作树", "Switch to Worktree")).Disabled(isCurrent).Chosen() {
-							a.switchWorkspace(wtPath)
-						}
-						m.Separator()
-						if m.Item(a.tr("复制路径", "Copy Path")).Chosen() {
-							c.WriteClipboard(wtPath)
-							a.notifyToast(a.tr("已复制路径", "Path Copied"), wtPath, "info")
-						}
-						if m.Item(a.tr("清理无效工作树 (Prune)", "Prune Worktrees")).Chosen() {
-							a.runGitOp(a.tr("清理工作树", "Prune Worktrees"), func(ctx context.Context) error {
-								return a.gitRepo.PruneWorktrees(ctx)
-							})
-						}
-						m.Separator()
-						if m.Item(a.tr("移除工作树", "Remove Worktree")).Disabled(w.Main || isCurrent).Chosen() {
-							a.runGitOp(a.tr("移除工作树 ", "Remove Worktree ")+wtName, func(ctx context.Context) error {
-								return a.gitRepo.RemoveWorktree(ctx, wtPath, false)
-							})
-						}
-						if m.Item(a.tr("强制移除工作树", "Force Remove Worktree")).Disabled(w.Main || isCurrent).Danger().Chosen() {
-							a.runGitOp(a.tr("强制移除工作树 ", "Force Remove Worktree ")+wtName, func(ctx context.Context) error {
-								return a.gitRepo.RemoveWorktree(ctx, wtPath, true)
-							})
-						}
+						a.worktreeContextMenu(c, m, w, isCurrent, false)
 					})
 
-					if r.Clicked() && !acted && !isCurrent {
-						a.switchWorkspace(w.Path)
+					if r.Clicked() && !acted {
+						if w.Prunable {
+							a.runGitOp(a.tr("清理无效工作树", "Prune Worktrees"), func(ctx context.Context) error {
+								return a.gitRepo.PruneWorktrees(ctx)
+							})
+						} else if !isCurrent {
+							a.openWorkspaceInNewWindow(w.Path)
+						}
 					}
 				}
 			}
@@ -1405,7 +2321,7 @@ func (a *App) gitSidebarWorktreesSection(c *ui.Context, p theme.Palette) {
 func (a *App) gitSidebarStashesSection(c *ui.Context, p theme.Palette, st git.StatusSnapshot) {
 	ui.Column(c.Key("git-sb-stash-sec")).FillWidth().Shrink(0).BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
 		var addClicked bool
-		head := ui.Row(c.Key("git-sb-stash-hdr")).Height(28).Padding(0, 8, 0, 8).Gap(5).
+		head := ui.Row(c.Key("git-sb-stash-hdr")).Height(24).Padding(0, 8, 0, 8).Gap(5).
 			AlignItems(ui.Center).Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
 		hovered := head.Hovered()
 		if hovered {
@@ -1420,9 +2336,9 @@ func (a *App) gitSidebarStashesSection(c *ui.Context, p theme.Palette, st git.St
 			ui.Text(c, a.tr("储藏", "Stashes")).FontSize(11.5).Bold().TextColor(p.TextMuted)
 			ui.Box(c).Grow(1)
 			if hovered {
-				if wincIconBtn(c, p, "git-sb-stash-add", theme.IconPlus, 18, false, false, a.tr("储藏当前更改 (Stash)", "Stash Changes")) {
+				if wincIconBtn(c, p, "git-sb-stash-add", theme.IconPlus, 18, false, false, a.tr("命名储藏当前更改 (Stash...)", "Stash Changes...")) {
 					addClicked = true
-					a.runGitOp("Git Stash", func(ctx context.Context) error { return a.gitRepo.StashSave(ctx, "") })
+					a.openGitStashDialog()
 				}
 			}
 			ui.Textf(c, "%d", len(st.Stashes)).FontSize(10.5).TextColor(p.TextDim)
@@ -1459,14 +2375,14 @@ func (a *App) gitSidebarStashesSection(c *ui.Context, p theme.Palette, st git.St
 							if wincIconBtn(c, p, "apply:"+stItem.ID, theme.IconCheck, 18, false, false, a.tr("应用并保留 (Apply)", "Apply Stash")) {
 								acted = true
 								id := stItem.ID
-								a.runGitOp(a.tr("应用储藏 ", "Apply ")+id, func(ctx context.Context) error {
+								a.runGitConflictAwareOp(a.tr("应用储藏 ", "Apply ")+id, func(ctx context.Context) error {
 									return a.gitRepo.StashApply(ctx, id)
 								})
 							}
 							if wincIconBtn(c, p, "pop:"+stItem.ID, theme.IconUndo, 18, false, false, a.tr("弹出并删除 (Pop)", "Pop Stash")) {
 								acted = true
 								id := stItem.ID
-								a.runGitOp(a.tr("弹出储藏 ", "Pop ")+id, func(ctx context.Context) error {
+								a.runGitConflictAwareOp(a.tr("弹出储藏 ", "Pop ")+id, func(ctx context.Context) error {
 									return a.gitRepo.StashPop(ctx, id)
 								})
 							}
@@ -1481,14 +2397,17 @@ func (a *App) gitSidebarStashesSection(c *ui.Context, p theme.Palette, st git.St
 						}
 						m.Separator()
 						if m.Item(a.tr("应用 (Apply)", "Apply")).Chosen() {
-							a.runGitOp(a.tr("应用储藏 ", "Apply ")+id, func(ctx context.Context) error {
+							a.runGitConflictAwareOp(a.tr("应用储藏 ", "Apply ")+id, func(ctx context.Context) error {
 								return a.gitRepo.StashApply(ctx, id)
 							})
 						}
 						if m.Item(a.tr("弹出 (Pop)", "Pop")).Chosen() {
-							a.runGitOp(a.tr("弹出储藏 ", "Pop ")+id, func(ctx context.Context) error {
+							a.runGitConflictAwareOp(a.tr("弹出储藏 ", "Pop ")+id, func(ctx context.Context) error {
 								return a.gitRepo.StashPop(ctx, id)
 							})
+						}
+						if m.Item(a.tr("从此储藏新建分支...", "Create Branch from Stash...")).Chosen() {
+							a.openGitStashCreateBranchModal(id)
 						}
 						m.Separator()
 						if m.Item(a.tr("删除 (Drop)", "Drop")).Danger().Chosen() {
@@ -1515,6 +2434,37 @@ func (a *App) gitSidebarStashesSection(c *ui.Context, p theme.Palette, st git.St
 	})
 }
 
+// prefillAmendCommitMessage populates the commit message input with HEAD's
+// commit message when Amend is enabled and the input box is currently empty.
+func (a *App) prefillAmendCommitMessage() {
+	if !a.gitAmend || a.gitRepo == nil || strings.TrimSpace(a.gitCommitMsg) != "" {
+		return
+	}
+	repo := a.gitRepo
+	if a.win == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		if msg, err := repo.HeadCommitMessage(ctx); err == nil && strings.TrimSpace(msg) != "" && strings.TrimSpace(a.gitCommitMsg) == "" {
+			a.gitCommitMsg = msg
+		}
+		return
+	}
+	win := a.win
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		msg, err := repo.HeadCommitMessage(ctx)
+		if err != nil || strings.TrimSpace(msg) == "" {
+			return
+		}
+		win.Update(func() {
+			if a.gitRepo == repo && a.gitAmend && strings.TrimSpace(a.gitCommitMsg) == "" {
+				a.gitCommitMsg = msg
+			}
+		})
+	}()
+}
+
 func (a *App) gitSidebarCommitComposer(c *ui.Context, p theme.Palette, st git.StatusSnapshot) {
 	doCommit := func(andPush bool, stageAllFirst bool) {
 		msg := strings.TrimSpace(a.gitCommitMsg)
@@ -1529,37 +2479,60 @@ func (a *App) gitSidebarCommitComposer(c *ui.Context, p theme.Palette, st git.St
 			return
 		}
 		amend := a.gitAmend
-		a.gitCommitMsg = ""
-		a.gitAmend = false
 		label := "Git Commit"
 		if andPush {
 			label = a.tr("提交并推送", "Commit & Push")
 		}
+		repo := a.gitRepo
+		win := a.win
 		a.runGitOp(label, func(ctx context.Context) error {
 			if stageAllFirst {
-				if err := a.gitRepo.StageAll(ctx); err != nil {
+				if err := repo.StageAll(ctx); err != nil {
 					return err
 				}
 			}
+			var err error
 			if andPush {
-				return a.gitRepo.CommitAndPush(ctx, msg, amend)
+				err = repo.CommitAndPush(ctx, msg, amend)
+			} else {
+				err = repo.Commit(ctx, msg, amend)
 			}
-			return a.gitRepo.Commit(ctx, msg, amend)
+			if err == nil {
+				clearDraft := func() {
+					if strings.TrimSpace(a.gitCommitMsg) == msg {
+						a.gitCommitMsg = ""
+						a.gitAmend = false
+					}
+				}
+				if win != nil {
+					win.Update(clearDraft)
+				} else {
+					clearDraft()
+				}
+			}
+			return err
 		})
 	}
 
-	ui.Box(c.Key("git-commit-composer")).FillWidth().Shrink(0).Padding(8, 8, 8, 8).
+	toggleAmend := func() {
+		a.gitAmend = !a.gitAmend
+		if a.gitAmend {
+			a.prefillAmendCommitMessage()
+		}
+	}
+
+	ui.Box(c.Key("git-commit-composer")).FillWidth().Shrink(0).Padding(6, 8, 6, 8).
 		BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
 		ui.Column(c).FillWidth().Shrink(0).Radius(theme.RadiusBar).Background(p.GroupBg).
 			BorderWidth(1).BorderColor(p.Border).Clip().Children(func() {
 			// Top row: Amend checkbox + staged file count badge
-			ui.Row(c).Height(26).Shrink(0).Padding(4, 8, 0, 8).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).Height(24).Shrink(0).Padding(3, 8, 0, 8).Gap(6).AlignItems(ui.Center).Children(func() {
 				amendRow := ui.Row(c.Key("git-amend-row")).Gap(6).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 				var chkClicked bool
 				amendRow.Children(func() {
 					if wincMicroCheckbox(c, p, "git-amend-chk", a.gitAmend, a.tr("修改上次提交 (Amend)", "Amend Last Commit")) {
 						chkClicked = true
-						a.gitAmend = !a.gitAmend
+						toggleAmend()
 					}
 					txtCol := p.TextMuted
 					if a.gitAmend {
@@ -1568,7 +2541,7 @@ func (a *App) gitSidebarCommitComposer(c *ui.Context, p theme.Palette, st git.St
 					ui.Text(c, a.tr("修改上次提交", "Amend")).FontSize(11).TextColor(txtCol)
 				})
 				if amendRow.Clicked() && !chkClicked {
-					a.gitAmend = !a.gitAmend
+					toggleAmend()
 				}
 
 				ui.Box(c).Grow(1)
@@ -1614,7 +2587,7 @@ func (a *App) gitSidebarCommitComposer(c *ui.Context, p theme.Palette, st git.St
 			})
 
 			// Multi-line commit message input
-			ui.Box(c).FillWidth().Height(54).Shrink(0).Padding(2, 4, 2, 4).Children(func() {
+			ui.Box(c).FillWidth().Height(46).Shrink(0).Padding(2, 4, 2, 4).Children(func() {
 				ta := ui.TextArea(c.Key("git-commit-msg"), &a.gitCommitMsg).Fill().
 					Background(ui.Transparent).BorderWidth(0).
 					Placeholder(fmt.Sprintf(a.tr("提交信息 (%s 提交)", "Commit message (%s to commit)"), keymap.DisplayStroke("⌘↵")))
@@ -1688,15 +2661,60 @@ func (a *App) gitSidebarCommitComposer(c *ui.Context, p theme.Palette, st git.St
 				})
 				moreBtn.Menu(func(m *ui.Menu) {
 					hasMsg := strings.TrimSpace(a.gitCommitMsg) != ""
+					var hasTrackedUnstaged, hasUntracked bool
+					for _, f := range st.Unstaged {
+						if f.Code == "U" || f.Code == "?" {
+							hasUntracked = true
+						} else {
+							hasTrackedUnstaged = true
+						}
+					}
 					if m.Item(a.tr("暂存全部并提交", "Stage All & Commit")).Disabled(!hasMsg).Chosen() {
 						doCommit(false, true)
 					}
 					if m.Item(a.tr("暂存全部并提交推送", "Stage All, Commit & Push")).Disabled(!hasMsg).Chosen() {
 						doCommit(true, true)
 					}
+					if m.Item(a.tr("撤销上次提交 (Undo Last Commit)", "Undo Last Commit")).Chosen() {
+						a.undoLastCommitAction()
+					}
 					m.Separator()
-					if m.Item(a.tr("储藏全部更改 (Stash)", "Stash All Changes")).Chosen() {
+					if m.Item(a.tr("命名储藏更改 (Stash Changes...)", "Stash Changes...")).Chosen() {
+						a.openGitStashDialog()
+					}
+					if m.Item(a.tr("快速储藏 (Quick Stash)", "Quick Stash")).Chosen() {
 						a.runGitOp("Git Stash", func(ctx context.Context) error { return a.gitRepo.StashSave(ctx, "") })
+					}
+					m.Separator()
+					if m.Item(a.tr("放弃全部未暂存更改...", "Discard All Unstaged Changes...")).Disabled(!hasTrackedUnstaged).Danger().Chosen() {
+						a.openGitConfirmModal(
+							a.tr("放弃全部未暂存更改", "Discard All Unstaged Changes"),
+							a.tr("此操作将执行 git checkout -- .，永久丢弃所有已跟踪文件的未暂存修改且无法恢复。", "This will run `git checkout -- .` and permanently discard all unstaged changes to tracked files."),
+							a.tr("放弃更改", "Discard All"),
+							true,
+							func() {
+								a.runGitOp(a.tr("放弃全部未暂存更改", "Discard All Unstaged"), func(ctx context.Context) error {
+									return a.gitRepo.DiscardAllUnstaged(ctx)
+								})
+							},
+						)
+					}
+					if m.Item(a.tr("清理全部未跟踪文件...", "Clean All Untracked Files...")).Disabled(!hasUntracked).Danger().Chosen() {
+						a.openGitConfirmModal(
+							a.tr("清理全部未跟踪文件", "Clean All Untracked Files"),
+							a.tr("此操作将执行 git clean -fd，永久删除工作区中所有未跟踪的文件和目录且无法恢复。", "This will run `git clean -fd` and permanently delete all untracked files and directories."),
+							a.tr("清理文件", "Clean Untracked"),
+							true,
+							func() {
+								a.runGitOp(a.tr("清理未跟踪文件", "Clean Untracked"), func(ctx context.Context) error {
+									return a.gitRepo.CleanUntracked(ctx)
+								})
+							},
+						)
+					}
+					m.Separator()
+					if m.Item(a.tr("操作历史 / 后悔药 (Reflog)...", "Reflog / Recovery...")).Chosen() {
+						a.openGitReflogModal()
 					}
 					if m.Item(a.tr("查看所有更改 Diff", "View All Changes Diff")).Chosen() {
 						a.openAllChangesDiffTab(false)
@@ -1755,7 +2773,7 @@ func (a *App) generateGitAICommitMessage() {
 	}
 	go func() {
 		msg, err := run()
-		a.win.Update(func() {
+		a.postUI(func() {
 			apply(msg, err)
 		})
 	}()

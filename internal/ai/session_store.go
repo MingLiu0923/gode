@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -235,6 +236,7 @@ func (s *Session) Fork(messageIndex int) *Session {
 // SessionStore manages persisted AI conversations on disk.
 type SessionStore struct {
 	baseDir string
+	saveMu  sync.Mutex
 }
 
 // NewSessionStore creates a SessionStore rooted at baseDir (defaults to
@@ -268,8 +270,11 @@ func (st *SessionStore) Save(s *Session) error {
 	if strings.TrimSpace(s.ID) == "" || strings.TrimSpace(s.WorkspaceRoot) == "" {
 		return errors.New("session id and workspace_root are required")
 	}
+	st.saveMu.Lock()
+	defer st.saveMu.Unlock()
 	p := st.sessionFilePath(s.WorkspaceRoot, s.ID)
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
 	raw, err := json.MarshalIndent(s, "", "  ")
@@ -277,11 +282,29 @@ func (st *SessionStore) Save(s *Session) error {
 		return err
 	}
 	raw = append(raw, '\n')
-	tmp := p + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	tmpFile, err := os.CreateTemp(dir, ".sess-*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, p)
+	tmpPath := tmpFile.Name()
+	if _, err := tmpFile.Write(raw); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Chmod(tmpPath, 0o600); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, p); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 // Load reads a single persisted session by workspaceRoot and sessionID.

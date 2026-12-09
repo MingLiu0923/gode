@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -302,8 +303,10 @@ func needsBuiltInApproval(req TurnRequest, meta ToolMeta, targetPath string) (bo
 	}
 	// If user scoped this session to one root (e.g. "beta"), writing outside that root prompts unless Bypass!
 	if scope := strings.TrimSpace(req.ScopeRoot); scope != "" && targetPath != "" {
-		cleanSlash := strings.TrimPrefix(strings.ReplaceAll(targetPath, "\\", "/"), "./")
-		if len(req.WorkspaceRoots) > 1 && !strings.HasPrefix(cleanSlash, scope+"/") && cleanSlash != scope {
+		cleanScope := strings.Trim(path.Clean(strings.ReplaceAll(scope, "\\", "/")), "/")
+		cleanSlash := strings.TrimPrefix(path.Clean(strings.ReplaceAll(targetPath, "\\", "/")), "./")
+		cleanSlash = strings.TrimPrefix(cleanSlash, "/")
+		if len(req.WorkspaceRoots) > 1 && (cleanSlash == ".." || strings.HasPrefix(cleanSlash, "../") || (!strings.HasPrefix(cleanSlash, cleanScope+"/") && cleanSlash != cleanScope)) {
 			return true, fmt.Sprintf("目标路径 %s 超出当前限定作用域 (%s)", targetPath, scope)
 		}
 	}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -57,6 +58,9 @@ func RunTests(ctx context.Context, rootDir string, req TestRequest) (*TestReport
 	pkg := strings.TrimSpace(req.Package)
 	if pkg == "" {
 		pkg = "./..."
+	}
+	if strings.HasPrefix(pkg, "-") {
+		return nil, fmt.Errorf("invalid go package pattern %q", pkg)
 	}
 	args := []string{"test", "-json", "-count=1"}
 	if req.ModReadonly {
@@ -146,6 +150,10 @@ func RunTests(ctx context.Context, rootDir string, req TestRequest) (*TestReport
 				Elapsed: ev.Elapsed,
 			}
 		}
+	}
+	if err := sc.Err(); err != nil {
+		pkgErrs.WriteString(fmt.Sprintf("test output scan truncated: %v\n", err))
+		_, _ = io.Copy(io.Discard, stdoutPipe)
 	}
 	_ = cmd.Wait()
 
@@ -290,7 +298,15 @@ func RunProfile(ctx context.Context, rootDir string, req ProfileRequest) (*Profi
 
 	if strings.TrimSpace(req.URL) != "" {
 		pprofSource = strings.TrimSpace(req.URL)
+		if strings.HasPrefix(pprofSource, "-") {
+			return nil, fmt.Errorf("invalid profile source %q", pprofSource)
+		}
 	} else {
+		switch kind {
+		case "cpu", "mem", "heap", "goroutine", "block", "mutex":
+		default:
+			return nil, fmt.Errorf("unsupported profile kind %q", kind)
+		}
 		tmpDir, err := os.MkdirTemp("", "gode-pprof-*")
 		if err != nil {
 			return nil, err
@@ -302,6 +318,9 @@ func RunProfile(ctx context.Context, rootDir string, req ProfileRequest) (*Profi
 		pkg := strings.TrimSpace(req.Package)
 		if pkg == "" {
 			pkg = "."
+		}
+		if strings.HasPrefix(pkg, "-") {
+			return nil, fmt.Errorf("invalid go package pattern %q", pkg)
 		}
 		bench := strings.TrimSpace(req.Bench)
 		if bench == "" {

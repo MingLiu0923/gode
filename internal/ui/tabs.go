@@ -54,7 +54,13 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 	}
 
 	diffActive := a.activeDiffKey != ""
-	bar := ui.Row(c).Height(theme.TopBarHeight).Padding(0, 8, 0, leftPad).Gap(4).
+	rightPad := float32(8)
+	if !a.ai.show {
+		if tbRight := c.TitleBar().Right; tbRight > 0 {
+			rightPad += tbRight
+		}
+	}
+	bar := ui.Row(c).Height(theme.TopBarHeight).FillWidth().Padding(0, rightPad, 0, leftPad).Gap(4).
 		AlignItems(ui.Center).DragWindow()
 	if diffActive || a.page == 1 {
 		// Subtle separator only in Diff mode where a dedicated 28px diff sub-header sits below.
@@ -79,6 +85,16 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 			shouldRevealActive = true
 		}
 	}
+	if stripW := a.tabStripHandle.Bounds(c).W; stripW > 0 {
+		diffW := stripW - a.lastTabStripW
+		if diffW < 0 {
+			diffW = -diffW
+		}
+		if a.lastTabStripW > 0 && diffW > 1 && activeTabKey != "" {
+			shouldRevealActive = true
+		}
+		a.lastTabStripW = stripW
+	}
 
 	bar.Children(func() {
 		// Stable left overflow button whenever tabs overflow (avoids ±24px layout jitter
@@ -95,7 +111,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 		}
 
 		// Horizontally scrollable file tabs + independent Diff Tabs (auto-scrolls active tab into view)
-		ui.ScrollHorizontal(c.Key("editor-tab-strip")).TrackScroll(&a.tabBarScroll).Scrollbars(false).
+		ui.ScrollHorizontal(c.Key("editor-tab-strip")).Bind(&a.tabStripHandle).TrackScroll(&a.tabBarScroll).Scrollbars(false).
 			Grow(1).MinWidth(0).FillHeight().Gap(3).AlignItems(ui.Center).Children(func() {
 			lastWasActive := false
 			renderedAny := false
@@ -180,7 +196,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 
 					// Right slot: modified dot when dirty & unhovered, close × on hover or active
 					dirty := t.doc.Buffer.Modified()
-					closeBox := ui.Row(c.Key("tab-close:" + abs)).Width(16).Height(16).Center().Radius(4)
+					closeBox := ui.Row(c.Key("tab-close:" + abs)).Width(16).Height(16).Shrink(0).Center().Radius(4)
 					if closeBox.Hovered() {
 						closeBox.Background(p.Hover)
 					}
@@ -358,7 +374,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					if dtCur.EditDoc != nil && dtCur.EditDoc.Buffer.Modified() && !dtCur.Staged {
 						ui.Box(c).Width(6).Height(6).Radius(3).Background(p.Warning).Shrink(0)
 					}
-					closeBox := ui.Row(c.Key("dtab-close:" + dtCur.Key)).Width(16).Height(16).Center().Radius(4)
+					closeBox := ui.Row(c.Key("dtab-close:" + dtCur.Key)).Width(16).Height(16).Shrink(0).Center().Radius(4)
 					if closeBox.Hovered() {
 						closeBox.Background(p.Hover)
 					}
@@ -745,24 +761,67 @@ func (a *App) moveTab(absPath string, delta int) {
 	a.openOrder[idx], a.openOrder[target] = a.openOrder[target], a.openOrder[idx]
 }
 
+// closeTabBatch cleanly closes every unmodified tab in targets (releasing Buffer/LSP
+// resources via closeTab) while preserving dirty tabs so unsaved edits are never silently lost.
+func (a *App) closeTabBatch(targets []string, closeDiffs bool, preferredActive string) {
+	if closeDiffs {
+		a.diffTabs = nil
+		a.activeDiffKey = ""
+	}
+	var skippedDirty []string
+	for _, abs := range targets {
+		t, ok := a.tabs[abs]
+		if !ok {
+			continue
+		}
+		if t.doc != nil && t.doc.Buffer != nil && t.doc.Buffer.Modified() {
+			skippedDirty = append(skippedDirty, abs)
+			continue
+		}
+		a.closeTab(abs)
+	}
+	if preferredActive != "" && containsString(a.openOrder, preferredActive) {
+		a.activeAbs = preferredActive
+		a.activeDiffKey = ""
+		a.page = 0
+	} else if !containsString(a.openOrder, a.activeAbs) {
+		if len(a.openOrder) > 0 {
+			a.activeAbs = a.openOrder[len(a.openOrder)-1]
+		} else {
+			a.activeAbs = ""
+		}
+	}
+	if len(skippedDirty) > 0 {
+		a.statusMsg = fmt.Sprintf(
+			a.tr("已保留 %d 个未保存修改的标签页", "Kept %d tab(s) with unsaved changes"),
+			len(skippedDirty),
+		)
+		a.requestCloseTab(skippedDirty[0])
+	}
+}
+
 func (a *App) closeOtherTabs(keepAbs string) {
 	if _, ok := a.tabs[keepAbs]; !ok {
 		return
 	}
-	a.openOrder = []string{keepAbs}
-	a.activeAbs = keepAbs
-	a.activeDiffKey = ""
-	a.page = 0
-	a.tabMRU = []string{keepAbs}
+	var targets []string
+	for _, abs := range a.openOrder {
+		if abs != keepAbs {
+			targets = append(targets, abs)
+		}
+	}
+	a.closeTabBatch(targets, false, keepAbs)
 }
 
 func (a *App) closeTabsToRight(anchorAbs string) {
 	for i, p := range a.openOrder {
 		if p == anchorAbs {
-			a.openOrder = a.openOrder[:i+1]
-			if !containsString(a.openOrder, a.activeAbs) {
-				a.activeAbs = anchorAbs
+			targets := append([]string(nil), a.openOrder[i+1:]...)
+			preferred := ""
+			if !containsString(a.openOrder[:i+1], a.activeAbs) {
+				preferred = anchorAbs
 			}
+			a.closeTabBatch(targets, false, preferred)
 			return
 		}
 	}
@@ -771,39 +830,30 @@ func (a *App) closeTabsToRight(anchorAbs string) {
 func (a *App) closeTabsToLeft(anchorAbs string) {
 	for i, p := range a.openOrder {
 		if p == anchorAbs {
-			a.openOrder = append([]string(nil), a.openOrder[i:]...)
-			if !containsString(a.openOrder, a.activeAbs) {
-				a.activeAbs = anchorAbs
+			targets := append([]string(nil), a.openOrder[:i]...)
+			preferred := ""
+			if !containsString(a.openOrder[i:], a.activeAbs) {
+				preferred = anchorAbs
 			}
+			a.closeTabBatch(targets, false, preferred)
 			return
 		}
 	}
 }
 
 func (a *App) closeAllTabs() {
-	a.openOrder = nil
-	a.tabMRU = nil
-	a.activeAbs = ""
-	a.diffTabs = nil
-	a.activeDiffKey = ""
-	a.page = 0
+	targets := append([]string(nil), a.openOrder...)
+	a.closeTabBatch(targets, true, "")
 }
 
 func (a *App) closeUnmodifiedTabs() {
-	var keep []string
+	var targets []string
 	for _, p := range a.openOrder {
-		if t, ok := a.tabs[p]; ok && t.doc.Buffer.Modified() {
-			keep = append(keep, p)
+		if t, ok := a.tabs[p]; ok && (t.doc == nil || t.doc.Buffer == nil || !t.doc.Buffer.Modified()) {
+			targets = append(targets, p)
 		}
 	}
-	a.openOrder = keep
-	if !containsString(a.openOrder, a.activeAbs) {
-		if len(a.openOrder) > 0 {
-			a.activeAbs = a.openOrder[len(a.openOrder)-1]
-		} else {
-			a.activeAbs = ""
-		}
-	}
+	a.closeTabBatch(targets, false, "")
 }
 
 // requestCloseTab closes absPath immediately if unmodified, or prompts with a
