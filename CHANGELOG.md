@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.6.5 (2026-12-09)
+
+- **IDEA-Style Live-Editable Diff Viewer**: Upgraded working-tree single-file Diff tabs (including untracked/new files) to MyGo's native live-editable `editor.DiffView` backed directly by the shared document buffer, supporting real-time editing on the right pane with live diff highlights & stats, per-hunk `↩ 还原` revert, `⌘S` save (plus auto-save before staging), native `⌘Z`/`⇧⌘Z` editor undo/redo, dirty indicator on diff tab pills, and one-click switching to `逐行勾选` / `Blame` Patch mode.
+- **Historical Commit File Diff & Full Commit Diff**: Added single-file and multi-file read-only historical commit diff tabs in Git Log (supporting root commits, merge commits, `-M -z` renames, deleted/binary files, and ref-aware unchanged-line expansion), triggered by clicking any changed file, using the **「查看全部差异」** header button, or via commit/file context menus.
+- **Checkout-MRU & Natural Branch Sorting**: Parsed Git `HEAD` reflog checkout order so switching to any branch (including `/`-prefixed branches) immediately floats it and its folder group to the very top with recent switch history preserved; unified folder/leaf ordering with a persistent **「最近切换 / 名称 A-Z」** toggle in both the Branch Picker and Git Log branch tree.
+- **macOS 26 Titlebar Fix & Native Appearance Sync**: Switched workspace windows from `TitleBarHiddenInset` to `TitleBarHidden` with explicit `TrafficLightPosition` (`{14, 19}`) and synced `mygo.Theme.SetSource` & window `BackgroundColor`, eliminating the oversized solid white native `NSToolbar` strip on macOS 26.
+
 ## v0.6.4 (2026-12-08)
 
 - **Unified Caret/Mouse-Anchored Usages & Implementations Floating Picker**: Replaced the bottom-docked implementations list with the unified floating picker style used by Find Usages (distinguishing `N 个接口实现` vs `N 个父级接口`), anchored keyboard triggers (`⌘B` / `⌥⌘B` / `⌥F7` / Command Palette, including split editors) to the editor caret and mouse triggers (`⌘+Click` / context menus) to the cursor with 4-edge viewport anti-clipping and flip-above placement, and added instant auto-focused keyword filtering alongside `Tab` / `Shift+Tab` category pill cycling.
