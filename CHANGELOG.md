@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.6.12 (2026-12-10)
+
+### 中文
+
+- **全局固定本地 MCP 网关与多项目自动路由（对标 IDEA MCP）**：
+  - Gode 启动时在本地固定端口（默认 `127.0.0.1:64345`，支持配置与端口冲突自动顺延）同时提供 **Streamable HTTP (`/mcp`)** 与 **兼容 SSE (`/sse`)** 双协议入口；外部客户端全局只需注册一次，跨所有已打开项目窗口通用。
+  - 新增 `workspace_windows` 与 `workspace_select` 工具，并支持全工具动态路由：绝对路径自动命中对应项目窗口、未指定时自动跟随当前聚焦窗口，相对路径与文件名筛选保持在当前会话窗口内绝不误路由。
+  - `/health` 与 MCP 端点内置本地 `Host` 校验防止 DNS Rebinding 攻击，并新增状态栏常驻 `● MCP :64345` 快捷入口。
+- **Claude Code / Codex / Cursor / Antigravity 四端无损一键接入**：
+  - 底部 MCP 控制中心与「设置 → AI 与 MCP」实时检测四端接入状态（`已接入` / `旧配置` / `未接入`），支持一键接入、更新与移除，无损保留 `~/.claude.json`、`~/.codex/config.toml`（含注释与兄弟服务）、`~/.cursor/mcp.json` 与 `~/.gemini/config/mcp_config.json` 原有配置。
+- **内外 AI 调用统一网关、权限真正隔离与 `Deny` 策略修复**：
+  - 内置 Claude Code / ACP 侧栏通过进程内存令牌直连本地 HTTP MCP 网关，免去每轮对话冷启动 `gode --mcp` 子进程，权限彻底独立于外部 `MCPMode`；OpenAI / Ollama 直连工具同步写入统一 MCP 审计日志，支持按 `全部 / 外部 / 内置` 筛选查看来源标签。
+  - 修复历史 `MCPMode = "Deny"` 时外部请求未立即拒绝而阻塞等待 120 秒的问题，并在多窗口间实时同步外部 MCP 权限策略。
+
+### English
+
+- **Global Fixed-Port Local MCP Gateway & Multi-Project Auto-Routing (IDEA-Style)**:
+  - Gode now serves a unified localhost MCP gateway (default `127.0.0.1:64345`, configurable with automatic port fallback) exposing both **Streamable HTTP (`/mcp`)** and **legacy SSE (`/sse`)** so external clients register once globally and work across every open project window.
+  - Added `workspace_windows` and `workspace_select` tools alongside automatic routing: absolute file paths auto-route to the matching open window while relative paths and pattern filters stay safely on the session's pinned or focused window.
+  - Added localhost `Host` header DNS-rebinding protection on `/health` (matching `/mcp` and `/sse`) and a quiet live `● MCP :64345` status bar indicator.
+- **One-Click Lossless Setup for Claude Code, Codex, Cursor & Antigravity**:
+  - Upgraded the MCP Control Center and **Settings → AI & MCP** to live-detect registration status (`Connected` / `Legacy` / `Not Configured`) and install, upgrade, or remove Gode MCP cleanly across `~/.claude.json`, `~/.codex/config.toml` (preserving comments and sibling servers), `~/.cursor/mcp.json`, and `~/.gemini/config/mcp_config.json` (+ legacy `~/.gemini/antigravity/mcp_config.json`).
+- **Unified Internal + External MCP Architecture, Permission Isolation & `Deny` Policy Fix**:
+  - Built-in Claude Code and ACP sidebar backends now connect directly to the live HTTP MCP gateway with an in-memory per-process internal token (eliminating per-turn `gode --mcp` subprocess cold starts and external `MCPMode` interference); direct OpenAI/Ollama tool calls also log to the unified MCP activity stream with `All / External / Built-in` source filtering.
+  - Fixed external `MCPMode = "Deny"` previously blocking for 120s instead of rejecting immediately, and synchronized `MCPMode` updates across all open workspace windows.
+
 ## v0.6.11 (2026-12-10)
 
 ### 中文
