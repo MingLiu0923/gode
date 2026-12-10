@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.6.9 (2026-12-10)
+
+- **Multi-Window Project Session Restore**: Persists all open project windows in focus order (`sessions/open_windows.json`) and automatically restores every open project window & its tabs on relaunch from Finder / Dock / Spotlight, protecting the full multi-window snapshot across `⌘Q` / `SIGTERM` shutdowns while still shrinking when individual windows are closed manually.
+- **Lazy `gopls` Startup & Auto-Hibernation for Restored Background Windows**: Restored secondary windows start unfocused (`winFocused = false`) with deferred LSP startup (showing `· 已休眠` at 0 MB in the status bar and waking `gopls` on demand the moment you focus that window or click the status bar), and skip duplicate startup update checks.
+- **Ephemeral CLI Session Protection & Window Deduplication**: Prevents temporary CLI launches (`gode --diff`, `gode <path>`, or `cd <dir> && gode` when a session is already saved) from overwriting `open_windows.json`, and focuses already-open project windows instead of spawning duplicate windows or redundant `gopls` instances.
+
 ## v0.6.8 (2026-12-10)
 
 - **Per-Window Isolated `gopls` Architecture**: Switched each workspace window to run its own isolated stdio `gopls` instance by default (leveraging `gopls`'s shared on-disk filecache while preserving opt-in `-remote=auto` via `GODE_ENABLE_GOPLS_REMOTE=1`), giving true single-window `GOMEMLIMIT` / restart isolation and eliminating cross-window GC contention on large multi-project setups.
