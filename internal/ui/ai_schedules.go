@@ -1,0 +1,524 @@
+package ui
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+
+	"gode/internal/ai"
+	"gode/internal/theme"
+)
+
+const scheduleTimeLayout = "2006-01-02 15:04"
+
+type aiScheduleView struct {
+	page         string // default is the task list
+	dirty        bool
+	tasks        []ai.ScheduledTask
+	runs         []ai.ScheduledRun
+	running      []ai.ScheduledRun
+	form         ai.ScheduledTask
+	firstAt      string
+	historyID    string // empty includes all tasks, including deleted tasks
+	historyLimit int
+	transcriptID string
+	loadingRun   string
+	requestSeq   uint64
+	confirmID    string
+	message      string
+	readError    string
+	scroll       ui.ScrollState
+}
+
+func (a *App) showSchedulePage(page string) {
+	s := &a.ai.schedules
+	s.page = page
+	s.message = ""
+	s.confirmID = ""
+	s.loadingRun = ""
+	s.requestSeq++
+	s.historyLimit = 50
+	s.scroll = ui.ScrollState{}
+}
+
+func (a *App) leaveSchedulePage() {
+	switch a.ai.schedules.page {
+	case "form", "history":
+		a.showSchedulePage("")
+	case "transcript":
+		a.showSchedulePage("history")
+	default:
+		a.ai.popover = ""
+	}
+}
+
+func (a *App) refreshAIScheduleView() {
+	s := &a.ai.schedules
+	if s.dirty {
+		tasks, runs, err := a.readAISchedules()
+		s.readError = ""
+		if err == nil {
+			s.tasks, s.runs = tasks, runs
+			s.running = nil
+			for _, run := range runs {
+				if run.Status == ai.RunRunning {
+					s.running = append(s.running, run)
+				}
+			}
+		} else {
+			s.readError = err.Error()
+		}
+		s.dirty = false
+	}
+}
+
+func (a *App) aiScheduleRunningBar(c *ui.Context, p theme.Palette) {
+	s := &a.ai.schedules
+	if len(s.running) == 0 {
+		return
+	}
+	bar := ui.Row(c.Key("ai-sched-running")).FillWidth().Padding(6, 10).Gap(5).AlignItems(ui.Center).
+		Background(p.AIViolet.Alpha(0.10)).Cursor(ui.CursorPointer)
+	bar.Children(func() {
+		theme.DrawIcon(c, theme.IconHistory, 12, p.AIViolet)
+		ui.Textf(c, a.tr("%d 个定时任务运行中 · %s", "Running tasks (%d) · %s"), len(s.running), s.running[0].TaskName).
+			Grow(1).MinWidth(0).SingleLine().Ellipsis("…").FontSize(11).TextColor(p.AIViolet)
+		theme.DrawIcon(c, theme.IconChevD, 9, p.TextDim)
+	})
+	if bar.Clicked() {
+		s.historyID = ""
+		a.ai.popover = "schedules"
+		a.showSchedulePage("history")
+	}
+}
+
+func (a *App) aiSchedulePanel(c *ui.Context, p theme.Palette) {
+	s := &a.ai.schedules
+	if s.page == "transcript" && a.ai.mgr.PendingApproval(s.transcriptID) != nil {
+		if c.Shortcut(ui.Cmd, ui.KeyEnter) {
+			a.ai.mgr.ResolveApproval(s.transcriptID, ai.DecisionAllowOnce)
+		} else if c.Shortcut(0, ui.KeyEscape) {
+			a.ai.mgr.ResolveApproval(s.transcriptID, ai.DecisionDeny)
+		}
+	} else if c.Shortcut(0, ui.KeyEscape) {
+		a.leaveSchedulePage()
+	}
+	ui.Column(c.Key("ai-schedules")).Fill().Radius(theme.RadiusIsland).Background(p.CardBg).
+		BorderWidth(1).BorderColor(p.Border).Clip().Children(func() {
+		title := a.tr("定时任务", "Scheduled tasks")
+		back := a.tr("返回对话", "Back to chat")
+		switch s.page {
+		case "form":
+			back = a.tr("返回", "Back")
+			title = a.tr("新建定时任务", "New scheduled task")
+			if s.form.ID != "" {
+				title = a.tr("编辑定时任务", "Edit scheduled task")
+			}
+		case "history":
+			back = a.tr("返回", "Back")
+			title = a.tr("执行历史", "Run history")
+		case "transcript":
+			back = a.tr("返回历史", "Back to history")
+			title = a.tr("执行对话", "Run conversation")
+		}
+		pad := float32(8) + c.TitleBar().Right
+		ui.Row(c).FillWidth().Height(theme.TopBarHeight).Shrink(0).Padding(0, pad, 0, 8).
+			AlignItems(ui.Center).Gap(7).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+			if wincPillBtn(c, p, "ai-sched-back", back, false) {
+				a.leaveSchedulePage()
+			}
+			ui.Text(c, title).Grow(1).MinWidth(0).Bold().FontSize(13).TextColor(p.Text).SingleLine().Ellipsis("…")
+		})
+		if s.readError != "" {
+			ui.Row(c).FillWidth().Padding(8).Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, s.readError).Grow(1).MinWidth(0).Wrap().FontSize(11).TextColor(p.Error)
+				if wincPillBtn(c, p, "ai-sched-reload", a.tr("重试", "Retry"), false) {
+					s.dirty = true
+				}
+			})
+		}
+		if s.message != "" {
+			ui.Text(c, s.message).FillWidth().Padding(6, 10).Wrap().FontSize(11).TextColor(p.Error)
+		}
+		if s.page == "transcript" {
+			a.aiScheduleTranscript(c, p)
+			return
+		}
+		if s.page == "" {
+			a.aiScheduleRunningBar(c, p)
+		}
+		ui.Scroll(c.Key("ai-sched-scroll-" + s.page)).Grow(1).MinHeight(0).FillWidth().TrackScroll(&s.scroll).Children(func() {
+			ui.Column(c).FillWidth().Padding(10).Gap(8).Children(func() {
+				switch s.page {
+				case "form":
+					a.aiScheduleForm(c, p)
+				case "history":
+					a.aiScheduleHistory(c, p)
+				default:
+					a.aiScheduleList(c, p)
+				}
+			})
+		})
+	})
+}
+
+func (a *App) editSchedule(task ai.ScheduledTask) {
+	a.showSchedulePage("form")
+	s := &a.ai.schedules
+	local := task.FirstAt.Local()
+	if task.FirstAt.IsZero() || task.Frequency == "" || task.Frequency == ai.ScheduleSource {
+		local = time.Now().Add(time.Hour).Truncate(time.Minute)
+	}
+	if task.ID == "" || task.Frequency == "" {
+		task.Frequency = ai.ScheduleOnce
+	}
+	if task.ID == "" {
+		task.Enabled = true
+		task.Prompt = strings.TrimSpace(a.ai.input)
+		if task.Prompt != "" {
+			task.Name = ai.DeriveTitleFromPrompt(task.Prompt)
+		}
+	}
+	if task.BackendID == "" {
+		if sess := a.currentAISessionSnapshot(); sess != nil {
+			task.BackendID, task.Model = sess.BackendID, sess.Model
+			task.Effort, task.ServiceTier = sess.Effort, sess.ServiceTier
+			task.ScopeRoot, task.Mode, task.Approval = sess.ScopeRoot, sess.Mode, sess.Approval
+		}
+	}
+	s.form, s.firstAt = task, local.Format(scheduleTimeLayout)
+}
+
+func (a *App) saveScheduleForm(now time.Time) {
+	s := &a.ai.schedules
+	task := s.form
+	task.Name, task.Prompt = strings.TrimSpace(task.Name), strings.TrimSpace(task.Prompt)
+	if task.Name == "" || task.Prompt == "" {
+		s.message = a.tr("请填写任务名称和指令。", "Enter a name and prompt.")
+		return
+	}
+	if task.Frequency != ai.ScheduleSource {
+		raw := strings.TrimSpace(s.firstAt)
+		first, err := time.ParseInLocation(scheduleTimeLayout, raw, time.Local)
+		if err != nil || first.Format(scheduleTimeLayout) != raw {
+			s.message = a.tr("请填写有效的本地日期时间，格式为 YYYY-MM-DD HH:MM。", "Enter a valid local date and time as YYYY-MM-DD HH:MM.")
+			return
+		}
+		sameTime := task.ID != "" && task.FirstAt.Local().Format(scheduleTimeLayout) == raw
+		scheduleChanged := !sameTime
+		if sameTime {
+			for _, stored := range s.tasks {
+				if stored.ID == task.ID {
+					scheduleChanged = task.Frequency != stored.Frequency
+					break
+				}
+			}
+		}
+		if scheduleChanged && !first.After(now) {
+			s.message = a.tr("请选择未来的首次执行时间。", "Choose a first run time in the future.")
+			return
+		}
+		if !sameTime {
+			task.FirstAt = first
+		}
+	}
+	if err := a.saveAISchedule(task); err != nil {
+		s.message = err.Error()
+		return
+	}
+	s.dirty = true
+	a.showSchedulePage("")
+}
+
+func scheduleFrequencyLabel(f ai.ScheduleFrequency) string {
+	switch f {
+	case ai.ScheduleSource:
+		return tr("原计划", "Source schedule")
+	case ai.ScheduleDaily:
+		return tr("每日", "Daily")
+	case ai.ScheduleWeekly:
+		return tr("每周", "Weekly")
+	default:
+		return tr("一次", "Once")
+	}
+}
+
+func scheduleTimestamp(t time.Time) string {
+	if t.IsZero() {
+		return "—"
+	}
+	return t.Local().Format(scheduleTimeLayout)
+}
+
+func (a *App) aiScheduleForm(c *ui.Context, p theme.Palette) {
+	s := &a.ai.schedules
+	task := &s.form
+	label := func(text string) { ui.Text(c, text).FontSize(11).Bold().TextColor(p.TextMuted) }
+	if task.SourceSchedule != "" {
+		ui.Text(c, scheduleSourceLabel(task.Source)+" · "+task.SourceSchedule).FillWidth().Wrap().FontSize(11).TextColor(p.TextMuted)
+	}
+	label(a.tr("任务名称", "Task name"))
+	ui.TextInput(c.Key("ai-sched-name"), &task.Name).FillWidth().AutoFocus()
+	label(a.tr("交给 AI 的指令", "Prompt"))
+	ui.TextArea(c.Key("ai-sched-prompt"), &task.Prompt).FillWidth().Height(92)
+	label(a.tr("重复", "Repeat"))
+	ui.Row(c).FillWidth().Wrap().Gap(5).Children(func() {
+		frequencies := []ai.ScheduleFrequency{ai.ScheduleOnce, ai.ScheduleDaily, ai.ScheduleWeekly}
+		if task.SupportsSourceSchedule() || task.Frequency == ai.ScheduleSource {
+			frequencies = append([]ai.ScheduleFrequency{ai.ScheduleSource}, frequencies...)
+		}
+		for _, f := range frequencies {
+			if wincPillBtn(c, p, "ai-sched-freq-"+string(f), scheduleFrequencyLabel(f), task.Frequency == f) {
+				task.Frequency = f
+			}
+		}
+	})
+	if task.Frequency != ai.ScheduleSource {
+		label(a.tr("首次执行 · 本地时间", "First run · local time"))
+		ui.TextInput(c.Key("ai-sched-first"), &s.firstAt).FillWidth().Placeholder("YYYY-MM-DD HH:MM")
+	} else if task.LocalSourceRule != "" && task.SourceSchedule != task.LocalSourceRule {
+		ui.Textf(c, a.tr("Gode 使用的规则 %s", "Rule used by Gode %s"), task.LocalSourceRule).FillWidth().Wrap().FontSize(11).TextColor(p.TextMuted)
+	}
+	model := task.Model
+	if model == "" {
+		model = a.tr("默认模型", "Default model")
+	}
+	scope := task.ScopeRoot
+	if scope == "" {
+		scope = a.tr("工作区", "Workspace")
+	}
+	ui.Textf(c, a.tr("后端 %s · %s\n权限 %s · 范围 %s", "Backend %s · %s\nPermissions %s · Scope %s"),
+		shortBackendName(task.BackendID), model, permissionShortLabel(task.Approval, UILocale() == "en"), scope).
+		FillWidth().Wrap().FontSize(11).TextColor(p.TextMuted)
+	ui.Text(c, a.tr("项目窗口打开时执行。重开后，错过的执行合并补跑一次。", "Runs while the project is open. Reopening runs one missed occurrence.")).
+		FillWidth().Wrap().FontSize(11).TextColor(p.TextDim)
+	ui.Row(c).FillWidth().Gap(6).Children(func() {
+		if wincPillBtn(c, p, "ai-sched-save", a.tr("保存任务", "Save task"), true) {
+			a.saveScheduleForm(time.Now())
+		}
+	})
+}
+
+func (a *App) aiScheduleList(c *ui.Context, p theme.Palette) {
+	s := &a.ai.schedules
+	ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
+		if wincPillBtn(c, p, "ai-sched-new", a.tr("新建任务", "New task"), true) {
+			a.editSchedule(ai.ScheduledTask{})
+		}
+		if wincPillBtn(c, p, "ai-sched-runs", a.tr("全部执行历史", "All runs"), false) {
+			s.historyID = ""
+			a.showSchedulePage("history")
+		}
+		if wincPillBtn(c, p, "ai-sched-import", a.tr("导入", "Import"), false) {
+			a.openScheduleImport()
+		}
+	})
+	if len(s.tasks) == 0 && s.readError == "" {
+		ui.Text(c, a.tr("当前工作区还没有定时任务。", "No scheduled tasks for this workspace.")).Wrap().FontSize(12).TextColor(p.TextMuted)
+	}
+	for _, task := range s.tasks {
+		ui.Column(c.Key("ai-sched-task-" + task.ID)).FillWidth().Padding(8).Gap(5).Radius(theme.RadiusRow).
+			Background(p.GroupBg).Children(func() {
+			ui.Text(c, task.Name).FillWidth().Wrap().Bold().TextColor(p.Text).FontSize(12)
+			if task.Source != "" {
+				source := scheduleSourceLabel(task.Source)
+				if task.SourceSchedule != "" {
+					source += " · " + task.SourceSchedule
+				}
+				ui.Text(c, source).Wrap().FontSize(11).TextColor(p.TextMuted)
+			}
+			next := a.tr("已暂停", "Paused")
+			if task.Enabled {
+				next = fmt.Sprintf(a.tr("下次执行 %s", "Next run %s"), scheduleTimestamp(task.NextAt))
+			} else if task.Frequency == ai.ScheduleOnce && task.NextAt.IsZero() {
+				next = a.tr("已结束", "Finished")
+			}
+			line := scheduleFrequencyLabel(task.Frequency) + " · " + next
+			if task.Frequency == ai.ScheduleSource && task.LocalSourceRule != "" && task.SourceSchedule != task.LocalSourceRule {
+				ui.Textf(c, a.tr("Gode 使用的规则 %s", "Rule used by Gode %s"), task.LocalSourceRule).Wrap().FontSize(11).TextColor(p.TextMuted)
+			}
+			if task.Frequency == "" {
+				line = a.tr("外部计划 · 尚未启用本地调度", "External schedule · local scheduling inactive")
+			}
+			ui.Text(c, line).Wrap().FontSize(11).TextColor(p.TextMuted)
+			ui.Row(c).FillWidth().Wrap().Gap(4).Children(func() {
+				if s.confirmID == task.ID {
+					if wincPillBtn(c, p, "ai-sched-confirm-"+task.ID, a.tr("确认删除任务", "Confirm deletion"), false) {
+						a.scheduleActionResult(a.deleteAISchedule(task.ID))
+					}
+					if wincPillBtn(c, p, "ai-sched-cancel-"+task.ID, a.tr("取消", "Cancel"), false) {
+						s.confirmID = ""
+					}
+					return
+				}
+				if wincPillBtn(c, p, "ai-sched-edit-"+task.ID, a.tr("编辑", "Edit"), false) {
+					a.editSchedule(task)
+				}
+				if task.Frequency != "" && (task.Frequency != ai.ScheduleOnce || !task.NextAt.IsZero()) {
+					action := a.tr("恢复", "Resume")
+					if task.Frequency == ai.ScheduleSource {
+						action = a.tr("在 Gode 启用", "Enable in Gode")
+					}
+					if task.Enabled {
+						action = a.tr("暂停", "Pause")
+					}
+					if wincPillBtn(c, p, "ai-sched-toggle-"+task.ID, action, false) {
+						a.scheduleActionResult(a.setAIScheduleEnabled(task.ID, !task.Enabled))
+					}
+				}
+				if wincPillBtn(c, p, "ai-sched-history-"+task.ID, a.tr("历史", "History"), false) {
+					s.historyID = task.ID
+					a.showSchedulePage("history")
+				}
+				if wincPillBtn(c, p, "ai-sched-del-"+task.ID, a.tr("删除", "Delete"), false) {
+					s.confirmID = task.ID
+				}
+			})
+		})
+	}
+}
+
+func (a *App) scheduleActionResult(err error) {
+	s := &a.ai.schedules
+	if err != nil {
+		s.message = err.Error()
+		return
+	}
+	s.confirmID, s.message, s.dirty = "", "", true
+}
+
+func scheduleStatusLabel(st ai.RunStatus) string {
+	switch st {
+	case ai.RunSucceeded:
+		return tr("成功", "Succeeded")
+	case ai.RunFailed:
+		return tr("失败", "Failed")
+	case ai.RunInterrupted:
+		return tr("已中断", "Interrupted")
+	case ai.RunRunning:
+		return tr("运行中", "Running")
+	case ai.RunUnknown:
+		return tr("未知", "Unknown")
+	case ai.RunSkipped:
+		return tr("已跳过", "Skipped")
+	}
+	return string(st)
+}
+
+func (a *App) aiScheduleHistory(c *ui.Context, p theme.Palette) {
+	s := &a.ai.schedules
+	shown := 0
+	for _, run := range s.runs {
+		if s.historyID != "" && s.historyID != run.TaskID {
+			continue
+		}
+		if shown == max(50, s.historyLimit) {
+			if wincPillBtn(c, p, "ai-sched-more-history", a.tr("查看更多记录", "Show more runs"), false) {
+				s.historyLimit = shown + 50
+			}
+			break
+		}
+		shown++
+		ui.Column(c.Key("ai-sched-run-" + run.ID)).FillWidth().Padding(8).Gap(5).Radius(theme.RadiusRow).
+			Background(p.GroupBg).Children(func() {
+			ui.Text(c, run.TaskName).FillWidth().Wrap().Bold().TextColor(p.Text).FontSize(12)
+			color := p.TextMuted
+			switch run.Status {
+			case ai.RunRunning:
+				color = p.AIViolet
+			case ai.RunSucceeded:
+				color = p.Success
+			case ai.RunFailed:
+				color = p.Error
+			case ai.RunInterrupted:
+				color = p.Warning
+			}
+			ui.Text(c, scheduleStatusLabel(run.Status)).FontSize(11).Bold().TextColor(color)
+			if run.Source != "" {
+				ui.Text(c, scheduleSourceLabel(run.Source)).FontSize(11).TextColor(p.TextMuted)
+			}
+			ui.Textf(c, a.tr("计划 %s\n开始 %s\n结束 %s", "Scheduled %s\nStarted %s\nFinished %s"),
+				scheduleTimestamp(run.ScheduledAt), scheduleTimestamp(run.StartedAt), scheduleTimestamp(run.FinishedAt)).
+				FillWidth().Wrap().FontSize(11).TextColor(p.TextMuted)
+			if run.Error != "" {
+				ui.Text(c, run.Error).FillWidth().Wrap().FontSize(11).TextColor(p.Error)
+			}
+			if run.Summary != "" {
+				ui.Text(c, run.Summary).FillWidth().Wrap().FontSize(11).TextColor(p.Text)
+			}
+			if s.loadingRun == run.ID {
+				ui.Text(c, a.tr("正在读取对话…", "Loading conversation…")).FontSize(11).TextColor(p.TextMuted)
+			} else if run.SessionID != "" || run.TranscriptID != "" {
+				ui.Row(c).Children(func() {
+					if wincPillBtn(c, p, "ai-sched-transcript-"+run.ID, a.tr("查看执行对话", "View conversation"), false) {
+						a.viewScheduleRun(run)
+					}
+				})
+			} else if run.Source != "" {
+				ui.Text(c, a.tr("来源未提供完整对话。", "No transcript was provided by the source.")).Wrap().FontSize(11).TextColor(p.TextDim)
+			}
+		})
+	}
+	if shown == 0 && s.readError == "" {
+		ui.Text(c, a.tr("暂无执行记录。", "No runs yet.")).Wrap().FontSize(12).TextColor(p.TextMuted)
+	}
+}
+
+func (a *App) viewScheduleRun(run ai.ScheduledRun) {
+	if run.SessionID != "" {
+		if run.Status != ai.RunRunning {
+			a.ai.mgr.RefreshScheduledTranscript(a.eng.RootDir(), run.SessionID)
+		}
+		a.openScheduleTranscript(run.SessionID)
+		return
+	}
+	s := &a.ai.schedules
+	s.requestSeq++
+	s.loadingRun, s.message = run.ID, ""
+	seq, mgr := s.requestSeq, a.ai.mgr
+	a.openExternalRun(run, func(id string, err error) {
+		if a.ai.mgr != mgr || a.ai.popover != "schedules" || s.page != "history" || s.requestSeq != seq {
+			return
+		}
+		s.loadingRun = ""
+		if err != nil {
+			s.message = err.Error()
+			return
+		}
+		a.openScheduleTranscript(id)
+	})
+}
+
+func (a *App) openScheduleTranscript(id string) {
+	if a.ai.mgr.GetRuntime(a.eng.RootDir(), id) == nil {
+		a.ai.schedules.message = a.tr("找不到此次执行的对话，可能尚未保存或已删除。", "This run's conversation could not be found. It may be unsaved or deleted.")
+		return
+	}
+	a.ai.schedules.transcriptID = id
+	a.showSchedulePage("transcript")
+}
+
+func (a *App) aiScheduleTranscript(c *ui.Context, p theme.Palette) {
+	id := a.ai.schedules.transcriptID
+	sess, running, _, ok := a.ai.mgr.SnapshotSession(id)
+	if !ok || len(sess.Messages) == 0 {
+		ui.Text(c, a.tr("此次执行暂无对话内容。", "No messages are available for this run.")).FontSize(12).TextColor(p.TextMuted)
+		return
+	}
+	a.aiConversationStream(c, p, sess, running)
+	if running {
+		ui.Row(c).Padding(4, 8).Children(func() {
+			if wincPillBtn(c, p, "ai-sched-stop", a.tr("停止执行", "Stop run"), false) {
+				a.ai.mgr.Cancel(id)
+			}
+		})
+	}
+	if pending := a.ai.mgr.PendingApproval(id); pending != nil {
+		a.aiStickyApprovalCard(c, p, pending)
+	}
+	if q := a.ai.mgr.PendingQuestion(id); q != nil {
+		a.aiPendingQuestionCard(c, p, q)
+	}
+}

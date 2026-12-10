@@ -401,6 +401,7 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 	})
 	a.win = win
 	registerWindowApp(win, a)
+	a.startWorkspaceSchedules()
 
 	win.OnFocus(func() {
 		markWindowFocused(win)
@@ -418,6 +419,7 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 		a.saveSession()
 		terms := a.detachAllTerminals()
 		aiMgr := a.ai.mgr
+		schedules := a.detachWorkspaceSchedules()
 		onClosed := a.onWindowClosed
 		unregisterWindowApp(win)
 		a.winMu.Lock()
@@ -426,6 +428,7 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 		a.cleanupPerAppCaches()
 		if len(terms) > 0 || aiMgr != nil {
 			go func() {
+				schedules.close()
 				closeTerminalSessions(terms)
 				if aiMgr != nil {
 					aiMgr.Close()

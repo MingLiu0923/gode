@@ -71,6 +71,7 @@ type aiUIState struct {
 	renamingID      string
 	renameInput     string
 	deleteConfirmID string
+	schedules       aiScheduleView
 
 	// Backend & Unified Session Settings Popover
 	backendScroll     ui.ScrollState
@@ -143,6 +144,7 @@ func (a *App) initAI() {
 	a.ai.acpProbing = make(map[string]bool)
 	a.ai.editingPresetIdx = -1
 	a.ai.sessionsDirty = true
+	a.ai.schedules.dirty = true
 	a.ai.slashDirty = true
 
 	storeDir := ""
@@ -188,7 +190,6 @@ func (a *App) resetAIForWorkspaceSwitch() {
 		if a.ai.activeID != "" {
 			a.ai.mgr.Cancel(a.ai.activeID)
 		}
-		a.ai.mgr.Close()
 	}
 	a.clearFIMGhost()
 	a.closeInlineAIEdit()
@@ -200,6 +201,7 @@ func (a *App) resetAIForWorkspaceSwitch() {
 	a.ai.questionCustomInput = ""
 	a.ai.projectRulesCache = nil
 	a.ai.projectRulesRoot = ""
+	a.ai.schedules = aiScheduleView{}
 	a.ai.importOpen = false
 	a.ai.sessionsDirty = true
 	a.ai.acpChecked = false
@@ -1055,20 +1057,18 @@ func (a *App) sendRawAIPrompt(sess *ai.Session, prompt string) {
 	}
 
 	attach := append([]ai.ContextAttachment(nil), a.ai.attachments...)
-	fork := a.ai.forkNext
+	if err := a.ai.mgr.SendPrompt(sess, backendID, prompt, attach, a.ai.forkNext); err != nil {
+		a.notifyToast(a.tr("AI 发送失败", "AI Send Failed"), err.Error(), "error")
+		if a.ai.input == "" && len(attach) == 0 {
+			a.ai.input, a.ai.lastObservedInput = prompt, prompt
+		}
+		return
+	}
 	a.ai.forkNext = false
 	a.ai.input = ""
 	a.ai.lastObservedInput = ""
 	a.ai.attachments = nil
 	a.ai.popover = ""
-
-	if err := a.ai.mgr.SendPrompt(sess, backendID, prompt, attach, fork); err != nil {
-		a.notifyToast(a.tr("AI 发送失败", "AI Send Failed"), err.Error(), "error")
-		a.ai.input = prompt
-		a.ai.lastObservedInput = prompt
-		a.ai.attachments = attach
-		return
-	}
 	a.ai.sessionsDirty = true
 }
 
@@ -1210,29 +1210,32 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 		return true
 
 	case "agent":
-		clearInput()
 		a.ai.mgr.UpdateSession(sess.ID, func(s *ai.Session) { s.Mode = ai.ModeAgent })
 		a.statusMsg = a.tr("已切换到 Agent 模式", "Switched to Agent mode")
 		if args != "" {
 			a.sendRawAIPrompt(sess, args)
+		} else {
+			clearInput()
 		}
 		return true
 
 	case "plan":
-		clearInput()
 		a.ai.mgr.UpdateSession(sess.ID, func(s *ai.Session) { s.Mode = ai.ModePlan })
 		a.statusMsg = a.tr("已切换到 Plan 只读规划模式", "Switched to Plan mode")
 		if args != "" {
 			a.sendRawAIPrompt(sess, args)
+		} else {
+			clearInput()
 		}
 		return true
 
 	case "ask":
-		clearInput()
 		a.ai.mgr.UpdateSession(sess.ID, func(s *ai.Session) { s.Mode = ai.ModeAsk })
 		a.statusMsg = a.tr("已切换到 Ask 问答模式", "Switched to Ask mode")
 		if args != "" {
 			a.sendRawAIPrompt(sess, args)
+		} else {
+			clearInput()
 		}
 		return true
 
@@ -1272,7 +1275,6 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 		return true
 
 	case "compact":
-		clearInput()
 		if sess.BackendKind == ai.BackendClaudeCLI {
 			a.sendRawAIPrompt(sess, "/compact")
 		} else {
@@ -1281,7 +1283,6 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 		return true
 
 	case "review":
-		clearInput()
 		if att := a.buildGitDiffAttachment(); att != nil {
 			a.addAIAttachment(*att)
 		}
@@ -1296,7 +1297,6 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 		return true
 
 	case "test":
-		clearInput()
 		if att := a.buildFailingTestsAttachment(); att != nil {
 			a.addAIAttachment(*att)
 		}
@@ -1308,7 +1308,6 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 		return true
 
 	case "fix":
-		clearInput()
 		if att := a.buildDiagnosticsAttachment(); att != nil {
 			a.addAIAttachment(*att)
 		}
@@ -1320,7 +1319,6 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 		return true
 
 	case "explain":
-		clearInput()
 		if tab := a.currentTab(); tab != nil && tab.doc != nil {
 			a.addAIAttachment(ai.ContextAttachment{Kind: "file", Label: tab.doc.RelPath, Path: tab.doc.RelPath})
 		}
@@ -1332,7 +1330,6 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 		return true
 
 	case "debug":
-		clearInput()
 		if att := a.buildDebugContextAttachment(); att != nil {
 			a.addAIAttachment(*att)
 		}
@@ -1344,7 +1341,6 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 		return true
 
 	case "diff":
-		clearInput()
 		if att := a.buildGitDiffAttachment(); att != nil {
 			a.addAIAttachment(*att)
 		}
@@ -1357,7 +1353,6 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 	}
 
 	// Local .claude/commands/*.md, .agents/skills/*/SKILL.md, or Claude CLI slash command
-	clearInput()
 	if sess.BackendKind == ai.BackendClaudeCLI && (matched.Source == "cli" || matched.Source == "claude_cmd") {
 		raw := "/" + matched.Name
 		if args != "" {
@@ -1780,7 +1775,7 @@ func (a *App) ensureAIMarkdownOptions(c *ui.Context, p theme.Palette) *markdown.
 							a.statusMsg = a.tr("已复制代码块", "Copied code block")
 						}
 
-						if !b.Open {
+						if !b.Open && a.ai.popover != "schedules" {
 							applyBtn := ui.Row(bc.Key("cb-apply")).Height(20).Padding(0, 6).Gap(3).AlignItems(ui.Center).
 								Radius(4).Background(pal.AIViolet.Alpha(0.14)).Cursor(ui.CursorPointer)
 							if applyBtn.Hovered() {
@@ -1813,6 +1808,15 @@ func (a *App) ensureAIMarkdownOptions(c *ui.Context, p theme.Palette) *markdown.
 func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 	if a.ai.mgr == nil {
 		a.initAI()
+	}
+	a.refreshAIScheduleView()
+	if a.ai.popover == "schedule-import" {
+		a.scheduleImportView(c, p)
+		return
+	}
+	if a.ai.popover == "schedules" {
+		a.aiSchedulePanel(c, p)
+		return
 	}
 	a.ensureActiveAISession()
 	sess, running, queued, ok := a.ai.mgr.SnapshotSession(a.ai.activeID)
@@ -1860,6 +1864,7 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 		ui.Column(c).Fill().Children(func() {
 			// 1. Single Clean Header Bar (38px): [✨ Session Title ▾] .... [● Backend ▾] [+ ⚙ ×]
 			a.aiHeaderBar(c, p, sess, backendName, running)
+			a.aiScheduleRunningBar(c, p)
 
 			// 2. Scrollable Message Stream (or Empty State Launchpad)
 			a.aiConversationStream(c, p, sess, running)
@@ -2010,6 +2015,11 @@ func (a *App) aiHeaderBar(c *ui.Context, p theme.Palette, sess ai.Session, backe
 			}
 		}
 
+		if wincPillBtn(c, p, "ai-schedules-trigger", a.tr("定时任务", "Tasks"), false) {
+			a.showSchedulePage("")
+			a.ai.schedules.dirty = true
+			a.ai.popover = "schedules"
+		}
 		// Right action cluster: New (+), Settings (⚙), Close (×)
 		if wincIconBtn(c, p, "ai-new-chat", theme.IconPlus, 24, false, false, a.tr("新建对话", "New Conversation")) {
 			a.newAIDraftSession()
@@ -2239,7 +2249,7 @@ func (a *App) aiUserMessageCard(c *ui.Context, p theme.Palette, msg ai.Message, 
 		ui.Text(c, msg.Text).FontSize(12.5).TextColor(p.Text).Wrap()
 
 		// Pre-Turn Checkpoint Restore action ("↺ 回到此处") — preserves user's unsaved edits!
-		if msg.CheckpointID != "" && a.eng != nil && a.eng.HasCheckpoint(msg.CheckpointID) {
+		if a.ai.popover != "schedules" && msg.CheckpointID != "" && a.eng != nil && a.eng.HasCheckpoint(msg.CheckpointID) {
 			ui.Row(c).FillWidth().Children(func() {
 				ui.Box(c).Grow(1)
 				btn := ui.Row(c.Key("ai-restore-"+msg.CheckpointID)).Height(20).Padding(0, 6).Gap(3).
