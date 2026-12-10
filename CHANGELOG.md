@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.6.11 (2026-12-10)
+
+### 中文
+
+- **调试器变量完整值查看器与未截断复制**：
+  - 捕获 DAP 变量的 `evaluateName` 并新增 `clipboard` 求值上下文（`EvaluateClipboard` / `DebugEvaluateFull`），查看或复制被 Delve 截断（如 `...+128 more`）的长字符串/结构体字段时自动拉取完整未截断内容。
+  - 新增可滚动、可选中的「变量完整值查看」弹窗，支持 **原始值 / 纯文本反转义 / JSON 自动格式化** 切换、自动换行开关、字符/字节统计以及一键复制；变量树新增悬停操作图标（查看完整值 / 复制值）、右键菜单（复制纯文本值 / 复制表达式 / 复制 `Name = Value`），并将变量展开嵌套深度上限提升至 10 层。
+- **修复调试快速重启端口冲突与控制台清空滚动异常**：
+  - 在 `Engine.DebugLaunch` / `DebugControl` / `DebugClear` 中等待前一次调试会话与 Delve 进程彻底关闭并释放监听端口后再启动新会话，解决快速重跑调试时的端口占用冲突。
+  - 修复点击调试控制台「清空」后遗留旧 `MaxY` 滚动偏移导致新日志不可见的问题，清空后新输出立即可见并保持自动跟随底部（Follow）。
+- **关于与更新页原生 Markdown 渲染与双语切换**：
+  - 「设置 → 关于 Gode 与更新」中的**发布说明 (Release Notes)**与内置**更新日志 (`CHANGELOG.md`)**升级为 MyGo 原生 `markdown.View` 渲染，移除 18/24 行硬截断。
+  - 自动按当前界面语言优先展示中文或英文，支持一键切换 `中文` / `English` / `全部`，并提供历史版本一键展开/收起。
+
+### English
+
+- **Debugger Full Variable Value Inspector & Untruncated Clipboard Copy**:
+  - Preserved DAP `evaluateName` on variables and added `EvaluateClipboard` / `DebugEvaluateFull` (`context: "clipboard"`) so inspecting or copying Delve-truncated previews (e.g. `...+128 more`) fetches the full untruncated value automatically.
+  - Added a scrollable, selectable **Variable Value Inspector** modal with **Raw / Unquoted Text / Pretty-Printed JSON** modes, soft-wrap toggle, character/byte counts, and 1-click copy; added row hover actions (`View Full Value` / `Copy Value`), context-menu copy helpers (`Copy Unquoted Text`, `Copy Expression`, `Copy Name = Value`), and raised nested variable tree expansion depth from 4 to 10.
+- **Fix Rapid Debug Rerun Port Conflicts & Console Clear Scroll Glitch**:
+  - Synchronized `Engine.DebugLaunch`, `DebugControl`, and `DebugClear` to wait for any prior Delve process teardown to finish releasing listening ports before launching the next debug session.
+  - Fixed Debug Console **Clear** retaining stale `MaxY` scroll state so newly arriving logs appear immediately at the top with Follow preserved.
+- **Native Markdown Release Notes & Bilingual Changelog in Settings → About**:
+  - Upgraded both **Release Notes** and embedded **`CHANGELOG.md`** in **Settings → About** to render with MyGo's native `markdown.View`, removing raw Markdown syntax and fixed line truncation.
+  - Automatically displays Chinese or English matching the active UI locale with a `中文` / `English` / `All` toggle and collapsible full release history.
+
 ## v0.6.10 (2026-12-10)
 
 ### 中文
