@@ -78,6 +78,20 @@ func (a *App) persistSettings() {
 		a.reconfigureLSPs()
 		a.applyFormatterConfig(a.eng)
 	}
+	// Sync external MCP permission policy across all open workspace windows.
+	for _, other := range snapshotWindowApps() {
+		if other == nil || other == a {
+			continue
+		}
+		target := other
+		mode := a.cfg.MCPMode
+		target.postUI(func() {
+			target.cfg.MCPMode = mode
+			if target.eng != nil {
+				target.eng.SetMCPPolicy(mode, target.eng.MCPSessionAllowed())
+			}
+		})
+	}
 	_ = config.Save(a.cfgPath, a.cfg)
 }
 
@@ -2559,16 +2573,75 @@ func (a *App) settingsMCPPage(c *ui.Context, p theme.Palette) {
 		})
 	})
 
-	// 4. External Passenger MCP Gateway (Kept 100% Independent!)
+	// 4. External Passenger MCP Gateway (Unified Local HTTP/SSE Endpoint, Isolated Permissions)
 	settingsCard(c, p, a.tr("外部 Passenger MCP 网关（独立于内置 AI 侧栏）", "External Passenger MCP Gateway (Independent)"), func() {
+		mcpURL := a.effectiveMCPGatewayURL()
+		ui.Row(c.Key("set-mcp-endpoint")).FillWidth().Padding(10, 14).Gap(8).AlignItems(ui.Center).
+			BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+				ui.Text(c, a.tr("全局本地 MCP 入口（多项目自动路由）", "Global Local MCP Endpoint (Multi-Project Auto-Routing)")).
+					FontSize(12.5).TextColor(p.Text)
+				ui.Textf(c, "%s  ·  SSE: %s", mcpURL, a.effectiveMCPSSEURL()).
+					FontSize(11).TextColor(p.Accent).SingleLine().Ellipsis("…")
+			})
+			if wincPillBtn(c, p, "set-mcp-copy", a.tr("复制 JSON", "Copy JSON"), false) {
+				c.WriteClipboard(a.mcpClientConfigJSON())
+				a.statusMsg = a.tr("已复制全局 MCP 配置 JSON", "Copied global MCP config JSON")
+			}
+			if wincPillBtn(c, p, "set-mcp-open-panel", a.tr("打开 MCP 面板", "Open MCP Panel"), false) {
+				a.settingsOpen = false
+				a.showBottom = true
+				a.bottomTab = bottomMCP
+			}
+		})
+
+		// Quick 4-client 1-click registration pills
+		clients := a.mcpClientStatuses(false)
+		ui.Row(c.Key("set-mcp-clients")).FillWidth().Padding(10, 14).Gap(8).AlignItems(ui.Center).
+			BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+				ui.Text(c, a.tr("一键注册到外部 AI 客户端", "One-Click External Client Setup")).FontSize(12.5).TextColor(p.Text)
+				ui.Text(c, a.tr("全局写入一次即可跨所有项目与多窗口自动路由（支持 Claude Code / Codex / Cursor / Antigravity）",
+					"Register once globally for automatic routing across all open Gode windows")).FontSize(11).TextColor(p.TextMuted)
+			})
+			ui.Row(c).Gap(6).Wrap().Shrink(0).Children(func() {
+				for _, st := range clients {
+					cl := st
+					lbl := cl.Name
+					primary := false
+					if cl.MatchesCurrent {
+						lbl = "✓ " + cl.Name
+					} else if cl.Registered {
+						lbl = "↻ " + cl.Name
+						primary = true
+					}
+					if wincPillBtn(c, p, "set-mcp-inst-"+cl.ID, lbl, primary) {
+						if cl.MatchesCurrent {
+							if path, err := a.uninstallMCPConfig(cl.ID); err != nil {
+								a.statusMsg = fmt.Sprintf("移除 %s 失败: %v", cl.Name, err)
+							} else {
+								a.statusMsg = fmt.Sprintf("已从 %s 移除 Gode MCP", path)
+							}
+						} else {
+							if path, err := a.installMCPConfig(cl.ID); err != nil {
+								a.statusMsg = fmt.Sprintf("写入 %s 失败: %v", cl.Name, err)
+							} else {
+								a.statusMsg = fmt.Sprintf("已注册全局 Gode MCP 到 %s", path)
+							}
+						}
+					}
+				}
+			})
+		})
+
 		mode := a.cfg.MCPMode
 		if mode == "" {
 			mode = "Ask"
 		}
 		a.settingsSegRow(c, p, "mcp-mode",
 			a.tr("外部 MCP 客户端写文件与调试权限", "External MCP Write & Debug Policy"),
-			a.tr("仅作用于外部 Claude/Codex/Cursor 通过 Unix Socket 连接的 MCP 工具调用",
-				"Applies only to external MCP clients connected over Gode's Unix socket IPC"),
+			a.tr("仅作用于外部 Claude/Codex/Cursor/Antigravity 连接；内置 AI 侧栏通过内部令牌直连网关并走上方独立审批策略",
+				"Applies only to external MCP clients; the built-in AI sidebar authenticates internally and uses its own approval policy"),
 			mode,
 			[]wincSegOption{
 				{Value: "Auto", Label: a.tr("允许 (Auto)", "Allow")},

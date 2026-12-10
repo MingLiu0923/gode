@@ -160,10 +160,14 @@ func markWindowFocused(win *mygo.Window) {
 		return
 	}
 	winRegMu.Lock()
-	if _, ok := windowApps[win]; ok {
+	app, ok := windowApps[win]
+	if ok {
 		lastFocusedWin = win
 	}
 	winRegMu.Unlock()
+	if ok && app != nil && app.mcpGateway != nil && app.eng != nil {
+		app.mcpGateway.Registry().MarkFocused(app.eng)
+	}
 	if !appQuitting.Load() {
 		persistOpenWindowsSnapshot()
 	}
@@ -362,6 +366,8 @@ func OpenWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) {
 func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *mygo.Window {
 	isRestoredBg := opts.RestoredBackground || restoringBackgroundWindows.Load()
 	a := newAppWithOptions(eng, mcpLabel, config.DefaultPath(), true, isRestoredBg)
+	a.mcpGateway = opts.MCPGateway
+	a.syncAIBackends()
 	a.onWorkspaceSwitch = opts.OnWorkspaceSwitch
 	a.onOpenNewWindow = opts.OnOpenNewWindow
 	a.onWindowClosed = opts.OnWindowClosed
@@ -404,6 +410,9 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 
 	win.OnFocus(func() {
 		markWindowFocused(win)
+		if a.mcpGateway != nil && a.eng != nil {
+			a.mcpGateway.Registry().MarkFocused(a.eng)
+		}
 		a.onWindowFocus()
 		a.refreshGitOnWindowFocus()
 	})

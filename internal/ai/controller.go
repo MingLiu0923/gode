@@ -39,6 +39,8 @@ type Manager struct {
 	discoveredACP    []DiscoveredACP
 	lastCfg          config.AIAgentSettings
 	lastGodeBin      string
+	mcpGatewayURL    string
+	mcpInternalToken string
 	hasCfg           bool
 }
 
@@ -125,6 +127,26 @@ func (m *Manager) RegisterBackend(b Backend) {
 		m.backendOrder = append(m.backendOrder, b.ID())
 	}
 	m.backends[b.ID()] = b
+	m.mu.Unlock()
+}
+
+// SetMCPGateway configures the live local HTTP MCP gateway URL and internal
+// token shared with built-in Claude CLI and ACP sidebar backends.
+func (m *Manager) SetMCPGateway(gatewayURL, internalToken string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.mcpGatewayURL = strings.TrimSpace(gatewayURL)
+	m.mcpInternalToken = strings.TrimSpace(internalToken)
+	for _, b := range m.backends {
+		switch typed := b.(type) {
+		case *ClaudeCLIBackend:
+			typed.SetGateway(m.mcpGatewayURL, m.mcpInternalToken)
+		case *ACPBackend:
+			typed.SetGateway(m.mcpGatewayURL, m.mcpInternalToken)
+		}
+	}
 	m.mu.Unlock()
 }
 
@@ -237,11 +259,14 @@ func (m *Manager) rebuildBackendsLocked() []*ACPBackend {
 		if !m.lastCfg.DisabledCLIs["claude_cli"] {
 			if prev, ok := m.backends["claude_cli"].(*ClaudeCLIBackend); ok && prev != nil {
 				prev.GodeBinaryPath = m.lastGodeBin
+				prev.SetGateway(m.mcpGatewayURL, m.mcpInternalToken)
 				prev.DefaultModel = m.lastCfg.BackendModels["claude_cli"]
 				add(prev)
 			} else {
 				add(&ClaudeCLIBackend{
 					GodeBinaryPath: m.lastGodeBin,
+					GatewayURL:     m.mcpGatewayURL,
+					InternalToken:  m.mcpInternalToken,
 					DefaultModel:   m.lastCfg.BackendModels["claude_cli"],
 				})
 			}
@@ -299,6 +324,7 @@ func (m *Manager) rebuildBackendsLocked() []*ACPBackend {
 	usedACP := make(map[string]bool)
 	for _, entry := range acpEntries {
 		if prev, ok := existingACP[entry.ID]; ok && sameACPSpec(prev.Info, entry) && prev.GodeBinaryPath == m.lastGodeBin {
+			prev.SetGateway(m.mcpGatewayURL, m.mcpInternalToken)
 			usedACP[entry.ID] = true
 			add(prev)
 			continue
@@ -306,6 +332,8 @@ func (m *Manager) rebuildBackendsLocked() []*ACPBackend {
 		add(&ACPBackend{
 			Info:           entry,
 			GodeBinaryPath: m.lastGodeBin,
+			GatewayURL:     m.mcpGatewayURL,
+			InternalToken:  m.mcpInternalToken,
 			Broker:         m.broker,
 		})
 	}

@@ -16,24 +16,75 @@ import (
 	"gode/internal/gotools"
 )
 
+// ServerOptions configures an MCP server's caller identity, permission policy,
+// and optional multi-window registry for dynamic project routing.
+type ServerOptions struct {
+	Source                 string          // "external", "builtin", "builtin-claude", "builtin-acp", etc.
+	SkipExternalPermission bool            // true only for authenticated internal Gode AI sidebar callers
+	Windows                *WindowRegistry // when non-nil, registers workspace_windows & workspace_select
+	SessionRouter          *RoutingService // session-scoped multi-window router for workspace_select
+}
+
+type policyWrappedService struct {
+	engine.Service
+	source                 string
+	skipExternalPermission bool
+}
+
+func unwrapService(svc engine.Service) engine.Service {
+	if pw, ok := svc.(*policyWrappedService); ok {
+		return pw.Service
+	}
+	return svc
+}
+
+func serviceCallPolicy(svc engine.Service) (source string, skipExternalPerm bool) {
+	if pw, ok := svc.(*policyWrappedService); ok {
+		src := strings.TrimSpace(pw.source)
+		if src == "" {
+			src = "external"
+		}
+		return src, pw.skipExternalPermission
+	}
+	return "external", false
+}
+
 // New builds an MCP Server wired to an engine.Service (either local headless
 // engine or an IPC proxy connected to a running MyGo GUI window).
 func New(svc engine.Service) *mcp.Server {
+	return NewWithOptions(svc, ServerOptions{Source: "external"})
+}
+
+// NewWithOptions builds an MCP Server with explicit caller policy and optional
+// multi-window routing tools (workspace_windows, workspace_select).
+func NewWithOptions(svc engine.Service, opts ServerOptions) *mcp.Server {
+	src := strings.TrimSpace(opts.Source)
+	if src == "" {
+		src = "external"
+	}
+	wrapped := &policyWrappedService{
+		Service:                svc,
+		source:                 src,
+		skipExternalPermission: opts.SkipExternalPermission,
+	}
 	srv := mcp.NewServer(&mcp.Implementation{
 		Name:    "gode",
 		Version: buildinfo.Current().Version,
 	}, nil)
 
-	registerWorkspaceTools(srv, svc)
-	registerLSPTools(srv, svc)
-	registerDebugTools(srv, svc)
-	registerGoTools(srv, svc)
-	registerGitTools(srv, svc)
+	registerWorkspaceTools(srv, wrapped)
+	if opts.Windows != nil {
+		registerMultiWindowTools(srv, wrapped, opts.Windows, opts.SessionRouter)
+	}
+	registerLSPTools(srv, wrapped)
+	registerDebugTools(srv, wrapped)
+	registerGoTools(srv, wrapped)
+	registerGitTools(srv, wrapped)
 	return srv
 }
 
 // addGuardedTool registers an MCP tool wrapped with Passenger permission brokering
-// (when risk != "") and live MCP Activity Log recording.
+// (when risk != "" and caller is external) and live MCP Activity Log recording.
 func addGuardedTool[In any](
 	srv *mcp.Server,
 	svc engine.Service,
@@ -41,6 +92,7 @@ func addGuardedTool[In any](
 	risk string, // "", "write", "debug", "exec"
 	fn func(ctx context.Context, args In) (*mcp.CallToolResult, error),
 ) {
+	source, skipExternalPerm := serviceCallPolicy(svc)
 	mcp.AddTool(srv, tool, func(ctx context.Context, _ *mcp.CallToolRequest, args In) (*mcp.CallToolResult, any, error) {
 		start := time.Now()
 		argsBytes, _ := json.Marshal(args)
@@ -49,7 +101,7 @@ func addGuardedTool[In any](
 			argsStr = ""
 		}
 
-		if risk != "" {
+		if risk != "" && !skipExternalPerm {
 			if err := svc.RequestMCPPermission(ctx, tool.Name, risk, argsStr); err != nil {
 				status := "error"
 				if strings.Contains(err.Error(), "denied") {
@@ -60,6 +112,7 @@ func addGuardedTool[In any](
 					Args:       argsStr,
 					DurationMs: time.Since(start).Milliseconds(),
 					Status:     status,
+					Source:     source,
 					Error:      err.Error(),
 				})
 				return errResult(err), nil, nil
@@ -72,6 +125,7 @@ func addGuardedTool[In any](
 			Args:       argsStr,
 			DurationMs: time.Since(start).Milliseconds(),
 			Status:     "ok",
+			Source:     source,
 		}
 		if err != nil {
 			rec.Status = "error"
@@ -688,10 +742,11 @@ func registerGoTools(srv *mcp.Server, svc engine.Service) {
 			return nil, err
 		}
 		var touched []string
-		if applier, ok := svc.(engine.CodeActionApplier); ok {
+		rawSvc := unwrapService(svc)
+		if applier, ok := rawSvc.(engine.CodeActionApplier); ok {
 			touched, err = applier.ApplyCodeAction(ctx, chosen)
 			if err == nil {
-				if marker, ok := svc.(interface {
+				if marker, ok := rawSvc.(interface {
 					ResolvePath(string) (string, string, error)
 					MarkAgentEdited(string)
 				}); ok {

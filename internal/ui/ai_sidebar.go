@@ -179,6 +179,11 @@ func (a *App) syncAIBackends() {
 	if a.ai.mgr == nil {
 		return
 	}
+	if a.mcpGateway != nil {
+		a.ai.mgr.SetMCPGateway(a.mcpGateway.URL(), a.mcpGateway.InternalToken())
+	} else {
+		a.ai.mgr.SetMCPGateway("", "")
+	}
 	godeExe, _ := os.Executable()
 	a.ai.mgr.SyncBackends(a.cfg.AI, godeExe)
 }

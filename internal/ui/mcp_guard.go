@@ -3,15 +3,16 @@ package ui
 import (
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 
+	"gode/internal/config"
 	"gode/internal/engine"
 	"gode/internal/ipc"
+	"gode/internal/mcpserver"
 	"gode/internal/theme"
 )
 
@@ -243,6 +244,57 @@ func (a *App) mcpPermissionModal(c *ui.Context, p theme.Palette) {
 	}
 }
 
+func (a *App) effectiveMCPGatewayURL() string {
+	if a.mcpGateway != nil && a.mcpGateway.URL() != "" {
+		return a.mcpGateway.URL()
+	}
+	port := a.cfg.EffectiveMCPPort()
+	if port <= 0 {
+		port = config.DefaultMCPPort
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d/mcp", port)
+}
+
+func (a *App) effectiveMCPSSEURL() string {
+	if a.mcpGateway != nil && a.mcpGateway.SSEURL() != "" {
+		return a.mcpGateway.SSEURL()
+	}
+	port := a.cfg.EffectiveMCPPort()
+	if port <= 0 {
+		port = config.DefaultMCPPort
+	}
+	return fmt.Sprintf("http://127.0.0.1:%d/sse", port)
+}
+
+func (a *App) mcpClientStatuses(force bool) []mcpserver.ClientStatus {
+	if !force && len(a.mcpClients) > 0 && time.Since(a.mcpClientsCheckedAt) < 5*time.Second {
+		return a.mcpClients
+	}
+	a.mcpClients = mcpserver.DetectMCPClients(a.mcpHomeDirOverride, a.effectiveMCPGatewayURL())
+	a.mcpClientsCheckedAt = time.Now()
+	return a.mcpClients
+}
+
+func isBuiltinMCPSource(src string) bool {
+	s := strings.ToLower(strings.TrimSpace(src))
+	return s == "builtin" || strings.HasPrefix(s, "builtin-")
+}
+
+func mcpSourceLabel(src string) string {
+	switch strings.ToLower(strings.TrimSpace(src)) {
+	case "builtin-claude":
+		return "内置·Claude"
+	case "builtin-acp":
+		return "内置·ACP"
+	case "builtin-direct":
+		return "内置·API"
+	case "builtin":
+		return "内置 AI"
+	default:
+		return "外部 MCP"
+	}
+}
+
 // mcpPanelView renders the Passenger MCP Gateway Control Center & Live Activity Log
 // inside the bottom/right Dockable Panel Island Card.
 func (a *App) mcpPanelView(c *ui.Context, p theme.Palette) {
@@ -250,57 +302,151 @@ func (a *App) mcpPanelView(c *ui.Context, p theme.Palette) {
 	sockPath := ipc.SocketPath(a.eng.RootDir())
 	sessionAllowed := a.eng.MCPSessionAllowed()
 	activeTool := a.eng.CurrentAgentTool()
+	mcpURL := a.effectiveMCPGatewayURL()
+	sseURL := a.effectiveMCPSSEURL()
+	gwLive := a.mcpGateway != nil && a.mcpGateway.Port() > 0
+	winCount := 1
+	if a.mcpGateway != nil && a.mcpGateway.Registry() != nil {
+		if n := a.mcpGateway.Registry().Count(); n > 0 {
+			winCount = n
+		}
+	}
+	clients := a.mcpClientStatuses(false)
+
+	filteredLogs := make([]engine.MCPCallRecord, 0, len(logs))
+	for _, rec := range logs {
+		switch a.mcpLogSourceFilter {
+		case "external":
+			if isBuiltinMCPSource(rec.Source) {
+				continue
+			}
+		case "builtin":
+			if !isBuiltinMCPSource(rec.Source) {
+				continue
+			}
+		}
+		filteredLogs = append(filteredLogs, rec)
+	}
 
 	ui.Row(c).Grow(1).FillWidth().AlignItems(ui.Stretch).Children(func() {
-		// Left Column: Connection & Security Control Center (clean hairline-separated sections, zero nested card cages)
-		ui.Scroll(c).Width(332).Shrink(0).FillHeight().Background(p.GroupBg).
+		// Left Column: Global Gateway, 4-Client 1-Click Installer & Security Policy
+		ui.Scroll(c).Width(364).Shrink(0).FillHeight().Background(p.GroupBg).
 			BorderWidth(0, 1, 0, 0).BorderColor(p.Border).Children(func() {
 			ui.Column(c).FillWidth().Children(func() {
 				// Status Header
 				ui.Row(c).Padding(10, 12).Gap(6).AlignItems(ui.Center).
 					BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-					ui.Box(c).Width(7).Height(7).Radius(3.5).Background(p.AIViolet)
+					dotCol := p.AIViolet
+					if gwLive {
+						dotCol = p.Success
+					}
+					ui.Box(c).Width(7).Height(7).Radius(3.5).Background(dotCol)
 					ui.Text(c, "Passenger MCP 网关").FontSize(12).Bold().TextColor(p.Text).Grow(1)
+					if gwLive {
+						ui.Row(c).Height(18).Padding(0, 6).Center().Radius(9).Background(p.Success.Alpha(0.15)).Children(func() {
+							ui.Textf(c, "%d 窗口", winCount).FontSize(10).Bold().TextColor(p.Success).SingleLine()
+						})
+					}
 					if wincPillBtn(c, p, "mcp-open-settings", "安全设置", false) {
 						a.openSettings("mcp")
 					}
 				})
 
-				// Socket & Headless Info Section
+				// Global Multi-Window HTTP/SSE Endpoint Section
 				ui.Column(c).FillWidth().Padding(10, 12).Gap(5).
 					BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-					ui.Text(c, "GUI 实时挂载 Socket").FontSize(10.5).Bold().TextColor(p.TextDim)
-					ui.Text(c, sockPath).FontSize(11).TextColor(p.Text).SingleLine().Ellipsis("…")
-					ui.Text(c, "Headless 独立启动命令").FontSize(10.5).Bold().TextColor(p.TextDim).Padding(4, 0, 0, 0)
-					ui.Text(c, fmt.Sprintf("gode --mcp %q", a.eng.RootDir())).FontSize(11).TextColor(p.Accent)
-					ui.Row(c).Gap(6).Padding(4, 0, 0, 0).Wrap().Children(func() {
-						if wincPillBtn(c, p, "mcp-copy-json", "复制配置 JSON", true) {
-							snippet := a.mcpClientConfigJSON()
-							c.WriteClipboard(snippet)
-							a.statusMsg = "已复制 MCP 客户端配置 JSON 到剪贴板"
-						}
-						if wincPillBtn(c, p, "mcp-inst-claude", "写入 Claude", false) {
-							if err := a.installMCPConfig("claude"); err != nil {
-								a.statusMsg = "写入 Claude 配置失败: " + err.Error()
-							} else {
-								a.statusMsg = "已一键注册 Gode MCP 到 ~/.claude.json"
-							}
-						}
-						if wincPillBtn(c, p, "mcp-inst-cursor", "写入 Cursor", false) {
-							if err := a.installMCPConfig("cursor"); err != nil {
-								a.statusMsg = "写入 Cursor 配置失败: " + err.Error()
-							} else {
-								a.statusMsg = "已一键注册 Gode MCP 到 ~/.cursor/mcp.json"
-							}
+					ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+						ui.Text(c, "全局 MCP 入口（多项目自动路由）").FontSize(10.5).Bold().TextColor(p.TextDim).Grow(1)
+						if gwLive {
+							ui.Text(c, "● 运行中").FontSize(10).Bold().TextColor(p.Success)
 						}
 					})
+					ui.Text(c, mcpURL).FontSize(11.5).Bold().TextColor(p.Accent).SingleLine().Ellipsis("…")
+					ui.Text(c, "SSE 兼容: "+sseURL).FontSize(10).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
+					ui.Text(c, "一次注册、全部项目通用：自动按文件路径或当前聚焦窗口路由，亦可通过 workspace_windows / workspace_select 切换。").
+						FontSize(10).TextColor(p.TextDim)
+					ui.Row(c).Gap(6).Padding(4, 0, 0, 0).Wrap().Children(func() {
+						if wincPillBtn(c, p, "mcp-copy-json", "复制配置 JSON", true) {
+							c.WriteClipboard(a.mcpClientConfigJSON())
+							a.statusMsg = "已复制全局 MCP 配置 JSON 到剪贴板"
+						}
+						if wincPillBtn(c, p, "mcp-copy-url", "复制 URL", false) {
+							c.WriteClipboard(mcpURL)
+							a.statusMsg = "已复制 " + mcpURL
+						}
+					})
+				})
+
+				// 4-Client 1-Click Registration Matrix
+				ui.Column(c).FillWidth().Padding(10, 12).Gap(6).
+					BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+					ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+						ui.Text(c, "外部 AI 客户端一键接入").FontSize(10.5).Bold().TextColor(p.TextDim).Grow(1)
+						if wincPillBtn(c, p, "mcp-refresh-clients", "刷新状态", false) {
+							a.mcpClientStatuses(true)
+						}
+					})
+					for _, st := range clients {
+						client := st
+						ui.Row(c.Key("mcp-cli-"+client.ID)).FillWidth().Padding(4, 6).Gap(6).
+							AlignItems(ui.Center).Radius(theme.RadiusRow).Background(p.CardBg.Alpha(0.65)).
+							BorderWidth(1).BorderColor(p.Border.Alpha(0.7)).Children(func() {
+							dotCol := p.TextDim
+							badgeTxt := "未接入"
+							badgeCol := p.TextMuted
+							if client.MatchesCurrent {
+								dotCol = p.Success
+								badgeTxt = "已接入"
+								badgeCol = p.Success
+							} else if client.Registered {
+								dotCol = p.Warning
+								badgeTxt = "旧配置"
+								badgeCol = p.Warning
+							}
+							ui.Box(c).Width(6).Height(6).Radius(3).Background(dotCol).Shrink(0)
+							ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+								ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+									ui.Text(c, client.Name).FontSize(11).Bold().TextColor(p.Text).SingleLine()
+									ui.Text(c, badgeTxt).FontSize(10).Bold().TextColor(badgeCol).SingleLine()
+								})
+								sub := client.ConfigPath
+								if client.Registered && !client.MatchesCurrent && client.CurrentDetail != "" {
+									sub = "当前: " + client.CurrentDetail
+								}
+								ui.Text(c, sub).FontSize(9.5).TextColor(p.TextDim).SingleLine().Ellipsis("…")
+							})
+							if client.MatchesCurrent {
+								if wincPillBtn(c, p, "mcp-uninst-"+client.ID, "移除", false) {
+									if path, err := a.uninstallMCPConfig(client.ID); err != nil {
+										a.statusMsg = fmt.Sprintf("移除 %s 配置失败: %v", client.Name, err)
+									} else {
+										a.statusMsg = fmt.Sprintf("已从 %s 移除 Gode MCP", path)
+									}
+								}
+							} else {
+								btnLbl := "一键接入"
+								primary := !client.Registered
+								if client.Registered {
+									btnLbl = "更新"
+									primary = true
+								}
+								if wincPillBtn(c, p, "mcp-inst-"+client.ID, btnLbl, primary) {
+									if path, err := a.installMCPConfig(client.ID); err != nil {
+										a.statusMsg = fmt.Sprintf("写入 %s 配置失败: %v", client.Name, err)
+									} else {
+										a.statusMsg = fmt.Sprintf("已注册全局 Gode MCP 到 %s", path)
+									}
+								}
+							}
+						})
+					}
 				})
 
 				// Permission Policy Section
 				ui.Column(c).FillWidth().Padding(10, 12).Gap(6).
 					BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 					ui.Row(c).AlignItems(ui.Center).Children(func() {
-						ui.Text(c, "权限策略").FontSize(10.5).Bold().TextColor(p.TextDim).Grow(1)
+						ui.Text(c, "外部客户端权限策略").FontSize(10.5).Bold().TextColor(p.TextDim).Grow(1)
 						badgeTxt := a.cfg.MCPMode
 						badgeCol := p.AIViolet
 						if sessionAllowed {
@@ -309,11 +455,16 @@ func (a *App) mcpPanelView(c *ui.Context, p theme.Palette) {
 						} else if strings.EqualFold(a.cfg.MCPMode, "Auto") {
 							badgeTxt = "自动放行 (Auto)"
 							badgeCol = p.Warning
+						} else if strings.EqualFold(a.cfg.MCPMode, "Deny") {
+							badgeTxt = "全部拒绝 (Deny)"
+							badgeCol = p.Error
 						} else {
 							badgeTxt = "按次询问 (Ask)"
 						}
 						ui.Text(c, badgeTxt).FontSize(10.5).Bold().TextColor(badgeCol)
 					})
+					ui.Text(c, "仅作用于外部客户端；内置 AI 侧栏通过内部令牌直连网关，走侧栏独立审批策略。").
+						FontSize(10).TextColor(p.TextDim)
 					ui.Row(c).Gap(6).Children(func() {
 						if sessionAllowed {
 							if wincDangerBtn(c, p, "mcp-revoke-sess", "撤销会话授权") {
@@ -342,35 +493,64 @@ func (a *App) mcpPanelView(c *ui.Context, p theme.Palette) {
 					})
 				})
 
-				// 38 MCP Tool Categories Overview (plain typographic summary)
+				// Tool Categories & Legacy Socket Diagnostics
 				ui.Column(c).FillWidth().Padding(10, 12).Gap(4).Children(func() {
-					ui.Text(c, "已注册 38 个 Go / IDE / Git MCP 工具").FontSize(10.5).Bold().TextColor(p.TextDim)
-					ui.Text(c, "Workspace 10 · gopls LSP 11 · Delve Debug 7 · Go Tools 4 · Git 6").FontSize(11).TextColor(p.TextMuted)
+					ui.Text(c, "已注册 41 个 Go / IDE / Git MCP 工具").FontSize(10.5).Bold().TextColor(p.TextDim)
+					ui.Text(c, "多窗口路由 2 · Workspace 10 · gopls LSP 12 · Delve Debug 7 · Go Tools 4 · Git 6").FontSize(10.5).TextColor(p.TextMuted)
+					ui.Text(c, "Stdio Socket: "+sockPath).FontSize(9.5).TextColor(p.TextDim).SingleLine().Ellipsis("…")
 				})
 			})
 		})
 
-		// Right Column: Live MCP Activity Stream
+		// Right Column: Live Unified MCP Activity Stream (External + Built-in AI)
 		ui.Column(c).Grow(1).MinWidth(0).FillHeight().Children(func() {
-			ui.Row(c).Height(28).Padding(0, 10).Gap(8).AlignItems(ui.Center).Background(p.GroupBg).
+			ui.Row(c).Height(30).Padding(0, 10).Gap(8).AlignItems(ui.Center).Background(p.GroupBg).
 				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-				ui.Textf(c, "实时 MCP 工具调用日志 (%d)", len(logs)).FontSize(11).Bold().TextColor(p.TextMuted).Grow(1)
+				ui.Textf(c, "实时 MCP 工具调用日志 (%d)", len(filteredLogs)).FontSize(11).Bold().TextColor(p.TextMuted).Grow(1)
 				if activeTool != "" {
 					ui.Text(c, "● 正在执行: "+activeTool).FontSize(11).Bold().TextColor(p.AIViolet)
 				}
+				// Source filter pills: All / External / Built-in
+				for _, opt := range []struct{ id, label string }{
+					{"", "全部"},
+					{"external", "外部"},
+					{"builtin", "内置"},
+				} {
+					active := a.mcpLogSourceFilter == opt.id
+					btn := ui.Row(c.Key("mcplog-filter-"+opt.id)).Height(20).Padding(0, 7).Center().
+						Radius(4).Cursor(ui.CursorPointer)
+					if active {
+						btn.Background(p.AccentFill.Alpha(0.20))
+					} else if btn.Hovered() {
+						btn.Background(p.Hover)
+					}
+					btn.Children(func() {
+						col := p.TextMuted
+						if active {
+							col = p.Accent
+						}
+						t := ui.Text(c, opt.label).FontSize(10.5).TextColor(col).SingleLine()
+						if active {
+							t.Bold()
+						}
+					})
+					if btn.Clicked() {
+						a.mcpLogSourceFilter = opt.id
+					}
+				}
 			})
-			if len(logs) == 0 {
+			if len(filteredLogs) == 0 {
 				ui.Column(c).Grow(1).Center().Gap(6).Children(func() {
 					theme.DrawIcon(c, theme.IconAI, 22, p.TextDim)
 					ui.Text(c, "尚无 MCP 工具调用记录").FontSize(12.5).Bold().TextColor(p.TextMuted)
-					ui.Text(c, "点击左侧「复制 MCP 配置 JSON」接入 Claude Code / Cursor / Codex，或点击「测试审批弹窗」体验权限网关。").
+					ui.Text(c, "在左侧一键接入 Claude Code / Codex / Cursor / Antigravity，或使用内置 AI 侧栏即可实时查看工具审计日志。").
 						FontSize(11.5).TextColor(p.TextDim)
 				})
 				return
 			}
 			ui.Scroll(c).Grow(1).FillWidth().Children(func() {
 				ui.Column(c).Padding(6, 10).Gap(3).Children(func() {
-					for i, rec := range logs {
+					for i, rec := range filteredLogs {
 						a.mcpLogRow(c, p, i, rec)
 					}
 				})
@@ -390,18 +570,26 @@ func (a *App) mcpLogRow(c *ui.Context, p theme.Palette, idx int, rec engine.MCPC
 		statusCol = p.Error
 		statusLbl = "ERR"
 	}
+	srcCol := p.AIViolet
+	if isBuiltinMCPSource(rec.Source) {
+		srcCol = p.Accent
+	}
+	srcLbl := mcpSourceLabel(rec.Source)
 
-	row := ui.Row(c.Key(fmt.Sprintf("mcplog-%d-%s", idx, rec.Time))).Height(26).Padding(0, 8).Gap(8).
+	row := ui.Row(c.Key(fmt.Sprintf("mcplog-%d-%s", idx, rec.Time))).Height(26).Padding(0, 8).Gap(6).
 		AlignItems(ui.Center).Radius(theme.RadiusRow)
 	if row.Hovered() {
 		row.Background(p.Hover)
 	}
 	row.Children(func() {
 		ui.Text(c, rec.Time).FontSize(10.5).TextColor(p.TextDim).Width(56)
-		ui.Row(c).Width(52).Height(18).Center().Radius(4).Background(statusCol.Alpha(0.15)).Children(func() {
+		ui.Row(c).Width(48).Height(18).Center().Radius(4).Background(statusCol.Alpha(0.15)).Children(func() {
 			ui.Text(c, statusLbl).FontSize(9.5).Bold().TextColor(statusCol)
 		})
-		ui.Text(c, rec.Tool).FontSize(11.5).Bold().TextColor(p.AIViolet).Width(176)
+		ui.Row(c).Height(18).Padding(0, 6).Center().Radius(4).Background(srcCol.Alpha(0.13)).Shrink(0).Children(func() {
+			ui.Text(c, srcLbl).FontSize(9.5).Bold().TextColor(srcCol).SingleLine()
+		})
+		ui.Text(c, rec.Tool).FontSize(11.5).Bold().TextColor(p.AIViolet).Width(168).SingleLine().Ellipsis("…")
 		detail := rec.Args
 		if rec.Error != "" {
 			detail = rec.Error
@@ -422,7 +610,7 @@ func (a *App) mcpLogRow(c *ui.Context, p theme.Palette, idx int, rec engine.MCPC
 			a.statusMsg = "已复制调用参数"
 		}
 		if m.Item("复制完整审计日志").Chosen() {
-			line := fmt.Sprintf("[%s] %s %s (%dms) %s", rec.Time, rec.Status, rec.Tool, rec.DurationMs, rec.Args)
+			line := fmt.Sprintf("[%s] [%s] %s %s (%dms) %s", rec.Time, srcLbl, rec.Status, rec.Tool, rec.DurationMs, rec.Args)
 			c.WriteClipboard(line)
 			a.statusMsg = "已复制审计日志"
 		}
@@ -430,56 +618,19 @@ func (a *App) mcpLogRow(c *ui.Context, p theme.Palette, idx int, rec engine.MCPC
 }
 
 func (a *App) mcpClientConfigJSON() string {
-	exe, err := os.Executable()
-	if err != nil || exe == "" {
-		exe = "gode"
-	}
-	cfg := map[string]any{
-		"mcpServers": map[string]any{
-			"gode": map[string]any{
-				"command": exe,
-				"args":    []string{"--mcp", a.eng.RootDir()},
-			},
-		},
-	}
-	b, _ := json.MarshalIndent(cfg, "", "  ")
-	return string(b)
+	return mcpserver.ClientConfigSnippetJSON(a.effectiveMCPGatewayURL())
 }
 
-func (a *App) installMCPConfig(client string) error {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return fmt.Errorf("无法定位用户目录")
-	}
-	exe, err := os.Executable()
-	if err != nil || exe == "" {
-		exe = "gode"
-	}
-	target := filepath.Join(home, ".claude.json")
-	if client == "cursor" {
-		target = filepath.Join(home, ".cursor", "mcp.json")
-	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return err
-	}
-	root := map[string]any{}
-	if data, rErr := os.ReadFile(target); rErr == nil && len(data) > 0 {
-		_ = json.Unmarshal(data, &root)
-	}
-	servers, ok := root["mcpServers"].(map[string]any)
-	if !ok || servers == nil {
-		servers = map[string]any{}
-	}
-	servers["gode"] = map[string]any{
-		"command": exe,
-		"args":    []string{"--mcp", a.eng.RootDir()},
-	}
-	root["mcpServers"] = servers
-	out, err := json.MarshalIndent(root, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(target, append(out, '\n'), 0o644)
+func (a *App) installMCPConfig(client string) (string, error) {
+	path, err := mcpserver.InstallMCPClient(a.mcpHomeDirOverride, client, a.effectiveMCPGatewayURL())
+	a.mcpClientStatuses(true)
+	return path, err
+}
+
+func (a *App) uninstallMCPConfig(client string) (string, error) {
+	path, err := mcpserver.UninstallMCPClient(a.mcpHomeDirOverride, client)
+	a.mcpClientStatuses(true)
+	return path, err
 }
 
 func (a *App) demoFileRelPath() string {

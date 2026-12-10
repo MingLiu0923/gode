@@ -101,8 +101,9 @@ type Settings struct {
 	GitFavoriteBranches     map[string][]string `json:"git_favorite_branches,omitempty"` // Per-repository IDEA-style favorite branches ("local:<name>" or "remote:<name>")
 	UsagesGroupByDir        bool                `json:"usages_group_by_dir"`             // IDEA-style compacted directory tree in Find Usages panel
 
-	// Passenger MCP (external MCP clients via Unix socket IPC — kept independent from Built-in AI Agent)
-	MCPMode     string `json:"mcp_mode"` // "Ask" or "Auto"
+	// Passenger MCP (global local HTTP/SSE gateway + Unix socket IPC)
+	MCPMode     string `json:"mcp_mode"`           // "Ask", "Auto", or "Deny"
+	MCPPort     int    `json:"mcp_port,omitempty"` // Default 64345; -1 disables the HTTP/SSE gateway
 	FollowAgent bool   `json:"follow_agent"`
 
 	// Built-in AI Agent Sidebar (native Coding Agent)
@@ -296,6 +297,25 @@ func Default() Settings {
 		GoplsBgHibernateSec:      300,
 		WorkspaceScopedDirs:      map[string][]string{},
 	}
+}
+
+// DefaultMCPPort is the default localhost port for Gode's global multi-window
+// MCP Streamable HTTP (/mcp) and SSE (/sse) gateway (mirroring IDEA's fixed MCP port).
+const DefaultMCPPort = 64345
+
+// EffectiveMCPPort returns the configured localhost port for Gode's global MCP
+// HTTP/SSE gateway, or 0 when explicitly disabled (MCPPort < 0).
+func (s Settings) EffectiveMCPPort() int {
+	if s.MCPPort < 0 {
+		return 0
+	}
+	if s.MCPPort == 0 {
+		return DefaultMCPPort
+	}
+	if s.MCPPort < 1024 || s.MCPPort > 65535 {
+		return DefaultMCPPort
+	}
+	return s.MCPPort
 }
 
 // EffectiveGitAutoFetchIntervalSec returns the normalized background auto-fetch

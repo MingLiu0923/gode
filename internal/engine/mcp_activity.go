@@ -21,7 +21,8 @@ type MCPCallRecord struct {
 	Tool       string `json:"tool"`
 	Args       string `json:"args,omitempty"`
 	DurationMs int64  `json:"duration_ms"`
-	Status     string `json:"status"` // "ok", "denied", "error"
+	Status     string `json:"status"`           // "ok", "denied", "error"
+	Source     string `json:"source,omitempty"` // "external", "builtin", "builtin-claude", "builtin-acp", "builtin-direct"
 	Error      string `json:"error,omitempty"`
 }
 
@@ -49,7 +50,7 @@ func (e *Engine) SetGUIAttached(attached bool) {
 	e.mcpMu.Unlock()
 }
 
-// SetMCPPolicy updates the active MCP permission mode ("Ask" or "Auto") and
+// SetMCPPolicy updates the active MCP permission mode ("Ask", "Auto", or "Deny") and
 // whether "Allow for This Session" has been granted.
 func (e *Engine) SetMCPPolicy(mode string, sessionAllowed bool) {
 	if mode == "" {
@@ -57,7 +58,12 @@ func (e *Engine) SetMCPPolicy(mode string, sessionAllowed bool) {
 	}
 	e.mcpMu.Lock()
 	e.mcpMode = mode
-	e.mcpSessionAllowed = sessionAllowed
+	if strings.EqualFold(mode, "Deny") {
+		e.mcpSessionAllowed = false
+		e.mcpAllowedTools = nil
+	} else {
+		e.mcpSessionAllowed = sessionAllowed
+	}
 	e.mcpMu.Unlock()
 	e.notifyChange()
 }
@@ -112,6 +118,9 @@ func (e *Engine) RecordMCPCall(_ context.Context, rec MCPCallRecord) error {
 	if rec.Time == "" {
 		rec.Time = time.Now().Format("15:04:05")
 	}
+	if strings.TrimSpace(rec.Source) == "" {
+		rec.Source = "external"
+	}
 	rec.Args = truncateRunes(rec.Args, 160)
 	e.mcpMu.Lock()
 	e.agentActiveTool = ""
@@ -136,6 +145,10 @@ func (e *Engine) RequestMCPPermission(ctx context.Context, tool, risk, argsJSON 
 	}
 
 	e.mcpMu.Lock()
+	if strings.EqualFold(e.mcpMode, "Deny") {
+		e.mcpMu.Unlock()
+		return fmt.Errorf("MCP tool %q denied by policy (Deny)", tool)
+	}
 	e.agentActiveTool = tool
 	if !e.guiAttached || strings.EqualFold(e.mcpMode, "Auto") || e.mcpSessionAllowed || e.mcpAllowedTools[tool] {
 		e.mcpMu.Unlock()
@@ -151,6 +164,10 @@ func (e *Engine) RequestMCPPermission(ctx context.Context, tool, risk, argsJSON 
 		case <-time.After(50 * time.Millisecond):
 		}
 		e.mcpMu.Lock()
+		if strings.EqualFold(e.mcpMode, "Deny") {
+			e.mcpMu.Unlock()
+			return fmt.Errorf("MCP tool %q denied by policy (Deny)", tool)
+		}
 		if !e.guiAttached || strings.EqualFold(e.mcpMode, "Auto") || e.mcpSessionAllowed || e.mcpAllowedTools[tool] {
 			e.mcpMu.Unlock()
 			return nil

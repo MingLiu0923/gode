@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -83,6 +84,8 @@ func resolveClaudeBinary(customPath string) string {
 type ClaudeCLIBackend struct {
 	BinaryPath     string // optional override; auto-detected when empty
 	GodeBinaryPath string // optional override for `gode --mcp`; defaults to os.Executable()
+	GatewayURL     string // live local HTTP MCP gateway URL (e.g. "http://127.0.0.1:64345/mcp")
+	InternalToken  string // in-memory shared secret authenticating built-in sidebar callers
 	DefaultModel   string // optional model alias/ID override
 
 	mu                  sync.Mutex
@@ -96,6 +99,20 @@ type ClaudeCLIBackend struct {
 func (b *ClaudeCLIBackend) ID() string        { return "claude_cli" }
 func (b *ClaudeCLIBackend) Name() string      { return "Claude Code" }
 func (b *ClaudeCLIBackend) Kind() BackendKind { return BackendClaudeCLI }
+
+// SetGateway updates the live local HTTP MCP gateway credentials thread-safely.
+func (b *ClaudeCLIBackend) SetGateway(url, token string) {
+	b.mu.Lock()
+	b.GatewayURL = url
+	b.InternalToken = token
+	b.mu.Unlock()
+}
+
+func (b *ClaudeCLIBackend) gatewayConfig() (string, string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.GatewayURL, b.InternalToken
+}
 
 // AvailableModels returns the live model catalog (with exact versions, effort
 // levels, and Fast Mode support) reported by Claude Code's initialize handshake.
@@ -607,23 +624,52 @@ func buildPromptWithAttachments(req TurnRequest) string {
 	return sb.String()
 }
 
-func writeTempMCPConfig(godeBin, primaryRoot string) (string, error) {
-	if strings.TrimSpace(godeBin) == "" {
-		exe, err := os.Executable()
-		if err != nil {
-			return "", fmt.Errorf("locate gode executable: %w", err)
-		}
-		godeBin = exe
+func buildGatewayWorkspaceURL(gatewayURL, primaryRoot string) string {
+	base := strings.TrimSpace(gatewayURL)
+	if base == "" {
+		return ""
 	}
+	root := strings.TrimSpace(primaryRoot)
+	if root == "" {
+		return base
+	}
+	sep := "?"
+	if strings.Contains(base, "?") {
+		sep = "&"
+	}
+	return base + sep + "workspace=" + url.QueryEscape(root)
+}
+
+func writeTempMCPConfig(godeBin, primaryRoot, gatewayURL, internalToken string) (string, error) {
 	if strings.TrimSpace(primaryRoot) == "" {
 		primaryRoot = "."
 	}
+	var godeEntry map[string]any
+	if strings.TrimSpace(gatewayURL) != "" && strings.TrimSpace(internalToken) != "" {
+		godeEntry = map[string]any{
+			"type": "http",
+			"url":  buildGatewayWorkspaceURL(gatewayURL, primaryRoot),
+			"headers": map[string]string{
+				"X-Gode-Internal-Token": internalToken,
+				"X-Gode-Source":         "builtin-claude",
+			},
+		}
+	} else {
+		if strings.TrimSpace(godeBin) == "" {
+			exe, err := os.Executable()
+			if err != nil {
+				return "", fmt.Errorf("locate gode executable: %w", err)
+			}
+			godeBin = exe
+		}
+		godeEntry = map[string]any{
+			"command": godeBin,
+			"args":    []string{"--mcp", primaryRoot},
+		}
+	}
 	payload := map[string]any{
 		"mcpServers": map[string]any{
-			"gode": map[string]any{
-				"command": godeBin,
-				"args":    []string{"--mcp", primaryRoot},
-			},
+			"gode": godeEntry,
 		},
 	}
 	raw, err := json.MarshalIndent(payload, "", "  ")
@@ -666,7 +712,8 @@ func (b *ClaudeCLIBackend) RunTurn(ctx context.Context, req TurnRequest, emit fu
 	if primaryRoot == "" && len(req.WorkspaceRoots) > 0 {
 		primaryRoot = req.WorkspaceRoots[0].Dir
 	}
-	mcpCfgPath, err := writeTempMCPConfig(b.GodeBinaryPath, primaryRoot)
+	gwURL, gwTok := b.gatewayConfig()
+	mcpCfgPath, err := writeTempMCPConfig(b.GodeBinaryPath, primaryRoot, gwURL, gwTok)
 	if err != nil {
 		emit(Event{Kind: EventError, Err: err.Error()})
 		return err
