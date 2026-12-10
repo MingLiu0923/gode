@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.6.8 (2026-12-10)
+
+- **Per-Window Isolated `gopls` Architecture**: Switched each workspace window to run its own isolated stdio `gopls` instance by default (leveraging `gopls`'s shared on-disk filecache while preserving opt-in `-remote=auto` via `GODE_ENABLE_GOPLS_REMOTE=1`), giving true single-window `GOMEMLIMIT` / restart isolation and eliminating cross-window GC contention on large multi-project setups.
+- **Accurate Per-Window PID Tree RSS Tracking**: Replaced host-wide `gopls` memory aggregation with exact process-tree PID sampling (`QueryProcessTreeMemory` on Unix `ps` and Windows `tasklist`), surfacing both **this window's `gopls` RSS** and **total multi-window RSS** in the status bar while ignoring unrelated editors' `gopls` processes.
+- **Background Window Auto-Hibernation & One-Click Wake/Hibernate**: Added configurable unfocused-window `gopls` auto-hibernation (`gopls_bg_hibernate_sec`, default 5 minutes, adjustable in **Settings → LSP**), instant status-bar right-click **Hibernate / Wake** controls (plus left-click wake when hibernated), automatic wake on window focus, and expanded Scoped Workspace modal controls.
+
 ## v0.6.7 (2026-12-10)
 
 - **IDEA-Style Favorite Branches**: Added persistent per-repository favorite/starred branches (shared across linked Worktrees, with separate local/remote tracking and automatic sync on branch rename/delete), featuring clickable left-gutter star icons (`★` / hover `☆`), a collapsible top **`★ 收藏分支` / `★ 收藏`** quick-access group, Current → Favorites → Recent/Name priority sorting across Branch Picker and Git Log Branch Tree, collapsed folder favorite badges, and context-menu / Action Pane star toggles.
