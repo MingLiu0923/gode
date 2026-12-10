@@ -76,6 +76,7 @@ type Snapshot struct {
 	Stack           []StackFrame `json:"stack,omitempty"`
 	Variables       []Variable   `json:"variables,omitempty"`
 	Output          []string     `json:"output,omitempty"`
+	OutputSeq       uint64       `json:"output_seq,omitempty"`
 }
 
 type dapMessage struct {
@@ -555,6 +556,31 @@ func drainPipeLines(r io.Reader, onLine func(string)) {
 	}
 }
 
+const maxDebugOutputLines = 5000
+
+// trimOutputLinesLocked bounds c.snap.Output in place without pinning discarded
+// strings in a perpetually shifting slice backing array.
+func trimOutputLinesLocked(lines []string) []string {
+	if len(lines) <= maxDebugOutputLines {
+		return lines
+	}
+	excess := len(lines) - maxDebugOutputLines
+	copy(lines, lines[excess:])
+	clear(lines[maxDebugOutputLines:])
+	return lines[:maxDebugOutputLines]
+}
+
+// ClearOutput empties the buffered console output lines while keeping the debug
+// session alive, matching IDEA/GoLand's Console "Clear All" button.
+func (c *Client) ClearOutput() {
+	c.stateMu.Lock()
+	clear(c.snap.Output)
+	c.snap.Output = nil
+	c.snap.OutputSeq++
+	c.stateMu.Unlock()
+	c.emitChange()
+}
+
 func (c *Client) appendOutput(text string) {
 	text = strings.TrimRight(text, "\r\n")
 	if text == "" {
@@ -562,18 +588,23 @@ func (c *Client) appendOutput(text string) {
 	}
 	lines := strings.Split(text, "\n")
 	c.stateMu.Lock()
+	added := false
 	for _, ln := range lines {
 		ln = strings.TrimRight(ln, "\r")
 		if ln == "" {
 			continue
 		}
 		c.snap.Output = append(c.snap.Output, ln)
+		added = true
 	}
-	if len(c.snap.Output) > 600 {
-		c.snap.Output = c.snap.Output[len(c.snap.Output)-600:]
+	if added {
+		c.snap.Output = trimOutputLinesLocked(c.snap.Output)
+		c.snap.OutputSeq++
 	}
 	c.stateMu.Unlock()
-	c.emitChange()
+	if added {
+		c.emitChange()
+	}
 }
 
 func (c *Client) buildErrorSummary() string {
@@ -1202,10 +1233,12 @@ func (c *Client) handleEvent(msg dapMessage) {
 		if json.Unmarshal(msg.Body, &body) == nil && body.Output != "" {
 			c.stateMu.Lock()
 			lines := strings.Split(strings.TrimRight(body.Output, "\n"), "\n")
-			c.snap.Output = append(c.snap.Output, lines...)
-			if len(c.snap.Output) > 600 {
-				c.snap.Output = c.snap.Output[len(c.snap.Output)-600:]
+			for i := range lines {
+				lines[i] = strings.TrimRight(lines[i], "\r")
 			}
+			c.snap.Output = append(c.snap.Output, lines...)
+			c.snap.Output = trimOutputLinesLocked(c.snap.Output)
+			c.snap.OutputSeq++
 			c.stateMu.Unlock()
 			c.emitChange()
 		}

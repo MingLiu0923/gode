@@ -3427,6 +3427,21 @@ func (e *Engine) DebugClear() {
 	e.notifyChange()
 }
 
+// DebugClearOutput empties the current debug session's buffered console output
+// without stopping the running or paused target.
+func (e *Engine) DebugClearOutput() {
+	e.dapMu.Lock()
+	dc := e.dapClient
+	e.lastDebug.Output = nil
+	e.lastDebug.OutputSeq++
+	e.dapMu.Unlock()
+	if dc != nil {
+		dc.ClearOutput()
+		return
+	}
+	e.notifyChange()
+}
+
 // DebugState returns the latest snapshot of the shared debug session.
 func (e *Engine) DebugState(_ context.Context) (*dap.Snapshot, error) {
 	e.dapMu.RLock()

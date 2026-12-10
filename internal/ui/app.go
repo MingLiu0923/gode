@@ -378,32 +378,51 @@ type App struct {
 	pendingClipboard      string
 
 	// Multi-session embedded Ghostty terminals & Debug eval input
-	termSessions        []*termSession
-	activeTermID        int
-	termSplitOpen       bool
-	termSplitID         int
-	termSearchOpen      bool
-	termSearchQuery     string
-	nextTermSeq         int
-	evalInput           string
-	evalOutput          string
-	evalHistory         []evalHistoryItem
-	selectedGoroutineID int
-	selectedFrameID     int
-	expandedVars        map[int]bool
-	varChildren         map[int][]dap.Variable
-	smartStepOpen       bool
-	smartStepTargets    []dap.StepInTarget
-	breakpointsOpen     bool
-	bpSelIdx            int
-	bpCondInput         string
-	bpCondKey           string
-	lastDebugCfg        *dap.LaunchConfig
-	lastDebugLabel      string
-	lastDebugPausedPath string
-	lastDebugPausedLine int
-	discoveredMains     []string
-	discoveredMainsRoot string
+	termSessions            []*termSession
+	activeTermID            int
+	termSplitOpen           bool
+	termSplitID             int
+	termSearchOpen          bool
+	termSearchQuery         string
+	nextTermSeq             int
+	evalInput               string
+	evalOutput              string
+	evalHistory             []evalHistoryItem
+	selectedGoroutineID     int
+	selectedFrameID         int
+	expandedVars            map[int]bool
+	varChildren             map[int][]dap.Variable
+	smartStepOpen           bool
+	smartStepTargets        []dap.StepInTarget
+	breakpointsOpen         bool
+	bpSelIdx                int
+	bpCondInput             string
+	bpCondKey               string
+	lastDebugCfg            *dap.LaunchConfig
+	lastDebugLabel          string
+	lastDebugPausedPath     string
+	lastDebugPausedLine     int
+	debugSubTab             string // "debugger" | "console"
+	debugSubTabSplit        bool
+	debugSubTabManual       bool
+	debugLastState          string
+	debugSubTabStopPath     string
+	debugSubTabStopLine     int
+	debugConsoleQuery       string
+	debugConsoleWrap        bool
+	debugConsoleFollow      bool
+	debugConsoleMounted     bool
+	debugConsolePinBottom   bool
+	debugConsolePrevY       float32
+	debugConsoleScroll      ui.ScrollState
+	debugConsoleHScroll     ui.ScrollState
+	debugConsoleHandle      ui.Handle
+	debugConsoleLastCount   int
+	debugConsoleSeenCount   int
+	debugConsoleFilterCache debugConsoleFilterCache
+	debugPathCache          map[string]string
+	discoveredMains         []string
+	discoveredMainsRoot     string
 
 	// Background explorer refresh (single-flight + coalescing), see requestFilesRefresh.
 	filesRefreshMu      sync.Mutex
@@ -654,6 +673,7 @@ func newAppWithOptions(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit, 
 		profileKind:           "cpu",
 		winFocused:            !restoredBg,
 		deferLSPUntilFocus:    restoredBg,
+		debugConsoleFollow:    true,
 		syncTimers:            make(map[string]*time.Timer),
 		autoSaveTimers:        make(map[string]*time.Timer),
 		formatterCustomInputs: make(map[string]string),

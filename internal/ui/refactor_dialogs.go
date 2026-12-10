@@ -727,6 +727,7 @@ func (a *App) switchWorkspace(dir string) {
 	a.treeClipCut = false
 	a.closedTabs = nil
 	clear(a.mediaCache)
+	clear(a.debugPathCache)
 	a.gitCommitMsg = ""
 	a.gitAmend = false
 	a.page = 0
