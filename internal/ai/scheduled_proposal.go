@@ -11,6 +11,7 @@ import (
 // ScheduleProposal is an editable suggestion attached to an assistant reply.
 // Only an explicit user action creates a ScheduledTask from it.
 type ScheduleProposal struct {
+	Permission      SchedulePermission      `json:"permission,omitempty"`
 	Name            string                  `json:"name"`
 	Prompt          string                  `json:"prompt"`
 	Frequency       ScheduleFrequency       `json:"frequency"`
@@ -29,7 +30,7 @@ func (req TurnRequest) scheduleInstructions() string {
 		return ""
 	}
 	return fmt.Sprintf(
-		"Local date/time for this turn: %s. When the user asks to create or revise a Gode scheduled AI task, use the conversation to identify its prompt and schedule. Ask a short question if essential information is missing or the requested recurrence is unsupported. Describe the draft in the user's language, then end your final answer with exactly one standalone Markdown fence labelled gode-schedule containing one JSON object. Required string fields: name, prompt (self-contained instructions for each future run), frequency (once/daily/weekly), first_at (the next intended local date and time in YYYY-MM-DD HH:MM; weekly uses its weekday). Optional strings: backend (Gode backend ID), model, mode (ask/plan/agent), execution_target (workspace/worktree, default workspace); omit these unless requested. The user must review and save the draft. Do not claim it is scheduled, register it using another tool, or use this fence for examples or unrelated replies.\n",
+		"Local date/time for this turn: %s. When the user asks to create or revise a Gode scheduled AI task, use the conversation to identify its prompt and schedule. Ask a short question if essential information is missing or the requested recurrence is unsupported. Describe the draft in the user's language, then end your final answer with exactly one standalone Markdown fence labelled gode-schedule containing one JSON object. Required string fields: name, prompt (self-contained instructions for each future run), frequency (once/daily/weekly), first_at (the next intended local date and time in YYYY-MM-DD HH:MM; weekly uses its weekday). Optional strings: backend (Gode backend ID), model, mode (ask/plan/agent), execution_target (workspace/worktree, default workspace), permission (read_only/require_approval/automatic). Only propose automatic when the user explicitly asks for automatic execution. Ask and Plan support read_only; omit optional fields unless requested. The user must review and save the draft. Do not claim it is scheduled, register it using another tool, or use this fence for examples or unrelated replies.\n",
 		req.interactiveAt.Format("Monday 2006-01-02 15:04 MST (UTC-07:00)"))
 }
 
@@ -124,6 +125,8 @@ func decodeScheduleProposal(raw string) *ScheduleProposal {
 			p.Mode = AgentMode(v)
 		case "execution_target":
 			p.ExecutionTarget = ScheduleExecutionTarget(v)
+		case "permission":
+			p.Permission = SchedulePermission(v)
 		default:
 			return nil
 		}
@@ -138,6 +141,15 @@ func decodeScheduleProposal(raw string) *ScheduleProposal {
 		return nil
 	}
 	if p.Mode != "" && p.Mode != ModeAgent && p.Mode != ModePlan && p.Mode != ModeAsk {
+		return nil
+	}
+	switch p.Permission {
+	case "", ScheduleReadOnly:
+	case ScheduleRequireApproval, ScheduleAutomatic:
+		if p.Mode == ModeAsk || p.Mode == ModePlan {
+			return nil
+		}
+	default:
 		return nil
 	}
 	switch p.ExecutionTarget {
@@ -178,6 +190,9 @@ func (m *Message) captureScheduleProposal(req TurnRequest, backendID string) {
 	}
 	if p.Mode == "" {
 		p.Mode = req.Mode
+		if p.Permission == ScheduleAutomatic || p.Permission == ScheduleRequireApproval {
+			p.Mode = ModeAgent
+		}
 	}
 	if m.Text == *body {
 		m.Text = visible

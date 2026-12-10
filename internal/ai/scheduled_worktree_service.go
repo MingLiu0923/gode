@@ -5,66 +5,92 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
+	"slices"
 	"strings"
 
 	"gode/internal/dap"
 	"gode/internal/engine"
+	"gode/internal/git"
 	"gode/internal/gotools"
+	"gode/internal/lsp"
 )
 
-// The isolated IDE engine has no window. Route approvals to its originating
-// conversation and persist authorized edits so other worktree tools see them.
-type worktreeService struct {
+// Both scheduled services authorize actual operations against the task session.
+// Only an isolated checkout persists edits that would normally stay in the UI.
+type scheduledToolService struct {
 	*engine.Engine
-	host    *engine.Engine
-	broker  *ApprovalBroker
-	req     TurnRequest
-	prompts chan struct{}
-	life    context.Context
-	stop    context.CancelFunc
+	host     *engine.Engine
+	broker   *ApprovalBroker
+	req      TurnRequest
+	prompts  chan struct{}
+	life     context.Context
+	stop     context.CancelFunc
+	isolated bool
 }
 
-func newWorktreeService(eng *engine.Engine, broker *ApprovalBroker, req TurnRequest, host *engine.Engine) *worktreeService {
+func newWorktreeService(eng *engine.Engine, broker *ApprovalBroker, req TurnRequest, host *engine.Engine) *scheduledToolService {
 	life, stop := context.WithCancel(context.Background())
-	return &worktreeService{Engine: eng, host: host, broker: broker, req: req, prompts: make(chan struct{}, 1), life: life, stop: stop}
+	return &scheduledToolService{Engine: eng, host: host, broker: broker, req: req, prompts: make(chan struct{}, 1), life: life, stop: stop, isolated: true}
 }
 
-var _ engine.Service = (*worktreeService)(nil)
-var _ engine.CodeActionApplier = (*worktreeService)(nil)
+func newWorkspaceTaskService(host *engine.Engine, broker *ApprovalBroker, req TurnRequest) *scheduledToolService {
+	s := newWorktreeService(host, broker, req, host)
+	s.isolated = false
+	return s
+}
+
+var _ engine.Service = (*scheduledToolService)(nil)
+var _ engine.CodeActionApplier = (*scheduledToolService)(nil)
 
 // MCP permission preflight and execution are separate IPC requests. Enforce the
 // interactive decision at the actual operation so direct calls receive it too.
-func (s *worktreeService) RequestMCPPermission(ctx context.Context, tool, risk, argsJSON string) error {
+func (s *scheduledToolService) RequestMCPPermission(ctx context.Context, tool, risk, argsJSON string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err := s.life.Err(); err != nil {
 		return err
 	}
-	if risk != "" && (s.req.Mode == ModePlan || s.req.Mode == ModeAsk || s.req.Approval == ApprovalReadOnly) {
-		return fmt.Errorf("scheduled worktree is read-only, denied %s", tool)
+	if risk != "" && (s.req.schedulePermission == ScheduleReadOnly || s.req.Mode == ModePlan || s.req.Mode == ModeAsk || s.req.Approval == ApprovalReadOnly) {
+		return fmt.Errorf("scheduled task is read-only, denied %s", tool)
 	}
 	return nil
 }
 
-func (s *worktreeService) authorize(ctx context.Context, name string, args any) error {
+func (s *scheduledToolService) authorize(ctx context.Context, name string, args any, paths ...string) error {
 	if err := s.RequestMCPPermission(ctx, name, "write", ""); err != nil {
 		return err
 	}
-	// A review-mode edit here writes to disk immediately. It therefore needs
-	// approval even for operations normally left in the GUI's edit buffer.
+	permission := (ScheduledTask{Permission: s.req.schedulePermission, Mode: s.req.Mode, Approval: s.req.Approval}).EffectivePermission()
+	if permission != ScheduleRequireApproval && permission != ScheduleAutomatic {
+		return fmt.Errorf("scheduled task permission %q does not permit %s", permission, name)
+	}
+	// Existing isolated tasks without an explicit policy keep their original
+	// approval behavior; the new policy bounds automatic access to its roots.
+	inScope := s.req.schedulePermission == "" || s.targetsInScope(paths)
 	hostAuto := s.host != nil && (strings.EqualFold(s.host.MCPMode(), "Auto") || s.host.MCPSessionAllowed())
-	if hostAuto && (s.req.Approval == ApprovalAuto || s.req.Approval == ApprovalBypass) {
+	if hostAuto && inScope && permission == ScheduleAutomatic {
 		return nil
 	}
 	if s.broker == nil || s.req.SessionID == "" {
-		return fmt.Errorf("no approval session available for worktree tool %s", name)
+		return fmt.Errorf("no approval session available for scheduled tool %s", name)
 	}
 	raw, err := json.Marshal(args)
 	if err != nil {
 		return err
 	}
 	meta := ClassifyTool(name, string(raw))
+	reason := fmt.Sprintf("定时任务正在 %s 中执行", s.RootDir())
+	if !inScope {
+		reason = "目标超出或无法确定在任务工作区内，需要确认"
+		if s.req.ScopeRoot != "" {
+			reason = fmt.Sprintf("目标超出或无法确定在任务目录 %s 内，需要确认", s.req.ScopeRoot)
+		}
+		// An in-scope session grant must never silently authorize a different
+		// root. Keep grants for such requests bound to the operation and target.
+		meta.Category += ":scope:" + name + ":" + strings.Join(paths, "\n")
+	}
 	// HTTP clients can outlive the scheduled conversation. Releasing the
 	// checkout must also cancel requests waiting for their approval card.
 	ctx, cancel := context.WithCancel(ctx)
@@ -78,7 +104,7 @@ func (s *worktreeService) authorize(ctx context.Context, name string, args any) 
 	}
 	err = s.broker.Request(ctx, PendingApproval{
 		SessionID: s.req.SessionID, ToolName: name, Category: meta.Category, Verb: meta.Verb, Target: meta.Target,
-		Reason: fmt.Sprintf("在独立工作树 %s 中执行", s.RootDir()), InputJSON: string(raw), Preview: formatApprovalPreview(meta, string(raw)),
+		Reason: reason, InputJSON: string(raw), Preview: formatApprovalPreview(meta, string(raw)),
 	})
 	if err != nil {
 		return err
@@ -86,9 +112,53 @@ func (s *worktreeService) authorize(ctx context.Context, name string, args any) 
 	return s.life.Err()
 }
 
-func (s *worktreeService) EditFile(ctx context.Context, req engine.EditRequest) (*engine.EditResult, error) {
-	req.Save = true
-	if err := s.authorize(ctx, "editor_edit", req); err != nil {
+// Check both the virtual path's owning root and its physical target. For
+// newly created files CanonicalPath resolves the nearest existing parent.
+func (s *scheduledToolService) targetsInScope(paths []string) bool {
+	if len(paths) == 0 {
+		return s.req.ScopeRoot == ""
+	}
+	for _, path := range paths {
+		abs, _, err := s.ResolvePath(path)
+		if err != nil {
+			return false
+		}
+		owner, _, ok := s.RootForAbsPath(abs)
+		if !ok || (s.req.ScopeRoot != "" && owner.Name != s.req.ScopeRoot) {
+			return false
+		}
+		if len(s.req.WorkspaceRoots) != 0 && !slices.ContainsFunc(s.req.WorkspaceRoots, func(root engine.WorkspaceRoot) bool {
+			return root.Name == owner.Name && root.Dir == owner.Dir
+		}) {
+			return false // roots attached after this turn started need approval
+		}
+		rel, err := filepath.Rel(git.CanonicalPath(owner.Dir), git.CanonicalPath(abs))
+		if err != nil || !filepath.IsLocal(rel) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *scheduledToolService) packageTarget(root, pkg string) string {
+	target, local, err := s.ResolveRootAndPackage(root, pkg)
+	if err != nil {
+		return ""
+	}
+	if filepath.IsAbs(local) {
+		return local
+	}
+	if local == "" || local == "." || strings.HasPrefix(local, "./") || strings.HasPrefix(local, "../") {
+		return filepath.Join(target.Dir, filepath.FromSlash(local))
+	}
+	return "" // a Go import path can refer to a package outside this workspace
+}
+
+func (s *scheduledToolService) EditFile(ctx context.Context, req engine.EditRequest) (*engine.EditResult, error) {
+	if s.isolated {
+		req.Save = true
+	}
+	if err := s.authorize(ctx, "editor_edit", req, req.Path); err != nil {
 		return nil, err
 	}
 	if err := s.CheckWorkspaceFileWrite(req.Path); err != nil {
@@ -97,8 +167,8 @@ func (s *worktreeService) EditFile(ctx context.Context, req engine.EditRequest) 
 	return s.Engine.EditFile(ctx, req)
 }
 
-func (s *worktreeService) SaveFile(ctx context.Context, path string) error {
-	if err := s.authorize(ctx, "editor_save", map[string]string{"path": path}); err != nil {
+func (s *scheduledToolService) SaveFile(ctx context.Context, path string) error {
+	if err := s.authorize(ctx, "editor_save", map[string]string{"path": path}, path); err != nil {
 		return err
 	}
 	if err := s.CheckWorkspaceFileWrite(path); err != nil {
@@ -107,15 +177,15 @@ func (s *worktreeService) SaveFile(ctx context.Context, path string) error {
 	return s.Engine.SaveFile(ctx, path)
 }
 
-func (s *worktreeService) FormatFile(ctx context.Context, path string) (*engine.EditResult, error) {
-	if err := s.authorize(ctx, "lsp_format", map[string]string{"path": path}); err != nil {
+func (s *scheduledToolService) FormatFile(ctx context.Context, path string) (*engine.EditResult, error) {
+	if err := s.authorize(ctx, "lsp_format", map[string]string{"path": path}, path); err != nil {
 		return nil, err
 	}
 	if err := s.CheckWorkspaceFileWrite(path); err != nil {
 		return nil, err
 	}
 	result, err := s.Engine.FormatFile(ctx, path)
-	if err != nil || !result.Modified {
+	if err != nil || !s.isolated || !result.Modified {
 		return result, err
 	}
 	if err := s.Engine.SaveFile(ctx, path); err != nil {
@@ -127,7 +197,10 @@ func (s *worktreeService) FormatFile(ctx context.Context, path string) (*engine.
 
 // LSP commands may send workspace/applyEdit callbacks in addition to inline
 // WorkspaceEdits, so include every still-dirty open document in the flush.
-func (s *worktreeService) saveRefactor(ctx context.Context, files []string, editErr error) ([]string, error) {
+func (s *scheduledToolService) saveRefactor(ctx context.Context, files []string, editErr error) ([]string, error) {
+	if !s.isolated {
+		return files, editErr
+	}
 	state, err := s.Engine.ActiveContext(ctx)
 	if err != nil {
 		return files, errors.Join(editErr, err)
@@ -144,8 +217,12 @@ func (s *worktreeService) saveRefactor(ctx context.Context, files []string, edit
 	return files, editErr
 }
 
-func (s *worktreeService) RenameSymbol(ctx context.Context, path string, line, col int, newName string) ([]string, error) {
-	if err := s.authorize(ctx, "lsp_rename", map[string]any{"path": path, "line": line, "col": col, "new_name": newName}); err != nil {
+func (s *scheduledToolService) RenameSymbol(ctx context.Context, path string, line, col int, newName string) ([]string, error) {
+	paths := []string{path}
+	if s.req.ScopeRoot != "" && len(s.WorkspaceRoots()) > 1 {
+		paths = append(paths, "") // the language server discovers cross-file edits after the request
+	}
+	if err := s.authorize(ctx, "lsp_rename", map[string]any{"path": path, "line": line, "col": col, "new_name": newName}, paths...); err != nil {
 		return nil, err
 	}
 	if err := s.CheckWorkspaceFileWrite(path); err != nil {
@@ -155,93 +232,150 @@ func (s *worktreeService) RenameSymbol(ctx context.Context, path string, line, c
 	return s.saveRefactor(ctx, files, err)
 }
 
-func (s *worktreeService) ApplyCodeAction(ctx context.Context, action engine.CodeActionInfo) ([]string, error) {
-	if err := s.authorize(ctx, "lsp_apply_code_action", action); err != nil {
+func (s *scheduledToolService) ApplyCodeAction(ctx context.Context, action engine.CodeActionInfo) ([]string, error) {
+	var paths []string
+	if action.Edit != nil {
+		for uri := range action.Edit.FileEdits() {
+			paths = append(paths, lsp.URIToPath(uri))
+		}
+	}
+	if action.Command != nil && s.req.ScopeRoot != "" {
+		paths = append(paths, "")
+	}
+	if err := s.authorize(ctx, "lsp_apply_code_action", action, paths...); err != nil {
 		return nil, err
 	}
 	files, err := s.Engine.ApplyCodeAction(ctx, action)
 	return s.saveRefactor(ctx, files, err)
 }
 
-func (s *worktreeService) CreateWorkspaceFile(ctx context.Context, path, content string) (string, error) {
-	if err := s.authorize(ctx, "workspace_create_file", map[string]string{"path": path, "content": content}); err != nil {
+func (s *scheduledToolService) CreateWorkspaceFile(ctx context.Context, path, content string) (string, error) {
+	if err := s.authorize(ctx, "workspace_create_file", map[string]string{"path": path, "content": content}, path); err != nil {
 		return "", err
 	}
 	return s.Engine.CreateWorkspaceFile(ctx, path, content)
 }
 
-func (s *worktreeService) RenameWorkspacePath(ctx context.Context, oldPath, newPath string) (string, error) {
-	if err := s.authorize(ctx, "workspace_rename_path", map[string]string{"old_path": oldPath, "new_path": newPath}); err != nil {
+func (s *scheduledToolService) RenameWorkspacePath(ctx context.Context, oldPath, newPath string) (string, error) {
+	if err := s.authorize(ctx, "workspace_rename_path", map[string]string{"old_path": oldPath, "new_path": newPath}, oldPath, newPath); err != nil {
 		return "", err
 	}
 	return s.Engine.RenameWorkspacePath(ctx, oldPath, newPath)
 }
 
-func (s *worktreeService) DeleteWorkspacePath(ctx context.Context, path string) error {
-	if err := s.authorize(ctx, "workspace_delete_path", map[string]string{"path": path}); err != nil {
+func (s *scheduledToolService) DeleteWorkspacePath(ctx context.Context, path string) error {
+	if err := s.authorize(ctx, "workspace_delete_path", map[string]string{"path": path}, path); err != nil {
 		return err
 	}
 	return s.Engine.DeleteWorkspacePath(ctx, path)
 }
 
-func (s *worktreeService) ToggleBreakpoint(ctx context.Context, path string, line int, condition, source string) (bool, error) {
-	if err := s.authorize(ctx, "debug_toggle_breakpoint", map[string]any{"path": path, "line": line, "condition": condition}); err != nil {
+func (s *scheduledToolService) ToggleBreakpoint(ctx context.Context, path string, line int, condition, source string) (bool, error) {
+	if err := s.authorize(ctx, "debug_toggle_breakpoint", map[string]any{"path": path, "line": line, "condition": condition}, path); err != nil {
 		return false, err
 	}
 	return s.Engine.ToggleBreakpoint(ctx, path, line, condition, source)
 }
 
-func (s *worktreeService) DebugLaunch(ctx context.Context, cfg dap.LaunchConfig) (*dap.Snapshot, error) {
-	if err := s.authorize(ctx, "debug_launch", cfg); err != nil {
+func (s *scheduledToolService) DebugLaunch(ctx context.Context, cfg dap.LaunchConfig) (*dap.Snapshot, error) {
+	paths := []string{s.packageTarget(cfg.WorkDir, cfg.Program)}
+	if cfg.WorkDir != "" {
+		wd := cfg.WorkDir
+		if root, err := s.ResolveWorkspaceRoot(wd); err == nil && strings.EqualFold(root.Name, wd) {
+			wd = root.Dir
+		}
+		paths = append(paths, wd)
+	}
+	if cfg.Mode == "attach" || cfg.ProcessID > 0 {
+		paths = append(paths, "")
+	}
+	if err := s.authorize(ctx, "debug_launch", cfg, paths...); err != nil {
 		return nil, err
 	}
 	return s.Engine.DebugLaunch(ctx, cfg)
 }
 
-func (s *worktreeService) DebugControl(ctx context.Context, action string) (*dap.Snapshot, error) {
+func (s *scheduledToolService) DebugControl(ctx context.Context, action string) (*dap.Snapshot, error) {
 	if err := s.authorize(ctx, "debug_control", map[string]string{"action": action}); err != nil {
 		return nil, err
 	}
 	return s.Engine.DebugControl(ctx, action)
 }
 
-func (s *worktreeService) DebugEval(ctx context.Context, expr string, frameID int) (*engine.EvalResult, error) {
+func (s *scheduledToolService) DebugEval(ctx context.Context, expr string, frameID int) (*engine.EvalResult, error) {
 	if err := s.authorize(ctx, "debug_eval", map[string]any{"expression": expr, "frame_id": frameID}); err != nil {
 		return nil, err
 	}
 	return s.Engine.DebugEval(ctx, expr, frameID)
 }
 
-func (s *worktreeService) RunTests(ctx context.Context, req gotools.TestRequest) (*gotools.TestReport, error) {
-	if err := s.authorize(ctx, "go_test_run", req); err != nil {
+func (s *scheduledToolService) DebugSelectFrame(ctx context.Context, frameID int) (*dap.Snapshot, error) {
+	if s.req.schedulePermission != "" {
+		if err := s.authorize(ctx, "debug_select_frame", map[string]int{"frame_id": frameID}); err != nil {
+			return nil, err
+		}
+	}
+	return s.Engine.DebugSelectFrame(ctx, frameID)
+}
+
+func (s *scheduledToolService) RunTests(ctx context.Context, req gotools.TestRequest) (*gotools.TestReport, error) {
+	if err := s.authorize(ctx, "go_test_run", req, s.packageTarget(req.Root, req.Package)); err != nil {
 		return nil, err
 	}
 	return s.Engine.RunTests(ctx, req)
 }
 
-func (s *worktreeService) RunProfile(ctx context.Context, req gotools.ProfileRequest) (*gotools.ProfileReport, error) {
-	if err := s.authorize(ctx, "go_profile", req); err != nil {
+func (s *scheduledToolService) RunProfile(ctx context.Context, req gotools.ProfileRequest) (*gotools.ProfileReport, error) {
+	path := s.packageTarget(req.Root, req.Package)
+	if req.URL != "" {
+		path = ""
+	}
+	if err := s.authorize(ctx, "go_profile", req, path); err != nil {
 		return nil, err
 	}
 	return s.Engine.RunProfile(ctx, req)
 }
 
-func (s *worktreeService) RunGoCheck(ctx context.Context, kind, pkg, root string) (*engine.GoCheckResult, error) {
-	if err := s.authorize(ctx, "go_"+kind, map[string]string{"package": pkg, "root": root}); err != nil {
+func (s *scheduledToolService) RunGoCheck(ctx context.Context, kind, pkg, root string) (*engine.GoCheckResult, error) {
+	if err := s.authorize(ctx, "go_"+kind, map[string]string{"package": pkg, "root": root}, s.packageTarget(root, pkg)); err != nil {
 		return nil, err
 	}
 	return s.Engine.RunGoCheck(ctx, kind, pkg, root)
 }
 
-func (s *worktreeService) GitStage(ctx context.Context, paths []string, root string) error {
-	if err := s.authorize(ctx, "git_stage", map[string]any{"paths": paths, "root": root}); err != nil {
+func (s *scheduledToolService) GitStage(ctx context.Context, paths []string, root string) error {
+	if err := s.RequestMCPPermission(ctx, "git_stage", "write", ""); err != nil {
+		return err
+	}
+	var targets []string
+	repos := make(map[string]string)
+	for _, path := range paths {
+		target, rel, err := s.ResolveGitTarget(root, path)
+		if err != nil {
+			return err
+		}
+		dir, ok := repos[target.Dir]
+		if !ok {
+			dir = git.NewRepo(target.Dir).Root()
+			repos[target.Dir] = dir
+		}
+		targets = append(targets, filepath.Join(dir, filepath.FromSlash(rel)))
+	}
+	if err := s.authorize(ctx, "git_stage", map[string]any{"paths": paths, "root": root}, targets...); err != nil {
 		return err
 	}
 	return s.Engine.GitStage(ctx, paths, root)
 }
 
-func (s *worktreeService) GitCommit(ctx context.Context, msg, root string) error {
-	if err := s.authorize(ctx, "git_commit", map[string]string{"message": msg, "root": root}); err != nil {
+func (s *scheduledToolService) GitCommit(ctx context.Context, msg, root string) error {
+	if err := s.RequestMCPPermission(ctx, "git_commit", "write", ""); err != nil {
+		return err
+	}
+	target, err := s.ResolveWorkspaceRoot(root)
+	if err != nil {
+		return err
+	}
+	if err := s.authorize(ctx, "git_commit", map[string]string{"message": msg, "root": root}, git.NewRepo(target.Dir).Root()); err != nil {
 		return err
 	}
 	return s.Engine.GitCommit(ctx, msg, root)

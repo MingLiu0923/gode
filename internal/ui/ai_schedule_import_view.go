@@ -28,6 +28,19 @@ func (a *App) scheduleImportView(c *ui.Context, p theme.Palette) {
 				a.openScheduleImport()
 			}
 		})
+		ui.Column(c.Key("schedule-import-filters")).FillWidth().Padding(6, 10).Gap(5).
+			BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+			ui.Row(c).FillWidth().Wrap().Gap(5).Children(func() {
+				a.scheduleImportFilter(c, p, "source", &imp.sourceFilter, "", a.tr("全部来源", "All sources"))
+				a.scheduleImportFilter(c, p, "source", &imp.sourceFilter, ai.ExternalSourceClaude, "Claude Code")
+				a.scheduleImportFilter(c, p, "source", &imp.sourceFilter, ai.ExternalSourceCodex, "Codex")
+			})
+			ui.Row(c).FillWidth().Wrap().Gap(5).Children(func() {
+				a.scheduleImportFilter(c, p, "status", &imp.statusFilter, "", a.tr("全部状态", "All statuses"))
+				a.scheduleImportFilter(c, p, "status", &imp.statusFilter, "new", a.tr("未导入", "Not imported"))
+				a.scheduleImportFilter(c, p, "status", &imp.statusFilter, "imported", a.tr("已导入", "Imported"))
+			})
+		})
 		ui.Scroll(c.Key("schedule-import-items")).Grow(1).MinHeight(0).FillWidth().TrackScroll(&imp.scroll).Children(func() {
 			ui.Column(c).FillWidth().Padding(10).Gap(8).Children(func() {
 				ui.Text(c, a.tr("从本机 Claude Code 和 Codex 导入到当前工作区。Gode 默认暂停调度，来源应用继续按自己的设置执行。", "Import local Claude Code and Codex tasks into this workspace. Gode starts paused. The source app keeps its own schedule.")).
@@ -45,12 +58,37 @@ func (a *App) scheduleImportView(c *ui.Context, p theme.Palette) {
 				for _, task := range a.ai.schedules.tasks {
 					saved[identity{task.Source, task.ExternalID}] = true
 				}
+				shown := 0
 				for _, item := range imp.items {
-					a.scheduleImportRow(c, p, item, saved[identity{item.Task.Source, item.Task.ExternalID}])
+					imported := saved[identity{item.Task.Source, item.Task.ExternalID}]
+					if imp.sourceFilter != "" && item.Task.Source != imp.sourceFilter {
+						continue
+					}
+					if (imp.statusFilter == "new" && imported) || (imp.statusFilter == "imported" && !imported) {
+						continue
+					}
+					shown++
+					a.scheduleImportRow(c, p, item, imported)
+				}
+				if shown == 0 && len(imp.items) > 0 && !imp.loading {
+					ui.Text(c, a.tr("没有符合当前筛选条件的任务。", "No tasks match these filters.")).Wrap().FontSize(12).TextColor(p.TextMuted)
+					ui.Row(c).Children(func() {
+						if wincPillBtn(c, p, "schedule-import-clear-filters", a.tr("清除筛选", "Clear filters"), false) {
+							imp.sourceFilter, imp.statusFilter = "", ""
+							imp.scroll.Y = 0
+						}
+					})
 				}
 			})
 		})
 	})
+}
+
+func (a *App) scheduleImportFilter(c *ui.Context, p theme.Palette, group string, selected *string, value, label string) {
+	if wincPillBtn(c, p, "schedule-import-filter-"+group+"-"+value, label, *selected == value) && *selected != value {
+		*selected = value
+		a.scheduleImport.scroll.Y = 0
+	}
 }
 
 func scheduleSourceLabel(source string) string {

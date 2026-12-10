@@ -162,7 +162,7 @@ func TestV1RunnerCannotClaimV2WorktreeTasks(t *testing.T) {
 	if err := json.Unmarshal(data, &migrated); err != nil {
 		t.Fatal(err)
 	}
-	if migrated.Version != 2 || len(migrated.Tasks) != 1 || migrated.Runs[0].Status != RunSucceeded {
+	if migrated.Version != 3 || len(migrated.Tasks) != 1 || migrated.Runs[0].Status != RunSucceeded {
 		t.Fatalf("unsafe migration %+v", migrated)
 	}
 }

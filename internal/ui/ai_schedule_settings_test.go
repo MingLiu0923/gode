@@ -32,7 +32,7 @@ func TestScheduleSettingsNarrowFormPersistsWithoutChangingChat(t *testing.T) {
 	next := time.Now().Add(24 * time.Hour).Truncate(time.Minute)
 	draft := ai.ScheduledTask{Name: "Review", Prompt: "Review my changes", Frequency: ai.ScheduleWeekly, FirstAt: next}
 	app.editSchedule(draft)
-	if got := app.ai.schedules.form; got.Approval != ai.ApprovalBypass || got.Name != draft.Name || got.Prompt != draft.Prompt || got.Frequency != ai.ScheduleWeekly || app.ai.schedules.firstAt != next.Format(scheduleTimeLayout) {
+	if got := app.ai.schedules.form; got.Permission != ai.ScheduleAutomatic || got.Approval != ai.ApprovalAuto || got.Name != draft.Name || got.Prompt != draft.Prompt || got.Frequency != ai.ScheduleWeekly || app.ai.schedules.firstAt != next.Format(scheduleTimeLayout) {
 		t.Fatalf("wrong draft defaults: %+v", got)
 	}
 	tt := ui.NewTester(func(c *ui.Context) {
@@ -50,7 +50,30 @@ func TestScheduleSettingsNarrowFormPersistsWithoutChangingChat(t *testing.T) {
 		}
 		tt.Frame()
 	}
-	click("AI 执行设置")
+	if !tt.HasText("执行权限") || !tt.HasText("只读") || !tt.HasText("需审批") || !tt.HasText("自动执行") || tt.HasText("跳过确认") || tt.HasText("选择后端") {
+		t.Fatalf("permissions should be visible with model settings closed: %v", tt.Texts())
+	}
+	click("需审批")
+	if !tt.HasText(app.schedulePermissionNote(&app.ai.schedules.form, app.ai.mgr.Backend("claude_cli"))) {
+		t.Fatal("the selected task permission was not explained")
+	}
+	click("问答")
+	if got := app.ai.schedules.form; !tt.HasText("只读") || got.Permission != ai.ScheduleReadOnly || got.Approval != ai.ApprovalReadOnly || app.ai.schedules.settingsOpen {
+		t.Fatal("Ask should display a fixed read-only permission without opening model settings")
+	}
+	// Even pointer input on the disabled options cannot override Ask/Plan.
+	r, _ := tt.Find("自动执行")
+	tt.ClickAt(r.X+r.W/2, r.Y+r.H/2)
+	tt.Frame()
+	if app.ai.schedules.form.Permission != ai.ScheduleReadOnly {
+		t.Fatal("Ask enabled automatic execution")
+	}
+	click("规划")
+	if !tt.HasText("只读") || app.ai.schedules.form.Permission != ai.ScheduleReadOnly {
+		t.Fatal("Plan should display a fixed read-only permission")
+	}
+	click("执行")
+	click("后端与模型")
 	click("选择后端")
 	click("OpenAI 兼容")
 	click("选择模型")
@@ -60,10 +83,10 @@ func TestScheduleSettingsNarrowFormPersistsWithoutChangingChat(t *testing.T) {
 	if got := app.ai.schedules.form; got.BackendID != "openai" || got.Model != "gpt-5-mini" || got.Effort != "high" || got.ServiceTier != "priority" {
 		t.Fatalf("selected model settings missing: %+v", got)
 	}
-	click("自动放行")
+	click("自动执行")
 	click("规划")
 	click("执行")
-	if got := app.ai.schedules.form.Approval; got != ai.ApprovalReadOnly {
+	if got := app.ai.schedules.form.Permission; got != ai.ScheduleReadOnly {
 		t.Fatalf("switching out of Plan escalated approvals: %q", got)
 	}
 	click("选择后端")
@@ -90,12 +113,16 @@ func TestScheduleSettingsNarrowFormPersistsWithoutChangingChat(t *testing.T) {
 	click(extra.Name)
 	click("保存任务")
 	tasks, _, err := app.readAISchedules()
-	if err != nil || len(tasks) != 1 || tasks[0].BackendID != "ollama" || tasks[0].Model != "my-local-model:v2" || tasks[0].ExecutionTarget != ai.ScheduleWorktree || tasks[0].ScopeRoot != extra.Name || tasks[0].Approval != ai.ApprovalReadOnly {
+	if err != nil || len(tasks) != 1 || tasks[0].BackendID != "ollama" || tasks[0].Model != "my-local-model:v2" || tasks[0].ExecutionTarget != ai.ScheduleWorktree || tasks[0].ScopeRoot != extra.Name || tasks[0].Approval != ai.ApprovalReadOnly || tasks[0].Permission != ai.ScheduleReadOnly {
 		t.Fatalf("saved settings: %+v, %v; form error %s", tasks, err, app.ai.schedules.message)
 	}
 	app.editSchedule(tasks[0])
 	if got := app.ai.schedules.form; got.Model != tasks[0].Model || got.ExecutionTarget != ai.ScheduleWorktree {
 		t.Fatalf("reopened settings: %+v", got)
+	}
+	tt.Frame()
+	if !tt.HasText("执行权限") || !tt.HasText("需审批") || app.ai.schedules.form.Permission != ai.ScheduleReadOnly || tt.HasText("选择模型") {
+		t.Fatal("editing an existing task hid the permission controls")
 	}
 	current := app.currentAISessionSnapshot()
 	if current.ID != original.ID || current.BackendID != original.BackendID || current.Approval != ai.ApprovalBypass || app.ai.input != originalInput || app.cfg.AI.DefaultBackend != original.BackendID {
@@ -135,5 +162,67 @@ func TestScheduleSettingsValidationAndUnavailableBackend(t *testing.T) {
 	app.editSchedule(proposal)
 	if got := app.ai.schedules.form; got.Mode != ai.ModeAsk || got.Approval != ai.ApprovalReadOnly || got.BackendID != "openai" || got.ExecutionTarget != ai.ScheduleWorktree {
 		t.Fatalf("chat proposal was overridden by foreground session: %+v", got)
+	}
+}
+
+func TestSchedulePermissionsLegacyEditAndThreeTierRoundTrip(t *testing.T) {
+	eng, err := engine.New(t.TempDir(), "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	app := NewApp(eng, "MCP", filepath.Join(t.TempDir(), "settings.json"))
+	cleanupTestApp(t, app)
+	store := app.workspaceScheduleStore().store
+	old, err := store.SaveTask(ai.ScheduledTask{
+		Name: "Check tests", Prompt: "Read test logs", BackendID: "openai", Mode: ai.ModeAgent,
+		Approval: ai.ApprovalReadOnly, Frequency: ai.ScheduleDaily, FirstAt: time.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app.editSchedule(old)
+	tt := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).Fill().Gap(4).Children(func() { app.aiScheduleForm(c, app.activePalette(c)) })
+	}, 300, 850)
+	tt.Frame()
+	if !tt.HasText("旧任务沿用「不询问」，允许部分缓冲区编辑。选择「只读」可限制为只读操作。") || schedulePermissionLabel(old) != "不询问（旧策略）" {
+		t.Fatalf("legacy Don't Ask presented as strict read-only: %v", tt.Texts())
+	}
+	_, bypassChoice := tt.Find("跳过确认")
+	_, dontAskChoice := tt.Find("不询问")
+	if bypassChoice || dontAskChoice {
+		t.Fatal("legacy policies should not appear as new choices")
+	}
+	saveAndReopen := func() ai.ScheduledTask {
+		t.Helper()
+		app.saveScheduleForm(time.Now())
+		tasks, _, err := store.Snapshot()
+		if err != nil || len(tasks) != 1 || app.ai.schedules.message != "" {
+			t.Fatalf("save task: %+v %v %s", tasks, err, app.ai.schedules.message)
+		}
+		app.editSchedule(tasks[0])
+		tt.Frame()
+		return tasks[0]
+	}
+	if got := saveAndReopen(); got.Permission != "" || got.Approval != ai.ApprovalReadOnly {
+		t.Fatalf("saving unchanged legacy task adopted a tier: %+v", got)
+	}
+	for _, tc := range []struct {
+		label      string
+		permission ai.SchedulePermission
+		approval   ai.ApprovalPolicy
+	}{
+		{"需审批", ai.ScheduleRequireApproval, ai.ApprovalReview},
+		{"自动执行", ai.ScheduleAutomatic, ai.ApprovalAuto},
+		{"只读", ai.ScheduleReadOnly, ai.ApprovalReadOnly},
+	} {
+		if err := tt.Click(tc.label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		if got := saveAndReopen(); got.Permission != tc.permission || got.Approval != tc.approval || schedulePermissionLabel(got) != tc.label || app.ai.schedules.settingsOpen {
+			t.Fatalf("wrong reopened permission: %+v", got)
+		}
 	}
 }

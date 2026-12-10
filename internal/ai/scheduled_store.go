@@ -33,6 +33,7 @@ const (
 
 // ScheduledTask stores the prompt and assistant settings independently of the chat it was created in.
 type ScheduledTask struct {
+	Permission      SchedulePermission      `json:"permission,omitempty"`
 	ExecutionTarget ScheduleExecutionTarget `json:"execution_target,omitempty"`
 	ID              string                  `json:"id"`
 	Name            string                  `json:"name"`
@@ -142,7 +143,7 @@ func (s *ScheduledStore) read() (scheduleState, error) {
 	if err := json.Unmarshal(raw, &state); err != nil {
 		return state, fmt.Errorf("read scheduled tasks: %w", err)
 	}
-	if state.Version != 1 && state.Version != 2 {
+	if state.Version < 1 || state.Version > 3 {
 		return state, fmt.Errorf("unsupported scheduled task file version %d", state.Version)
 	}
 	return state, nil
@@ -158,13 +159,17 @@ func (s *ScheduledStore) update(change func(*scheduleState) (bool, error)) error
 	if err != nil {
 		return err
 	}
-	// Version 1 runners ignore ExecutionTarget and could run a worktree task
-	// in the primary checkout. Publish version 2 under the shared transaction
-	// lock before accepting the first change; let an in-flight v1 run finish.
-	upgrading := state.Version == 1
+	// Older runners ignore some execution restrictions. The shared transaction lock
+	// prevents them from claiming newer tasks, and the version-specific runner lock
+	// lets already-started legacy turns finish before the upgrade.
+	upgrading := state.Version < 3
 	if upgrading {
 		if slices.ContainsFunc(state.Runs, func(r ScheduledRun) bool { return r.Source == "" && r.Status == RunRunning }) {
-			legacy, err := s.lock("runner.lock", false)
+			lockName := "runner-v2.lock"
+			if state.Version == 1 {
+				lockName = "runner.lock"
+			}
+			legacy, err := s.lock(lockName, false)
 			if err != nil {
 				return err
 			}
@@ -173,7 +178,7 @@ func (s *ScheduledStore) update(change func(*scheduleState) (bool, error)) error
 			}
 			defer legacy.Close()
 		}
-		state.Version = 2
+		state.Version = 3
 	}
 	changed, err := change(&state)
 	if err != nil || (!changed && !upgrading) {
@@ -226,6 +231,9 @@ func runTime(run ScheduledRun) time.Time {
 }
 
 func (s *ScheduledStore) SaveTask(task ScheduledTask) (ScheduledTask, error) {
+	if err := task.applySchedulePermission(); err != nil {
+		return ScheduledTask{}, err
+	}
 	if task.ExecutionTarget != "" && task.ExecutionTarget != ScheduleWorkspace && task.ExecutionTarget != ScheduleWorktree {
 		return ScheduledTask{}, fmt.Errorf("unknown execution target %q", task.ExecutionTarget)
 	}
@@ -554,7 +562,7 @@ func (s *ScheduledStore) AcquireRunner(now time.Time) (bool, error) {
 	if s.runner != nil {
 		return true, nil
 	}
-	lock, err := s.lock("runner-v2.lock", false)
+	lock, err := s.lock("runner-v3.lock", false)
 	if err != nil || lock == nil {
 		return false, err
 	}

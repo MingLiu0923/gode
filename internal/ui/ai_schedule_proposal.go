@@ -59,6 +59,14 @@ func (a *App) chatScheduleTask(sess ai.Session, msg ai.Message) ai.ScheduledTask
 	if task.Mode == ai.ModeAsk || task.Mode == ai.ModePlan || sess.Approval == ai.ApprovalReadOnly {
 		task.Approval = ai.ApprovalReadOnly
 	}
+	permission := p.Permission
+	if permission == "" {
+		permission = task.EffectivePermission()
+	}
+	if task.Mode == ai.ModeAsk || task.Mode == ai.ModePlan {
+		permission = ai.ScheduleReadOnly
+	}
+	task.SetPermission(permission)
 	if task.BackendID == sess.BackendID && task.Model == sess.Model {
 		task.Effort, task.ServiceTier = sess.Effort, sess.ServiceTier
 	}
@@ -96,10 +104,14 @@ func (a *App) aiScheduleProposalCard(c *ui.Context, p theme.Palette, sess ai.Ses
 		if task.ExecutionTarget == ai.ScheduleWorktree {
 			target = a.tr("独立 Git worktree", "Isolated Git worktree")
 		}
-		label := fmt.Sprintf("%s · %s (%s)\n%s · %s\n%s · %s · %s", scheduleFrequencyLabel(task.Frequency), scheduleTimestamp(task.FirstAt), a.tr("本地时间", "local time"), backend, model, scheduleModeLabel(task.Mode), permissionShortLabel(task.Approval, UILocale() == "en"), target)
+		label := fmt.Sprintf("%s · %s (%s)\n%s · %s\n%s · %s", scheduleFrequencyLabel(task.Frequency), scheduleTimestamp(task.FirstAt), a.tr("本地时间", "local time"), backend, model, scheduleModeLabel(task.Mode), target)
 		ui.Text(c, label).FillWidth().Wrap().FontSize(11).TextColor(p.TextMuted)
 		if task.ScopeRoot != "" {
 			ui.Text(c, task.ScopeRoot).FillWidth().Wrap().FontSize(11).TextColor(p.TextMuted)
+		}
+		if scheduleSettingRow(c, p, "chat-task-permission-"+msg.ID, a.tr("执行权限", "Execution permissions"), schedulePermissionLabel(task), false) {
+			a.ai.popover = "schedules"
+			a.editSchedule(task)
 		}
 		ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
 			if saved {
@@ -109,7 +121,11 @@ func (a *App) aiScheduleProposalCard(c *ui.Context, p theme.Palette, sess ai.Ses
 				}
 				return
 			}
-			if wincPillBtn(c, p, "chat-task-create-"+msg.ID, a.tr("确认创建", "Create task"), true) {
+			confirmLabel := a.tr("确认创建", "Create task")
+			if task.Permission == ai.ScheduleAutomatic {
+				confirmLabel = a.tr("确认自动执行并创建", "Create with automatic execution")
+			}
+			if wincPillBtn(c, p, "chat-task-create-"+msg.ID, confirmLabel, true) {
 				if !task.FirstAt.After(time.Now()) {
 					a.ai.popover = "schedules"
 					a.editSchedule(task)

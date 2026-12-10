@@ -522,23 +522,24 @@ func (m *Manager) SendPrompt(session *Session, backendID, prompt string, attachm
 
 // A scheduled turn receives its terminal result after its transcript has been saved.
 // Interactive calls keep their existing queue and notification behavior.
-func (m *Manager) sendPrompt(parent context.Context, session *Session, backendID, prompt string, attachments []ContextAttachment, forkCLI bool, finished chan<- error, checkout *scheduledCheckout) error {
+func (m *Manager) sendPrompt(parent context.Context, session *Session, backendID, prompt string, attachments []ContextAttachment, forkCLI bool, finished chan<- error, env *scheduledEnvironment) error {
 	prompt = strings.TrimSpace(prompt)
 	if session == nil || prompt == "" {
 		return fmt.Errorf("prompt cannot be empty")
 	}
 	m.mu.Lock()
-	if finished != nil && checkout == nil && m.anyRunningLocked() {
+	isolated := env != nil && env.isolated
+	if finished != nil && !isolated && m.anyRunningLocked() {
 		m.mu.Unlock()
 		return errScheduledBusy
 	}
 	backend := m.backends[backendID]
 	turnEngine := m.eng
-	if checkout != nil {
-		turnEngine = checkout.service.Engine
+	if env != nil {
+		turnEngine = env.service.Engine
 		if direct, ok := backend.(*OpenAICompatBackend); ok {
 			scoped := *direct
-			scoped.Service = checkout.service
+			scoped.Service = env.service
 			backend = &scoped
 		}
 	}
@@ -579,7 +580,7 @@ func (m *Manager) sendPrompt(parent context.Context, session *Session, backendID
 	turnID := fmt.Sprintf("turn-%d", now.UnixNano())
 	checkpointID := ""
 	writeCapable := session.Mode != ModeAsk && session.Mode != ModePlan
-	if checkout == nil && turnEngine != nil && backend != nil && (finished == nil || writeCapable) {
+	if !isolated && turnEngine != nil && backend != nil && (finished == nil || writeCapable) {
 		checkpointID = turnEngine.BeginCheckpointTurn(session.ID, turnID, DeriveTitleFromPrompt(prompt))
 		if finished != nil {
 			m.scheduledCheckpoint = checkpointID
@@ -628,10 +629,14 @@ func (m *Manager) sendPrompt(parent context.Context, session *Session, backendID
 	if finished == nil {
 		req.interactiveAt = now
 	}
-	if checkout != nil {
-		req.PrimaryRoot = turnEngine.RootDir()
-		req.ScopeRoot = ""
+	if env != nil {
+		req.schedulePermission = env.permission
+		req.mcpAttachRoot = env.attachRoot
 		req.requireMCPAttach = true
+		if isolated {
+			req.PrimaryRoot = turnEngine.RootDir()
+			req.ScopeRoot = ""
+		}
 	}
 	if turnEngine != nil {
 		req.WorkspaceRoots = turnEngine.WorkspaceRoots()

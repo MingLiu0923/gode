@@ -13,10 +13,12 @@ import (
 )
 
 type scheduleImportState struct {
-	loading bool
-	items   []ai.ExternalSchedule
-	err     string
-	scroll  ui.ScrollState
+	loading      bool
+	items        []ai.ExternalSchedule
+	err          string
+	scroll       ui.ScrollState
+	sourceFilter string
+	statusFilter string
 }
 
 type workspaceSchedules struct {

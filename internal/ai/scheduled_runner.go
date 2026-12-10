@@ -122,22 +122,24 @@ func (r *ScheduledRunner) execute(ctx context.Context, task ScheduledTask, run S
 		Effort: task.Effort, ServiceTier: task.ServiceTier, CreatedAt: run.StartedAt, UpdatedAt: run.StartedAt,
 	}
 	finished := make(chan error, 1)
-	var err error
-	var checkout *scheduledCheckout
-	if task.ExecutionTarget == ScheduleWorktree {
-		checkout, err = r.openCheckout(ctx, task, run)
-		if err == nil {
+	err := task.applySchedulePermission()
+	var environment *scheduledEnvironment
+	if err == nil {
+		session.Approval = task.Approval
+		if task.Permission == ScheduleReadOnly && session.Mode != ModePlan {
+			session.Mode = ModeAsk
+		}
+		environment, err = r.prepareEnvironment(ctx, task, run)
+		if err == nil && environment != nil && environment.isolated {
 			session.WorkspaceRoot = run.ExecutionRoot
 			session.ScopeRoot = ""
 		}
-	} else if task.ExecutionTarget != "" && task.ExecutionTarget != ScheduleWorkspace {
-		err = errors.New("unsupported scheduled task execution target")
 	}
 	for err == nil {
 		if err = ctx.Err(); err != nil {
 			break
 		}
-		err = r.manager.sendPrompt(ctx, session, task.BackendID, task.Prompt, nil, false, finished, checkout)
+		err = r.manager.sendPrompt(ctx, session, task.BackendID, task.Prompt, nil, false, finished, environment)
 		if !errors.Is(err, errScheduledBusy) {
 			if err == nil {
 				err = <-finished
@@ -148,8 +150,8 @@ func (r *ScheduledRunner) execute(ctx context.Context, task ScheduledTask, run S
 		r.wait(ctx, tick)
 		err = nil
 	}
-	if checkout != nil {
-		checkout.close()
+	if environment != nil {
+		environment.close()
 	}
 	status, detail := RunSucceeded, ""
 	if errors.Is(err, context.Canceled) {

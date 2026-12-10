@@ -68,7 +68,10 @@ func TestConversationalScheduleReviewAndCreate(t *testing.T) {
 	if err != nil || len(tasks) != 0 {
 		t.Fatal("a proposal created a task before the user confirmed")
 	}
-	if err := tt.Click("调整设置"); err != nil {
+	if !tt.HasText("只读") {
+		t.Fatal("the planning draft should show its effective read-only permission")
+	}
+	if err := tt.Click("执行权限"); err != nil {
 		t.Fatal(err)
 	}
 	form := app.ai.schedules.form
@@ -96,5 +99,41 @@ func TestConversationalScheduleReviewAndCreate(t *testing.T) {
 	tasks, _, _ = app.readAISchedules()
 	if len(tasks) != 1 || tasks[0].Name != proposal.Name {
 		t.Fatalf("duplicate confirmation overwrote the schedule: %+v", tasks)
+	}
+}
+
+func TestConversationalAutomaticScheduleRequiresExplicitCreate(t *testing.T) {
+	root := t.TempDir()
+	eng, err := engine.New(root, "gui")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	app := NewApp(eng, "MCP", filepath.Join(t.TempDir(), "settings.json"))
+	cleanupTestApp(t, app)
+	app.ai.mgr = ai.NewManager(eng, ai.NewSessionStore(t.TempDir()), nil)
+	backend := proposalTestBackend{}
+	app.ai.mgr.RegisterBackend(backend)
+	sess := ai.NewDraftSession(root, backend.ID(), backend.Kind(), "example", ai.ModeAgent, ai.ApprovalReview)
+	app.ai.mgr.PutSession(sess)
+	app.ai.activeID = sess.ID
+	msg := ai.Message{ID: "reply", Role: "assistant", Done: true, ScheduleProposal: &ai.ScheduleProposal{
+		Name: "Daily report", Prompt: "Collect status", Frequency: ai.ScheduleDaily, Mode: ai.ModeAgent, Backend: backend.ID(), Permission: ai.ScheduleAutomatic, FirstAt: time.Now().Add(48 * time.Hour).Format(scheduleTimeLayout),
+	}}
+	tt := ui.NewTester(func(c *ui.Context) { app.aiScheduleProposalCard(c, app.activePalette(c), *sess, msg) }, 340, 500)
+	tt.Frame()
+	if !tt.HasText("自动执行") || tt.HasText("确认创建") {
+		t.Fatalf("automatic permission should be explicit in the card and its confirmation: %v", tt.Texts())
+	}
+	tasks, _, err := app.readAISchedules()
+	if err != nil || len(tasks) != 0 {
+		t.Fatal("draft already scheduled")
+	}
+	if err := tt.Click("确认自动执行并创建"); err != nil {
+		t.Fatal(err)
+	}
+	tasks, _, err = app.readAISchedules()
+	if err != nil || len(tasks) != 1 || tasks[0].Permission != ai.ScheduleAutomatic || tasks[0].Approval != ai.ApprovalAuto {
+		t.Fatalf("wrong permission after explicit confirmation: %+v %v", tasks, err)
 	}
 }

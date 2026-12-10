@@ -12,14 +12,65 @@ import (
 	"gode/internal/ipc"
 )
 
-// Each checkout has its own engine and tool server. The parent manager still
-// owns cancellation, approvals, and the live conversation seen in the task panel.
-type scheduledCheckout struct {
-	service *worktreeService
-	server  *ipc.Server
+// A scheduled run can wrap the window's engine or own an isolated checkout.
+// Native agents connect through the same per-run tool gate as direct backends.
+type scheduledEnvironment struct {
+	service    *scheduledToolService
+	server     *ipc.Server
+	isolated   bool
+	attachRoot string
+	permission SchedulePermission
 }
 
-func (r *ScheduledRunner) openCheckout(ctx context.Context, task ScheduledTask, run ScheduledRun) (*scheduledCheckout, error) {
+func (r *ScheduledRunner) prepareEnvironment(ctx context.Context, task ScheduledTask, run ScheduledRun) (*scheduledEnvironment, error) {
+	isolated := task.ExecutionTarget == ScheduleWorktree
+	if !isolated && task.ExecutionTarget != "" && task.ExecutionTarget != ScheduleWorkspace {
+		return nil, fmt.Errorf("unknown execution target %q", task.ExecutionTarget)
+	}
+	if !isolated && task.Permission == "" {
+		return nil, nil
+	}
+
+	host := r.manager.eng
+	eng := host
+	if isolated {
+		var err error
+		eng, err = r.createCheckout(ctx, task, run)
+		if err != nil {
+			return nil, err
+		}
+	} else if eng == nil {
+		return nil, fmt.Errorf("scheduled task requires an active workspace engine")
+	}
+
+	req := TurnRequest{SessionID: run.SessionID, PrimaryRoot: eng.RootDir(), ScopeRoot: task.ScopeRoot, WorkspaceRoots: eng.WorkspaceRoots(), Mode: task.Mode, Approval: task.Approval, schedulePermission: task.Permission}
+	env := &scheduledEnvironment{permission: task.Permission, isolated: isolated, attachRoot: filepath.Join(r.store.dir, "tools", run.ID)}
+	if isolated {
+		// The selected source repository has already been resolved into this checkout.
+		req.ScopeRoot = ""
+		env.service = newWorktreeService(eng, r.manager.broker, req, host)
+	} else {
+		env.service = newWorkspaceTaskService(host, r.manager.broker, req)
+	}
+	switch r.manager.Backend(task.BackendID).(type) {
+	case *ClaudeCLIBackend, *ACPBackend:
+		var err error
+		env.server, err = ipc.Listen(env.attachRoot, env.service)
+		if err != nil {
+			env.close()
+			return nil, fmt.Errorf("start scheduled task tool server: %w", err)
+		}
+	case *OpenAICompatBackend: // Invokes env.service directly.
+	default:
+		if task.Permission != "" {
+			env.close()
+			return nil, fmt.Errorf("AI backend %q is unavailable or does not support task permissions", task.BackendID)
+		}
+	}
+	return env, nil
+}
+
+func (r *ScheduledRunner) createCheckout(ctx context.Context, task ScheduledTask, run ScheduledRun) (*engine.Engine, error) {
 	source := r.root
 	if task.ScopeRoot != "" {
 		if r.manager.eng == nil {
@@ -52,25 +103,15 @@ func (r *ScheduledRunner) openCheckout(ctx context.Context, task ScheduledTask, 
 	cfg := config.Load(config.DefaultPath())
 	eng.ConfigureLSPs(cfg.BuildLSPConfigsForWorkspace(path))
 	eng.SetAutoStartLSP(true)
-	req := TurnRequest{SessionID: run.SessionID, PrimaryRoot: path, WorkspaceRoots: eng.WorkspaceRoots(), Mode: task.Mode, Approval: task.Approval}
-	service := newWorktreeService(eng, r.manager.broker, req, r.manager.eng)
-	checkout := &scheduledCheckout{service: service}
-	switch r.manager.Backend(task.BackendID).(type) {
-	case *ClaudeCLIBackend, *ACPBackend:
-		checkout.server, err = ipc.Listen(path, service)
-		if err != nil {
-			service.stop()
-			_ = eng.Close()
-			return nil, fmt.Errorf("open isolated worktree tool server: %w", err)
-		}
-	}
-	return checkout, nil
+	return eng, nil
 }
 
-func (c *scheduledCheckout) close() {
+func (c *scheduledEnvironment) close() {
 	c.service.stop()
 	if c.server != nil {
 		_ = c.server.Close()
 	}
-	_ = c.service.Engine.Close()
+	if c.isolated {
+		_ = c.service.Engine.Close()
+	}
 }
