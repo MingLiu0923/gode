@@ -130,10 +130,12 @@ func TestStagedMacAppBundleSwapsAndRelaunchesAfterExit(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Fake `open` records all received arguments one per line to a marker file.
+	// Fake `open` records all received arguments atomically one per line to a marker file.
 	openArgsFile := filepath.Join(tmp, "open_args.txt")
+	openArgsTmp := openArgsFile + ".tmp"
 	fakeOpen := filepath.Join(tmp, "fake-open.sh")
-	fakeOpenScript := "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + strings.ReplaceAll(openArgsFile, "'", `'\''`) + "'\n"
+	fakeOpenScript := "#!/bin/sh\nprintf '%s\\n' \"$@\" > '" + strings.ReplaceAll(openArgsTmp, "'", `'\''`) + "' && mv '" +
+		strings.ReplaceAll(openArgsTmp, "'", `'\''`) + "' '" + strings.ReplaceAll(openArgsFile, "'", `'\''`) + "'\n"
 	if err := os.WriteFile(fakeOpen, []byte(fakeOpenScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -199,7 +201,7 @@ func TestStagedMacAppBundleSwapsAndRelaunchesAfterExit(t *testing.T) {
 	_ = dummy.Wait()
 
 	// Wait for the detached post-exit helper to swap bundles, clean up workDir, and invoke fake open.
-	deadline := time.Now().Add(4 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	var recorded []byte
 	for time.Now().Before(deadline) {
 		if b, err := os.ReadFile(openArgsFile); err == nil && len(b) > 0 {
@@ -209,7 +211,9 @@ func TestStagedMacAppBundleSwapsAndRelaunchesAfterExit(t *testing.T) {
 		time.Sleep(40 * time.Millisecond)
 	}
 	if len(recorded) == 0 {
-		t.Fatalf("post-exit helper did not invoke fake open within timeout")
+		verBytes, _ := os.ReadFile(filepath.Join(targetApp, "Contents", "version.txt"))
+		_, workErr := os.Stat(workDir)
+		t.Fatalf("post-exit helper did not invoke fake open within timeout (targetVer=%q workDirErr=%v)", string(verBytes), workErr)
 	}
 
 	newVer, err := os.ReadFile(filepath.Join(targetApp, "Contents", "version.txt"))

@@ -12,7 +12,7 @@ Whenever releasing a new version of Gode, always use the automated tag-driven Gi
    - Verify cross-platform compilation: `GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./...` and `GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...`
 2. **Bump version, update `CHANGELOG.md`, commit, and tag**:
    - Run `./scripts/release.sh <patch|minor|major|X.Y.Z>` (updates `mygo.json`, `internal/buildinfo/buildinfo.go`, prepends `CHANGELOG.md`, commits `chore(release): vX.Y.Z`, and creates annotated tag `vX.Y.Z`).
-   - Edit `CHANGELOG.md` first (or amend the release commit before pushing) if curated release highlights are desired.
+   - **Bilingual Release Notes (Required)**: Every release entry in `CHANGELOG.md` (which `.github/workflows/release.yml` extracts verbatim as the GitHub Release notes) MUST include **both Chinese and English** sections (`### 中文` and `### English`, never using `## v...` subheadings inside an entry) covering all highlights since the previous tag. Curate `CHANGELOG.md` before tagging or amend the release commit before pushing.
 3. **Push to trigger automatic GitHub Release CI**:
    - Run `git push --atomic origin refs/heads/main refs/tags/vX.Y.Z` (or run `PUSH=1 ./scripts/release.sh <patch|minor|major>`).
    - Pushing any `v*.*.*` tag automatically triggers `.github/workflows/release.yml` across `macos-15`, `ubuntu-latest`, and `windows-latest`, building macOS `.dmg`/`.zip`, Linux `.deb`/`.rpm`/`.tar.gz`, Windows `.exe` installer/`.zip`, and `SHA256SUMS.txt`, extracting release notes from `CHANGELOG.md`, and publishing the GitHub Release to `banmashushu/gode`.
