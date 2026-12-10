@@ -416,6 +416,9 @@ func BuildClaudeArgs(req TurnRequest, mcpConfigPath, defaultModel string) []stri
 
 	if mcpConfigPath != "" {
 		args = append(args, "--mcp-config", mcpConfigPath)
+		if req.requireMCPAttach {
+			args = append(args, "--strict-mcp-config")
+		}
 	}
 
 	// Pass all attached secondary multi-root folders so even read-only native
@@ -492,6 +495,7 @@ func BuildClaudeArgs(req TurnRequest, mcpConfigPath, defaultModel string) []stri
 func buildGodeSystemPrompt(req TurnRequest) string {
 	var sb strings.Builder
 	sb.WriteString("You are running embedded inside the Gode native IDE sidebar.\n")
+	sb.WriteString(req.scheduleInstructions())
 	if len(req.WorkspaceRoots) > 1 {
 		sb.WriteString("This is a MULTI-ROOT workspace with the following mounted roots:\n")
 		for i, r := range req.WorkspaceRoots {
@@ -592,12 +596,9 @@ func buildPromptWithAttachments(req TurnRequest) string {
 			start = len(req.History) - 8
 		}
 		for _, m := range req.History[start:] {
-			txt := strings.TrimSpace(m.PlainText())
+			txt := m.modelHistoryText(1200)
 			if txt == "" {
 				continue
-			}
-			if len(txt) > 1200 {
-				txt = txt[:1200] + "…"
 			}
 			fmt.Fprintf(&sb, "%s: %s\n", strings.ToUpper(m.Role), txt)
 		}
@@ -607,7 +608,14 @@ func buildPromptWithAttachments(req TurnRequest) string {
 	return sb.String()
 }
 
-func writeTempMCPConfig(godeBin, primaryRoot string) (string, error) {
+func godeMCPArgs(primaryRoot string, requireAttach bool) []string {
+	if requireAttach {
+		return []string{"--mcp", "--require-attach", primaryRoot}
+	}
+	return []string{"--mcp", primaryRoot}
+}
+
+func writeTempMCPConfig(godeBin, primaryRoot string, requireAttach bool) (string, error) {
 	if strings.TrimSpace(godeBin) == "" {
 		exe, err := os.Executable()
 		if err != nil {
@@ -616,13 +624,16 @@ func writeTempMCPConfig(godeBin, primaryRoot string) (string, error) {
 		godeBin = exe
 	}
 	if strings.TrimSpace(primaryRoot) == "" {
+		if requireAttach {
+			return "", errors.New("a workspace is required for an attached MCP session")
+		}
 		primaryRoot = "."
 	}
 	payload := map[string]any{
 		"mcpServers": map[string]any{
 			"gode": map[string]any{
 				"command": godeBin,
-				"args":    []string{"--mcp", primaryRoot},
+				"args":    godeMCPArgs(primaryRoot, requireAttach),
 			},
 		},
 	}
@@ -666,7 +677,7 @@ func (b *ClaudeCLIBackend) RunTurn(ctx context.Context, req TurnRequest, emit fu
 	if primaryRoot == "" && len(req.WorkspaceRoots) > 0 {
 		primaryRoot = req.WorkspaceRoots[0].Dir
 	}
-	mcpCfgPath, err := writeTempMCPConfig(b.GodeBinaryPath, primaryRoot)
+	mcpCfgPath, err := writeTempMCPConfig(b.GodeBinaryPath, primaryRoot, req.requireMCPAttach)
 	if err != nil {
 		emit(Event{Kind: EventError, Err: err.Error()})
 		return err

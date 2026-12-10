@@ -250,10 +250,15 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 		}
 	}
 	promptText := buildPromptWithAttachments(textReq)
+	var instructions string
 	if !reusedSession {
-		if sys := buildGodeSystemPrompt(req); sys != "" {
-			promptText = "<ide_instructions>\n" + sys + "\n</ide_instructions>\n\n" + promptText
-		}
+		instructions = buildGodeSystemPrompt(req)
+	} else {
+		// A persistent session may span midnight or a timezone change.
+		instructions = req.scheduleInstructions()
+	}
+	if instructions != "" {
+		promptText = "<ide_instructions>\n" + instructions + "\n</ide_instructions>\n\n" + promptText
 	}
 	promptBlocks := make([]map[string]any, 0, 1+len(imageBlocks))
 	promptBlocks = append(promptBlocks, map[string]any{
@@ -334,7 +339,7 @@ func (b *ACPBackend) ensureSessionProc(ctx context.Context, req TurnRequest) (*a
 	var warm *acpSessionProc
 	// Claim the pre-warmed proc if we don't have a live session proc and aren't resuming a specific external CLISessionID.
 	if existing == nil && strings.TrimSpace(req.CLISessionID) == "" && b.warmProc != nil &&
-		!b.warmProc.client.isClosed() && b.warmProc.primaryRoot == req.PrimaryRoot {
+		!b.warmProc.client.isClosed() && b.warmProc.primaryRoot == req.PrimaryRoot && b.warmProc.requireMCPAttach == req.requireMCPAttach {
 		warm = b.warmProc
 		b.warmProc = nil
 		b.procs[req.SessionID] = warm
@@ -345,7 +350,7 @@ func (b *ACPBackend) ensureSessionProc(ctx context.Context, req TurnRequest) (*a
 		return warm, false, nil
 	}
 
-	if existing != nil && !existing.client.isClosed() && existing.primaryRoot == req.PrimaryRoot && !req.ForkCLISession {
+	if existing != nil && !existing.client.isClosed() && existing.primaryRoot == req.PrimaryRoot && existing.requireMCPAttach == req.requireMCPAttach && !req.ForkCLISession {
 		if req.CLISessionID == "" || req.CLISessionID == existing.acpSessionID {
 			return existing, true, nil
 		}
@@ -390,8 +395,9 @@ func (b *ACPBackend) dropSessionProc(sessionID string, proc *acpSessionProc) {
 
 func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*acpSessionProc, error) {
 	proc := &acpSessionProc{
-		backend:     b,
-		primaryRoot: req.PrimaryRoot,
+		backend:          b,
+		primaryRoot:      req.PrimaryRoot,
+		requireMCPAttach: req.requireMCPAttach,
 	}
 
 	client, err := startACPStdioClient(b.Info.Path, b.Info.Args, b.Info.Env, req.PrimaryRoot, proc.handleNotify, proc.handleRequest)
@@ -432,7 +438,11 @@ func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*ac
 	}
 	proc.agentVersion = initRes.AgentInfo.Version
 
-	mcpServers := buildACPMCPServers(b.GodeBinaryPath, req.PrimaryRoot)
+	mcpServers := buildACPMCPServers(b.GodeBinaryPath, req.PrimaryRoot, req.requireMCPAttach)
+	if req.requireMCPAttach && len(mcpServers) == 0 {
+		client.close()
+		return nil, fmt.Errorf("%s requires an attached workspace MCP server", b.Info.Name)
+	}
 
 	// Try session/load if resuming an existing ACP/Codex session and the agent supports it.
 	if sid := strings.TrimSpace(req.CLISessionID); sid != "" && proc.canLoadSession && !req.ForkCLISession {
@@ -442,7 +452,7 @@ func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*ac
 			"cwd":        acpEffectiveCwd(req.PrimaryRoot),
 			"mcpServers": mcpServers,
 		}, &loadRes)
-		if loadErr != nil && len(mcpServers) > 0 {
+		if loadErr != nil && len(mcpServers) > 0 && !req.requireMCPAttach {
 			loadErr = client.call(initCtx, "session/load", map[string]any{
 				"sessionId":  sid,
 				"cwd":        acpEffectiveCwd(req.PrimaryRoot),
@@ -466,7 +476,7 @@ func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*ac
 		"cwd":        acpEffectiveCwd(req.PrimaryRoot),
 		"mcpServers": mcpServers,
 	}, &newRes)
-	if newErr != nil && len(mcpServers) > 0 {
+	if newErr != nil && len(mcpServers) > 0 && !req.requireMCPAttach {
 		newErr = client.call(initCtx, "session/new", map[string]any{
 			"cwd":        acpEffectiveCwd(req.PrimaryRoot),
 			"mcpServers": []any{},
@@ -857,7 +867,7 @@ func acpEffectiveCwd(primaryRoot string) string {
 	return "."
 }
 
-func buildACPMCPServers(godeBin, primaryRoot string) []map[string]any {
+func buildACPMCPServers(godeBin, primaryRoot string, requireAttach bool) []map[string]any {
 	if strings.TrimSpace(primaryRoot) == "" {
 		return []map[string]any{}
 	}
@@ -874,7 +884,7 @@ func buildACPMCPServers(godeBin, primaryRoot string) []map[string]any {
 		{
 			"name":    "gode",
 			"command": bin,
-			"args":    []string{"--mcp", primaryRoot},
+			"args":    godeMCPArgs(primaryRoot, requireAttach),
 			"env":     []any{},
 		},
 	}
@@ -883,20 +893,21 @@ func buildACPMCPServers(godeBin, primaryRoot string) []map[string]any {
 // --- Active Session & Turn State ---
 
 type acpSessionProc struct {
-	backend        *ACPBackend
-	client         *acpStdioClient
-	primaryRoot    string
-	acpSessionID   string
-	currentModel   string
-	agentName      string
-	agentVersion   string
-	canLoadSession bool
-	resumedViaLoad bool
-	lastMode       string
-	lastCollabMode string
-	lastModel      string
-	lastEffort     string
-	lastFastTier   string
+	requireMCPAttach bool
+	backend          *ACPBackend
+	client           *acpStdioClient
+	primaryRoot      string
+	acpSessionID     string
+	currentModel     string
+	agentName        string
+	agentVersion     string
+	canLoadSession   bool
+	resumedViaLoad   bool
+	lastMode         string
+	lastCollabMode   string
+	lastModel        string
+	lastEffort       string
+	lastFastTier     string
 
 	mu              sync.Mutex
 	activeTurn      *acpTurnState

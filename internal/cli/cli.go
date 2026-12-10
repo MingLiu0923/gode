@@ -32,15 +32,16 @@ import (
 
 // CLIArgs holds parsed command-line options for Gode.
 type CLIArgs struct {
-	MCP         bool
-	Headless    bool
-	ShowVersion bool
-	NewWindow   bool
-	InstallCLI  bool
-	DiffMode    bool
-	DiffFileA   string
-	DiffFileB   string
-	Target      string
+	MCP           bool
+	RequireAttach bool
+	Headless      bool
+	ShowVersion   bool
+	NewWindow     bool
+	InstallCLI    bool
+	DiffMode      bool
+	DiffFileA     string
+	DiffFileB     string
+	Target        string
 }
 
 var (
@@ -70,6 +71,7 @@ func ParseCLIArgs(args []string) (CLIArgs, error) {
 	fs.SetOutput(io.Discard)
 	fs.BoolVar(&out.MCP, "mcp", false, "run as an MCP server over stdio (attaches/late-attaches to live GUI if open, otherwise runs headless)")
 	fs.BoolVar(&out.Headless, "headless", false, "force standalone headless engine in --mcp mode even if GUI is open")
+	fs.BoolVar(&out.RequireAttach, "require-attach", false, "use the existing workspace engine exclusively in --mcp mode")
 	fs.BoolVar(&out.ShowVersion, "version", false, "print Gode version and build info")
 	fs.BoolVar(&out.NewWindow, "new-window", false, "always open a new Gode window instead of reusing an existing instance")
 	fs.BoolVar(&out.NewWindow, "n", false, "shorthand for --new-window")
@@ -78,6 +80,9 @@ func ParseCLIArgs(args []string) (CLIArgs, error) {
 
 	if err := fs.Parse(filterLaunchArgs(args)); err != nil {
 		return out, err
+	}
+	if out.RequireAttach && (!out.MCP || out.Headless || out.DiffMode || out.InstallCLI || out.NewWindow) {
+		return out, errors.New("--require-attach requires --mcp and is incompatible with --headless or GUI flags")
 	}
 	if out.DiffMode {
 		if fs.NArg() < 2 {
@@ -179,7 +184,9 @@ func Run() {
 	}
 
 	if parsed.MCP {
-		runMCP(rootDir, parsed.Headless)
+		if err := runMCP(rootDir, parsed.Headless, parsed.RequireAttach); err != nil {
+			log.Fatalf("gode MCP exited: %v", err)
+		}
 		return
 	}
 
@@ -207,6 +214,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  --install-cli           Install the 'gode' CLI launcher into PATH")
 	fmt.Fprintln(w, "  --mcp                   Run as an MCP server over stdio")
 	fmt.Fprintln(w, "  --headless              Force standalone headless engine in --mcp mode")
+	fmt.Fprintln(w, "  --require-attach        Connect only to an existing workspace engine in --mcp mode")
 	fmt.Fprintln(w, "  --version               Print Gode version and build info")
 }
 
@@ -775,16 +783,20 @@ func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []s
 	}
 }
 
-func runMCP(rootDir string, forceHeadless bool) {
+func runMCP(rootDir string, forceHeadless, requireAttach bool) error {
 	// MCP uses stdout for JSON-RPC framing; send all logs to stderr.
 	log.SetOutput(os.Stderr)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	if requireAttach {
+		return runAttachedMCP(ctx, rootDir, &mcp.StdioTransport{})
+	}
+
 	eng, err := engine.New(rootDir, "headless")
 	if err != nil {
-		log.Fatalf("init headless engine: %v", err)
+		return fmt.Errorf("init headless engine: %w", err)
 	}
 	defer eng.Close()
 
@@ -829,9 +841,14 @@ func runMCP(rootDir string, forceHeadless bool) {
 		log.Printf("gode MCP running forced headless for %s", rootDir)
 	}
 
-	srv := mcpserver.New(svc)
-	if err := srv.Run(ctx, &mcp.StdioTransport{}); err != nil {
-		fmt.Fprintf(os.Stderr, "gode MCP exited: %v\n", err)
-		os.Exit(1)
+	return mcpserver.New(svc).Run(ctx, &mcp.StdioTransport{})
+}
+
+func runAttachedMCP(ctx context.Context, rootDir string, transport mcp.Transport) error {
+	client, err := ipc.Dial(rootDir)
+	if err != nil {
+		return fmt.Errorf("workspace engine for %s is unavailable: %w", rootDir, err)
 	}
+	defer client.Close()
+	return mcpserver.New(client).Run(ctx, transport)
 }

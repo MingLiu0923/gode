@@ -123,11 +123,21 @@ func (r *ScheduledRunner) execute(ctx context.Context, task ScheduledTask, run S
 	}
 	finished := make(chan error, 1)
 	var err error
-	for {
+	var checkout *scheduledCheckout
+	if task.ExecutionTarget == ScheduleWorktree {
+		checkout, err = r.openCheckout(ctx, task, run)
+		if err == nil {
+			session.WorkspaceRoot = run.ExecutionRoot
+			session.ScopeRoot = ""
+		}
+	} else if task.ExecutionTarget != "" && task.ExecutionTarget != ScheduleWorkspace {
+		err = errors.New("unsupported scheduled task execution target")
+	}
+	for err == nil {
 		if err = ctx.Err(); err != nil {
 			break
 		}
-		err = r.manager.sendPrompt(ctx, session, task.BackendID, task.Prompt, nil, false, finished)
+		err = r.manager.sendPrompt(ctx, session, task.BackendID, task.Prompt, nil, false, finished, checkout)
 		if !errors.Is(err, errScheduledBusy) {
 			if err == nil {
 				err = <-finished
@@ -136,6 +146,10 @@ func (r *ScheduledRunner) execute(ctx context.Context, task ScheduledTask, run S
 		}
 		// A foreground turn may have started between checking and claiming.
 		r.wait(ctx, tick)
+		err = nil
+	}
+	if checkout != nil {
+		checkout.close()
 	}
 	status, detail := RunSucceeded, ""
 	if errors.Is(err, context.Canceled) {

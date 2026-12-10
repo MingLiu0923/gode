@@ -103,7 +103,11 @@ func (a *App) scheduleStatusChanged(s *workspaceSchedules) {
 	if view := &a.ai.schedules; view.page == "transcript" && view.transcriptID != "" {
 		for _, run := range view.runs {
 			if run.SessionID == view.transcriptID && s.active[run.ID] && !active[run.ID] {
-				a.ai.mgr.RefreshScheduledTranscript(a.eng.RootDir(), run.SessionID)
+				root := a.eng.RootDir()
+				if run.ExecutionRoot != "" {
+					root = run.ExecutionRoot
+				}
+				a.ai.mgr.RefreshScheduledTranscript(root, run.SessionID)
 				break
 			}
 		}
@@ -122,6 +126,9 @@ func (a *App) scheduleEdited(err error) error {
 }
 
 func (a *App) saveAISchedule(task ai.ScheduledTask) error {
+	if err := a.validateScheduleSettings(task); err != nil {
+		return err
+	}
 	if task.ScopeRoot != "" {
 		valid := false
 		for _, r := range a.eng.WorkspaceRoots() {

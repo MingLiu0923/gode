@@ -389,7 +389,8 @@ func executeDirectTool(
 			break
 		}
 	}
-	if needAppr && broker != nil {
+	_, worktreeGuardsOperations := svc.(*worktreeService)
+	if needAppr && broker != nil && !worktreeGuardsOperations {
 		if err := broker.Request(ctx, PendingApproval{
 			SessionID: req.SessionID,
 			ToolName:  meta.CanonicalName,

@@ -2143,6 +2143,9 @@ func (a *App) aiConversationStream(c *ui.Context, p theme.Palette, sess ai.Sessi
 					a.aiUserMessageCard(c, p, msg, i)
 				} else {
 					a.aiAssistantMessageCard(c, p, msg, i, running && i == len(sess.Messages)-1, mdOpts)
+					if msg.Done && msg.Error == "" && msg.ScheduleProposal != nil && a.ai.popover != "schedules" {
+						a.aiScheduleProposalCard(c, p, sess, msg)
+					}
 				}
 			}
 		})

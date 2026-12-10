@@ -212,7 +212,7 @@ func (b *OpenAICompatBackend) buildInitialMessages(req TurnRequest) []chatMsg {
 		start = len(req.History) - 16
 	}
 	for _, m := range req.History[start:] {
-		txt := strings.TrimSpace(m.PlainText())
+		txt := m.modelHistoryText(0)
 		if txt == "" {
 			continue
 		}
@@ -265,6 +265,7 @@ func (b *OpenAICompatBackend) buildInitialMessages(req TurnRequest) []chatMsg {
 
 func buildDirectSystemPrompt(req TurnRequest) string {
 	var sb strings.Builder
+	sb.WriteString(req.scheduleInstructions())
 	sb.WriteString("You are Gode's built-in native Go & polyglot Coding Agent running directly inside the IDE.\n")
 	sb.WriteString("You have direct, zero-latency tools to inspect files, run LSP queries, edit live editor buffers, run go test/build/vet, control Delve debugger breakpoints, and inspect Git.\n")
 	if len(req.WorkspaceRoots) > 1 {

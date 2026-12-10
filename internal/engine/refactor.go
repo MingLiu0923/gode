@@ -235,12 +235,15 @@ func (e *Engine) ApplyWorkspaceEdit(ctx context.Context, wsEdit *lsp.WorkspaceEd
 	if len(fileEdits) == 0 {
 		return nil, nil
 	}
+	// Check all destinations before a multi-file edit changes any buffers or files.
+	for uri := range fileEdits {
+		if err := e.CheckWorkspaceFileWrite(lsp.URIToPath(uri)); err != nil {
+			return nil, fmt.Errorf("refusing workspace edit (%s): %w", uri, err)
+		}
+	}
 	var touched []string
 	for uri, edits := range fileEdits {
 		absPath := filepath.Clean(lsp.URIToPath(uri))
-		if _, _, err := e.ensureWithinRoot(absPath); err != nil {
-			return touched, fmt.Errorf("refusing workspace edit outside workspace (%s): %w", absPath, err)
-		}
 		if e.ActiveCheckpointTurnID() != "" {
 			e.CapturePreEditSnapshot(absPath)
 		}

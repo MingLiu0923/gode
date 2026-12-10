@@ -94,7 +94,7 @@ func TestAIScheduleRunIndicatorAndTranscript(t *testing.T) {
 	if app.ai.input != "draft for the original chat" || app.ai.activeID != originalID {
 		t.Error("reading a transcript changed the foreground chat")
 	}
-	app.openScheduleTranscript("deleted-session")
+	app.openScheduleTranscript(eng.RootDir(), "deleted-session")
 	if app.ai.schedules.message == "" {
 		t.Error("opening a missing conversation should show why it cannot be opened")
 	}
@@ -115,7 +115,7 @@ func TestAIScheduleImportedSourceSummaryAndExplicitAdoption(t *testing.T) {
 	app.ai.schedules = aiScheduleView{tasks: []ai.ScheduledTask{task}, runs: []ai.ScheduledRun{run}}
 	tt := ui.NewTester(app.view, 1280, 800)
 	tt.Frame()
-	if tt.HasText("恢复") || !tt.HasText("Codex · RRULE:FREQ=MONTHLY") {
+	if tt.HasText("恢复") || !tt.HasText("任务来源 · Codex") || !tt.HasText("RRULE:FREQ=MONTHLY") {
 		t.Fatalf("source-only schedules must display their original rule and stay inactive: %v", tt.Texts())
 	}
 	if err := tt.Click("历史"); err != nil {
@@ -146,7 +146,7 @@ func TestAIScheduleImportPreviewShowsSourceAndActiveRuns(t *testing.T) {
 	app.ai.schedules = aiScheduleView{tasks: []ai.ScheduledTask{task}}
 	tt := ui.NewTester(app.view, 1280, 800)
 	tt.Frame()
-	for _, expect := range []string{"Codex · /work/another", "RRULE:FREQ=DAILY", "1 条执行记录 · 1 个运行中", "更新历史"} {
+	for _, expect := range []string{"任务来源 · Codex", "/work/another", "RRULE:FREQ=DAILY", "1 条执行记录 · 1 个运行中", "更新历史"} {
 		if !tt.HasText(expect) {
 			t.Errorf("missing %q; available %v", expect, tt.Texts())
 		}

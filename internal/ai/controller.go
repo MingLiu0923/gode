@@ -517,22 +517,31 @@ func (m *Manager) QueueFollowUp(sessionID, prompt string) bool {
 // SendPrompt appends the user turn + streaming assistant placeholder to session,
 // begins an Engine Pre-Turn Checkpoint, and executes backend.RunTurn asynchronously.
 func (m *Manager) SendPrompt(session *Session, backendID, prompt string, attachments []ContextAttachment, forkCLI bool) error {
-	return m.sendPrompt(context.Background(), session, backendID, prompt, attachments, forkCLI, nil)
+	return m.sendPrompt(context.Background(), session, backendID, prompt, attachments, forkCLI, nil, nil)
 }
 
 // A scheduled turn receives its terminal result after its transcript has been saved.
 // Interactive calls keep their existing queue and notification behavior.
-func (m *Manager) sendPrompt(parent context.Context, session *Session, backendID, prompt string, attachments []ContextAttachment, forkCLI bool, finished chan<- error) error {
+func (m *Manager) sendPrompt(parent context.Context, session *Session, backendID, prompt string, attachments []ContextAttachment, forkCLI bool, finished chan<- error, checkout *scheduledCheckout) error {
 	prompt = strings.TrimSpace(prompt)
 	if session == nil || prompt == "" {
 		return fmt.Errorf("prompt cannot be empty")
 	}
 	m.mu.Lock()
-	if finished != nil && m.anyRunningLocked() {
+	if finished != nil && checkout == nil && m.anyRunningLocked() {
 		m.mu.Unlock()
 		return errScheduledBusy
 	}
 	backend := m.backends[backendID]
+	turnEngine := m.eng
+	if checkout != nil {
+		turnEngine = checkout.service.Engine
+		if direct, ok := backend.(*OpenAICompatBackend); ok {
+			scoped := *direct
+			scoped.Service = checkout.service
+			backend = &scoped
+		}
+	}
 	if backend == nil && finished == nil {
 		m.mu.Unlock()
 		return fmt.Errorf("未找到 AI 后端 %q", backendID)
@@ -570,8 +579,8 @@ func (m *Manager) sendPrompt(parent context.Context, session *Session, backendID
 	turnID := fmt.Sprintf("turn-%d", now.UnixNano())
 	checkpointID := ""
 	writeCapable := session.Mode != ModeAsk && session.Mode != ModePlan
-	if m.eng != nil && backend != nil && (finished == nil || writeCapable) {
-		checkpointID = m.eng.BeginCheckpointTurn(session.ID, turnID, DeriveTitleFromPrompt(prompt))
+	if checkout == nil && turnEngine != nil && backend != nil && (finished == nil || writeCapable) {
+		checkpointID = turnEngine.BeginCheckpointTurn(session.ID, turnID, DeriveTitleFromPrompt(prompt))
 		if finished != nil {
 			m.scheduledCheckpoint = checkpointID
 		}
@@ -616,10 +625,18 @@ func (m *Manager) sendPrompt(parent context.Context, session *Session, backendID
 		Attachments:    attachments,
 		History:        historyCopy,
 	}
-	if m.eng != nil {
-		req.WorkspaceRoots = m.eng.WorkspaceRoots()
+	if finished == nil {
+		req.interactiveAt = now
+	}
+	if checkout != nil {
+		req.PrimaryRoot = turnEngine.RootDir()
+		req.ScopeRoot = ""
+		req.requireMCPAttach = true
+	}
+	if turnEngine != nil {
+		req.WorkspaceRoots = turnEngine.WorkspaceRoots()
 		if finished == nil {
-			if ac, err := m.eng.ActiveContext(ctx); err == nil && ac != nil {
+			if ac, err := turnEngine.ActiveContext(ctx); err == nil && ac != nil {
 				req.ActiveFile = ac.ActiveFile
 			}
 		}
@@ -643,8 +660,8 @@ func (m *Manager) sendPrompt(parent context.Context, session *Session, backendID
 			if ab, ok := backend.(*ACPBackend); ok && finished != nil {
 				ab.CloseSession(session.ID)
 			}
-			if m.eng != nil && checkpointID != "" {
-				m.eng.EndCheckpointTurn(checkpointID)
+			if turnEngine != nil && checkpointID != "" {
+				turnEngine.EndCheckpointTurn(checkpointID)
 			}
 			var nextQueued string
 			m.mu.Lock()
@@ -653,6 +670,9 @@ func (m *Manager) sendPrompt(parent context.Context, session *Session, backendID
 			}
 			if asstIdx < len(session.Messages) {
 				session.Messages[asstIdx].Done = true
+				if finished == nil && turnErr == nil && ctx.Err() == nil && session.Messages[asstIdx].Error == "" {
+					session.Messages[asstIdx].captureScheduleProposal(req, backendID)
+				}
 				for bi := range session.Messages[asstIdx].Blocks {
 					if tb := session.Messages[asstIdx].Blocks[bi].Tool; tb != nil {
 						tb.Running = false
@@ -701,8 +721,8 @@ func (m *Manager) sendPrompt(parent context.Context, session *Session, backendID
 			turnErr = fmt.Errorf("未找到 AI 后端 %q", backendID)
 		default:
 			turnErr = backend.RunTurn(ctx, req, func(ev Event) {
-				m.applyEvent(rt, asstIdx, ev)
-				if finished != nil && ev.Kind == EventDone && (ev.StopReason == "cancelled" || ev.StopReason == "canceled") {
+				m.applyEvent(rt, asstIdx, ev, turnEngine)
+				if ev.Kind == EventDone && (ev.StopReason == "cancelled" || ev.StopReason == "canceled") {
 					cancel()
 				}
 			})
@@ -719,7 +739,7 @@ func (m *Manager) sendPrompt(parent context.Context, session *Session, backendID
 	return nil
 }
 
-func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event) {
+func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngine *engine.Engine) {
 	m.mu.Lock()
 	s := rt.Session
 	if s == nil || asstIdx >= len(s.Messages) {
@@ -803,9 +823,9 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event) {
 				if ev.AddedLines > 0 || ev.DeletedLines > 0 {
 					t.AddedLines = ev.AddedLines
 					t.DeletedLines = ev.DeletedLines
-				} else if !ev.IsError && t.FilePath != "" && !t.ReadOnly && m.eng != nil {
-					if abs, _, err := m.eng.ResolvePath(t.FilePath); err == nil {
-						for _, h := range m.eng.AgentFileHunks(abs) {
+				} else if !ev.IsError && t.FilePath != "" && !t.ReadOnly && turnEngine != nil {
+					if abs, _, err := turnEngine.ResolvePath(t.FilePath); err == nil {
+						for _, h := range turnEngine.AgentFileHunks(abs) {
 							t.AddedLines += h.NewCount
 							t.DeletedLines += h.OldCount
 						}
@@ -1087,6 +1107,10 @@ func cloneSession(s *Session) Session {
 		cp.Messages = make([]Message, len(s.Messages))
 		for i, msg := range s.Messages {
 			mc := msg
+			if msg.ScheduleProposal != nil {
+				proposal := *msg.ScheduleProposal
+				mc.ScheduleProposal = &proposal
+			}
 			if len(msg.Attachments) > 0 {
 				mc.Attachments = append([]ContextAttachment(nil), msg.Attachments...)
 			}

@@ -272,7 +272,7 @@ func TestScheduledCheckpointDoesNotCaptureInteractiveEdits(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			done := make(chan error, 1)
-			if err := manager.sendPrompt(ctx, scheduled, backend.ID(), "scheduled", nil, false, done); err != nil {
+			if err := manager.sendPrompt(ctx, scheduled, backend.ID(), "scheduled", nil, false, done, nil); err != nil {
 				t.Fatal(err)
 			}
 			<-started

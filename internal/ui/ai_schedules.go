@@ -14,22 +14,25 @@ import (
 const scheduleTimeLayout = "2006-01-02 15:04"
 
 type aiScheduleView struct {
-	page         string // default is the task list
-	dirty        bool
-	tasks        []ai.ScheduledTask
-	runs         []ai.ScheduledRun
-	running      []ai.ScheduledRun
-	form         ai.ScheduledTask
-	firstAt      string
-	historyID    string // empty includes all tasks, including deleted tasks
-	historyLimit int
-	transcriptID string
-	loadingRun   string
-	requestSeq   uint64
-	confirmID    string
-	message      string
-	readError    string
-	scroll       ui.ScrollState
+	page           string // default is the task list
+	dirty          bool
+	tasks          []ai.ScheduledTask
+	runs           []ai.ScheduledRun
+	running        []ai.ScheduledRun
+	form           ai.ScheduledTask
+	firstAt        string
+	settingsOpen   bool
+	settingsPicker string
+	settingsScroll ui.ScrollState
+	historyID      string // empty includes all tasks, including deleted tasks
+	historyLimit   int
+	transcriptID   string
+	loadingRun     string
+	requestSeq     uint64
+	confirmID      string
+	message        string
+	readError      string
+	scroll         ui.ScrollState
 }
 
 func (a *App) showSchedulePage(page string) {
@@ -168,26 +171,23 @@ func (a *App) editSchedule(task ai.ScheduledTask) {
 	a.showSchedulePage("form")
 	s := &a.ai.schedules
 	local := task.FirstAt.Local()
-	if task.FirstAt.IsZero() || task.Frequency == "" || task.Frequency == ai.ScheduleSource {
+	if task.FirstAt.IsZero() || task.Frequency == ai.ScheduleSource {
 		local = time.Now().Add(time.Hour).Truncate(time.Minute)
 	}
-	if task.ID == "" || task.Frequency == "" {
+	if task.Frequency == "" {
 		task.Frequency = ai.ScheduleOnce
 	}
 	if task.ID == "" {
 		task.Enabled = true
-		task.Prompt = strings.TrimSpace(a.ai.input)
-		if task.Prompt != "" {
+		if task.Prompt == "" {
+			task.Prompt = strings.TrimSpace(a.ai.input)
+		}
+		if task.Name == "" && task.Prompt != "" {
 			task.Name = ai.DeriveTitleFromPrompt(task.Prompt)
 		}
 	}
-	if task.BackendID == "" {
-		if sess := a.currentAISessionSnapshot(); sess != nil {
-			task.BackendID, task.Model = sess.BackendID, sess.Model
-			task.Effort, task.ServiceTier = sess.Effort, sess.ServiceTier
-			task.ScopeRoot, task.Mode, task.Approval = sess.ScopeRoot, sess.Mode, sess.Approval
-		}
-	}
+	a.fillScheduleSettings(&task)
+	s.settingsOpen, s.settingsPicker, s.settingsScroll = false, "", ui.ScrollState{}
 	s.form, s.firstAt = task, local.Format(scheduleTimeLayout)
 }
 
@@ -195,6 +195,7 @@ func (a *App) saveScheduleForm(now time.Time) {
 	s := &a.ai.schedules
 	task := s.form
 	task.Name, task.Prompt = strings.TrimSpace(task.Name), strings.TrimSpace(task.Prompt)
+	task.Model = strings.TrimSpace(task.Model)
 	if task.Name == "" || task.Prompt == "" {
 		s.message = a.tr("请填写任务名称和指令。", "Enter a name and prompt.")
 		return
@@ -281,17 +282,7 @@ func (a *App) aiScheduleForm(c *ui.Context, p theme.Palette) {
 	} else if task.LocalSourceRule != "" && task.SourceSchedule != task.LocalSourceRule {
 		ui.Textf(c, a.tr("Gode 使用的规则 %s", "Rule used by Gode %s"), task.LocalSourceRule).FillWidth().Wrap().FontSize(11).TextColor(p.TextMuted)
 	}
-	model := task.Model
-	if model == "" {
-		model = a.tr("默认模型", "Default model")
-	}
-	scope := task.ScopeRoot
-	if scope == "" {
-		scope = a.tr("工作区", "Workspace")
-	}
-	ui.Textf(c, a.tr("后端 %s · %s\n权限 %s · 范围 %s", "Backend %s · %s\nPermissions %s · Scope %s"),
-		shortBackendName(task.BackendID), model, permissionShortLabel(task.Approval, UILocale() == "en"), scope).
-		FillWidth().Wrap().FontSize(11).TextColor(p.TextMuted)
+	a.aiScheduleSettings(c, p)
 	ui.Text(c, a.tr("项目窗口打开时执行。重开后，错过的执行合并补跑一次。", "Runs while the project is open. Reopening runs one missed occurrence.")).
 		FillWidth().Wrap().FontSize(11).TextColor(p.TextDim)
 	ui.Row(c).FillWidth().Gap(6).Children(func() {
@@ -306,6 +297,9 @@ func (a *App) aiScheduleList(c *ui.Context, p theme.Palette) {
 	ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
 		if wincPillBtn(c, p, "ai-sched-new", a.tr("新建任务", "New task"), true) {
 			a.editSchedule(ai.ScheduledTask{})
+		}
+		if wincPillBtn(c, p, "ai-sched-chat", a.tr("用 AI 创建", "Create with AI"), false) {
+			a.startScheduleConversation(c)
 		}
 		if wincPillBtn(c, p, "ai-sched-runs", a.tr("全部执行历史", "All runs"), false) {
 			s.historyID = ""
@@ -322,12 +316,11 @@ func (a *App) aiScheduleList(c *ui.Context, p theme.Palette) {
 		ui.Column(c.Key("ai-sched-task-" + task.ID)).FillWidth().Padding(8).Gap(5).Radius(theme.RadiusRow).
 			Background(p.GroupBg).Children(func() {
 			ui.Text(c, task.Name).FillWidth().Wrap().Bold().TextColor(p.Text).FontSize(12)
-			if task.Source != "" {
-				source := scheduleSourceLabel(task.Source)
-				if task.SourceSchedule != "" {
-					source += " · " + task.SourceSchedule
-				}
-				ui.Text(c, source).Wrap().FontSize(11).TextColor(p.TextMuted)
+			ui.Row(c).FillWidth().Wrap().Children(func() {
+				scheduleSourceChip(c, p, a.tr("任务来源", "Task source"), task.Source)
+			})
+			if task.SourceSchedule != "" {
+				ui.Text(c, task.SourceSchedule).Wrap().FontSize(11).TextColor(p.TextMuted)
 			}
 			next := a.tr("已暂停", "Paused")
 			if task.Enabled {
@@ -409,6 +402,10 @@ func scheduleStatusLabel(st ai.RunStatus) string {
 
 func (a *App) aiScheduleHistory(c *ui.Context, p theme.Palette) {
 	s := &a.ai.schedules
+	taskSources := make(map[string]string, len(s.tasks))
+	for _, task := range s.tasks {
+		taskSources[task.ID] = task.Source
+	}
 	shown := 0
 	for _, run := range s.runs {
 		if s.historyID != "" && s.historyID != run.TaskID {
@@ -436,12 +433,30 @@ func (a *App) aiScheduleHistory(c *ui.Context, p theme.Palette) {
 				color = p.Warning
 			}
 			ui.Text(c, scheduleStatusLabel(run.Status)).FontSize(11).Bold().TextColor(color)
-			if run.Source != "" {
-				ui.Text(c, scheduleSourceLabel(run.Source)).FontSize(11).TextColor(p.TextMuted)
-			}
+			ui.Row(c).FillWidth().Wrap().Gap(4).Children(func() {
+				origin, known := taskSources[run.TaskID]
+				if run.TaskSource != "" {
+					origin, known = run.TaskSource, true
+				} else if !known && run.Source != "" {
+					origin, known = run.Source, true
+				}
+				if known {
+					scheduleSourceChip(c, p, a.tr("任务来源", "Task source"), origin)
+				}
+				scheduleSourceChip(c, p, a.tr("执行来源", "Run source"), run.Source)
+			})
 			ui.Textf(c, a.tr("计划 %s\n开始 %s\n结束 %s", "Scheduled %s\nStarted %s\nFinished %s"),
 				scheduleTimestamp(run.ScheduledAt), scheduleTimestamp(run.StartedAt), scheduleTimestamp(run.FinishedAt)).
 				FillWidth().Wrap().FontSize(11).TextColor(p.TextMuted)
+			if run.ExecutionRoot != "" {
+				ui.Row(c).FillWidth().Wrap().Gap(5).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, a.tr("执行工作树", "Run worktree")).FontSize(11).Bold().TextColor(p.TextMuted)
+					if wincPillBtn(c, p, "ai-sched-copy-root-"+run.ID, a.tr("复制路径", "Copy path"), false) {
+						c.WriteClipboard(run.ExecutionRoot)
+					}
+				})
+				ui.Text(c, run.ExecutionRoot).FillWidth().Wrap().FontSize(11).TextColor(p.Text)
+			}
 			if run.Error != "" {
 				ui.Text(c, run.Error).FillWidth().Wrap().FontSize(11).TextColor(p.Error)
 			}
@@ -468,10 +483,14 @@ func (a *App) aiScheduleHistory(c *ui.Context, p theme.Palette) {
 
 func (a *App) viewScheduleRun(run ai.ScheduledRun) {
 	if run.SessionID != "" {
-		if run.Status != ai.RunRunning {
-			a.ai.mgr.RefreshScheduledTranscript(a.eng.RootDir(), run.SessionID)
+		root := a.eng.RootDir()
+		if run.ExecutionRoot != "" {
+			root = run.ExecutionRoot
 		}
-		a.openScheduleTranscript(run.SessionID)
+		if run.Status != ai.RunRunning {
+			a.ai.mgr.RefreshScheduledTranscript(root, run.SessionID)
+		}
+		a.openScheduleTranscript(root, run.SessionID)
 		return
 	}
 	s := &a.ai.schedules
@@ -487,12 +506,12 @@ func (a *App) viewScheduleRun(run ai.ScheduledRun) {
 			s.message = err.Error()
 			return
 		}
-		a.openScheduleTranscript(id)
+		a.openScheduleTranscript(a.eng.RootDir(), id)
 	})
 }
 
-func (a *App) openScheduleTranscript(id string) {
-	if a.ai.mgr.GetRuntime(a.eng.RootDir(), id) == nil {
+func (a *App) openScheduleTranscript(root, id string) {
+	if a.ai.mgr.GetRuntime(root, id) == nil {
 		a.ai.schedules.message = a.tr("找不到此次执行的对话，可能尚未保存或已删除。", "This run's conversation could not be found. It may be unsaved or deleted.")
 		return
 	}

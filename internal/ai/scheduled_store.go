@@ -15,6 +15,13 @@ import (
 	"gode/internal/config"
 )
 
+type ScheduleExecutionTarget string
+
+const (
+	ScheduleWorkspace ScheduleExecutionTarget = "workspace"
+	ScheduleWorktree  ScheduleExecutionTarget = "worktree"
+)
+
 type ScheduleFrequency string
 
 const (
@@ -26,25 +33,34 @@ const (
 
 // ScheduledTask stores the prompt and assistant settings independently of the chat it was created in.
 type ScheduledTask struct {
-	ID              string            `json:"id"`
-	Name            string            `json:"name"`
-	Prompt          string            `json:"prompt"`
-	BackendID       string            `json:"backend_id"`
-	Model           string            `json:"model,omitempty"`
-	Effort          string            `json:"effort,omitempty"`
-	ServiceTier     string            `json:"service_tier,omitempty"`
-	ScopeRoot       string            `json:"scope_root,omitempty"`
-	Mode            AgentMode         `json:"mode"`
-	Approval        ApprovalPolicy    `json:"approval"`
-	Frequency       ScheduleFrequency `json:"frequency"`
-	FirstAt         time.Time         `json:"first_at"`
-	NextAt          time.Time         `json:"next_at"`
-	Enabled         bool              `json:"enabled"`
-	Source          string            `json:"source,omitempty"`
-	ExternalID      string            `json:"external_id,omitempty"`
-	SourceSchedule  string            `json:"source_schedule,omitempty"`
-	LocalSourceRule string            `json:"local_source_rule,omitempty"`
-	SourceWorkspace string            `json:"source_workspace,omitempty"`
+	ExecutionTarget ScheduleExecutionTarget `json:"execution_target,omitempty"`
+	ID              string                  `json:"id"`
+	Name            string                  `json:"name"`
+	Prompt          string                  `json:"prompt"`
+	BackendID       string                  `json:"backend_id"`
+	Model           string                  `json:"model,omitempty"`
+	Effort          string                  `json:"effort,omitempty"`
+	ServiceTier     string                  `json:"service_tier,omitempty"`
+	ScopeRoot       string                  `json:"scope_root,omitempty"`
+	Mode            AgentMode               `json:"mode"`
+	Approval        ApprovalPolicy          `json:"approval"`
+	Frequency       ScheduleFrequency       `json:"frequency"`
+	FirstAt         time.Time               `json:"first_at"`
+	NextAt          time.Time               `json:"next_at"`
+	Enabled         bool                    `json:"enabled"`
+	Source          string                  `json:"source,omitempty"`
+	ExternalID      string                  `json:"external_id,omitempty"`
+	SourceSchedule  string                  `json:"source_schedule,omitempty"`
+	LocalSourceRule string                  `json:"local_source_rule,omitempty"`
+	SourceWorkspace string                  `json:"source_workspace,omitempty"`
+	ChatProposalID  string                  `json:"chat_proposal_id,omitempty"`
+}
+
+func (t ScheduledTask) Origin() string {
+	if t.Source != "" {
+		return t.Source
+	}
+	return "gode"
 }
 
 type RunStatus string
@@ -59,19 +75,21 @@ const (
 )
 
 type ScheduledRun struct {
-	ID           string    `json:"id"`
-	TaskID       string    `json:"task_id"`
-	TaskName     string    `json:"task_name"`
-	SessionID    string    `json:"session_id"`
-	ScheduledAt  time.Time `json:"scheduled_at"`
-	StartedAt    time.Time `json:"started_at"`
-	FinishedAt   time.Time `json:"finished_at"`
-	Status       RunStatus `json:"status"`
-	Error        string    `json:"error,omitempty"`
-	Source       string    `json:"source,omitempty"`
-	ExternalID   string    `json:"external_id,omitempty"`
-	TranscriptID string    `json:"transcript_id,omitempty"`
-	Summary      string    `json:"summary,omitempty"`
+	ExecutionRoot string    `json:"execution_root,omitempty"`
+	ID            string    `json:"id"`
+	TaskID        string    `json:"task_id"`
+	TaskName      string    `json:"task_name"`
+	TaskSource    string    `json:"task_source,omitempty"`
+	SessionID     string    `json:"session_id"`
+	ScheduledAt   time.Time `json:"scheduled_at"`
+	StartedAt     time.Time `json:"started_at"`
+	FinishedAt    time.Time `json:"finished_at"`
+	Status        RunStatus `json:"status"`
+	Error         string    `json:"error,omitempty"`
+	Source        string    `json:"source,omitempty"`
+	ExternalID    string    `json:"external_id,omitempty"`
+	TranscriptID  string    `json:"transcript_id,omitempty"`
+	Summary       string    `json:"summary,omitempty"`
 }
 
 type scheduleState struct {
@@ -124,7 +142,7 @@ func (s *ScheduledStore) read() (scheduleState, error) {
 	if err := json.Unmarshal(raw, &state); err != nil {
 		return state, fmt.Errorf("read scheduled tasks: %w", err)
 	}
-	if state.Version != 1 {
+	if state.Version != 1 && state.Version != 2 {
 		return state, fmt.Errorf("unsupported scheduled task file version %d", state.Version)
 	}
 	return state, nil
@@ -140,8 +158,25 @@ func (s *ScheduledStore) update(change func(*scheduleState) (bool, error)) error
 	if err != nil {
 		return err
 	}
+	// Version 1 runners ignore ExecutionTarget and could run a worktree task
+	// in the primary checkout. Publish version 2 under the shared transaction
+	// lock before accepting the first change; let an in-flight v1 run finish.
+	upgrading := state.Version == 1
+	if upgrading {
+		if slices.ContainsFunc(state.Runs, func(r ScheduledRun) bool { return r.Source == "" && r.Status == RunRunning }) {
+			legacy, err := s.lock("runner.lock", false)
+			if err != nil {
+				return err
+			}
+			if legacy == nil {
+				return errors.New("旧版 Gode 的任务仍在执行，请等待本轮完成后重试")
+			}
+			defer legacy.Close()
+		}
+		state.Version = 2
+	}
 	changed, err := change(&state)
-	if err != nil || !changed {
+	if err != nil || (!changed && !upgrading) {
 		return err
 	}
 	f, err := os.CreateTemp(s.dir, ".tasks-*.tmp")
@@ -191,6 +226,9 @@ func runTime(run ScheduledRun) time.Time {
 }
 
 func (s *ScheduledStore) SaveTask(task ScheduledTask) (ScheduledTask, error) {
+	if task.ExecutionTarget != "" && task.ExecutionTarget != ScheduleWorkspace && task.ExecutionTarget != ScheduleWorktree {
+		return ScheduledTask{}, fmt.Errorf("unknown execution target %q", task.ExecutionTarget)
+	}
 	task.Name, task.Prompt = strings.TrimSpace(task.Name), strings.TrimSpace(task.Prompt)
 	if task.Name == "" || task.Prompt == "" || strings.TrimSpace(task.BackendID) == "" {
 		return ScheduledTask{}, errors.New("task name, prompt and backend are required")
@@ -209,6 +247,15 @@ func (s *ScheduledStore) SaveTask(task ScheduledTask) (ScheduledTask, error) {
 	}
 	err := s.update(func(state *scheduleState) (bool, error) {
 		if task.ID == "" {
+			// A chat card can be confirmed concurrently in two windows or replayed after restart.
+			if task.ChatProposalID != "" {
+				for _, existing := range state.Tasks {
+					if existing.ChatProposalID == task.ChatProposalID {
+						task = existing
+						return false, nil
+					}
+				}
+			}
 			task.ID = NewSessionID()
 			task.FirstAt = task.FirstAt.In(time.Local)
 			task.NextAt = task.FirstAt
@@ -221,6 +268,7 @@ func (s *ScheduledStore) SaveTask(task ScheduledTask) (ScheduledTask, error) {
 		}
 		old := state.Tasks[i]
 		task.Source, task.ExternalID = old.Source, old.ExternalID
+		task.ChatProposalID = old.ChatProposalID
 		task.SourceSchedule, task.SourceWorkspace = old.SourceSchedule, old.SourceWorkspace
 		task.LocalSourceRule = ""
 		if task.Frequency == ScheduleSource {
@@ -348,6 +396,7 @@ func (s *ScheduledStore) mergeExternal(task ScheduledTask, runs []ScheduledRun, 
 			}
 			old := &state.Runs[i]
 			before := *old
+			old.TaskSource = stored.Source
 			mergeExternalRun(old, incoming)
 			if before != *old {
 				changed = true
@@ -456,7 +505,13 @@ func (s *ScheduledStore) DeleteTask(id string) error {
 		// After removing an external task we stop monitoring its live source.
 		for j := range state.Runs {
 			run := &state.Runs[j]
-			if run.TaskID == id && run.Source != "" && run.Status == RunRunning {
+			if run.TaskID != id {
+				continue
+			}
+			if run.TaskSource == "" {
+				run.TaskSource = state.Tasks[i].Origin()
+			}
+			if run.Source != "" && run.Status == RunRunning {
 				run.Status = RunUnknown
 			}
 		}
@@ -499,7 +554,7 @@ func (s *ScheduledStore) AcquireRunner(now time.Time) (bool, error) {
 	if s.runner != nil {
 		return true, nil
 	}
-	lock, err := s.lock("runner.lock", false)
+	lock, err := s.lock("runner-v2.lock", false)
 	if err != nil || lock == nil {
 		return false, err
 	}
@@ -574,8 +629,12 @@ func (s *ScheduledStore) ClaimDue(now time.Time) (*ScheduledTask, *ScheduledRun,
 			t.NextAt = next
 		}
 		run = ScheduledRun{
-			ID: NewSessionID(), TaskID: t.ID, TaskName: t.Name, SessionID: NewSessionID(),
+			ID: NewSessionID(), TaskID: t.ID, TaskName: t.Name, TaskSource: t.Origin(), SessionID: NewSessionID(),
 			ScheduledAt: scheduled, StartedAt: now, Status: RunRunning,
+		}
+		if t.ExecutionTarget == ScheduleWorktree {
+			// Persist the planned path with the claim. It survives a crash between checkout and the AI turn.
+			run.ExecutionRoot = filepath.Join(s.dir, "worktrees", run.ID)
 		}
 		state.Runs = append(state.Runs, run)
 		return true, nil

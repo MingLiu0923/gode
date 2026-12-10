@@ -154,22 +154,24 @@ type Event struct {
 
 // TurnRequest holds all inputs for executing one conversational Agent turn.
 type TurnRequest struct {
-	SessionID      string                 `json:"session_id"`
-	TurnID         string                 `json:"turn_id"`
-	CLISessionID   string                 `json:"cli_session_id,omitempty"`
-	ForkCLISession bool                   `json:"fork_cli_session,omitempty"`
-	Prompt         string                 `json:"prompt"`
-	Mode           AgentMode              `json:"mode"`
-	Approval       ApprovalPolicy         `json:"approval"`
-	Model          string                 `json:"model,omitempty"`
-	Effort         string                 `json:"effort,omitempty"`       // reasoning effort ("minimal", "low", "medium", "high", "xhigh", "max")
-	ServiceTier    string                 `json:"service_tier,omitempty"` // "" / "default" vs "fast" / "priority"
-	PrimaryRoot    string                 `json:"primary_root"`
-	WorkspaceRoots []engine.WorkspaceRoot `json:"workspace_roots,omitempty"`
-	ScopeRoot      string                 `json:"scope_root,omitempty"` // optional multi-root alias filter
-	ActiveFile     string                 `json:"active_file,omitempty"`
-	Attachments    []ContextAttachment    `json:"attachments,omitempty"`
-	History        []Message              `json:"history,omitempty"` // prior turns for stateless API backends or cross-backend handoff
+	requireMCPAttach bool                   // route Gode MCP tools only to the engine that owns this worktree
+	interactiveAt    time.Time              // reference clock for proposals in sidebar chat; zero for unattended/inline turns
+	SessionID        string                 `json:"session_id"`
+	TurnID           string                 `json:"turn_id"`
+	CLISessionID     string                 `json:"cli_session_id,omitempty"`
+	ForkCLISession   bool                   `json:"fork_cli_session,omitempty"`
+	Prompt           string                 `json:"prompt"`
+	Mode             AgentMode              `json:"mode"`
+	Approval         ApprovalPolicy         `json:"approval"`
+	Model            string                 `json:"model,omitempty"`
+	Effort           string                 `json:"effort,omitempty"`       // reasoning effort ("minimal", "low", "medium", "high", "xhigh", "max")
+	ServiceTier      string                 `json:"service_tier,omitempty"` // "" / "default" vs "fast" / "priority"
+	PrimaryRoot      string                 `json:"primary_root"`
+	WorkspaceRoots   []engine.WorkspaceRoot `json:"workspace_roots,omitempty"`
+	ScopeRoot        string                 `json:"scope_root,omitempty"` // optional multi-root alias filter
+	ActiveFile       string                 `json:"active_file,omitempty"`
+	Attachments      []ContextAttachment    `json:"attachments,omitempty"`
+	History          []Message              `json:"history,omitempty"` // prior turns for stateless API backends or cross-backend handoff
 }
 
 // Backend executes one streaming AI turn and emits unified Events.
@@ -218,13 +220,14 @@ type ContentBlock struct {
 
 // Message is one user or assistant message in a persisted AI conversation.
 type Message struct {
-	ID           string              `json:"id"`
-	Role         string              `json:"role"` // "user" or "assistant"
-	Text         string              `json:"text,omitempty"`
-	Attachments  []ContextAttachment `json:"attachments,omitempty"`
-	CheckpointID string              `json:"checkpoint_id,omitempty"` // user message pre-turn checkpoint for "↺ 回到此处"
-	Blocks       []ContentBlock      `json:"blocks,omitempty"`        // ordered assistant blocks
-	Error        string              `json:"error,omitempty"`
-	Done         bool                `json:"done,omitempty"`
-	CreatedAt    time.Time           `json:"created_at"`
+	ID               string              `json:"id"`
+	Role             string              `json:"role"` // "user" or "assistant"
+	Text             string              `json:"text,omitempty"`
+	Attachments      []ContextAttachment `json:"attachments,omitempty"`
+	CheckpointID     string              `json:"checkpoint_id,omitempty"` // user message pre-turn checkpoint for "↺ 回到此处"
+	Blocks           []ContentBlock      `json:"blocks,omitempty"`        // ordered assistant blocks
+	Error            string              `json:"error,omitempty"`
+	Done             bool                `json:"done,omitempty"`
+	CreatedAt        time.Time           `json:"created_at"`
+	ScheduleProposal *ScheduleProposal   `json:"schedule_proposal,omitempty"`
 }

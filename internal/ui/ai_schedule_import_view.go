@@ -55,12 +55,28 @@ func (a *App) scheduleImportView(c *ui.Context, p theme.Palette) {
 
 func scheduleSourceLabel(source string) string {
 	switch strings.ToLower(source) {
+	case "", "gode":
+		return tr("Gode 本地", "Gode (local)")
 	case "claude":
 		return "Claude Code"
 	case "codex":
 		return "Codex"
 	}
 	return source
+}
+
+func scheduleSourceChip(c *ui.Context, p theme.Palette, role, source string) {
+	accent := p.Success
+	switch source {
+	case ai.ExternalSourceClaude:
+		accent = p.AIViolet
+	case ai.ExternalSourceCodex:
+		accent = p.Accent
+	}
+	ui.Row(c).Height(21).Shrink(0).Padding(0, 7).Center().Radius(6).
+		Background(accent.Alpha(0.14)).BorderWidth(1).BorderColor(accent.Alpha(0.35)).Children(func() {
+		ui.Text(c, role+" · "+scheduleSourceLabel(source)).SingleLine().Bold().FontSize(10.5).TextColor(p.Text)
+	})
 }
 
 func (a *App) scheduleImportRow(c *ui.Context, p theme.Palette, item ai.ExternalSchedule, imported bool) {
@@ -74,11 +90,14 @@ func (a *App) scheduleImportRow(c *ui.Context, p theme.Palette, item ai.External
 	key := "schedule-import-" + task.Source + "-" + task.ExternalID
 	ui.Column(c.Key(key)).FillWidth().Padding(8).Gap(5).Radius(theme.RadiusRow).Background(p.GroupBg).Children(func() {
 		ui.Text(c, task.Name).FillWidth().Wrap().FontSize(12).Bold().TextColor(p.Text)
+		ui.Row(c).FillWidth().Wrap().Children(func() {
+			scheduleSourceChip(c, p, a.tr("任务来源", "Task source"), task.Source)
+		})
 		workspace := task.SourceWorkspace
 		if workspace == "" {
 			workspace = a.tr("未记录项目", "Workspace not recorded")
 		}
-		ui.Text(c, scheduleSourceLabel(task.Source)+" · "+workspace).FillWidth().Wrap().FontSize(11).TextColor(p.TextMuted)
+		ui.Text(c, workspace).FillWidth().Wrap().FontSize(11).TextColor(p.TextMuted)
 		if task.SourceSchedule != "" {
 			ui.Text(c, task.SourceSchedule).FillWidth().Wrap().FontSize(11).TextColor(p.Text)
 		}
