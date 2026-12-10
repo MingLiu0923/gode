@@ -25,11 +25,17 @@ type lspScopeDirEntry struct {
 
 const maxHotCleanLSPDocs = 8
 
+func (a *App) isDeferringLSPUntilFocus() bool {
+	a.syncMu.Lock()
+	defer a.syncMu.Unlock()
+	return a.deferLSPUntilFocus
+}
+
 // syncLSPHotTabs keeps LSP textDocument/didOpen active only for the focused tab,
 // visible split tab, dirty buffers, and up to maxHotCleanLSPDocs recent normal tabs,
 // hibernating cold background tabs and unfocused build-tag files (like wire.go).
 func (a *App) syncLSPHotTabs() {
-	if a.eng == nil {
+	if a.eng == nil || a.isDeferringLSPUntilFocus() {
 		return
 	}
 	var pinned []string
@@ -161,6 +167,9 @@ func (a *App) wakeGoplsNow() {
 	if a.eng == nil {
 		return
 	}
+	a.syncMu.Lock()
+	a.deferLSPUntilFocus = false
+	a.syncMu.Unlock()
 	a.reconfigureLSPs()
 	if tab := a.tabs[a.activeAbs]; tab != nil && tab.doc != nil && a.eng.LSPKeyForLanguage(tab.doc.LanguageID) == "go" {
 		a.eng.EnsureLSPForDoc(tab.doc)
@@ -181,11 +190,16 @@ func (a *App) wakeGoplsNow() {
 func (a *App) onWindowFocus() {
 	a.syncMu.Lock()
 	a.winFocused = true
+	wasDeferred := a.deferLSPUntilFocus
+	a.deferLSPUntilFocus = false
 	if a.goplsBgTimer != nil {
 		a.goplsBgTimer.Stop()
 		a.goplsBgTimer = nil
 	}
 	a.syncMu.Unlock()
+	if wasDeferred {
+		a.syncLSPHotTabs()
+	}
 	a.wakeGoplsIfHibernated()
 	triggerGoplsMemorySample(false)
 }

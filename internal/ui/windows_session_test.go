@@ -1,11 +1,13 @@
 package ui
 
 import (
+	"os"
 	"path/filepath"
 	"slices"
 	"testing"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 
 	"gode/internal/config"
 	"gode/internal/engine"
@@ -49,6 +51,10 @@ func TestOpenWindowSnapshotOrderAndQuitProtection(t *testing.T) {
 	}
 	prevQuitting := appQuitting.Swap(false)
 	prevRestoring := restoringWindows.Swap(false)
+	prevRestoringBg := restoringBackgroundWindows.Swap(false)
+	prevDisabled := windowSessionDisabled.Swap(false)
+	prevFocus := focusWindowFunc
+	focusWindowFunc = func(*mygo.Window) {}
 	t.Cleanup(func() {
 		winRegMu.Lock()
 		windowApps = savedApps
@@ -57,8 +63,11 @@ func TestOpenWindowSnapshotOrderAndQuitProtection(t *testing.T) {
 		primaryApp = savedPrimary
 		winRegMu.Unlock()
 		saveOpenWindowsFunc = prevSave
+		focusWindowFunc = prevFocus
 		appQuitting.Store(prevQuitting)
 		restoringWindows.Store(prevRestoring)
+		restoringBackgroundWindows.Store(prevRestoringBg)
+		windowSessionDisabled.Store(prevDisabled)
 		stopGoplsMemLoop()
 	})
 
@@ -96,5 +105,154 @@ func TestOpenWindowSnapshotOrderAndQuitProtection(t *testing.T) {
 	clearAppQuitting()
 	if got := config.LoadOpenWindowsFrom(sessFile); !slices.Equal(got, wantAB) {
 		t.Fatalf("saved open windows after Cmd+Q = %v, want preserved %v", got, wantAB)
+	}
+}
+
+func TestFocusExistingWindowDeduplicatesAndSkipSessionPersistProtectsSnapshot(t *testing.T) {
+	wsA := t.TempDir()
+	wsB := t.TempDir()
+	wsTemp := t.TempDir()
+
+	engA, err := engine.New(wsA, "gui")
+	if err != nil {
+		t.Fatalf("engineA: %v", err)
+	}
+	t.Cleanup(func() { engA.Close() })
+	engB, err := engine.New(wsB, "gui")
+	if err != nil {
+		t.Fatalf("engineB: %v", err)
+	}
+	t.Cleanup(func() { engB.Close() })
+	engTemp, err := engine.New(wsTemp, "gui")
+	if err != nil {
+		t.Fatalf("engineTemp: %v", err)
+	}
+	t.Cleanup(func() { engTemp.Close() })
+
+	appA := NewApp(engA, "MCP", filepath.Join(t.TempDir(), "settings.json"))
+	cleanupTestApp(t, appA)
+	appB := NewApp(engB, "MCP", filepath.Join(t.TempDir(), "settings.json"))
+	cleanupTestApp(t, appB)
+	appTemp := NewApp(engTemp, "MCP", filepath.Join(t.TempDir(), "settings.json"))
+	cleanupTestApp(t, appTemp)
+
+	winRegMu.Lock()
+	savedApps := windowApps
+	savedOrder := windowOrder
+	savedFocused := lastFocusedWin
+	savedPrimary := primaryApp
+	windowApps = map[*mygo.Window]*App{}
+	windowOrder = nil
+	lastFocusedWin = nil
+	primaryApp = nil
+	winRegMu.Unlock()
+	sessFile := filepath.Join(t.TempDir(), "open_windows.json")
+	prevSave := saveOpenWindowsFunc
+	saveOpenWindowsFunc = func(ws []string) error {
+		return config.SaveOpenWindowsTo(sessFile, ws)
+	}
+	var focusedWins []*mygo.Window
+	prevFocus := focusWindowFunc
+	focusWindowFunc = func(w *mygo.Window) {
+		focusedWins = append(focusedWins, w)
+	}
+	prevQuitting := appQuitting.Swap(false)
+	prevRestoring := restoringWindows.Swap(false)
+	prevRestoringBg := restoringBackgroundWindows.Swap(false)
+	prevDisabled := windowSessionDisabled.Swap(false)
+	t.Cleanup(func() {
+		winRegMu.Lock()
+		windowApps = savedApps
+		windowOrder = savedOrder
+		lastFocusedWin = savedFocused
+		primaryApp = savedPrimary
+		winRegMu.Unlock()
+		saveOpenWindowsFunc = prevSave
+		focusWindowFunc = prevFocus
+		appQuitting.Store(prevQuitting)
+		restoringWindows.Store(prevRestoring)
+		restoringBackgroundWindows.Store(prevRestoringBg)
+		windowSessionDisabled.Store(prevDisabled)
+		stopGoplsMemLoop()
+	})
+
+	winA := &mygo.Window{}
+	winB := &mygo.Window{}
+	registerWindowApp(winA, appA)
+	registerWindowApp(winB, appB)
+
+	// 1. Opening an already-open workspace via openWorkspaceInNewWindow focuses winA instead of spawning a duplicate.
+	spawnedNew := false
+	appB.onOpenNewWindow = func(string) { spawnedNew = true }
+	appB.openWorkspaceInNewWindow(wsA)
+	if spawnedNew {
+		t.Fatalf("expected openWorkspaceInNewWindow(%q) to focus existing window instead of spawning duplicate", wsA)
+	}
+	if len(focusedWins) != 1 || focusedWins[0] != winA {
+		t.Fatalf("expected winA focused, got %v", focusedWins)
+	}
+
+	// 2. When windowSessionDisabled is true (e.g. --diff or ephemeral CLI target), registering/closing
+	// temporary windows must NEVER overwrite the previously saved [wsA, wsB] snapshot!
+	wantSaved := []string{filepath.Clean(wsA), filepath.Clean(wsB)}
+	if got := config.LoadOpenWindowsFrom(sessFile); !slices.Equal(got, wantSaved) {
+		t.Fatalf("baseline saved open windows = %v, want %v", got, wantSaved)
+	}
+	windowSessionDisabled.Store(true)
+	winTemp := &mygo.Window{}
+	registerWindowApp(winTemp, appTemp)
+	markWindowFocused(winTemp)
+	unregisterWindowApp(winTemp)
+	if got := config.LoadOpenWindowsFrom(sessFile); !slices.Equal(got, wantSaved) {
+		t.Fatalf("ephemeral window overwrote saved open_windows.json: got %v, want preserved %v", got, wantSaved)
+	}
+}
+
+func TestRestoredBackgroundWindowDefersGoplsUntilFocused(t *testing.T) {
+	ws := t.TempDir()
+	mainPath := filepath.Join(ws, "main.go")
+	if err := os.WriteFile(filepath.Join(ws, "go.mod"), []byte("module example.com/bgrestore\n\ngo 1.22\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mainPath, []byte("package main\n\nfunc main() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := engine.New(ws, "gui")
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	// Construct a restored background window app: must start unfocused and defer LSP startup!
+	app := newAppWithOptions(eng, "MCP", filepath.Join(t.TempDir(), "settings.json"), true, true)
+	cleanupTestApp(t, app)
+
+	if app.winFocused {
+		t.Fatalf("expected restored background window to start with winFocused=false")
+	}
+	if !app.isDeferringLSPUntilFocus() {
+		t.Fatalf("expected restored background window to start with deferLSPUntilFocus=true")
+	}
+
+	// Open files as background session restore & split restore do -> activeInLSP must remain 0!
+	app.openFileTabDeferredLSP(mainPath)
+	app.openInSplit(mainPath)
+	totalOpen, activeLSP, _, _ := eng.ActiveLSPDocStats()
+	if totalOpen != 1 || activeLSP != 0 {
+		t.Fatalf("expected 1 open doc with 0 active LSP docs while deferred in background, got total=%d active=%d", totalOpen, activeLSP)
+	}
+
+	// Status bar reflects hibernated/standby state (0 MB) while deferred in background.
+	tt := ui.NewTester(app.view, 1280, 820)
+	tt.Frame()
+	if !tt.HasText("· 已休眠") {
+		t.Fatalf("expected status bar to display '· 已休眠' while restored background window defers gopls")
+	}
+
+	// Focusing the window clears deferLSPUntilFocus and allows on-demand LSP wake.
+	app.onWindowFocus()
+	if !app.winFocused || app.isDeferringLSPUntilFocus() {
+		t.Fatalf("expected onWindowFocus to mark winFocused=true and deferLSPUntilFocus=false")
 	}
 }

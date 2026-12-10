@@ -147,30 +147,34 @@ func Run() {
 		_ = os.Setenv("GODE_DIFF_LEFT", absA)
 		_ = os.Setenv("GODE_DIFF_RIGHT", absB)
 		rootDir := findWorkspaceRoot(filepath.Dir(absA))
-		runGUI(rootDir, absA, 0, 0, nil)
+		runGUI(rootDir, absA, 0, 0, nil, true)
 		return
 	}
 
 	var rootDir, initFile string
 	var initLine, initCol int
 	var extraWorkspaces []string
+	var skipWindowSessionPersist bool
 	if parsed.Target != "" {
 		rootDir, initFile, initLine, initCol = resolveCLIArg(parsed.Target)
+		skipWindowSessionPersist = shouldSkipWindowSessionPersist(false, true, false, config.LoadOpenWindows())
 	} else {
 		cwd, _ := os.Getwd()
 		if parsed.MCP {
 			rootDir, initFile, initLine, initCol = resolveCLIArg(".")
 		} else {
 			cfg := config.Load(config.DefaultPath())
+			savedDisk := config.LoadOpenWindows()
 			var savedOpen []string
 			if cfg.RestoreLastWorkspace {
-				savedOpen = config.LoadOpenWindows()
+				savedOpen = savedDisk
 			}
-			workspaces := resolveDefaultGUIWorkspaces(cwd, cfg, savedOpen)
+			workspaces, fromExplicitCWD := resolveDefaultGUIWorkspacesWithSource(cwd, cfg, savedOpen)
 			rootDir = workspaces[0]
 			if len(workspaces) > 1 {
 				extraWorkspaces = workspaces[1:]
 			}
+			skipWindowSessionPersist = shouldSkipWindowSessionPersist(false, false, fromExplicitCWD, savedDisk)
 		}
 	}
 
@@ -193,7 +197,7 @@ func Run() {
 		}
 	}
 
-	runGUI(rootDir, initFile, initLine, initCol, extraWorkspaces)
+	runGUI(rootDir, initFile, initLine, initCol, extraWorkspaces, skipWindowSessionPersist)
 }
 
 func printUsage(w io.Writer) {
@@ -454,6 +458,19 @@ func resolveDefaultGUIWorkspace(cwd string, cfg config.Settings) string {
 	return ""
 }
 
+// shouldSkipWindowSessionPersist prevents ephemeral CLI invocations (--diff,
+// `gode /tmp/foo`, or `cd /tmp/foo && gode` when a multi-window session is
+// already saved) from overwriting the user's persisted open-windows list.
+func shouldSkipWindowSessionPersist(isDiff, hasExplicitTarget, fromExplicitCWD bool, savedOpen []string) bool {
+	if isDiff {
+		return true
+	}
+	if (hasExplicitTarget || fromExplicitCWD) && len(savedOpen) > 0 {
+		return true
+	}
+	return false
+}
+
 // resolveDefaultGUIWorkspaces determines the workspace window(s) to open when
 // Gode is launched without an explicit path argument:
 //  1. If launched from a specific project terminal directory (not / or $HOME),
@@ -464,6 +481,11 @@ func resolveDefaultGUIWorkspace(cwd string, cfg config.Settings) string {
 //  3. Otherwise fall back to the first valid RecentWorkspaces entry or the
 //     lightweight empty fallback workspace.
 func resolveDefaultGUIWorkspaces(cwd string, cfg config.Settings, savedOpen []string) []string {
+	ws, _ := resolveDefaultGUIWorkspacesWithSource(cwd, cfg, savedOpen)
+	return ws
+}
+
+func resolveDefaultGUIWorkspacesWithSource(cwd string, cfg config.Settings, savedOpen []string) ([]string, bool) {
 	home, _ := os.UserHomeDir()
 	cleanHome := ""
 	if home != "" {
@@ -478,7 +500,7 @@ func resolveDefaultGUIWorkspaces(cwd string, cfg config.Settings, savedOpen []st
 			clean := filepath.Clean(abs)
 			if !config.IsUnsafeWorkspaceDir(clean) && !isHome(clean) {
 				if info, err := os.Stat(clean); err == nil && info.IsDir() {
-					return []string{clean}
+					return []string{clean}, true
 				}
 			}
 		}
@@ -498,7 +520,7 @@ func resolveDefaultGUIWorkspaces(cwd string, cfg config.Settings, savedOpen []st
 			}
 		}
 		if len(restored) > 0 {
-			return restored
+			return restored, false
 		}
 	}
 
@@ -509,7 +531,7 @@ func resolveDefaultGUIWorkspaces(cwd string, cfg config.Settings, savedOpen []st
 				continue
 			}
 			if info, err := os.Stat(clean); err == nil && info.IsDir() {
-				return []string{clean}
+				return []string{clean}, false
 			}
 		}
 	}
@@ -518,11 +540,11 @@ func resolveDefaultGUIWorkspaces(cwd string, cfg config.Settings, savedOpen []st
 	// first-time Finder launches open immediately without scanning / or ~.
 	fallback := filepath.Join(filepath.Dir(config.DefaultPath()), "workspace")
 	if err := os.MkdirAll(fallback, 0o755); err == nil {
-		return []string{fallback}
+		return []string{fallback}, false
 	}
 	tmpFallback := filepath.Join(os.TempDir(), "gode-workspace")
 	_ = os.MkdirAll(tmpFallback, 0o755)
-	return []string{tmpFallback}
+	return []string{tmpFallback}, false
 }
 
 var workspaceRootMarkers = []string{
@@ -634,7 +656,7 @@ func initWindowRuntime(rootDir string) (*windowRuntime, string, error) {
 	return &windowRuntime{eng: eng, ipcSrv: ipcSrv}, mcpLabel, nil
 }
 
-func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []string) {
+func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []string, skipWindowSessionPersist bool) {
 	var rtMu sync.Mutex
 	runtimes := map[*windowRuntime]bool{}
 	registerRT := func(rt *windowRuntime) {
@@ -674,6 +696,9 @@ func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []s
 
 	var openExtraWindow func(dir string)
 	openExtraWindow = func(dir string) {
+		if godeui.FocusExistingWindow(dir) {
+			return
+		}
 		rt, mcpLabel, err := initWindowRuntime(dir)
 		if err != nil {
 			log.Printf("open new window %q failed: %v", dir, err)
@@ -696,16 +721,17 @@ func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []s
 
 	diffL, diffR := PendingDiffFiles()
 	opts := godeui.RunOptions{
-		InitialFile:       initFile,
-		InitialLine:       initLine,
-		InitialCol:        initCol,
-		DiffLeft:          diffL,
-		DiffRight:         diffR,
-		RestoreWorkspaces: extraWorkspaces,
-		OnWorkspaceSwitch: primaryRT.rebindWorkspace,
-		OnOpenNewWindow:   openExtraWindow,
-		OnWindowClosed:    func() { cleanupRT(primaryRT) },
-		OnInstallCLI:      InstallCLI,
+		InitialFile:              initFile,
+		InitialLine:              initLine,
+		InitialCol:               initCol,
+		DiffLeft:                 diffL,
+		DiffRight:                diffR,
+		RestoreWorkspaces:        extraWorkspaces,
+		SkipWindowSessionPersist: skipWindowSessionPersist,
+		OnWorkspaceSwitch:        primaryRT.rebindWorkspace,
+		OnOpenNewWindow:          openExtraWindow,
+		OnWindowClosed:           func() { cleanupRT(primaryRT) },
+		OnInstallCLI:             InstallCLI,
 	}
 	if err := godeui.RunWithOptions(primaryRT.eng, mcpLabel, opts); err != nil {
 		log.Fatal(err)

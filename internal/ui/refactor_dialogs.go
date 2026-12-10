@@ -635,6 +635,10 @@ func (a *App) openWorkspaceInNewWindow(dir string) {
 	a.projectPickerOpen = false
 	config.RecordRecentWorkspace(&a.cfg, dir)
 	a.persistSettings()
+	if FocusExistingWindow(dir) {
+		a.statusMsg = a.tr("已切换到已打开的窗口: ", "Focused existing window: ") + filepath.Base(dir)
+		return
+	}
 	if a.onOpenNewWindow != nil {
 		a.onOpenNewWindow(dir)
 		a.statusMsg = "已在新窗口打开项目: " + filepath.Base(dir)

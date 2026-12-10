@@ -327,6 +327,7 @@ type App struct {
 	goplsRSSCheckedAt   time.Time
 	goplsRSSFetching    bool
 	winFocused          bool
+	deferLSPUntilFocus  bool
 	goplsBgTimer        *time.Timer
 	lspScopeOpen        bool
 	lspScopeDirs        []lspScopeDirEntry
@@ -600,6 +601,10 @@ func NewApp(eng *engine.Engine, mcpLabel, cfgPath string) *App {
 }
 
 func newApp(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit bool) *App {
+	return newAppWithOptions(eng, mcpLabel, cfgPath, asyncInit, false)
+}
+
+func newAppWithOptions(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit, restoredBg bool) *App {
 	cfg := config.Load(cfgPath)
 	diffLayout := 0
 	if cfg.DiffStyle == "unified" || cfg.DiffStyle == "inline" {
@@ -647,7 +652,8 @@ func newApp(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit bool) *App {
 		varChildren:           make(map[int][]dap.Variable),
 		testFilter:            "all",
 		profileKind:           "cpu",
-		winFocused:            true,
+		winFocused:            !restoredBg,
+		deferLSPUntilFocus:    restoredBg,
 		syncTimers:            make(map[string]*time.Timer),
 		autoSaveTimers:        make(map[string]*time.Timer),
 		formatterCustomInputs: make(map[string]string),
@@ -951,16 +957,18 @@ func (a *App) bindEngineHooks(eng *engine.Engine) {
 
 // RunOptions configures optional initial target file/line and workspace lifecycle hooks.
 type RunOptions struct {
-	InitialFile       string
-	InitialLine       int
-	InitialCol        int
-	DiffLeft          string
-	DiffRight         string
-	RestoreWorkspaces []string
-	OnWorkspaceSwitch func(*engine.Engine)
-	OnOpenNewWindow   func(dir string)
-	OnWindowClosed    func()
-	OnInstallCLI      func() (string, error)
+	InitialFile              string
+	InitialLine              int
+	InitialCol               int
+	DiffLeft                 string
+	DiffRight                string
+	RestoreWorkspaces        []string
+	RestoredBackground       bool
+	SkipWindowSessionPersist bool
+	OnWorkspaceSwitch        func(*engine.Engine)
+	OnOpenNewWindow          func(dir string)
+	OnWindowClosed           func()
+	OnInstallCLI             func() (string, error)
 }
 
 // Run launches the MyGo desktop application and blocks until exit.
@@ -975,6 +983,7 @@ func Run(eng *engine.Engine, mcpLabel string, onSwitch ...func(*engine.Engine)) 
 
 // RunWithOptions launches the MyGo desktop application with full startup options.
 func RunWithOptions(eng *engine.Engine, mcpLabel string, opts RunOptions) error {
+	windowSessionDisabled.Store(opts.SkipWindowSessionPersist)
 	mygo.App.OnBeforeQuit(func(_ *mygo.QuitEvent) {
 		MarkAppQuitting()
 	})
@@ -992,20 +1001,22 @@ func RunWithOptions(eng *engine.Engine, mcpLabel string, opts RunOptions) error 
 		}
 		primaryWin := openWorkspaceWindow(eng, mcpLabel, opts)
 		if hasExtras {
-			primaryClean := filepath.Clean(eng.RootDir())
+			primaryClean := canonicalWorkspaceKey(eng.RootDir())
 			seen := map[string]bool{primaryClean: true}
+			restoringBackgroundWindows.Store(true)
 			for _, dir := range opts.RestoreWorkspaces {
-				clean := filepath.Clean(dir)
+				clean := canonicalWorkspaceKey(dir)
 				if clean == "" || seen[clean] {
 					continue
 				}
 				seen[clean] = true
-				opts.OnOpenNewWindow(clean)
+				opts.OnOpenNewWindow(filepath.Clean(dir))
 			}
+			restoringBackgroundWindows.Store(false)
 			restoringWindows.Store(false)
 			if primaryWin != nil {
 				markWindowFocused(primaryWin)
-				primaryWin.Focus()
+				focusWindowFunc(primaryWin)
 			}
 			persistOpenWindowsSnapshot()
 		}
@@ -1335,7 +1346,7 @@ func (a *App) openFilePreview(path string) {
 // openInSplit opens path in the right Split Editor pane with an independent
 // editor.State sharing the same live Buffer.
 func (a *App) openInSplit(path string) {
-	tab, err := a.ensureTab(path)
+	tab, err := a.ensureTabWithMode(path, a.isDeferringLSPUntilFocus())
 	if err != nil {
 		a.statusMsg = err.Error()
 		return
@@ -1435,6 +1446,19 @@ func (a *App) ensureTab(path string) (*editorTab, error) {
 
 func (a *App) ensureTabDeferredLSP(path string) (*editorTab, error) {
 	return a.ensureTabWithMode(path, true)
+}
+
+func (a *App) openFileTabDeferredLSP(path string) {
+	tab, err := a.ensureTabDeferredLSP(path)
+	if err != nil {
+		return
+	}
+	if !slices.Contains(a.openOrder, tab.doc.AbsPath) {
+		a.openOrder = append(a.openOrder, tab.doc.AbsPath)
+	}
+	a.activeAbs = tab.doc.AbsPath
+	a.syncGitRootForAbsPath(tab.doc.AbsPath)
+	a.recordTabVisit(tab.doc.AbsPath)
 }
 
 func (a *App) ensureTabWithMode(path string, deferLSP bool) (*editorTab, error) {

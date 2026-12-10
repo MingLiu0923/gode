@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -17,16 +18,65 @@ import (
 )
 
 var (
-	winRegMu            sync.Mutex
-	windowApps          = map[*mygo.Window]*App{}
-	windowOrder         []*mygo.Window
-	lastFocusedWin      *mygo.Window
-	primaryApp          *App
-	menuInstalled       bool
-	appQuitting         atomic.Bool
-	restoringWindows    atomic.Bool
-	saveOpenWindowsFunc = config.SaveOpenWindows
+	winRegMu                   sync.Mutex
+	windowApps                 = map[*mygo.Window]*App{}
+	windowOrder                []*mygo.Window
+	lastFocusedWin             *mygo.Window
+	primaryApp                 *App
+	menuInstalled              bool
+	appQuitting                atomic.Bool
+	restoringWindows           atomic.Bool
+	restoringBackgroundWindows atomic.Bool
+	windowSessionDisabled      atomic.Bool
+	saveOpenWindowsFunc        = config.SaveOpenWindows
+	focusWindowFunc            = func(w *mygo.Window) {
+		if w != nil {
+			w.Focus()
+		}
+	}
 )
+
+func canonicalWorkspaceKey(dir string) string {
+	clean := filepath.Clean(strings.TrimSpace(dir))
+	if clean == "" || clean == "." {
+		return ""
+	}
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = filepath.Clean(abs)
+	}
+	if eval, err := filepath.EvalSymlinks(clean); err == nil && strings.TrimSpace(eval) != "" {
+		clean = filepath.Clean(eval)
+	}
+	return clean
+}
+
+// FocusExistingWindow brings an already-open Gode workspace window for dir to
+// the foreground instead of opening a duplicate window / second gopls process.
+func FocusExistingWindow(dir string) bool {
+	target := canonicalWorkspaceKey(dir)
+	if target == "" {
+		return false
+	}
+	winRegMu.Lock()
+	var match *mygo.Window
+	for _, w := range windowOrder {
+		app := windowApps[w]
+		if app == nil || app.eng == nil {
+			continue
+		}
+		if canonicalWorkspaceKey(app.eng.RootDir()) == target {
+			match = w
+			break
+		}
+	}
+	winRegMu.Unlock()
+	if match == nil {
+		return false
+	}
+	markWindowFocused(match)
+	focusWindowFunc(match)
+	return true
+}
 
 // MarkAppQuitting freezes the saved open-windows snapshot so closing windows
 // sequentially during Cmd+Q / SIGTERM preserves every open project window.
@@ -69,7 +119,7 @@ func collectOpenWindowWorkspacesLocked() []string {
 }
 
 func persistOpenWindowsSnapshot() {
-	if restoringWindows.Load() {
+	if restoringWindows.Load() || windowSessionDisabled.Load() {
 		return
 	}
 	winRegMu.Lock()
@@ -94,7 +144,9 @@ func registerWindowApp(win *mygo.Window, app *App) {
 	if !found {
 		windowOrder = append(windowOrder, win)
 	}
-	lastFocusedWin = win
+	if !restoringBackgroundWindows.Load() || lastFocusedWin == nil {
+		lastFocusedWin = win
+	}
 	if primaryApp == nil {
 		primaryApp = app
 	}
@@ -308,7 +360,8 @@ func OpenWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) {
 }
 
 func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *mygo.Window {
-	a := newApp(eng, mcpLabel, config.DefaultPath(), true)
+	isRestoredBg := opts.RestoredBackground || restoringBackgroundWindows.Load()
+	a := newAppWithOptions(eng, mcpLabel, config.DefaultPath(), true, isRestoredBg)
 	a.onWorkspaceSwitch = opts.OnWorkspaceSwitch
 	a.onOpenNewWindow = opts.OnOpenNewWindow
 	a.onWindowClosed = opts.OnWindowClosed
@@ -391,19 +444,25 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 			a.workspaceDirs = dirs
 			if len(a.openOrder) == 0 {
 				if initial := pickInitialFile(a.files); initial != "" {
-					a.openFileTab(initial)
+					if a.isDeferringLSPUntilFocus() {
+						a.openFileTabDeferredLSP(initial)
+					} else {
+						a.openFileTab(initial)
+					}
 				}
 			}
 		})
 	}()
 	a.refreshGit()
 	a.scheduleGitAutoFetch()
-	a.syncMu.Lock()
-	a.startupUpdateTimer = time.AfterFunc(2500*time.Millisecond, func() {
-		a.postUI(func() {
-			a.checkForUpdatesAsync(false)
+	if !isRestoredBg {
+		a.syncMu.Lock()
+		a.startupUpdateTimer = time.AfterFunc(2500*time.Millisecond, func() {
+			a.postUI(func() {
+				a.checkForUpdatesAsync(false)
+			})
 		})
-	})
-	a.syncMu.Unlock()
+		a.syncMu.Unlock()
+	}
 	return win
 }

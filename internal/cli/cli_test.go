@@ -80,6 +80,24 @@ func TestResolveDefaultGUIWorkspacesMultiWindowRestore(t *testing.T) {
 	if len(gotOff) != 1 || gotOff[0] == filepath.Clean(projB) || gotOff[0] == filepath.Clean(projA) {
 		t.Fatalf("expected fallback workspace when RestoreLastWorkspace=false, got %v", gotOff)
 	}
+
+	// 4. Verify ephemeral CLI launches (--diff / explicit path / project CWD when session exists)
+	// skip overwriting saved open_windows.json while normal Finder/Dock launches persist it.
+	if !shouldSkipWindowSessionPersist(true, false, false, nil) {
+		t.Fatalf("--diff must always skip persisting open_windows.json")
+	}
+	if !shouldSkipWindowSessionPersist(false, true, false, []string{projA, projB}) {
+		t.Fatalf("explicit target CLI launch must not overwrite existing saved multi-window session")
+	}
+	if !shouldSkipWindowSessionPersist(false, false, true, []string{projA, projB}) {
+		t.Fatalf("explicit CWD CLI launch must not overwrite existing saved multi-window session")
+	}
+	if shouldSkipWindowSessionPersist(false, false, false, []string{projA, projB}) {
+		t.Fatalf("normal Finder/Dock session launch must persist open_windows.json")
+	}
+	if shouldSkipWindowSessionPersist(false, false, true, nil) {
+		t.Fatalf("first-time CLI launch with no saved session should persist open_windows.json")
+	}
 }
 
 func TestFindWorkspaceRootMultiLanguage(t *testing.T) {

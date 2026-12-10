@@ -463,9 +463,10 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				instRun, instMsg, _, _ := a.lspInstallSnapshot(lspLangKey)
 				_, canInstall := lsp.PresetInstallSpec(lspLangKey)
 				isMissing := strings.Contains(lspStat, "not installed")
-				if (lspName != "" && lspStat != "" && lspStat != "idle") || instRun {
+				deferredBg := a.isDeferringLSPUntilFocus()
+				if (lspName != "" && lspStat != "" && (lspStat != "idle" || deferredBg)) || instRun {
 					isGopls := strings.Contains(strings.ToLower(lspName), "gopls")
-					isHibernated := lspStat == "hibernated"
+					isHibernated := lspStat == "hibernated" || (isGopls && deferredBg && lspStat == "idle")
 					if isGopls && !isMissing && !instRun && !isHibernated {
 						a.refreshGoplsRSSAsync()
 					}
