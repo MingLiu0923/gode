@@ -175,10 +175,13 @@ func Start(ctx context.Context, cfg ServerConfig, rootDir string, onDiag func(ur
 		}
 	}
 
-	// Share one background gopls daemon across multiple Go windows via `-remote=auto`
-	// so multi-project editing reuses a single module/type cache instead of multiplying RAM.
-	// Skip under `go test` or when custom -remote/-listen flags are provided.
-	if strings.EqualFold(baseCmd, "gopls") && flag.Lookup("test.v") == nil && os.Getenv("GODE_DISABLE_GOPLS_REMOTE") == "" {
+	// Launch each workspace window with its own isolated stdio gopls process by default:
+	// modern gopls (v0.12+) already shares dependency export data across processes via the
+	// on-disk filecache, while per-window processes give accurate per-project RSS, true
+	// single-window Restart/GOMEMLIMIT isolation, and zero GC contention across large repos.
+	// Users may still explicitly opt into `-remote=auto` via GODE_ENABLE_GOPLS_REMOTE=1 or
+	// custom server args.
+	if strings.EqualFold(baseCmd, "gopls") && flag.Lookup("test.v") == nil && os.Getenv("GODE_ENABLE_GOPLS_REMOTE") != "" {
 		hasRemoteOrListen := false
 		for _, a := range args {
 			if strings.HasPrefix(a, "-remote") || strings.HasPrefix(a, "-listen") {
@@ -616,8 +619,17 @@ func (c *Client) Stderr() string {
 	return c.stderr.String()
 }
 
+// PID returns the OS process ID of the running language server process, or 0 if closed.
+func (c *Client) PID() int {
+	if c == nil || c.closed.Load() || c.cmd == nil || c.cmd.Process == nil {
+		return 0
+	}
+	return c.cmd.Process.Pid
+}
+
 // Close shuts down the language server gracefully by attempting a best-effort
 // LSP shutdown request (500ms timeout) before sending the exit notification.
+// Gives the process up to 1.5s to clean up temp dirs (e.g. gopls-tempmod*) before Kill.
 func (c *Client) Close() error {
 	if !c.closing.CompareAndSwap(false, true) {
 		return nil
@@ -638,7 +650,7 @@ func (c *Client) Close() error {
 		}()
 		select {
 		case <-waitCh:
-		case <-time.After(300 * time.Millisecond):
+		case <-time.After(1500 * time.Millisecond):
 			_ = c.cmd.Process.Kill()
 			<-waitCh
 		}

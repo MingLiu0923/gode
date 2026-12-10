@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"gode/internal/lsp"
 	"gode/internal/theme"
@@ -72,9 +73,10 @@ type Settings struct {
 	TestCodeLens          bool                        `json:"test_code_lens"`
 	ErrorLens             bool                        `json:"error_lens"`
 	LSPServers            map[string]LSPServerSetting `json:"lsp_servers,omitempty"`
-	GoplsMemoryProfile    string                      `json:"gopls_memory_profile,omitempty"`  // "low" (768MiB), "balanced" (1GiB), "performance" (2GiB), "unlimited"
-	GoplsExcludeDirs      []string                    `json:"gopls_exclude_dirs,omitempty"`    // Extra directoryFilters exclusions for gopls
-	WorkspaceScopedDirs   map[string][]string         `json:"workspace_scoped_dirs,omitempty"` // Per-workspace scoped top-level dirs for gopls
+	GoplsMemoryProfile    string                      `json:"gopls_memory_profile,omitempty"`   // "low" (768MiB), "balanced" (1GiB), "performance" (2GiB), "unlimited"
+	GoplsBgHibernateSec   int                         `json:"gopls_bg_hibernate_sec,omitempty"` // Background unfocused window gopls auto-hibernate timeout in seconds (0=default 300s, -1=off)
+	GoplsExcludeDirs      []string                    `json:"gopls_exclude_dirs,omitempty"`     // Extra directoryFilters exclusions for gopls
+	WorkspaceScopedDirs   map[string][]string         `json:"workspace_scoped_dirs,omitempty"`  // Per-workspace scoped top-level dirs for gopls
 
 	// Debug & Terminal
 	InlineDebugVars          bool   `json:"inline_debug_vars"`
@@ -291,6 +293,7 @@ func Default() Settings {
 		KeymapOverrides:          map[string]string{},
 		LSPServers:               map[string]LSPServerSetting{},
 		GoplsMemoryProfile:       "balanced",
+		GoplsBgHibernateSec:      300,
 		WorkspaceScopedDirs:      map[string][]string{},
 	}
 }
@@ -764,6 +767,35 @@ func (s Settings) EffectiveGoplsMemLimit() string {
 	default:
 		return "1GiB"
 	}
+}
+
+// EffectiveGoplsBgHibernateSec returns the background unfocused-window gopls
+// auto-hibernation delay in seconds: 0 means disabled (stored as -1), unset (0)
+// defaults to 300s (5 minutes), and positive values are clamped to [60, 3600].
+func (s Settings) EffectiveGoplsBgHibernateSec() int {
+	if s.GoplsBgHibernateSec < 0 {
+		return 0
+	}
+	if s.GoplsBgHibernateSec == 0 {
+		return 300
+	}
+	if s.GoplsBgHibernateSec < 60 {
+		return 60
+	}
+	if s.GoplsBgHibernateSec > 3600 {
+		return 3600
+	}
+	return s.GoplsBgHibernateSec
+}
+
+// EffectiveGoplsBgHibernateDuration returns the background auto-hibernate delay,
+// or 0 when disabled.
+func (s Settings) EffectiveGoplsBgHibernateDuration() time.Duration {
+	sec := s.EffectiveGoplsBgHibernateSec()
+	if sec <= 0 {
+		return 0
+	}
+	return time.Duration(sec) * time.Second
 }
 
 // ScopedDirsForWorkspace returns the configured scoped include directories for rootDir,

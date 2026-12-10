@@ -465,13 +465,16 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				isMissing := strings.Contains(lspStat, "not installed")
 				if (lspName != "" && lspStat != "" && lspStat != "idle") || instRun {
 					isGopls := strings.Contains(strings.ToLower(lspName), "gopls")
-					if isGopls && !isMissing && !instRun {
+					isHibernated := lspStat == "hibernated"
+					if isGopls && !isMissing && !instRun && !isHibernated {
 						a.refreshGoplsRSSAsync()
 					}
 					lspBusy := instRun || strings.Contains(lspStat, "start") || strings.Contains(lspStat, "index") || lspProgress != ""
 					lspDot := p.TextDim
 					if instRun {
 						lspDot = p.Accent
+					} else if isHibernated {
+						lspDot = p.TextDim
 					} else if strings.Contains(lspStat, "ready") || strings.Contains(lspStat, "connected") {
 						lspDot = p.Success
 					} else if lspBusy {
@@ -480,7 +483,7 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 						lspDot = p.Error
 					}
 					rssText := ""
-					if isGopls && a.goplsRSSBytes > 0 {
+					if isGopls && !isHibernated && a.goplsRSSBytes > 0 {
 						rssText = lsp.FormatBytesShort(a.goplsRSSBytes)
 					}
 					scopedDirs := []string(nil)
@@ -490,16 +493,24 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					lspTip := fmt.Sprintf("%s · %s", lspName, lspStat)
 					if instRun {
 						lspTip = fmt.Sprintf(a.tr("正在安装 %s：%s", "Installing %s: %s"), lspName, instMsg)
+					} else if isHibernated {
+						lspTip = fmt.Sprintf(a.tr("%s · 已休眠 (0 MB)\n后台窗口空闲后已自动释放内存，聚焦编辑或右键可从磁盘缓存快速唤醒", "%s · Hibernated (0 MB)\nMemory released while unfocused; focus or right-click to wake quickly from disk cache"), lspName)
 					} else if lspProgress != "" {
 						lspTip = fmt.Sprintf("%s · %s (%s)", lspName, lspStat, lspProgress)
 					} else if isMissing && canInstall {
 						lspTip = fmt.Sprintf(a.tr("%s 未安装 · 点击打开设置一键安装（或右键直接安装）", "%s not installed · Click to open settings or right-click to install"), lspName)
 					}
-					if isGopls {
+					if isGopls && !isHibernated {
 						var extra []string
 						extra = append(extra, a.tr("档位: ", "Profile: ")+a.goplsProfileLabel(a.cfg.EffectiveGoplsMemoryProfile()))
 						if rssText != "" {
-							extra = append(extra, fmt.Sprintf(a.tr("内存: %s (%d 进程)", "RSS: %s (%d proc)"), rssText, a.goplsProcCount))
+							extra = append(extra, fmt.Sprintf(a.tr("本窗口内存: %s (%d 进程)", "Window RSS: %s (%d proc)"), rssText, a.goplsProcCount))
+						}
+						if a.goplsActiveWinCount > 1 && a.goplsTotalRSSBytes > 0 {
+							extra = append(extra, fmt.Sprintf(
+								a.tr("全部窗口合计: %s (%d 窗口)", "All windows: %s (%d win)"),
+								lsp.FormatBytesShort(a.goplsTotalRSSBytes), a.goplsActiveWinCount,
+							))
 						}
 						if a.eng != nil {
 							totalOpen, activeLSP, hibernated, taggedViews := a.eng.ActiveLSPDocStats()
@@ -514,7 +525,7 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 						if len(scopedDirs) > 0 {
 							extra = append(extra, a.tr("聚焦目录: ", "Scope: ")+strings.Join(scopedDirs, ", "))
 						}
-						lspTip += "\n" + strings.Join(extra, " · ") + "\n" + a.tr("左键打开设置 · 右键重启 / 切换内存档位或聚焦目录", "Click for settings · Right-click to restart, change limit, or scope dirs")
+						lspTip += "\n" + strings.Join(extra, " · ") + "\n" + a.tr("左键打开设置 · 右键休眠 / 重启 / 切换内存档位或聚焦目录", "Click for settings · Right-click to hibernate, restart, change limit, or scope dirs")
 					}
 					lspBtn := ui.Row(c.Key("sb-lsp")).Height(26).Padding(0, 7).Gap(5).AlignItems(ui.Center).
 						Shrink(0).Radius(5).Cursor(ui.CursorPointer).Transition(theme.HoverTransition()).
@@ -536,7 +547,9 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 						}
 						ui.Text(c, label).FontSize(12.5).TextColor(p.TextMuted).SingleLine()
 						if !instRun && !isMissing {
-							if rssText != "" {
+							if isHibernated {
+								ui.Text(c, a.tr("· 已休眠", "· Hibernated")).FontSize(11.5).TextColor(p.TextDim).SingleLine()
+							} else if rssText != "" {
 								rssCol := p.TextDim
 								if a.goplsRSSBytes >= 1536*1024*1024 {
 									rssCol = p.Warning
@@ -549,7 +562,11 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 						}
 					})
 					if lspBtn.Clicked() {
-						a.openSettings("lsp")
+						if isGopls && isHibernated {
+							a.wakeGoplsNow()
+						} else {
+							a.openSettings("lsp")
+						}
 					}
 					lspBtn.ContextMenu(func(m *ui.Menu) {
 						if isMissing && canInstall && !instRun {
@@ -559,8 +576,17 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 							m.Separator()
 						}
 						if isGopls && !isMissing && !instRun {
-							if m.Item(a.tr("重启 gopls 释放内存", "Restart gopls & Free Memory")).Chosen() {
-								a.restartGoplsAndNotify()
+							if isHibernated {
+								if m.Item(a.tr("唤醒 gopls", "Wake gopls")).Chosen() {
+									a.wakeGoplsNow()
+								}
+							} else {
+								if m.Item(a.tr("立即休眠 gopls（释放全部内存）", "Hibernate gopls (Free All RAM)")).Chosen() {
+									a.hibernateGopls(true)
+								}
+								if m.Item(a.tr("重启 gopls 释放内存", "Restart gopls & Free Memory")).Chosen() {
+									a.restartGoplsAndNotify()
+								}
 							}
 							if m.Item(a.tr("目录聚焦范围 (Scoped Workspace)...", "Directory Scope (Scoped Workspace)...")).Chosen() {
 								a.openLSPScopeModal()

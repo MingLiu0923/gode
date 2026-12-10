@@ -29,12 +29,14 @@ func registerWindowApp(win *mygo.Window, app *App) {
 		primaryApp = app
 	}
 	winRegMu.Unlock()
+	ensureGoplsMemLoopRunning()
 }
 
 func unregisterWindowApp(win *mygo.Window) {
 	winRegMu.Lock()
 	app := windowApps[win]
 	delete(windowApps, win)
+	remaining := len(windowApps)
 	if primaryApp == app {
 		primaryApp = nil
 		for _, other := range windowApps {
@@ -43,6 +45,26 @@ func unregisterWindowApp(win *mygo.Window) {
 		}
 	}
 	winRegMu.Unlock()
+	if remaining == 0 {
+		stopGoplsMemLoop()
+	} else {
+		triggerGoplsMemorySample(true)
+	}
+}
+
+func snapshotWindowApps() []*App {
+	winRegMu.Lock()
+	defer winRegMu.Unlock()
+	if len(windowApps) == 0 {
+		return nil
+	}
+	out := make([]*App, 0, len(windowApps))
+	for _, app := range windowApps {
+		if app != nil {
+			out = append(out, app)
+		}
+	}
+	return out
 }
 
 func appForMenuWindow(win *mygo.Window) *App {
@@ -218,10 +240,12 @@ func OpenWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) {
 	registerWindowApp(win, a)
 
 	win.OnFocus(func() {
+		a.onWindowFocus()
 		a.refreshGitOnWindowFocus()
 	})
 
 	win.OnBlur(func() {
+		a.onWindowBlur()
 		a.maybeAutoSaveOnFocusLeave("")
 	})
 

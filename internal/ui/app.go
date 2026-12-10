@@ -321,8 +321,13 @@ type App struct {
 	lspInstallFunc      func(context.Context, string, func(lsp.InstallProgress)) (*lsp.InstallResult, error)
 	goplsRSSBytes       int64
 	goplsProcCount      int
+	goplsTotalRSSBytes  int64
+	goplsTotalProcCount int
+	goplsActiveWinCount int
 	goplsRSSCheckedAt   time.Time
 	goplsRSSFetching    bool
+	winFocused          bool
+	goplsBgTimer        *time.Timer
 	lspScopeOpen        bool
 	lspScopeDirs        []lspScopeDirEntry
 	lspScopeSelected    map[string]bool
@@ -642,6 +647,7 @@ func newApp(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit bool) *App {
 		varChildren:           make(map[int][]dap.Variable),
 		testFilter:            "all",
 		profileKind:           "cpu",
+		winFocused:            true,
 		syncTimers:            make(map[string]*time.Timer),
 		autoSaveTimers:        make(map[string]*time.Timer),
 		formatterCustomInputs: make(map[string]string),
@@ -1712,7 +1718,7 @@ func (a *App) beginNavRequest(doc *engine.Document, actionZh, actionEn string) (
 				fmt.Sprintf("正在等待 %s 索引（%s）并%s...", lspName, progress, actionZh),
 				fmt.Sprintf("Waiting for %s indexing (%s) to %s...", lspName, progress, actionEn),
 			)
-		} else if strings.Contains(lspStat, "start") || lspStat == "idle" {
+		} else if strings.Contains(lspStat, "start") || lspStat == "idle" || lspStat == "hibernated" {
 			if lspName == "" {
 				lspName = "LSP"
 			}
@@ -2249,6 +2255,10 @@ func (a *App) stopAllTimers() {
 	if a.startupUpdateTimer != nil {
 		a.startupUpdateTimer.Stop()
 		a.startupUpdateTimer = nil
+	}
+	if a.goplsBgTimer != nil {
+		a.goplsBgTimer.Stop()
+		a.goplsBgTimer = nil
 	}
 	for k, t := range a.syncTimers {
 		t.Stop()

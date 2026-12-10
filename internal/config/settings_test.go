@@ -461,3 +461,37 @@ func TestGitFavoriteBranchesToggleRenameRemoveAndPersistence(t *testing.T) {
 		t.Fatalf("expected empty repo favorites map after removing all, got %+v", loaded.GitFavoriteBranches)
 	}
 }
+
+func TestGoplsBgHibernateSecPersistence(t *testing.T) {
+	def := Default()
+	if def.EffectiveGoplsBgHibernateSec() != 300 {
+		t.Fatalf("default EffectiveGoplsBgHibernateSec = %d, want 300", def.EffectiveGoplsBgHibernateSec())
+	}
+
+	// Unset (0) falls back to 300s; -1 disables background hibernation.
+	var zero Settings
+	if zero.EffectiveGoplsBgHibernateSec() != 300 {
+		t.Fatalf("zero EffectiveGoplsBgHibernateSec = %d, want 300", zero.EffectiveGoplsBgHibernateSec())
+	}
+	def.GoplsBgHibernateSec = -1
+	if def.EffectiveGoplsBgHibernateSec() != 0 || def.EffectiveGoplsBgHibernateDuration() != 0 {
+		t.Fatalf("expected -1 to disable bg hibernate, got sec=%d dur=%v", def.EffectiveGoplsBgHibernateSec(), def.EffectiveGoplsBgHibernateDuration())
+	}
+
+	// Persist disabled (-1) and custom (600) across Save/Load.
+	cfgPath := filepath.Join(t.TempDir(), "settings.json")
+	if err := Save(cfgPath, def); err != nil {
+		t.Fatalf("Save disabled: %v", err)
+	}
+	if loaded := Load(cfgPath); loaded.EffectiveGoplsBgHibernateSec() != 0 {
+		t.Fatalf("expected disabled bg hibernate to survive Save/Load, got %d", loaded.EffectiveGoplsBgHibernateSec())
+	}
+
+	def.GoplsBgHibernateSec = 600
+	if err := Save(cfgPath, def); err != nil {
+		t.Fatalf("Save 600: %v", err)
+	}
+	if loaded := Load(cfgPath); loaded.EffectiveGoplsBgHibernateSec() != 600 {
+		t.Fatalf("expected 600s bg hibernate after Save/Load, got %d", loaded.EffectiveGoplsBgHibernateSec())
+	}
+}

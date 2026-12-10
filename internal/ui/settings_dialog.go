@@ -1249,12 +1249,24 @@ func (a *App) settingsGoLSPPage(c *ui.Context, p theme.Palette) {
 		if a.eng != nil {
 			totalOpen, activeLSP, hibernated, taggedViews = a.eng.ActiveLSPDocStats()
 		}
-		rssLine := a.tr("当前未检测到运行中的 gopls 进程（打开 Go 文件时按需启动）", "No running gopls process detected (starts on demand for Go files)")
-		if a.goplsRSSBytes > 0 {
+		goStatus := ""
+		if a.eng != nil {
+			_, goStatus = a.eng.LSPStatusForLanguage("go")
+		}
+		rssLine := a.tr("本窗口当前未运行 gopls（打开 Go 文件时按需启动，每窗口独立进程）", "No running gopls in this window (starts on demand per window)")
+		if goStatus == "hibernated" {
+			rssLine = a.tr("本窗口 gopls 已休眠 (0 MB · 切回编辑时从磁盘缓存快速唤醒)", "Window gopls hibernated (0 MB · wakes quickly from disk cache)")
+		} else if a.goplsRSSBytes > 0 {
 			rssLine = fmt.Sprintf(
-				a.tr("gopls 实时常驻内存 %s（%d 个进程）", "Live gopls RSS %s (%d process(es))"),
+				a.tr("本窗口 gopls 常驻内存 %s（%d 进程）", "Window gopls RSS %s (%d proc)"),
 				lsp.FormatBytesShort(a.goplsRSSBytes), a.goplsProcCount,
 			)
+			if a.goplsActiveWinCount > 1 && a.goplsTotalRSSBytes > 0 {
+				rssLine += fmt.Sprintf(
+					a.tr(" · 全部窗口合计 %s（%d 窗口）", " · All windows %s (%d win)"),
+					lsp.FormatBytesShort(a.goplsTotalRSSBytes), a.goplsActiveWinCount,
+				)
+			}
 		}
 		docSummary := fmt.Sprintf(
 			a.tr("已打开 %d 个 LSP 文件：活跃 %d · 冷标签休眠 %d", "%d open LSP file(s): %d active · %d hibernated"),
@@ -1282,7 +1294,7 @@ func (a *App) settingsGoLSPPage(c *ui.Context, p theme.Palette) {
 		a.settingsSegRow(
 			c, p, "gopls-mem-profile",
 			a.tr("gopls 内存软上限 (GOMEMLIMIT)", "gopls Soft Memory Limit (GOMEMLIMIT)"),
-			a.tr("保持默认 GOGC=100 避免高频 GC 拖慢补全与跳转；达到软上限时由 Go 运行时平滑回收堆内存", "Keeps Go default GOGC=100 to prevent GC thrashing while gently bounding peak heap memory"),
+			a.tr("每个窗口使用独立 gopls 进程与独立内存限额，互不抢 GC；达到软上限时由 Go 运行时平滑回收堆内存", "Each window runs an isolated gopls process with its own soft heap limit, avoiding cross-repo GC contention"),
 			a.cfg.EffectiveGoplsMemoryProfile(),
 			[]wincSegOption{
 				{Value: "low", Label: "768M"},
@@ -1293,6 +1305,27 @@ func (a *App) settingsGoLSPPage(c *ui.Context, p theme.Palette) {
 			false,
 			func(v string) {
 				a.setGoplsMemoryProfile(v)
+			},
+		)
+
+		// Row 2.5: Background unfocused-window gopls auto-hibernation
+		a.settingsSegRow(
+			c, p, "gopls-bg-hibernate",
+			a.tr("后台失焦窗口自动休眠 gopls", "Auto-Hibernate Unfocused Window gopls"),
+			a.tr("窗口切到后台超过设定时间后自动停止该窗口的 gopls 将内存降至 0 MB；切回窗口时依托磁盘 filecache 快速唤醒", "Stops an unfocused window's gopls after the timeout to reclaim 100% RAM; wakes quickly via disk filecache on focus"),
+			formatBgHibernateSecValue(a.cfg.GoplsBgHibernateSec),
+			[]wincSegOption{
+				{Value: "-1", Label: a.tr("关闭", "Off")},
+				{Value: "180", Label: a.tr("3 分钟", "3m")},
+				{Value: "300", Label: a.tr("5 分钟", "5m")},
+				{Value: "600", Label: a.tr("10 分钟", "10m")},
+				{Value: "900", Label: a.tr("15 分钟", "15m")},
+			},
+			false,
+			func(v string) {
+				if sec, err := strconv.Atoi(v); err == nil {
+					a.setGoplsBgHibernateSec(sec)
+				}
 			},
 		)
 
@@ -1336,6 +1369,7 @@ func (a *App) settingsGoLSPPage(c *ui.Context, p theme.Palette) {
 					a.cfg.GoplsExcludeDirs = dirs
 					a.lspExcludeInput = strings.Join(dirs, ", ")
 					a.persistSettings()
+					a.reconfigureLSPs()
 					if a.eng != nil {
 						a.eng.RestartLSP("go")
 					}

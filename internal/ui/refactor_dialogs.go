@@ -712,6 +712,8 @@ func (a *App) switchWorkspace(dir string) {
 	a.quickFixOpen = false
 	a.projectPickerOpen = false
 	a.lspScopeOpen = false
+	a.goplsRSSBytes = 0
+	a.goplsProcCount = 0
 	a.goplsRSSCheckedAt = time.Time{}
 	a.fsUndoStack = nil
 	a.fsRedoStack = nil

@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -49,22 +51,60 @@ func (a *App) reconfigureLSPs() {
 	a.eng.ConfigureLSPs(a.cfg.BuildLSPConfigsForWorkspace(a.eng.RootDir()))
 }
 
-// setGoplsMemoryProfile switches the gopls soft GOMEMLIMIT tier and restarts gopls
-// so the new limit takes effect cleanly without GC thrashing.
+// setGoplsMemoryProfile switches the gopls soft GOMEMLIMIT tier and restarts
+// this window's isolated gopls process so the new limit takes effect cleanly.
 func (a *App) setGoplsMemoryProfile(profile string) {
 	a.cfg.GoplsMemoryProfile = profile
 	a.cfg.GoplsMemoryProfile = a.cfg.EffectiveGoplsMemoryProfile()
 	a.persistSettings()
+	syncGoplsPolicyToOtherWindows(a, a.cfg.GoplsMemoryProfile, a.cfg.GoplsBgHibernateSec)
 	a.reconfigureLSPs()
 	if a.eng != nil {
 		a.eng.RestartLSP("go")
 	}
+	a.goplsRSSBytes = 0
+	a.goplsProcCount = 0
 	a.goplsRSSCheckedAt = time.Time{}
+	triggerGoplsMemorySample(true)
+	scheduleDelayedGoplsSample(1800 * time.Millisecond)
 	a.notifyToast(
 		a.tr("已更新 gopls 内存档位", "Updated gopls Memory Profile"),
 		fmt.Sprintf("%s (%s)", a.goplsProfileLabel(a.cfg.GoplsMemoryProfile), a.cfg.EffectiveGoplsMemLimit()),
 		"info",
 	)
+}
+
+func (a *App) setGoplsBgHibernateSec(sec int) {
+	a.cfg.GoplsBgHibernateSec = sec
+	a.persistSettings()
+	syncGoplsPolicyToOtherWindows(a, a.cfg.GoplsMemoryProfile, a.cfg.GoplsBgHibernateSec)
+	// Re-arm any unfocused windows with the new timeout immediately.
+	for _, other := range snapshotWindowApps() {
+		if other == nil || other == a {
+			continue
+		}
+		other.postUI(func() {
+			other.syncMu.Lock()
+			focused := other.winFocused
+			other.syncMu.Unlock()
+			if !focused {
+				other.scheduleBackgroundGoplsHibernate()
+			}
+		})
+	}
+}
+
+func syncGoplsPolicyToOtherWindows(src *App, profile string, bgHibernateSec int) {
+	for _, other := range snapshotWindowApps() {
+		if other == nil || other == src {
+			continue
+		}
+		other.postUI(func() {
+			other.cfg.GoplsMemoryProfile = profile
+			other.cfg.GoplsBgHibernateSec = bgHibernateSec
+			other.reconfigureLSPs()
+		})
+	}
 }
 
 func (a *App) goplsProfileLabel(profile string) string {
@@ -86,35 +126,328 @@ func (a *App) restartGoplsAndNotify() {
 	}
 	a.reconfigureLSPs()
 	a.eng.RestartLSP("go")
+	a.goplsRSSBytes = 0
+	a.goplsProcCount = 0
 	a.goplsRSSCheckedAt = time.Time{}
+	triggerGoplsMemorySample(true)
+	scheduleDelayedGoplsSample(1800 * time.Millisecond)
 	a.notifyToast(
-		a.tr("已重启 gopls", "Restarted gopls"),
-		a.tr("已释放旧缓存内存，正在按需恢复当前文件索引", "Released old heap memory; restoring index on demand for active files"),
+		a.tr("已重启本窗口 gopls", "Restarted Window gopls"),
+		a.tr("已关闭旧进程释放内存，正在按需恢复当前文件索引", "Stopped old process to reclaim memory; restoring index on demand for active files"),
 		"info",
 	)
 }
 
-// refreshGoplsRSSAsync periodically samples live gopls RSS memory off the UI thread
-// (at most once every 10 seconds) for the status bar pill and LSP settings dashboard.
-func (a *App) refreshGoplsRSSAsync() {
-	if a.win == nil || a.goplsRSSFetching {
+func (a *App) hibernateGopls(notify bool) {
+	if a.eng == nil {
 		return
 	}
-	if !a.goplsRSSCheckedAt.IsZero() && time.Since(a.goplsRSSCheckedAt) < 10*time.Second {
+	closed := a.eng.HibernateLSP("go")
+	a.goplsRSSBytes = 0
+	a.goplsProcCount = 0
+	a.goplsRSSCheckedAt = time.Time{}
+	triggerGoplsMemorySample(true)
+	scheduleDelayedGoplsSample(1800 * time.Millisecond)
+	if notify && closed > 0 {
+		a.notifyToast(
+			a.tr("已休眠本窗口 gopls", "Hibernated Window gopls"),
+			a.tr("已释放全部 gopls 常驻内存；切回编辑或点击状态栏即可从磁盘缓存快速唤醒", "Released all gopls RAM; focus or click the status bar to wake quickly from disk cache"),
+			"info",
+		)
+	}
+}
+
+func (a *App) wakeGoplsNow() {
+	if a.eng == nil {
+		return
+	}
+	a.reconfigureLSPs()
+	if tab := a.tabs[a.activeAbs]; tab != nil && tab.doc != nil && a.eng.LSPKeyForLanguage(tab.doc.LanguageID) == "go" {
+		a.eng.EnsureLSPForDoc(tab.doc)
+		a.syncLSPHotTabs()
+	} else {
+		for _, tab := range a.tabs {
+			if tab != nil && tab.doc != nil && a.eng.LSPKeyForLanguage(tab.doc.LanguageID) == "go" {
+				a.eng.EnsureLSPForDoc(tab.doc)
+				a.syncLSPHotTabs()
+				break
+			}
+		}
+	}
+	triggerGoplsMemorySample(true)
+	scheduleDelayedGoplsSample(1800 * time.Millisecond)
+}
+
+func (a *App) onWindowFocus() {
+	a.syncMu.Lock()
+	a.winFocused = true
+	if a.goplsBgTimer != nil {
+		a.goplsBgTimer.Stop()
+		a.goplsBgTimer = nil
+	}
+	a.syncMu.Unlock()
+	a.wakeGoplsIfHibernated()
+	triggerGoplsMemorySample(false)
+}
+
+func (a *App) onWindowBlur() {
+	a.syncMu.Lock()
+	a.winFocused = false
+	a.syncMu.Unlock()
+	a.scheduleBackgroundGoplsHibernate()
+}
+
+func (a *App) scheduleBackgroundGoplsHibernate() {
+	dur := a.cfg.EffectiveGoplsBgHibernateDuration()
+	a.syncMu.Lock()
+	if a.goplsBgTimer != nil {
+		a.goplsBgTimer.Stop()
+		a.goplsBgTimer = nil
+	}
+	if dur <= 0 || a.winFocused {
+		a.syncMu.Unlock()
+		return
+	}
+	a.goplsBgTimer = time.AfterFunc(dur, func() {
+		a.postUI(func() {
+			a.maybeHibernateBackgroundGopls()
+		})
+	})
+	a.syncMu.Unlock()
+}
+
+func (a *App) maybeHibernateBackgroundGopls() {
+	a.syncMu.Lock()
+	focused := a.winFocused
+	a.goplsBgTimer = nil
+	a.syncMu.Unlock()
+	if focused || a.eng == nil {
+		return
+	}
+	if !a.eng.HasActiveLSP("go") {
+		return
+	}
+	a.hibernateGopls(false)
+}
+
+func (a *App) wakeGoplsIfHibernated() {
+	if a.eng == nil {
+		return
+	}
+	if tab := a.tabs[a.activeAbs]; tab != nil && tab.doc != nil && a.eng.LSPKeyForLanguage(tab.doc.LanguageID) == "go" {
+		if _, st := a.eng.LSPStatusForDoc(tab.doc); st == "hibernated" {
+			a.reconfigureLSPs()
+			a.eng.EnsureLSPForDoc(tab.doc)
+			a.syncLSPHotTabs()
+			triggerGoplsMemorySample(true)
+			scheduleDelayedGoplsSample(1800 * time.Millisecond)
+		}
+		return
+	}
+	if _, st := a.eng.LSPStatusForLanguage("go"); st == "hibernated" {
+		a.wakeGoplsNow()
+	}
+}
+
+// Process-wide gopls memory coordinator: samples exact per-window PID tree RSS
+// for all open Gode windows in a single `ps` pass and broadcasts fresh numbers
+// to every window (so unfocused background windows never show stale readings,
+// and unrelated editors' gopls processes are never mixed in).
+var (
+	goplsMemMu         sync.Mutex
+	goplsMemLoopStop   chan struct{}
+	goplsMemSampling   bool
+	goplsMemLastSample time.Time
+)
+
+func ensureGoplsMemLoopRunning() {
+	goplsMemMu.Lock()
+	if goplsMemLoopStop != nil {
+		goplsMemMu.Unlock()
+		return
+	}
+	stop := make(chan struct{})
+	goplsMemLoopStop = stop
+	goplsMemMu.Unlock()
+
+	go func() {
+		ticker := time.NewTicker(8 * time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				triggerGoplsMemorySample(false)
+			}
+		}
+	}()
+}
+
+func stopGoplsMemLoop() {
+	goplsMemMu.Lock()
+	stop := goplsMemLoopStop
+	goplsMemLoopStop = nil
+	goplsMemMu.Unlock()
+	if stop != nil {
+		close(stop)
+	}
+}
+
+func scheduleDelayedGoplsSample(d time.Duration) {
+	time.AfterFunc(d, func() {
+		if len(snapshotWindowApps()) > 0 {
+			triggerGoplsMemorySample(true)
+		}
+	})
+}
+
+func triggerGoplsMemorySample(force bool) {
+	apps := snapshotWindowApps()
+	if len(apps) == 0 {
+		return
+	}
+	goplsMemMu.Lock()
+	if goplsMemSampling {
+		goplsMemMu.Unlock()
+		return
+	}
+	if !force && !goplsMemLastSample.IsZero() && time.Since(goplsMemLastSample) < 8*time.Second {
+		goplsMemMu.Unlock()
+		return
+	}
+	goplsMemSampling = true
+	goplsMemMu.Unlock()
+
+	go func() {
+		defer func() {
+			goplsMemMu.Lock()
+			goplsMemSampling = false
+			goplsMemLastSample = time.Now()
+			goplsMemMu.Unlock()
+		}()
+		sampleAllWindowsGoplsMemory(apps)
+	}()
+}
+
+type windowGoplsMemSnapshot struct {
+	app        *App
+	winStats   lsp.GoplsMemoryStats
+	totalRSS   int64
+	totalProcs int
+	activeWins int
+}
+
+func computeWindowsGoplsMemory(apps []*App) []windowGoplsMemSnapshot {
+	type winPIDs struct {
+		app  *App
+		pids []int
+	}
+	entries := make([]winPIDs, 0, len(apps))
+	var allPIDs []int
+	for _, app := range apps {
+		if app == nil || app.eng == nil {
+			continue
+		}
+		pids := app.eng.LSPPIDs("go")
+		entries = append(entries, winPIDs{app: app, pids: pids})
+		allPIDs = append(allPIDs, pids...)
+	}
+
+	var byPID map[int]lsp.GoplsMemoryStats
+	if len(allPIDs) > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		byPID = lsp.QueryProcessTreeMemory(ctx, allPIDs)
+		cancel()
+	}
+
+	var (
+		totalRSS   int64
+		totalProcs int
+		activeWins int
+	)
+	perWin := make([]lsp.GoplsMemoryStats, len(entries))
+	for i, e := range entries {
+		var st lsp.GoplsMemoryStats
+		for _, pid := range e.pids {
+			if m, ok := byPID[pid]; ok {
+				st.TotalRSSBytes += m.TotalRSSBytes
+				st.ProcessCount += m.ProcessCount
+			}
+		}
+		perWin[i] = st
+		if st.TotalRSSBytes > 0 {
+			totalRSS += st.TotalRSSBytes
+			totalProcs += st.ProcessCount
+			activeWins++
+		}
+	}
+
+	out := make([]windowGoplsMemSnapshot, len(entries))
+	for i, e := range entries {
+		out[i] = windowGoplsMemSnapshot{
+			app:        e.app,
+			winStats:   perWin[i],
+			totalRSS:   totalRSS,
+			totalProcs: totalProcs,
+			activeWins: activeWins,
+		}
+	}
+	return out
+}
+
+func applyWindowGoplsMemSnapshot(snap windowGoplsMemSnapshot, now time.Time) {
+	app := snap.app
+	app.goplsRSSCheckedAt = now
+	app.goplsRSSBytes = snap.winStats.TotalRSSBytes
+	app.goplsProcCount = snap.winStats.ProcessCount
+	app.goplsTotalRSSBytes = snap.totalRSS
+	app.goplsTotalProcCount = snap.totalProcs
+	app.goplsActiveWinCount = snap.activeWins
+}
+
+func sampleAllWindowsGoplsMemory(apps []*App) {
+	snaps := computeWindowsGoplsMemory(apps)
+	now := time.Now()
+	for _, snap := range snaps {
+		s := snap
+		s.app.postUI(func() {
+			applyWindowGoplsMemSnapshot(s, now)
+		})
+	}
+}
+
+// refreshGoplsRSSAsync triggers a throttled process-wide per-PID gopls RSS
+// sample (falling back to single-app sampling in headless tests with no
+// registered window manager).
+func (a *App) refreshGoplsRSSAsync() {
+	if a.win == nil {
+		return
+	}
+	if len(snapshotWindowApps()) > 0 {
+		triggerGoplsMemorySample(false)
+		return
+	}
+	if a.goplsRSSFetching || (!a.goplsRSSCheckedAt.IsZero() && time.Since(a.goplsRSSCheckedAt) < 8*time.Second) {
 		return
 	}
 	a.goplsRSSFetching = true
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-		defer cancel()
-		stats := lsp.QueryGoplsMemory(ctx)
+		sampleAllWindowsGoplsMemory([]*App{a})
 		a.postUI(func() {
 			a.goplsRSSFetching = false
-			a.goplsRSSCheckedAt = time.Now()
-			a.goplsRSSBytes = stats.TotalRSSBytes
-			a.goplsProcCount = stats.ProcessCount
 		})
 	}()
+}
+
+func formatBgHibernateSecValue(sec int) string {
+	if sec < 0 {
+		return "-1"
+	}
+	if sec == 0 {
+		return "300"
+	}
+	return strconv.Itoa(sec)
 }
 
 // scanTopLevelScopeDirs lists selectable top-level directories under rootDir for
@@ -349,7 +682,11 @@ func (a *App) lspScopeModal(c *ui.Context, p theme.Palette) {
 						a.lspScopeOpen = false
 						a.reconfigureLSPs()
 						a.eng.RestartLSP("go")
+						a.goplsRSSBytes = 0
+						a.goplsProcCount = 0
 						a.goplsRSSCheckedAt = time.Time{}
+						triggerGoplsMemorySample(true)
+						scheduleDelayedGoplsSample(1800 * time.Millisecond)
 						if len(chosen) == 0 {
 							a.notifyToast(a.tr("已恢复全仓库索引", "Restored Full-Repo Indexing"), "gopls", "info")
 						} else {

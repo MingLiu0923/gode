@@ -213,3 +213,42 @@ func TestLSPRestartReleasesOldViewAndWakesHot(t *testing.T) {
 		t.Fatalf("expected RestartLSP to advance generation (old=%d new=%d)", oldGen, newGen)
 	}
 }
+
+func TestLSPHibernateAndWakeOnFocus(t *testing.T) {
+	eng, mainFile := newFakeGoLSPEngine(t)
+	eng.SetLSPIdleTimeout(10 * time.Second)
+
+	doc, err := eng.GetOrOpenDocument(mainFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForGoLSP(t, eng, true)
+	if !eng.HasActiveLSP("go") {
+		t.Fatalf("expected HasActiveLSP(go)=true while running")
+	}
+	if pids := eng.LSPPIDs("go"); len(pids) != 1 || pids[0] <= 0 {
+		t.Fatalf("expected 1 running gopls PID, got %v", pids)
+	}
+
+	// Hibernating stops gopls cleanly without eagerly restarting and reports "hibernated".
+	closed := eng.HibernateLSP("go")
+	if closed != 1 {
+		t.Fatalf("HibernateLSP(go) closed=%d, want 1", closed)
+	}
+	if eng.HasActiveLSP("go") {
+		t.Fatalf("expected HasActiveLSP(go)=false after HibernateLSP")
+	}
+	if pids := eng.LSPPIDs("go"); len(pids) != 0 {
+		t.Fatalf("expected 0 PIDs after HibernateLSP, got %v", pids)
+	}
+	if _, status := eng.LSPStatusForLanguage("go"); status != "hibernated" {
+		t.Fatalf("expected LSPStatusForLanguage(go)=hibernated, got %q", status)
+	}
+
+	// Waking via EnsureLSPForDoc restarts gopls seamlessly.
+	eng.EnsureLSPForDoc(doc)
+	waitForGoLSP(t, eng, true)
+	if !eng.HasActiveLSP("go") || len(eng.LSPPIDs("go")) != 1 {
+		t.Fatalf("expected gopls to wake cleanly after EnsureLSPForDoc")
+	}
+}

@@ -801,7 +801,7 @@ func (e *Engine) ensureLSPForLangInRootWithTags(langID, rootDir, buildTags strin
 		ent.idleTimer.Stop()
 		ent.idleTimer = nil
 	}
-	if ent != nil && (ent.client != nil || ent.starting || ent.status != "" && ent.status != "idle") {
+	if ent != nil && (ent.client != nil || ent.starting || (ent.status != "" && ent.status != "idle" && ent.status != "hibernated")) {
 		e.lspMu.Unlock()
 		return
 	}
@@ -1172,7 +1172,7 @@ func (e *Engine) allActiveLSPs() []*lsp.Client {
 func (e *Engine) lspNotReadyError(doc *Document) error {
 	if doc != nil {
 		if name, status := e.LSPStatusForDoc(doc); name != "" {
-			if status != "" && status != "idle" {
+			if status != "" && status != "idle" && status != "hibernated" {
 				return fmt.Errorf("%s is not ready (%s)", name, status)
 			}
 			return fmt.Errorf("%s is not running", name)
@@ -1508,6 +1508,112 @@ func (e *Engine) HibernateColdLSPDocs(pinnedAbs, mruAbs []string, maxHotClean in
 	return hibernated
 }
 
+// LSPPIDs returns the OS process IDs of all running language server processes
+// for serverKey (e.g. "go") owned by this Engine.
+func (e *Engine) LSPPIDs(serverKey string) []int {
+	serverKey = strings.ToLower(strings.TrimSpace(serverKey))
+	if serverKey == "" {
+		serverKey = "go"
+	}
+	e.lspMu.RLock()
+	defer e.lspMu.RUnlock()
+	seen := make(map[int]bool)
+	var out []int
+	for _, ent := range e.lspEntries {
+		if ent == nil || ent.serverKey != serverKey || ent.client == nil {
+			continue
+		}
+		if pid := ent.client.PID(); pid > 0 && !seen[pid] {
+			seen[pid] = true
+			out = append(out, pid)
+		}
+	}
+	return out
+}
+
+// HasActiveLSP reports whether any language server entry for serverKey is
+// currently running or starting in this Engine.
+func (e *Engine) HasActiveLSP(serverKey string) bool {
+	serverKey = strings.ToLower(strings.TrimSpace(serverKey))
+	if serverKey == "" {
+		serverKey = "go"
+	}
+	e.lspMu.RLock()
+	defer e.lspMu.RUnlock()
+	for _, ent := range e.lspEntries {
+		if ent != nil && ent.serverKey == serverKey && (ent.client != nil || ent.starting) {
+			return true
+		}
+	}
+	return false
+}
+
+// HibernateLSP cleanly shuts down all running LSP entries for serverKey (e.g. "go")
+// without eagerly restarting them, setting their status to "hibernated" so memory is
+// reclaimed immediately while the window sits unfocused in the background. Returning
+// focus or interacting with a Go document wakes the server seamlessly via filecache.
+func (e *Engine) HibernateLSP(serverKey string) int {
+	serverKey = strings.ToLower(strings.TrimSpace(serverKey))
+	if serverKey == "" {
+		serverKey = "go"
+	}
+	var toClose []*lsp.Client
+	anyChanged := false
+	e.lspMu.Lock()
+	for _, ent := range e.lspEntries {
+		if ent == nil || ent.serverKey != serverKey {
+			continue
+		}
+		if ent.idleTimer != nil {
+			ent.idleTimer.Stop()
+			ent.idleTimer = nil
+		}
+		entActive := false
+		if ent.client != nil {
+			toClose = append(toClose, ent.client)
+			ent.client = nil
+			entActive = true
+		}
+		if ent.starting {
+			ent.starting = false
+			entActive = true
+		}
+		if entActive || (ent.status != "" && ent.status != "idle" && ent.status != "hibernated" && !strings.Contains(ent.status, "not installed")) {
+			ent.status = "hibernated"
+			ent.gen++
+			anyChanged = true
+		}
+	}
+	e.lspMu.Unlock()
+
+	if !anyChanged && len(toClose) == 0 {
+		return 0
+	}
+
+	e.mu.Lock()
+	for _, d := range e.docs {
+		if d == nil || e.serverKeyForLang(d.LanguageID) != serverKey {
+			continue
+		}
+		d.mu.Lock()
+		d.lspClient = nil
+		d.lspVersion = 0
+		d.mu.Unlock()
+	}
+	e.mu.Unlock()
+
+	if len(toClose) > 0 {
+		go func(clients []*lsp.Client) {
+			for _, c := range clients {
+				_ = c.Close()
+			}
+		}(toClose)
+	}
+	e.Log("info", "LSP", "后台休眠语言服务器", fmt.Sprintf("已休眠 %d 个 %s 会话以释放内存，切回窗口时将按需恢复", len(toClose), serverKey))
+	e.notifyChange()
+	return len(toClose)
+}
+
 // RestartLSP cleanly shuts down all running LSP entries for serverKey (e.g. "go")
 // across all workspace roots and build-tag views, releasing server heap memory,
 // and restarts the server on demand for currently focused documents.
@@ -1557,8 +1663,12 @@ func (e *Engine) RestartLSP(serverKey string) {
 	}
 	e.mu.Unlock()
 
-	for _, c := range toClose {
-		_ = c.Close()
+	if len(toClose) > 0 {
+		go func(clients []*lsp.Client) {
+			for _, c := range clients {
+				_ = c.Close()
+			}
+		}(toClose)
 	}
 	e.Log("info", "LSP", "已重启语言服务器", fmt.Sprintf("已关闭 %d 个 %s 会话以释放内存", len(toClose), serverKey))
 	for _, d := range wakeDocs {
