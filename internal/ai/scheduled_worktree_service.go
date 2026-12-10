@@ -43,6 +43,12 @@ func newWorkspaceTaskService(host *engine.Engine, broker *ApprovalBroker, req Tu
 var _ engine.Service = (*scheduledToolService)(nil)
 var _ engine.CodeActionApplier = (*scheduledToolService)(nil)
 
+// Both native MCP clients and direct model tools belong to the run that owns this service.
+func (s *scheduledToolService) RecordMCPCall(ctx context.Context, rec engine.MCPCallRecord) error {
+	rec.Source = "builtin-scheduled"
+	return s.Engine.RecordMCPCall(ctx, rec)
+}
+
 // MCP permission preflight and execution are separate IPC requests. Enforce the
 // interactive decision at the actual operation so direct calls receive it too.
 func (s *scheduledToolService) RequestMCPPermission(ctx context.Context, tool, risk, argsJSON string) error {

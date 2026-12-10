@@ -2,6 +2,7 @@ package ai
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -410,5 +411,67 @@ echo '{"type":"control_response","response":{"subtype":"success","request_id":"g
 	}
 	if cmds := b.CachedSlashCommands(); len(cmds) != 2 || cmds[1] != "my-skill" {
 		t.Fatalf("CachedSlashCommands = %v", cmds)
+	}
+}
+
+func TestInternalMCPGatewayConfigAndDirectToolAudit(t *testing.T) {
+	// 1. Claude CLI temp MCP config uses Streamable HTTP + internal token when gateway is live.
+	cfgPath, err := writeTempMCPConfig("/bin/gode", TurnRequest{PrimaryRoot: "/ws/my repo"}, "http://127.0.0.1:64345/mcp", "secret-tok-123")
+	if err != nil {
+		t.Fatalf("writeTempMCPConfig(http): %v", err)
+	}
+	defer os.Remove(cfgPath)
+	raw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		MCPServers map[string]struct {
+			Type    string            `json:"type"`
+			URL     string            `json:"url"`
+			Headers map[string]string `json:"headers"`
+			Command string            `json:"command"`
+		} `json:"mcpServers"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("parse temp mcp config: %v", err)
+	}
+	g := parsed.MCPServers["gode"]
+	if g.Type != "http" || !strings.HasPrefix(g.URL, "http://127.0.0.1:64345/mcp?workspace=") ||
+		g.Headers["X-Gode-Internal-Token"] != "secret-tok-123" || g.Headers["X-Gode-Source"] != "builtin-claude" {
+		t.Fatalf("unexpected HTTP temp MCP config: %+v", g)
+	}
+
+	// 2. Fallback to stdio when gatewayURL is empty.
+	stdioPath, err := writeTempMCPConfig("/bin/gode", TurnRequest{PrimaryRoot: "/ws/alpha"}, "", "")
+	if err != nil {
+		t.Fatalf("writeTempMCPConfig(stdio): %v", err)
+	}
+	defer os.Remove(stdioPath)
+	rawStdio, _ := os.ReadFile(stdioPath)
+	if !strings.Contains(string(rawStdio), `"/bin/gode"`) || !strings.Contains(string(rawStdio), `"--mcp"`) {
+		t.Fatalf("expected stdio fallback config, got:\n%s", string(rawStdio))
+	}
+
+	// 3. ACP candidates prefer HTTP gateway with internal headers + keep stdio fallback.
+	primary, kind, stdio := buildACPMCPServerCandidates("/bin/gode", TurnRequest{PrimaryRoot: "/ws/alpha"}, "http://127.0.0.1:64345/mcp", "tok-acp")
+	if kind != "http" || len(primary) != 1 || primary[0]["type"] != "http" || len(stdio) != 1 || stdio[0]["command"] != "/bin/gode" {
+		t.Fatalf("unexpected ACP MCP candidates: kind=%q primary=%+v stdio=%+v", kind, primary, stdio)
+	}
+
+	// 4. Direct OpenAI/Ollama tool execution records builtin-direct audit logs in Engine.
+	ws := t.TempDir()
+	eng, err := engine.New(ws, "gui")
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+	out, isErr, _, _ := executeDirectTool(context.Background(), eng, nil, TurnRequest{Mode: ModeAgent}, "workspace_roots", `{}`)
+	if isErr || !strings.Contains(out, filepath.Base(ws)) {
+		t.Fatalf("executeDirectTool(workspace_roots) = (%q, %v)", out, isErr)
+	}
+	logs := eng.MCPActivity()
+	if len(logs) == 0 || logs[0].Tool != "workspace_roots" || logs[0].Source != "builtin-direct" || logs[0].Status != "ok" {
+		t.Fatalf("expected builtin-direct audit entry in MCPActivity, got %+v", logs)
 	}
 }

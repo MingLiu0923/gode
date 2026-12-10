@@ -73,8 +73,8 @@ func TestHelperScheduledACPPermission(t *testing.T) {
 		reply := map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{}}
 		switch msg.Method {
 		case "initialize":
-			reply["result"] = map[string]any{"protocolVersion": 1}
-		case "session/new":
+			reply["result"] = map[string]any{"protocolVersion": 1, "agentCapabilities": map[string]bool{"loadSession": true}}
+		case "session/new", "session/load":
 			mode := "read-only"
 			if os.Getenv("GODE_TEST_SCHEDULE_ACP_VARIANT") == "missing" {
 				mode = "accept-edits"
@@ -195,6 +195,55 @@ func TestScheduledACPNativeEscalationAndPermanentGrantsAreDenied(t *testing.T) {
 			b, _ := json.Marshal(out)
 			if !strings.Contains(string(b), `"optionId":"`+tc.want+`"`) {
 				t.Fatalf("incorrect decision %s", b)
+			}
+		})
+	}
+}
+
+func TestACPResumeKeepsWorkspaceAndScheduleTransport(t *testing.T) {
+	const token = "fixture-gateway-token"
+	for _, kind := range []string{"interactive", "legacy", "dedicated"} {
+		t.Run(kind, func(t *testing.T) {
+			root := t.TempDir()
+			trace := filepath.Join(t.TempDir(), "acp.jsonl")
+			b := ACPBackend{Info: DiscoveredACP{ID: "acp:fixture", Name: "Fixture", Path: os.Args[0], Args: []string{"-test.run=^TestHelperScheduledACPPermission$"},
+				Env: map[string]string{"GODE_TEST_SCHEDULE_ACP_TRACE": trace}}}
+			b.SetGateway("http://127.0.0.1:12345/mcp", token)
+			defer b.Close()
+			req := TurnRequest{SessionID: "resuming", CLISessionID: "previous-cli-session", PrimaryRoot: root}
+			want := "http"
+			switch kind {
+			case "legacy":
+				req.legacyScheduledMCP = true
+				want = "stdio"
+			case "dedicated":
+				req.requireMCPAttach = true
+				req.mcpAttachRoot = filepath.Join(t.TempDir(), "endpoint")
+				want = "stdio"
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			proc, resumed, err := b.ensureSessionProc(ctx, req)
+			if err != nil || !resumed || proc.mcpTransport != want {
+				t.Fatalf("resume: got resumed=%v, error=%v", resumed, err)
+			}
+			raw, err := os.ReadFile(trace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Contains(raw, []byte(`"method":"session/load"`)) || !bytes.Contains(raw, []byte(req.CLISessionID)) {
+				t.Fatal("original session was not resumed")
+			}
+			if bytes.Contains(raw, []byte(token)) != (kind == "interactive") || bytes.Contains(raw, []byte("--require-attach")) != req.requireMCPAttach {
+				t.Fatalf("wrong credentials or attachment for %s", kind)
+			}
+			if req.requireMCPAttach && !bytes.Contains(raw, []byte("endpoint")) {
+				t.Fatal("resume lost the task endpoint")
+			}
+			other := req
+			other.legacyScheduledMCP = !req.legacyScheduledMCP
+			if proc.matchesWorkspace(other) {
+				t.Fatal("running session shared across interactive and legacy policies")
 			}
 		})
 	}

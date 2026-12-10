@@ -617,7 +617,8 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				}
 			}
 
-			// Active Passenger MCP pill (only shown when AI agent is actively running or requesting permission!)
+			// Passenger MCP pill: active violet spinner when a tool/approval is in flight,
+			// or a quiet live port indicator when the global multi-window gateway is running.
 			if a.cfg.ModuleEnabled("mcp") && (a.eng.CurrentAgentTool() != "" || a.eng.PendingPermission() != nil) {
 				mcpBtn := ui.Row(c.Key("sb-mcp")).Height(26).Padding(0, 8).Gap(5).AlignItems(ui.Center).
 					Shrink(0).Radius(5).Background(p.AIViolet.Alpha(0.16)).Cursor(ui.CursorPointer).
@@ -625,6 +626,26 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				mcpBtn.Children(func() {
 					wincSpinner(c, 13, p.AIViolet)
 					ui.Text(c, "MCP").FontSize(12.5).Bold().TextColor(p.AIViolet).SingleLine()
+				})
+				if mcpBtn.Clicked() {
+					a.showBottom = true
+					a.bottomTab = bottomMCP
+				}
+			} else if a.cfg.ModuleEnabled("mcp") && a.mcpGateway != nil && a.mcpGateway.Port() > 0 {
+				winCnt := 1
+				if a.mcpGateway.Registry() != nil && a.mcpGateway.Registry().Count() > 0 {
+					winCnt = a.mcpGateway.Registry().Count()
+				}
+				tip := fmt.Sprintf(a.tr("全局 MCP 网关运行中：%s（已挂载 %d 个窗口，点击打开 MCP 控制台）",
+					"Global MCP gateway live: %s (%d window(s), click for MCP console)"), a.mcpGateway.URL(), winCnt)
+				mcpBtn := ui.Row(c.Key("sb-mcp-live")).Height(26).Padding(0, 7).Gap(5).AlignItems(ui.Center).
+					Shrink(0).Radius(5).Cursor(ui.CursorPointer).Transition(theme.HoverTransition()).Tooltip(tip)
+				if mcpBtn.Hovered() {
+					mcpBtn.Background(p.Hover)
+				}
+				mcpBtn.Children(func() {
+					ui.Box(c).Width(6).Height(6).Radius(3).Background(p.Success).Shrink(0)
+					ui.Textf(c, "MCP :%d", a.mcpGateway.Port()).FontSize(12).TextColor(p.TextMuted).FontFeatures("tnum").SingleLine()
 				})
 				if mcpBtn.Clicked() {
 					a.showBottom = true

@@ -24,6 +24,7 @@ import (
 	"gode/internal/git"
 	"gode/internal/keymap"
 	"gode/internal/lsp"
+	"gode/internal/mcpserver"
 	"gode/internal/theme"
 )
 
@@ -118,12 +119,17 @@ type diffTab struct {
 
 // App drives the Winc-Island MyGo native GUI backed by a live engine.Engine.
 type App struct {
-	eng               *engine.Engine
-	mcpLabel          string
-	onWorkspaceSwitch func(*engine.Engine)
-	onOpenNewWindow   func(string)
-	onWindowClosed    func()
-	onInstallCLI      func() (string, error)
+	eng                 *engine.Engine
+	mcpLabel            string
+	mcpGateway          *mcpserver.Gateway
+	mcpClients          []mcpserver.ClientStatus
+	mcpClientsCheckedAt time.Time
+	mcpLogSourceFilter  string // "", "external", "builtin"
+	mcpHomeDirOverride  string // optional test seam for client config detection/install
+	onWorkspaceSwitch   func(*engine.Engine)
+	onOpenNewWindow     func(string)
+	onWindowClosed      func()
+	onInstallCLI        func() (string, error)
 
 	cfgPath              string
 	cfg                  config.Settings
@@ -992,6 +998,7 @@ type RunOptions struct {
 	RestoreWorkspaces        []string
 	RestoredBackground       bool
 	SkipWindowSessionPersist bool
+	MCPGateway               *mcpserver.Gateway
 	OnWorkspaceSwitch        func(*engine.Engine)
 	OnOpenNewWindow          func(dir string)
 	OnWindowClosed           func()

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"gode/internal/dap"
 	"gode/internal/engine"
@@ -336,6 +337,27 @@ func executeDirectTool(
 	if svc == nil {
 		return "workspace engine is not available", true, 0, 0
 	}
+	start := time.Now()
+	defer func() {
+		status := "ok"
+		errMsg := ""
+		if isErr {
+			status = "error"
+			lower := strings.ToLower(output)
+			if strings.Contains(output, "拒绝") || strings.Contains(output, "拦截") || strings.Contains(lower, "denied") || strings.Contains(lower, "disabled") {
+				status = "denied"
+			}
+			errMsg = output
+		}
+		_ = svc.RecordMCPCall(context.Background(), engine.MCPCallRecord{
+			Tool:       meta.CanonicalName,
+			Args:       argsJSON,
+			DurationMs: time.Since(start).Milliseconds(),
+			Status:     status,
+			Source:     "builtin-direct",
+			Error:      errMsg,
+		})
+	}()
 	if (req.Mode == ModePlan || req.Mode == ModeAsk) && !meta.ReadOnly {
 		return fmt.Sprintf("tool %q is disabled in %s mode (read-only)", meta.CanonicalName, req.Mode), true, 0, 0
 	}

@@ -13,6 +13,27 @@ import (
 	"gode/internal/gotools"
 )
 
+func TestScheduledMCPActivityUsesOwningService(t *testing.T) {
+	host := testWorktreeEngine(t)
+	task := newWorkspaceTaskService(host, nil, TurnRequest{SessionID: "scheduled"})
+	t.Cleanup(task.stop)
+	ctx := context.Background()
+	call := engine.MCPCallRecord{Tool: "git_status", Status: "ok", Source: "external"}
+	if err := host.RecordMCPCall(ctx, call); err != nil {
+		t.Fatal(err)
+	}
+	for _, source := range []string{"external", "builtin-direct"} {
+		call.Source = source
+		if err := task.RecordMCPCall(ctx, call); err != nil {
+			t.Fatal(err)
+		}
+	}
+	log := host.MCPActivity()
+	if len(log) != 3 || log[0].Source != "builtin-scheduled" || log[1].Source != "builtin-scheduled" || log[2].Source != "external" {
+		t.Fatalf("incorrect MCP activity attribution: %+v", log)
+	}
+}
+
 func TestScheduledWorkspacePreservesBuffersAndChecksBothRenamePaths(t *testing.T) {
 	host := testWorktreeEngine(t)
 	second, _, err := host.AddWorkspaceRoot(t.TempDir())

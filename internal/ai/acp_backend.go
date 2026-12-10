@@ -32,6 +32,8 @@ type ACPProbeStatus struct {
 	AgentVersion string    `json:"agent_version,omitempty"`
 	ModelCount   int       `json:"model_count,omitempty"`
 	CurrentModel string    `json:"current_model,omitempty"`
+	MCPAttached  bool      `json:"mcp_attached,omitempty"`
+	MCPTransport string    `json:"mcp_transport,omitempty"` // "http", "stdio", or ""
 	Error        string    `json:"error,omitempty"`
 	ProbedAt     time.Time `json:"probed_at,omitempty"`
 }
@@ -42,6 +44,8 @@ type ACPProbeStatus struct {
 type ACPBackend struct {
 	Info           DiscoveredACP
 	GodeBinaryPath string
+	GatewayURL     string // live local HTTP MCP gateway URL
+	InternalToken  string // in-memory shared secret authenticating built-in sidebar callers
 	Broker         *ApprovalBroker
 
 	mu                  sync.Mutex
@@ -63,6 +67,20 @@ type ACPBackend struct {
 func (b *ACPBackend) ID() string        { return b.Info.ID }
 func (b *ACPBackend) Name() string      { return b.Info.Name }
 func (b *ACPBackend) Kind() BackendKind { return BackendACP }
+
+// SetGateway updates the live local HTTP MCP gateway credentials thread-safely.
+func (b *ACPBackend) SetGateway(url, token string) {
+	b.mu.Lock()
+	b.GatewayURL = url
+	b.InternalToken = token
+	b.mu.Unlock()
+}
+
+func (b *ACPBackend) gatewayConfig() (string, string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.GatewayURL, b.InternalToken
+}
 func (b *ACPBackend) Spec() DiscoveredACP {
 	cp := b.Info
 	cp.Args = append([]string(nil), b.Info.Args...)
@@ -145,6 +163,8 @@ func (b *ACPBackend) ProbeCapabilities(ctx context.Context, primaryRoot string) 
 		AgentVersion: proc.agentVersion,
 		ModelCount:   len(b.cachedModels),
 		CurrentModel: b.currentModel,
+		MCPAttached:  proc.mcpTransport != "",
+		MCPTransport: proc.mcpTransport,
 		ProbedAt:     time.Now(),
 	}
 	b.mu.Unlock()
@@ -381,6 +401,8 @@ func (b *ACPBackend) ensureSessionProc(ctx context.Context, req TurnRequest) (*a
 		AgentVersion: proc.agentVersion,
 		ModelCount:   len(b.cachedModels),
 		CurrentModel: b.currentModel,
+		MCPAttached:  proc.mcpTransport != "",
+		MCPTransport: proc.mcpTransport,
 		ProbedAt:     time.Now(),
 	}
 	b.mu.Unlock()
@@ -400,10 +422,11 @@ func (b *ACPBackend) dropSessionProc(sessionID string, proc *acpSessionProc) {
 
 func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*acpSessionProc, error) {
 	proc := &acpSessionProc{
-		backend:          b,
-		primaryRoot:      req.PrimaryRoot,
-		requireMCPAttach: req.requireMCPAttach,
-		mcpRoot:          req.mcpToolRoot(),
+		backend:            b,
+		primaryRoot:        req.PrimaryRoot,
+		requireMCPAttach:   req.requireMCPAttach,
+		legacyScheduledMCP: req.legacyScheduledMCP,
+		mcpRoot:            req.mcpToolRoot(),
 	}
 
 	client, err := startACPStdioClient(b.Info.Path, b.Info.Args, b.Info.Env, req.PrimaryRoot, proc.handleNotify, proc.handleRequest)
@@ -444,50 +467,64 @@ func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*ac
 	}
 	proc.agentVersion = initRes.AgentInfo.Version
 
-	mcpServers := buildACPMCPServers(b.GodeBinaryPath, req.mcpToolRoot(), req.requireMCPAttach)
-	if req.requireMCPAttach && len(mcpServers) == 0 {
+	gwURL, gwTok := b.gatewayConfig()
+	primaryMCP, primaryKind, stdioMCP := buildACPMCPServerCandidates(b.GodeBinaryPath, req, gwURL, gwTok)
+	if req.requireMCPAttach && len(primaryMCP) == 0 {
 		client.close()
 		return nil, fmt.Errorf("%s requires an attached workspace MCP server", b.Info.Name)
+	}
+
+	callWithMCPFallback := func(method string, baseParams map[string]any, out *acpSessionCreateResult) (string, error) {
+		tryWith := func(servers []map[string]any) error {
+			params := make(map[string]any, len(baseParams)+1)
+			for k, v := range baseParams {
+				params[k] = v
+			}
+			if len(servers) == 0 {
+				params["mcpServers"] = []any{}
+			} else {
+				params["mcpServers"] = servers
+			}
+			return client.call(initCtx, method, params, out)
+		}
+		if len(primaryMCP) > 0 {
+			if err := tryWith(primaryMCP); err == nil || req.requireMCPAttach {
+				return primaryKind, err
+			}
+		}
+		if len(stdioMCP) > 0 && primaryKind != "stdio" {
+			if err := tryWith(stdioMCP); err == nil {
+				return "stdio", nil
+			}
+		}
+		err := tryWith(nil)
+		return "", err
 	}
 
 	// Try session/load if resuming an existing ACP/Codex session and the agent supports it.
 	if sid := strings.TrimSpace(req.CLISessionID); sid != "" && proc.canLoadSession && !req.ForkCLISession {
 		var loadRes acpSessionCreateResult
-		loadErr := client.call(initCtx, "session/load", map[string]any{
-			"sessionId":  sid,
-			"cwd":        acpEffectiveCwd(req.PrimaryRoot),
-			"mcpServers": mcpServers,
+		transport, loadErr := callWithMCPFallback("session/load", map[string]any{
+			"sessionId": sid,
+			"cwd":       acpEffectiveCwd(req.PrimaryRoot),
 		}, &loadRes)
-		if loadErr != nil && len(mcpServers) > 0 && !req.requireMCPAttach {
-			loadErr = client.call(initCtx, "session/load", map[string]any{
-				"sessionId":  sid,
-				"cwd":        acpEffectiveCwd(req.PrimaryRoot),
-				"mcpServers": []any{},
-			}, &loadRes)
-		}
 		if loadErr == nil {
 			proc.acpSessionID = sid
 			if loadRes.SessionID != "" {
 				proc.acpSessionID = loadRes.SessionID
 			}
 			proc.resumedViaLoad = true
+			proc.mcpTransport = transport
 			b.ingestSessionMetadata(proc, loadRes)
 			return proc, nil
 		}
 	}
 
-	// Create a new ACP session (with automatic fallback to empty mcpServers if rejected).
+	// The same transport policy applies to both a resumed session and a new one.
 	var newRes acpSessionCreateResult
-	newErr := client.call(initCtx, "session/new", map[string]any{
-		"cwd":        acpEffectiveCwd(req.PrimaryRoot),
-		"mcpServers": mcpServers,
+	transport, newErr := callWithMCPFallback("session/new", map[string]any{
+		"cwd": acpEffectiveCwd(req.PrimaryRoot),
 	}, &newRes)
-	if newErr != nil && len(mcpServers) > 0 && !req.requireMCPAttach {
-		newErr = client.call(initCtx, "session/new", map[string]any{
-			"cwd":        acpEffectiveCwd(req.PrimaryRoot),
-			"mcpServers": []any{},
-		}, &newRes)
-	}
 	if newErr != nil {
 		client.close()
 		return nil, fmt.Errorf("%s 创建 ACP 会话失败: %w", b.Info.Name, newErr)
@@ -497,6 +534,7 @@ func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*ac
 		return nil, fmt.Errorf("%s 未返回有效的 ACP sessionId", b.Info.Name)
 	}
 	proc.acpSessionID = newRes.SessionID
+	proc.mcpTransport = transport
 	b.ingestSessionMetadata(proc, newRes)
 	return proc, nil
 }
@@ -923,27 +961,52 @@ func buildACPMCPServers(godeBin, primaryRoot string, requireAttach bool) []map[s
 	}
 }
 
+func buildACPMCPServerCandidates(godeBin string, req TurnRequest, gatewayURL, internalToken string) (primary []map[string]any, primaryKind string, stdio []map[string]any) {
+	primaryRoot := req.mcpToolRoot()
+	stdio = buildACPMCPServers(godeBin, primaryRoot, req.requireMCPAttach)
+	if req.useBuiltinMCPGateway() && strings.TrimSpace(gatewayURL) != "" && strings.TrimSpace(internalToken) != "" {
+		httpEntry := []map[string]any{
+			{
+				"type": "http",
+				"name": "gode",
+				"url":  buildGatewayWorkspaceURL(gatewayURL, primaryRoot),
+				"headers": []map[string]string{
+					{"name": "X-Gode-Internal-Token", "value": internalToken},
+					{"name": "X-Gode-Source", "value": "builtin-acp"},
+				},
+			},
+		}
+		return httpEntry, "http", stdio
+	}
+	if len(stdio) > 0 {
+		return stdio, "stdio", stdio
+	}
+	return nil, "", nil
+}
+
 // --- Active Session & Turn State ---
 
 type acpSessionProc struct {
-	requireMCPAttach bool
-	mcpRoot          string
-	supportsReadOnly bool
-	readOnlyOptionID string
-	backend          *ACPBackend
-	client           *acpStdioClient
-	primaryRoot      string
-	acpSessionID     string
-	currentModel     string
-	agentName        string
-	agentVersion     string
-	canLoadSession   bool
-	resumedViaLoad   bool
-	lastMode         string
-	lastCollabMode   string
-	lastModel        string
-	lastEffort       string
-	lastFastTier     string
+	requireMCPAttach   bool
+	legacyScheduledMCP bool
+	mcpRoot            string
+	supportsReadOnly   bool
+	readOnlyOptionID   string
+	backend            *ACPBackend
+	client             *acpStdioClient
+	primaryRoot        string
+	acpSessionID       string
+	currentModel       string
+	agentName          string
+	agentVersion       string
+	canLoadSession     bool
+	resumedViaLoad     bool
+	mcpTransport       string // actual transport attached to this session
+	lastMode           string
+	lastCollabMode     string
+	lastModel          string
+	lastEffort         string
+	lastFastTier       string
 
 	mu              sync.Mutex
 	activeTurn      *acpTurnState
@@ -951,7 +1014,7 @@ type acpSessionProc struct {
 }
 
 func (p *acpSessionProc) matchesWorkspace(req TurnRequest) bool {
-	return p.primaryRoot == req.PrimaryRoot && p.requireMCPAttach == req.requireMCPAttach &&
+	return p.primaryRoot == req.PrimaryRoot && p.requireMCPAttach == req.requireMCPAttach && p.legacyScheduledMCP == req.legacyScheduledMCP &&
 		(!req.requireMCPAttach || p.mcpRoot == req.mcpToolRoot())
 }
 

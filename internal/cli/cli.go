@@ -595,6 +595,7 @@ type windowRuntime struct {
 	mu     sync.Mutex
 	eng    *engine.Engine
 	ipcSrv *ipc.Server
+	mcpReg *mcpserver.WindowRegistry
 	closed bool
 }
 
@@ -609,7 +610,11 @@ func (w *windowRuntime) beginClose() (*ipc.Server, *engine.Engine) {
 	w.ipcSrv = nil
 	eng := w.eng
 	w.eng = nil
+	reg := w.mcpReg
 	w.mu.Unlock()
+	if reg != nil && eng != nil {
+		reg.Unregister(eng)
+	}
 	return srv, eng
 }
 
@@ -629,10 +634,15 @@ func (w *windowRuntime) close() {
 func (w *windowRuntime) rebindWorkspace(newEng *engine.Engine) {
 	w.mu.Lock()
 	oldSrv := w.ipcSrv
+	oldEng := w.eng
 	w.ipcSrv = nil
 	w.eng = newEng
+	reg := w.mcpReg
 	w.mu.Unlock()
 
+	if reg != nil {
+		reg.Replace(oldEng, newEng)
+	}
 	if oldSrv != nil {
 		_ = oldSrv.Close()
 	}
@@ -649,7 +659,7 @@ func (w *windowRuntime) rebindWorkspace(newEng *engine.Engine) {
 	}
 }
 
-func initWindowRuntime(rootDir string) (*windowRuntime, string, error) {
+func initWindowRuntime(rootDir string, mcpReg *mcpserver.WindowRegistry) (*windowRuntime, string, error) {
 	eng, err := engine.New(rootDir, "gui")
 	if err != nil {
 		return nil, "", err
@@ -667,7 +677,10 @@ func initWindowRuntime(rootDir string) (*windowRuntime, string, error) {
 	} else {
 		mcpLabel = "MCP: ready"
 	}
-	return &windowRuntime{eng: eng, ipcSrv: ipcSrv}, mcpLabel, nil
+	if mcpReg != nil {
+		mcpReg.Register(eng)
+	}
+	return &windowRuntime{eng: eng, ipcSrv: ipcSrv, mcpReg: mcpReg}, mcpLabel, nil
 }
 
 const shutdownCleanupTimeout = 2500 * time.Millisecond
@@ -676,6 +689,21 @@ func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []s
 	var rtMu sync.Mutex
 	var cleanupWG sync.WaitGroup
 	runtimes := map[*windowRuntime]bool{}
+
+	mcpReg := mcpserver.NewWindowRegistry()
+	var mcpGW *mcpserver.Gateway
+	if port := config.Load(config.DefaultPath()).EffectiveMCPPort(); port > 0 {
+		gw, gwErr := mcpserver.StartGateway(mcpReg, port)
+		if gwErr != nil {
+			log.Printf("mcp http/sse gateway start warning: %v", gwErr)
+		} else {
+			mcpGW = gw
+			if err := gw.PublishDiscoveryFile(""); err != nil {
+				log.Printf("mcp gateway discovery write warning: %v", err)
+			}
+		}
+	}
+
 	registerRT := func(rt *windowRuntime) {
 		rtMu.Lock()
 		runtimes[rt] = true
@@ -706,6 +734,9 @@ func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []s
 		closeRTAsync(rt)
 	}
 	cleanupAll := func() {
+		if mcpGW != nil {
+			_ = mcpGW.Close()
+		}
 		rtMu.Lock()
 		all := make([]*windowRuntime, 0, len(runtimes))
 		for rt := range runtimes {
@@ -744,13 +775,14 @@ func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []s
 		if godeui.FocusExistingWindow(dir) {
 			return
 		}
-		rt, mcpLabel, err := initWindowRuntime(dir)
+		rt, mcpLabel, err := initWindowRuntime(dir, mcpReg)
 		if err != nil {
 			log.Printf("open new window %q failed: %v", dir, err)
 			return
 		}
 		registerRT(rt)
 		godeui.OpenWorkspaceWindow(rt.eng, mcpLabel, godeui.RunOptions{
+			MCPGateway:        mcpGW,
 			OnWorkspaceSwitch: rt.rebindWorkspace,
 			OnOpenNewWindow:   openExtraWindow,
 			OnWindowClosed:    func() { cleanupRT(rt) },
@@ -758,11 +790,14 @@ func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []s
 		})
 	}
 
-	primaryRT, mcpLabel, err := initWindowRuntime(rootDir)
+	primaryRT, mcpLabel, err := initWindowRuntime(rootDir, mcpReg)
 	if err != nil {
 		log.Fatalf("init engine: %v", err)
 	}
 	registerRT(primaryRT)
+	if mcpGW != nil {
+		mcpLabel = fmt.Sprintf("MCP :%d", mcpGW.Port())
+	}
 
 	diffL, diffR := PendingDiffFiles()
 	opts := godeui.RunOptions{
@@ -773,6 +808,7 @@ func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []s
 		DiffRight:                diffR,
 		RestoreWorkspaces:        extraWorkspaces,
 		SkipWindowSessionPersist: skipWindowSessionPersist,
+		MCPGateway:               mcpGW,
 		OnWorkspaceSwitch:        primaryRT.rebindWorkspace,
 		OnOpenNewWindow:          openExtraWindow,
 		OnWindowClosed:           func() { cleanupRT(primaryRT) },

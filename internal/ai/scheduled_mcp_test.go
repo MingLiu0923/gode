@@ -11,16 +11,19 @@ import (
 )
 
 func TestScheduledMCPArgsForCLIBackends(t *testing.T) {
+	const gateway, token = "http://127.0.0.1:12345/mcp", "test-internal-token"
 	for _, strict := range []bool{false, true} {
+		req := TurnRequest{PrimaryRoot: "/test/worktree", legacyScheduledMCP: !strict, requireMCPAttach: strict}
 		want := []string{"--mcp", "/test/worktree"}
 		if strict {
-			want = []string{"--mcp", "--require-attach", "/test/worktree"}
+			req.mcpAttachRoot = "/test/dedicated-endpoint"
+			want = []string{"--mcp", "--require-attach", req.mcpAttachRoot}
 		}
-		servers := buildACPMCPServers("/bin/gode", "/test/worktree", strict)
-		if len(servers) != 1 || !slices.Equal(servers[0]["args"].([]string), want) {
+		servers, kind, _ := buildACPMCPServerCandidates("/bin/gode", req, gateway, token)
+		if kind != "stdio" || len(servers) != 1 || servers[0]["headers"] != nil || !slices.Equal(servers[0]["args"].([]string), want) {
 			t.Fatalf("ACP server args: %v", servers)
 		}
-		path, err := writeTempMCPConfig("/bin/gode", "/test/worktree", strict)
+		path, err := writeTempMCPConfig("/bin/gode", req, gateway, token)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -35,7 +38,7 @@ func TestScheduledMCPArgsForCLIBackends(t *testing.T) {
 		if err := json.Unmarshal(raw, &cfg); err != nil {
 			t.Fatal(err)
 		}
-		if !slices.Equal(cfg.MCPServers["gode"].Args, want) {
+		if !slices.Equal(cfg.MCPServers["gode"].Args, want) || strings.Contains(string(raw), token) {
 			t.Fatalf("Claude MCP config: %s", raw)
 		}
 		if got := slices.Contains(BuildClaudeArgs(TurnRequest{requireMCPAttach: strict}, path, ""), "--strict-mcp-config"); got != strict {
@@ -48,6 +51,7 @@ func TestScheduledACPRejectsUnguardedFallbackAndWarmSession(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	b := ACPBackend{Info: DiscoveredACP{ID: "acp:test", Name: "Test", Path: os.Args[0], Args: []string{"-test.run=^TestHelperACPServer$"}, Env: map[string]string{"GO_WANT_ACP_HELPER": "1", "GODE_TEST_ACP_REJECT_MCP": "1"}}}
+	b.SetGateway("http://127.0.0.1:12345/mcp", "test-token")
 	defer b.Close()
 	ws := t.TempDir()
 	if err := b.ProbeCapabilities(ctx, ws); err != nil {
