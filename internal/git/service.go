@@ -103,52 +103,233 @@ type StatusSnapshot struct {
 	Ignored   map[string]bool
 }
 
+var (
+	repoIndexLocksMu sync.Mutex
+	repoIndexLocks   = map[string]chan struct{}{}
+)
+
+func repoIndexLockChan(root string) chan struct{} {
+	key := filepath.Clean(strings.TrimSpace(root))
+	if abs, err := filepath.Abs(key); err == nil {
+		key = filepath.Clean(abs)
+	}
+	repoIndexLocksMu.Lock()
+	defer repoIndexLocksMu.Unlock()
+	ch, ok := repoIndexLocks[key]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		repoIndexLocks[key] = ch
+	}
+	return ch
+}
+
+func acquireRepoIndexLock(ctx context.Context, root string) (func(), error) {
+	ch := repoIndexLockChan(root)
+	select {
+	case ch <- struct{}{}:
+		return func() { <-ch }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func gitSubcommand(args []string) (sub, firstArg string) {
+	skipNext := false
+	for _, a := range args {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if sub == "" {
+			switch a {
+			case "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env":
+				skipNext = true
+				continue
+			}
+			if strings.HasPrefix(a, "-") {
+				continue
+			}
+			sub = a
+			continue
+		}
+		if !strings.HasPrefix(a, "-") {
+			firstArg = a
+			break
+		}
+	}
+	return sub, firstArg
+}
+
+// isIndexWriteCommand reports whether the Git subcommand mutates .git/index
+// (and therefore requires exclusive access to .git/index.lock).
+func isIndexWriteCommand(args []string) bool {
+	sub, firstArg := gitSubcommand(args)
+	switch sub {
+	case "add", "checkout", "switch", "restore", "reset", "clean", "rm", "mv",
+		"commit", "merge", "rebase", "cherry-pick", "revert", "pull",
+		"apply", "am", "update-index", "read-tree", "write-tree":
+		return true
+	case "stash":
+		return firstArg != "list" && firstArg != "show"
+	default:
+		return false
+	}
+}
+
+// isReadOnlyGitCommand reports whether the Git invocation is strictly read-only
+// and should set GIT_OPTIONAL_LOCKS=0 so Git never opportunistically creates
+// .git/index.lock (for example, during background `git status` or `git diff`).
+func isReadOnlyGitCommand(args []string) bool {
+	sub, firstArg := gitSubcommand(args)
+	switch sub {
+	case "status", "diff", "log", "show", "ls-files", "rev-parse", "rev-list",
+		"for-each-ref", "blame", "symbolic-ref", "show-ref", "merge-base",
+		"cat-file", "ls-tree", "diff-tree", "check-ignore", "describe",
+		"shortlog", "name-rev", "grep", "ls-remote":
+		return true
+	case "stash":
+		return firstArg == "list" || firstArg == "show"
+	case "worktree":
+		return firstArg == "list"
+	case "reflog":
+		return firstArg == "" || firstArg == "show"
+	case "remote":
+		return firstArg == ""
+	case "config":
+		for _, a := range args {
+			if a == "--get" || a == "--get-all" || a == "--list" || a == "-l" {
+				return true
+			}
+		}
+		return false
+	case "branch", "tag":
+		if firstArg == "" {
+			return true
+		}
+		for _, a := range args {
+			if a == "--list" || a == "-l" {
+				return true
+			}
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func isIndexLockConflict(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "index.lock") &&
+		(strings.Contains(lower, "file exists") || strings.Contains(lower, "unable to create"))
+}
+
+func withEnvKV(base []string, key, val string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(base)+1)
+	for _, kv := range base {
+		if strings.HasPrefix(kv, prefix) {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, prefix+val)
+}
+
+func configureGitCmdCancel(cmd *exec.Cmd, isWrite bool) {
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		// Send interrupt first so git can cleanly remove lock files before exit.
+		if err := cmd.Process.Signal(os.Interrupt); err != nil {
+			return cmd.Process.Kill()
+		}
+		return nil
+	}
+	if isWrite {
+		cmd.WaitDelay = 1500 * time.Millisecond
+	} else {
+		cmd.WaitDelay = 300 * time.Millisecond
+	}
+}
+
 func (r *Repo) run(ctx context.Context, args ...string) (string, error) {
 	return r.runWithEnv(ctx, nil, args...)
 }
 
 func (r *Repo) runWithEnv(ctx context.Context, extraEnv []string, args ...string) (string, error) {
-	if ctx == nil {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-	}
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", r.root}, args...)...)
-	if len(extraEnv) > 0 {
-		cmd.Env = append(os.Environ(), extraEnv...)
-	}
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			msg = err.Error()
-		}
-		return stdout.String(), fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
-	}
-	return stdout.String(), nil
+	return r.execGit(ctx, "", extraEnv, args...)
 }
 
 func (r *Repo) runWithStdin(ctx context.Context, stdin string, args ...string) (string, error) {
+	return r.execGit(ctx, stdin, nil, args...)
+}
+
+func (r *Repo) execGit(ctx context.Context, stdin string, extraEnv []string, args ...string) (string, error) {
 	if ctx == nil {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 	}
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", r.root}, args...)...)
-	cmd.Stdin = strings.NewReader(stdin)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
+
+	readOnly := isReadOnlyGitCommand(args)
+	indexWrite := isIndexWriteCommand(args)
+
+	if indexWrite {
+		unlock, err := acquireRepoIndexLock(ctx, r.root)
+		if err != nil {
+			return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+		}
+		defer unlock()
+	}
+
+	env := os.Environ()
+	if len(extraEnv) > 0 {
+		env = append(env, extraEnv...)
+	}
+	if readOnly {
+		env = withEnvKV(env, "GIT_OPTIONAL_LOCKS", "0")
+	}
+
+	retryDelays := []time.Duration{60 * time.Millisecond, 120 * time.Millisecond, 200 * time.Millisecond, 300 * time.Millisecond}
+	maxAttempts := 1
+	if indexWrite {
+		maxAttempts = 1 + len(retryDelays)
+	}
+
+	fullArgs := append([]string{"-C", r.root}, args...)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		cmd := exec.CommandContext(ctx, "git", fullArgs...)
+		cmd.Env = env
+		if stdin != "" {
+			cmd.Stdin = strings.NewReader(stdin)
+		}
+		configureGitCmdCancel(cmd, indexWrite)
+
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		if err == nil {
+			return stdout.String(), nil
+		}
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
 			msg = err.Error()
 		}
+		if indexWrite && attempt < len(retryDelays) && isIndexLockConflict(msg) && ctx.Err() == nil {
+			timer := time.NewTimer(retryDelays[attempt])
+			select {
+			case <-timer.C:
+				continue
+			case <-ctx.Done():
+				timer.Stop()
+				return stdout.String(), fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
+			}
+		}
 		return stdout.String(), fmt.Errorf("git %s: %s", strings.Join(args, " "), msg)
 	}
-	return stdout.String(), nil
+	return "", nil
 }
 
 // gitDir resolves the repository's .git directory (handling linked worktrees accurately).
@@ -283,7 +464,7 @@ func (r *Repo) Status(ctx context.Context) StatusSnapshot {
 	statusWG.Add(3)
 	go func() {
 		defer statusWG.Done()
-		out, err = r.run(ctx, "-c", "core.quotepath=false", "status", "--porcelain=v2", "--branch", "--ignored=matching")
+		out, err = r.run(ctx, "--no-optional-locks", "-c", "core.quotepath=false", "status", "--porcelain=v2", "--branch", "--ignored=matching")
 	}()
 	go func() {
 		defer statusWG.Done()

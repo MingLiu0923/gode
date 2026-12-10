@@ -31,6 +31,30 @@ func runGitForUI(t *testing.T, dir string, args ...string) {
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git %v failed: %v\n%s", args, err, out)
 	}
+	// Ensure non-bare test repositories always carry explicit local user.name/email
+	// so app-initiated git commit/amend/rebase/stash commands succeed on clean
+	// Linux and Windows CI runners without global git config.
+	if len(args) > 0 && args[0] == "init" {
+		bare := false
+		for _, a := range args[1:] {
+			if a == "--bare" {
+				bare = true
+				break
+			}
+		}
+		if !bare {
+			for _, cfg := range [][]string{
+				{"config", "user.name", "Tester"},
+				{"config", "user.email", "test@example.com"},
+			} {
+				c := exec.Command("git", cfg...)
+				c.Dir = dir
+				if out, err := c.CombinedOutput(); err != nil {
+					t.Fatalf("git %v failed: %v\n%s", cfg, err, out)
+				}
+			}
+		}
+	}
 }
 
 func TestBranchPickerTreeSelectsWithoutCheckoutAndOpensActions(t *testing.T) {
@@ -1146,23 +1170,36 @@ func TestUsagesModalAndPanelVirtualizationAndLazyPreview(t *testing.T) {
 		t.Fatalf("expected filtered row caller_0777.go to be rendered")
 	}
 
-	// Docked bottom usages panel: virtualizes 2,000 rows AND lazily loads context preview for row 0.
+	// Docked bottom usages panel: virtualizes 2,000 rows in BOTH directory-tree mode and flat mode,
+	// AND lazily loads context preview for row 0.
 	app.usagesOpen = false
 	app.usagesQuery = ""
 	app.usagesSelIdx = 0
 	app.usagesPanelScroll.Y = 0
 	app.showBottom = true
 	app.bottomTab = bottomUsages
+	app.cfg.UsagesGroupByDir = true
 	tt.Frame()
 
-	if !tt.HasText("pkg/caller_0000.go:5") {
-		t.Fatalf("expected docked usages panel to render top row pkg/caller_0000.go:5")
+	if !tt.HasText("pkg") || !tt.HasText("caller_0000.go") {
+		t.Fatalf("expected docked usages panel in directory-tree mode to render compacted dir pkg and caller_0000.go")
 	}
-	if tt.HasText("pkg/caller_1200.go") {
-		t.Fatalf("expected docked usages panel to virtualize off-screen row caller_1200.go")
+	if tt.HasText("caller_1200.go") {
+		t.Fatalf("expected docked usages panel directory-tree mode to virtualize off-screen row caller_1200.go")
 	}
 	if !tt.HasText("// before-context-line") || !tt.HasText("// after-context-line") {
 		t.Fatalf("expected usagePreviewPane to lazily load surrounding context lines from disk")
+	}
+
+	// Switch to flat mode via toggle and confirm flat virtualization works identically.
+	app.cfg.UsagesGroupByDir = false
+	app.usagesPanelScroll.Y = 0
+	tt.Frame()
+	if !tt.HasText("pkg/caller_0000.go:5") {
+		t.Fatalf("expected docked usages panel in flat mode to render top row pkg/caller_0000.go:5")
+	}
+	if tt.HasText("pkg/caller_1200.go") {
+		t.Fatalf("expected docked usages panel in flat mode to virtualize off-screen row caller_1200.go")
 	}
 
 	// navChoicesModal also virtualizes large implementation lists.

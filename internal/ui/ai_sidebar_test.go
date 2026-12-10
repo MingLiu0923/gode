@@ -1006,6 +1006,8 @@ func TestEditorInlineAIEditFIMAndGitAICommit(t *testing.T) {
 		}
 	}
 	runGit("init")
+	runGit("config", "user.name", "Tester")
+	runGit("config", "user.email", "test@example.com")
 	runGit("add", "go.mod", "main.go")
 	runGit("commit", "-m", "chore: init")
 

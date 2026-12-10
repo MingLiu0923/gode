@@ -100,15 +100,15 @@ func (r *Repo) NumStat(ctx context.Context) (staged map[string]LineStat, unstage
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		stagedOut, stagedErr = r.run(ctx, "-c", "core.quotepath=false", "diff", "--cached", "--numstat", "-z")
+		stagedOut, stagedErr = r.run(ctx, "--no-optional-locks", "-c", "core.quotepath=false", "diff", "--cached", "--numstat", "-z")
 	}()
 	go func() {
 		defer wg.Done()
-		unstagedOut, unstagedErr = r.run(ctx, "-c", "core.quotepath=false", "diff", "--numstat", "-z")
+		unstagedOut, unstagedErr = r.run(ctx, "--no-optional-locks", "-c", "core.quotepath=false", "diff", "--numstat", "-z")
 	}()
 	go func() {
 		defer wg.Done()
-		lsOut, lsErr = r.run(ctx, "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z")
+		lsOut, lsErr = r.run(ctx, "--no-optional-locks", "-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard", "-z")
 	}()
 	wg.Wait()
 
@@ -241,7 +241,7 @@ func (r *Repo) FileDiffWithOptions(ctx context.Context, relPath string, staged b
 	if ctxLines <= 0 {
 		ctxLines = 3
 	}
-	args := []string{"-c", "core.quotepath=false", "diff", fmt.Sprintf("-U%d", ctxLines), "--no-color"}
+	args := []string{"--no-optional-locks", "-c", "core.quotepath=false", "diff", fmt.Sprintf("-U%d", ctxLines), "--no-color"}
 	if opts.IgnoreWhitespace {
 		args = append(args, "-w")
 	}
@@ -287,7 +287,7 @@ func (r *Repo) FileDiffWithOptions(ctx context.Context, relPath string, staged b
 // changes (falling back to short status + untracked file summaries when untracked
 // files are the only working-tree changes), useful for AI Commit Message generation.
 func (r *Repo) RawDiff(ctx context.Context, staged bool) (string, error) {
-	args := []string{"-c", "core.quotepath=false", "diff", "-U3", "--no-color"}
+	args := []string{"--no-optional-locks", "-c", "core.quotepath=false", "diff", "-U3", "--no-color"}
 	if staged {
 		args = append(args, "--cached")
 	}
@@ -341,7 +341,7 @@ func (r *Repo) RawDiff(ctx context.Context, staged bool) (string, error) {
 // AllChangesDiff returns parsed per-file diffs for all staged or unstaged changes
 // (including untracked files when staged == false), suitable for unified multi-file diff tabs.
 func (r *Repo) AllChangesDiff(ctx context.Context, staged bool, ignoreWS bool) ([]FileDiffData, error) {
-	args := []string{"-c", "core.quotepath=false", "diff", "-U3", "--no-color"}
+	args := []string{"--no-optional-locks", "-c", "core.quotepath=false", "diff", "-U3", "--no-color"}
 	if ignoreWS {
 		args = append(args, "-w")
 	}

@@ -189,6 +189,7 @@ type App struct {
 	draggingGitLog  bool
 	gitLogMax       bool
 	gitLogDetailW   float32
+	gitLogBranchW   float32
 	page            int // 0 = Editor, 1 = Changes (Diff)
 	diffLayout      int // 0 = Split, 1 = Unified
 
@@ -287,6 +288,10 @@ type App struct {
 	usagesScrollToSel   bool
 	usagesPanelScroll   ui.ScrollState
 	usagesPanelHandle   ui.Handle
+	usagesRowHandle     ui.Handle
+	usagesListWidth     float32
+	usagesDraggingSash  bool
+	usagesCollapsed     map[string]bool
 	usagesAnchor        popupAnchor
 	usagesCache         usagesFilterCache
 	usagePreviewCache   usagePreviewCache
@@ -314,6 +319,15 @@ type App struct {
 	lspInstallMu        sync.Mutex
 	lspInstalls         map[string]*lspInstallTask
 	lspInstallFunc      func(context.Context, string, func(lsp.InstallProgress)) (*lsp.InstallResult, error)
+	goplsRSSBytes       int64
+	goplsProcCount      int
+	goplsRSSCheckedAt   time.Time
+	goplsRSSFetching    bool
+	lspScopeOpen        bool
+	lspScopeDirs        []lspScopeDirEntry
+	lspScopeSelected    map[string]bool
+	lspExcludeInput     string
+	lspExcludeSynced    bool
 	themeImportErr      string
 	themeImportNote     string
 	newThemeNameInput   string
@@ -537,6 +551,15 @@ type App struct {
 	gitDiffFocusHunk   int
 	diffUndoStack      []diffUndoEntry
 	diffRedoStack      []diffUndoEntry
+	fsUndoSeq          uint64
+	fsUndoStack        []fsUndoEntry
+	fsRedoStack        []fsUndoEntry
+	lastFSActionAt     time.Time
+	lastTextUndoAt     time.Time
+	pendingFocusTree   bool
+	treeClipPaths      []string
+	treeClipCut        bool
+	closedTabs         []string
 	gitBlameByFile     map[string][]git.BlameLine
 	gitBlameLoading    map[string]bool
 	conflictsModalOpen bool
@@ -598,6 +621,7 @@ func newApp(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit bool) *App {
 		bottomTab:             bottomTerminal,
 		gitLogHeight:          330,
 		gitLogDetailW:         320,
+		gitLogBranchW:         212,
 		diffLayout:            diffLayout,
 		mdPreviewMode:         cfg.EffectiveMarkdownMode(),
 		settingsPage:          "general",
@@ -624,7 +648,7 @@ func newApp(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit bool) *App {
 	}
 	eng.SetGUIAttached(true)
 	eng.SetMCPPolicy(cfg.MCPMode, false)
-	eng.ConfigureLSPs(cfg.BuildLSPConfigs())
+	eng.ConfigureLSPs(cfg.BuildLSPConfigsForWorkspace(eng.RootDir()))
 	a.applyFormatterConfig(eng)
 	a.initAI()
 	config.RecordRecentWorkspace(&a.cfg, eng.RootDir())
@@ -731,7 +755,7 @@ func (a *App) restoreSession() bool {
 		if _, err := os.Stat(abs); err != nil {
 			continue
 		}
-		if tab, err := a.ensureTab(abs); err == nil {
+		if tab, err := a.ensureTabDeferredLSP(abs); err == nil {
 			if !slices.Contains(a.openOrder, tab.doc.AbsPath) {
 				a.openOrder = append(a.openOrder, tab.doc.AbsPath)
 			}
@@ -788,6 +812,9 @@ func (a *App) restoreSession() bool {
 	}
 	if a.activeAbs != "" {
 		a.syncGitRootForAbsPath(a.activeAbs)
+		a.recordTabVisit(a.activeAbs)
+	} else {
+		a.syncLSPHotTabs()
 	}
 	return true
 }
@@ -1236,11 +1263,22 @@ func (a *App) openFilePreview(path string) {
 		a.syncGitRootForAbsPath(abs)
 		return
 	}
-	// Replace existing unmodified provisional tab in-place if present.
+	// Replace existing unmodified provisional tab in-place if present, closing the
+	// replaced document in Engine/LSP so single-clicking files never leaks gopls buffers.
 	if a.provisionalAbs != "" {
-		if prev, ok := a.tabs[a.provisionalAbs]; ok && !prev.doc.Buffer.Modified() {
-			if idx := slices.Index(a.openOrder, a.provisionalAbs); idx >= 0 {
+		oldProv := a.provisionalAbs
+		if prev, ok := a.tabs[oldProv]; ok && !prev.doc.Buffer.Modified() {
+			if idx := slices.Index(a.openOrder, oldProv); idx >= 0 {
 				a.openOrder[idx] = abs
+				if oldProv != abs && oldProv != a.splitAbs && !slices.Contains(a.splitOpenOrder, oldProv) {
+					delete(a.tabs, oldProv)
+					if mIdx := slices.Index(a.tabMRU, oldProv); mIdx >= 0 {
+						a.tabMRU = slices.Delete(a.tabMRU, mIdx, mIdx+1)
+					}
+					if a.eng != nil {
+						a.eng.CloseDocument(oldProv)
+					}
+				}
 				a.provisionalAbs = abs
 				a.activeAbs = abs
 				a.recordTabVisit(abs)
@@ -1280,11 +1318,13 @@ func (a *App) openInSplit(path string) {
 	a.splitOpen = true
 	a.activeDiffKey = ""
 	a.page = 0
+	a.syncLSPHotTabs()
 }
 
 func (a *App) toggleSplitPane() {
 	if a.splitOpen {
 		a.splitOpen = false
+		a.syncLSPHotTabs()
 		return
 	}
 	// Pick a smart default right-pane file: sibling _test.go / impl file if present, else active file.
@@ -1331,6 +1371,7 @@ func (a *App) closeTab(absPath string) {
 		return
 	}
 	a.openOrder = slices.Delete(a.openOrder, idx, idx+1)
+	a.recordClosedTab(absPath)
 	if mIdx := slices.Index(a.tabMRU, absPath); mIdx >= 0 {
 		a.tabMRU = slices.Delete(a.tabMRU, mIdx, mIdx+1)
 	}
@@ -1347,10 +1388,27 @@ func (a *App) closeTab(absPath string) {
 			a.activeAbs = a.openOrder[idx]
 		}
 	}
+	a.syncLSPHotTabs()
 }
 
 func (a *App) ensureTab(path string) (*editorTab, error) {
-	doc, err := a.eng.GetOrOpenDocument(path)
+	return a.ensureTabWithMode(path, false)
+}
+
+func (a *App) ensureTabDeferredLSP(path string) (*editorTab, error) {
+	return a.ensureTabWithMode(path, true)
+}
+
+func (a *App) ensureTabWithMode(path string, deferLSP bool) (*editorTab, error) {
+	var (
+		doc *engine.Document
+		err error
+	)
+	if deferLSP {
+		doc, err = a.eng.GetOrOpenDocumentDeferredLSP(path)
+	} else {
+		doc, err = a.eng.GetOrOpenDocument(path)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -1432,6 +1490,32 @@ func (a *App) bindEditorCallbacks(tab *editorTab) {
 
 func (a *App) bindEditorCallbacksForState(tab *editorTab, st *editor.State) {
 	doc := tab.doc
+
+	st.OnInput = func(ev ui.InputEvent) bool {
+		isUndo := (ev.Kind == ui.InputCommand && ev.Text == "undo") ||
+			(ev.Kind == ui.InputKeyDown && ev.Mods == ui.Cmd && ev.Key == ui.KeyZ)
+		isRedo := (ev.Kind == ui.InputCommand && ev.Text == "redo") ||
+			(ev.Kind == ui.InputKeyDown && ev.Mods == ui.Cmd|ui.Shift && ev.Key == ui.KeyZ) ||
+			(ui.Cmd == ui.Ctrl && ev.Kind == ui.InputKeyDown && ev.Mods == ui.Ctrl && ev.Key == ui.KeyY)
+		if isUndo {
+			if doc.Buffer != nil && doc.Buffer.CanUndo() {
+				a.lastTextUndoAt = time.Now()
+				return false
+			}
+			if !ev.Repeat && a.canFallbackEditorFSUndo(doc) {
+				return a.undoWorkspaceFS()
+			}
+		} else if isRedo {
+			if doc.Buffer != nil && doc.Buffer.CanRedo() {
+				a.lastTextUndoAt = time.Now()
+				return false
+			}
+			if !ev.Repeat && a.canFallbackEditorFSRedo(doc) {
+				return a.redoWorkspaceFS()
+			}
+		}
+		return false
+	}
 
 	st.OnCompletion = func(r editor.CompletionRequest) {
 		go func() {
@@ -2099,6 +2183,14 @@ func (a *App) cleanupPerAppCaches() {
 			st.refreshCancel()
 			st.refreshCancel = nil
 		}
+		if st.stage2Cancel != nil {
+			st.stage2Cancel()
+			st.stage2Cancel = nil
+		}
+		st.refreshRunning = false
+		st.refreshStage1Done = false
+		st.refreshPending = false
+		st.refreshRepo = nil
 		if st.searchTimer != nil {
 			st.searchTimer.Stop()
 			st.searchTimer = nil
@@ -2174,6 +2266,14 @@ func (a *App) stopAllTimers() {
 			st.refreshCancel()
 			st.refreshCancel = nil
 		}
+		if st.stage2Cancel != nil {
+			st.stage2Cancel()
+			st.stage2Cancel = nil
+		}
+		st.refreshRunning = false
+		st.refreshStage1Done = false
+		st.refreshPending = false
+		st.refreshRepo = nil
 		if st.watcherRefreshTimer != nil {
 			st.watcherRefreshTimer.Stop()
 			st.watcherRefreshTimer = nil
@@ -3402,14 +3502,37 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	if triggered(keymap.ActionVcsPush) && a.gitStatus.IsRepo {
 		a.openGitPushDialog("")
 	}
-	// Diff View Undo / Redo (⌘Z / ⇧⌘Z when a non-editable Diff tab or zero-diff CTA is active).
-	// When IDEA live-editable editor.DiffView is active, let the focused editor handle ⌘Z / ⇧⌘Z natively.
-	if (a.activeDiffKey != "" || a.page == 1) && !a.hasBlockingModal() && !a.isDiffTabEditableActive(a.activeDiffTab()) {
-		if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyZ) {
-			a.redoDiffOpKey(a.activeDiffTab(), c.ShortcutRepeated())
-		} else if c.Shortcut(ui.Cmd, ui.KeyZ) {
-			a.undoDiffOpKey(a.activeDiffTab(), c.ShortcutRepeated())
+	// Global Undo / Redo (⌘Z / ⇧⌘Z):
+	// 1. Non-editable Diff tab active -> Diff stage/revert Undo/Redo.
+	// 2. When no code editor (HandleInput) is focused -> Workspace FS Undo/Redo
+	//    (reverses/re-applies accidental folder/file drag moves, renames, creates, duplicates, and pastes).
+	//    Note: We intentionally do NOT register window c.Shortcut(⌘Z/⇧⌘Z) while a code editor is
+	//    focused because MyGo's rt.claimed(k) would intercept keys before editor.View's HandleInput;
+	//    instead, st.OnInput handles editor-focused fallback seamlessly when !Buffer.CanUndo()/CanRedo().
+	if !a.hasBlockingModal() {
+		editorFocused := (tab != nil && tab.editor != nil && tab.editor.Focused()) ||
+			(a.splitOpen && a.splitEditor != nil && a.splitEditor.Focused()) ||
+			a.isDiffTabEditableActive(a.activeDiffTab())
+		if (a.activeDiffKey != "" || a.page == 1) && !a.isDiffTabEditableActive(a.activeDiffTab()) {
+			if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyZ) {
+				a.redoDiffOpKey(a.activeDiffTab(), c.ShortcutRepeated())
+			} else if c.Shortcut(ui.Cmd, ui.KeyZ) {
+				a.undoDiffOpKey(a.activeDiffTab(), c.ShortcutRepeated())
+			}
+		} else if !editorFocused {
+			if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyZ) && !c.ShortcutRepeated() {
+				a.redoWorkspaceFS()
+			} else if c.Shortcut(ui.Cmd, ui.KeyZ) && !c.ShortcutRepeated() {
+				a.undoWorkspaceFS()
+			}
 		}
+	}
+	// Save All modified tabs (⇧⌘S) & Reopen Last Closed Tab (⌥⇧⌘T)
+	if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyS) {
+		a.saveAllTabs()
+	}
+	if c.Shortcut(ui.Alt|ui.Cmd|ui.Shift, ui.KeyT) {
+		a.reopenLastClosedTab()
 	}
 	// Move active tab left / right (⇧⌘[ / ⇧⌘])
 	if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyBracketLeft) && tab != nil {
@@ -4111,6 +4234,9 @@ func (a *App) view(c *ui.Context) {
 	if a.settingsOpen {
 		a.settingsModal(c, p)
 	}
+	if a.lspScopeOpen {
+		a.lspScopeModal(c, p)
+	}
 	if a.dirtyCloseOpen {
 		a.dirtyCloseModal(c, p)
 	}
@@ -4197,7 +4323,7 @@ func (a *App) workspaceColumn(c *ui.Context, p theme.Palette, tab *editorTab, ef
 	if a.draggingBottom || winHidden {
 		trans = theme.NoTransition()
 	}
-	ui.Column(c.Key("ws-dock-bottom")).Fill().Children(func() {
+	ui.Column(c.Key("ws-dock-bottom")).Fill().Clip().Children(func() {
 		if !(a.showBottom && a.panelMax) {
 			ui.Box(c.Key("editor-island")).Grow(1).MinHeight(0).FillWidth().Children(func() {
 				a.editorIslandCard(c, p, tab)

@@ -50,8 +50,14 @@ func TestDefaultGoplsSettingsIncludesFiltersAndBuildFlags(t *testing.T) {
 	if !ok || !slices.Equal(flags, []string{"-mod=readonly"}) {
 		t.Fatalf("unexpected buildFlags: %#v", opts["buildFlags"])
 	}
-	if opts["diagnosticsDelay"] != "400ms" {
+	if opts["diagnosticsDelay"] != "1s" {
 		t.Fatalf("unexpected diagnosticsDelay: %#v", opts["diagnosticsDelay"])
+	}
+	if opts["symbolScope"] != "workspace" {
+		t.Fatalf("unexpected symbolScope: %#v", opts["symbolScope"])
+	}
+	if !slices.Contains(filters, "-**/docs") || !slices.Contains(filters, "-**/coverage") {
+		t.Fatalf("expected expanded directoryFilters to include docs/coverage: %#v", filters)
 	}
 }
 
@@ -59,7 +65,7 @@ func TestApplyGoplsMemoryEnv(t *testing.T) {
 	t.Setenv("GOMEMLIMIT", "")
 	t.Setenv("GOGC", "")
 
-	env := applyGoplsMemoryEnv([]string{"PATH=/usr/bin"})
+	env := applyGoplsMemoryEnv([]string{"PATH=/usr/bin"}, "")
 	var gotMemLimit, gotGOGC string
 	for _, kv := range env {
 		if strings.HasPrefix(kv, "GOMEMLIMIT=") {
@@ -76,13 +82,82 @@ func TestApplyGoplsMemoryEnv(t *testing.T) {
 		t.Fatalf("expected GOGC to remain unset for gopls, got %q", gotGOGC)
 	}
 
+	// Custom profile limit (e.g. "768MiB") and "off" (unlimited) must be honored.
+	envLow := applyGoplsMemoryEnv([]string{"PATH=/usr/bin"}, "768MiB")
+	foundLow := false
+	for _, kv := range envLow {
+		if kv == "GOMEMLIMIT=768MiB" {
+			foundLow = true
+		}
+	}
+	if !foundLow {
+		t.Fatalf("expected GOMEMLIMIT=768MiB, got %v", envLow)
+	}
+	envOff := applyGoplsMemoryEnv([]string{"PATH=/usr/bin"}, "off")
+	for _, kv := range envOff {
+		if strings.HasPrefix(kv, "GOMEMLIMIT=") {
+			t.Fatalf("expected GOMEMLIMIT omitted when memLimit=off, got %q", kv)
+		}
+	}
+
 	// User-supplied GOMEMLIMIT must be respected.
 	t.Setenv("GOMEMLIMIT", "4GiB")
-	env2 := applyGoplsMemoryEnv([]string{"PATH=/usr/bin", "GOMEMLIMIT=4GiB"})
+	env2 := applyGoplsMemoryEnv([]string{"PATH=/usr/bin", "GOMEMLIMIT=4GiB"}, "768MiB")
 	for _, kv := range env2 {
 		if strings.HasPrefix(kv, "GOMEMLIMIT=") && kv != "GOMEMLIMIT=4GiB" {
 			t.Fatalf("expected user GOMEMLIMIT to be preserved, got %q", kv)
 		}
+	}
+}
+
+func TestBuildGoplsSettingsScopedDirsAndLightweightTagView(t *testing.T) {
+	cfg := GoplsConfig()
+	cfg.ScopedDirs = []string{"app", "cmd/serve"}
+	cfg.ExtraExcludeDirs = []string{"**/mocks", "-**/generated"}
+	opts := BuildGoplsSettings(cfg, nil)
+
+	if opts["symbolScope"] != "workspace" {
+		t.Fatalf("symbolScope = %v, want workspace", opts["symbolScope"])
+	}
+	if opts["diagnosticsDelay"] != "1s" {
+		t.Fatalf("diagnosticsDelay = %v, want 1s", opts["diagnosticsDelay"])
+	}
+	filters, _ := opts["directoryFilters"].([]string)
+	if len(filters) < 5 || filters[0] != "-" || filters[1] != "+app" || filters[2] != "+cmd/serve" {
+		t.Fatalf("unexpected scoped directoryFilters prefix: %v", filters)
+	}
+	hasMocks, hasGen := false, false
+	for _, f := range filters {
+		if f == "-**/mocks" {
+			hasMocks = true
+		}
+		if f == "-**/generated" {
+			hasGen = true
+		}
+	}
+	if !hasMocks || !hasGen {
+		t.Fatalf("expected custom exclusions -**/mocks and -**/generated in %v", filters)
+	}
+	lenses, _ := opts["codelenses"].(map[string]any)
+	if lenses["run_govulncheck"] != false || lenses["upgrade_dependency"] != false {
+		t.Fatalf("expected unused codelenses disabled, got %v", lenses)
+	}
+
+	// LightweightTagView uses Save-triggered diagnostics and omits inlay hints.
+	tagCfg := GoplsConfig()
+	tagCfg.LightweightTagView = true
+	tagOpts := BuildGoplsSettings(tagCfg, []string{"-tags=wireinject"})
+	if tagOpts["diagnosticsTrigger"] != "Save" {
+		t.Fatalf("expected diagnosticsTrigger=Save for LightweightTagView, got %v", tagOpts["diagnosticsTrigger"])
+	}
+	if _, hasHints := tagOpts["hints"]; hasHints {
+		t.Fatalf("expected hints omitted for LightweightTagView")
+	}
+	if got := FormatBytesShort(512 * 1024 * 1024); got != "512 MB" {
+		t.Fatalf("FormatBytesShort(512MiB) = %q, want 512 MB", got)
+	}
+	if got := FormatBytesShort(1536 * 1024 * 1024); got != "1.5 GB" {
+		t.Fatalf("FormatBytesShort(1.5GiB) = %q, want 1.5 GB", got)
 	}
 }
 

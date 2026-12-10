@@ -798,6 +798,7 @@ func (a *App) closeTabBatch(targets []string, closeDiffs bool, preferredActive s
 		)
 		a.requestCloseTab(skippedDirty[0])
 	}
+	a.syncLSPHotTabs()
 }
 
 func (a *App) closeOtherTabs(keepAbs string) {
@@ -1014,6 +1015,7 @@ func (a *App) recordTabVisit(abs string) {
 		}
 	}
 	a.recentFiles = rec
+	a.syncLSPHotTabs()
 }
 
 func (a *App) recentTabOrder() []string {

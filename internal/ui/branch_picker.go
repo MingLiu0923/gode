@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 
+	"gode/internal/config"
 	"gode/internal/git"
 	"gode/internal/theme"
 )
@@ -56,6 +57,125 @@ func (a *App) toggleBranchSortMode() {
 		a.cfg.GitBranchSort = string(git.BranchSortRecent)
 	}
 	a.persistSettings()
+}
+
+// favoriteBranchRepoKey returns the canonical repository key used to store
+// IDEA-style favorite branches. Linked worktrees share favorites with the main
+// repository so starred branches stay consistent across worktree windows.
+func (a *App) favoriteBranchRepoKey() string {
+	for _, wt := range a.gitWorktrees {
+		if wt.Main {
+			if strings.TrimSpace(wt.CanonicalPath) != "" {
+				return wt.CanonicalPath
+			}
+			if strings.TrimSpace(wt.Path) != "" {
+				return wt.Path
+			}
+		}
+	}
+	if a.gitRepo != nil {
+		return a.gitRepo.Root()
+	}
+	if a.eng != nil {
+		return a.eng.RootDir()
+	}
+	return ""
+}
+
+func (a *App) isFavoriteBranch(name string, remote bool) bool {
+	repoKey := a.favoriteBranchRepoKey()
+	if repoKey == "" {
+		return false
+	}
+	return a.cfg.IsFavoriteBranch(repoKey, name, remote)
+}
+
+func (a *App) toggleFavoriteBranch(name string, remote bool) {
+	name = strings.TrimSpace(name)
+	repoKey := a.favoriteBranchRepoKey()
+	if name == "" || repoKey == "" {
+		return
+	}
+	nowFav := a.cfg.ToggleFavoriteBranch(repoKey, name, remote)
+	a.persistSettings()
+	a.gitLogState().invalidateBranchCache()
+	if nowFav {
+		a.statusMsg = fmt.Sprintf(a.tr("已收藏分支 %s", "Added %s to Favorites"), name)
+	} else {
+		a.statusMsg = fmt.Sprintf(a.tr("已取消收藏分支 %s", "Removed %s from Favorites"), name)
+	}
+}
+
+func (a *App) annotateBranchFavorites(branches []git.BranchInfo) []git.BranchInfo {
+	if len(branches) == 0 {
+		return nil
+	}
+	set := a.cfg.FavoriteBranchSet(a.favoriteBranchRepoKey())
+	out := make([]git.BranchInfo, len(branches))
+	for i, b := range branches {
+		if len(set) > 0 {
+			b.Favorite = set[config.FavoriteBranchKey(b.Name, b.Remote)]
+		} else {
+			b.Favorite = false
+		}
+		out[i] = b
+	}
+	return out
+}
+
+func (a *App) collectFavoriteBranches(local, remote []git.BranchInfo, sortMode git.BranchSortMode) []git.BranchInfo {
+	var favLocal, favRemote []git.BranchInfo
+	for _, b := range local {
+		if b.Favorite {
+			favLocal = append(favLocal, b)
+		}
+	}
+	for _, b := range remote {
+		if b.Favorite {
+			favRemote = append(favRemote, b)
+		}
+	}
+	if len(favLocal) == 0 && len(favRemote) == 0 {
+		return nil
+	}
+	favLocal = git.SortBranches(favLocal, sortMode)
+	favRemote = git.SortBranches(favRemote, sortMode)
+	out := make([]git.BranchInfo, 0, len(favLocal)+len(favRemote))
+	out = append(out, favLocal...)
+	out = append(out, favRemote...)
+	return out
+}
+
+func (a *App) renderBranchStarButton(c *ui.Context, p theme.Palette, key string, info git.BranchInfo, rowActive bool, size float32) bool {
+	isFav := info.Favorite || a.isFavoriteBranch(info.Name, info.Remote)
+	tip := a.tr("收藏分支 (Add to Favorites)", "Add to Favorites")
+	if isFav {
+		tip = a.tr("取消收藏 (Remove from Favorites)", "Remove from Favorites")
+	}
+	slotW := size + 5
+	btn := ui.Row(c.Key(key)).Width(slotW).Height(18).Center().Shrink(0).Radius(3.5).
+		Cursor(ui.CursorPointer).Label(tip + ": " + info.Name).Transition(theme.HoverTransition())
+	btnHovered := btn.Hovered()
+	if isFav || rowActive || btnHovered {
+		btn.Tooltip(tip)
+	}
+	if btnHovered {
+		btn.Background(p.Warning.Alpha(0.14))
+	}
+	btn.Children(func() {
+		if isFav {
+			theme.DrawIcon(c, theme.IconStarFill, size, p.Warning)
+		} else if btnHovered {
+			theme.DrawIcon(c, theme.IconStar, size, p.Warning)
+		} else if rowActive {
+			theme.DrawIcon(c, theme.IconStar, size, p.TextDim.Alpha(0.75))
+		}
+	})
+	if btn.Clicked() {
+		a.toggleFavoriteBranch(info.Name, info.Remote)
+		return true
+	}
+	return false
 }
 
 func (a *App) expandBranchPrefixFolders(branchName string) {
@@ -434,9 +554,28 @@ func (a *App) deleteLocalBranch(target string, force bool) {
 	if target == "" || a.gitRepo == nil {
 		return
 	}
+	repoKey := a.favoriteBranchRepoKey()
+	cleanupFav := func() {
+		fn := func() {
+			if a.cfg.IsFavoriteBranch(repoKey, target, false) {
+				a.cfg.RemoveFavoriteBranch(repoKey, target, false)
+				a.persistSettings()
+				a.gitLogState().invalidateBranchCache()
+			}
+		}
+		if a.win == nil {
+			fn()
+		} else {
+			a.postUI(fn)
+		}
+	}
 	if force {
 		a.runGitOp(a.tr("强制删除分支 ", "Force Delete ")+target, func(ctx context.Context) error {
-			return a.gitRepo.ForceDeleteBranch(ctx, target)
+			err := a.gitRepo.ForceDeleteBranch(ctx, target)
+			if err == nil {
+				cleanupFav()
+			}
+			return err
 		})
 		return
 	}
@@ -444,6 +583,10 @@ func (a *App) deleteLocalBranch(target string, force bool) {
 	win := a.win
 	a.runGitOp(a.tr("删除分支 ", "Delete ")+target, func(ctx context.Context) error {
 		err := repo.DeleteBranch(ctx, target)
+		if err == nil {
+			cleanupFav()
+			return nil
+		}
 		if err != nil && git.IsBranchNotFullyMergedError(err) {
 			openPrompt := func() {
 				a.openGitConfirmModal(
@@ -476,8 +619,24 @@ func (a *App) deleteRemoteBranch(remoteRef string) {
 	if remoteRef == "" || a.gitRepo == nil {
 		return
 	}
+	repoKey := a.favoriteBranchRepoKey()
 	a.runGitOp(a.tr("删除远程分支 ", "Delete Remote ")+remoteRef, func(ctx context.Context) error {
-		return a.gitRepo.DeleteRemoteBranch(ctx, remoteRef)
+		err := a.gitRepo.DeleteRemoteBranch(ctx, remoteRef)
+		if err == nil {
+			fn := func() {
+				if a.cfg.IsFavoriteBranch(repoKey, remoteRef, true) {
+					a.cfg.RemoveFavoriteBranch(repoKey, remoteRef, true)
+					a.persistSettings()
+					a.gitLogState().invalidateBranchCache()
+				}
+			}
+			if a.win == nil {
+				fn()
+			} else {
+				a.postUI(fn)
+			}
+		}
+		return err
 	})
 }
 
@@ -496,6 +655,11 @@ func (a *App) branchContextMenu(c *ui.Context, m *ui.Menu, info git.BranchInfo, 
 		if closePicker {
 			a.branchPickerOpen = false
 		}
+	}
+	isFav := info.Favorite || a.isFavoriteBranch(target, info.Remote)
+	favMenuLabel := a.tr("收藏分支 (Add to Favorites)", "Add to Favorites")
+	if isFav {
+		favMenuLabel = a.tr("取消收藏 (Remove from Favorites)", "Remove from Favorites")
 	}
 
 	if !info.Remote {
@@ -593,6 +757,9 @@ func (a *App) branchContextMenu(c *ui.Context, m *ui.Menu, info git.BranchInfo, 
 			}
 		}
 		m.Separator()
+		if m.Item(favMenuLabel).Chosen() {
+			a.toggleFavoriteBranch(target, false)
+		}
 		if m.Item(a.tr("重命名分支...", "Rename...")).Chosen() {
 			a.openRenameBranchModal(target)
 		}
@@ -661,6 +828,9 @@ func (a *App) branchContextMenu(c *ui.Context, m *ui.Menu, info git.BranchInfo, 
 		}
 	}
 	m.Separator()
+	if m.Item(favMenuLabel).Chosen() {
+		a.toggleFavoriteBranch(target, true)
+	}
 	if m.Item(a.tr("复制分支名", "Copy Branch Name")).Chosen() {
 		c.WriteClipboard(target)
 		a.notifyToast(a.tr("已复制分支名", "Branch Copied"), target, "info")
@@ -697,12 +867,14 @@ func (a *App) branchPickerModal(c *ui.Context, p theme.Palette) {
 		a.branchPickerCollapsed = map[string]bool{"_tags": true}
 	}
 
-	localByName := make(map[string]git.BranchInfo, len(a.gitLocalBranches))
-	for _, b := range a.gitLocalBranches {
+	allLocal := a.annotateBranchFavorites(a.gitLocalBranches)
+	allRemote := a.annotateBranchFavorites(a.gitRemoteBranches)
+	localByName := make(map[string]git.BranchInfo, len(allLocal))
+	for _, b := range allLocal {
 		localByName[b.Name] = b
 	}
-	remoteByName := make(map[string]git.BranchInfo, len(a.gitRemoteBranches))
-	for _, b := range a.gitRemoteBranches {
+	remoteByName := make(map[string]git.BranchInfo, len(allRemote))
+	for _, b := range allRemote {
 		remoteByName[b.Name] = b
 	}
 
@@ -732,14 +904,14 @@ func (a *App) branchPickerModal(c *ui.Context, p theme.Palette) {
 
 	// Build filtered local/remote lists & trees once for both keyboard navigation and rendering.
 	var filteredLocal []git.BranchInfo
-	for _, b := range a.gitLocalBranches {
+	for _, b := range allLocal {
 		if q != "" && !strings.Contains(strings.ToLower(b.Name), q) {
 			continue
 		}
 		filteredLocal = append(filteredLocal, b)
 	}
 	var filteredRemote []git.BranchInfo
-	for _, b := range a.gitRemoteBranches {
+	for _, b := range allRemote {
 		if q != "" && !strings.Contains(strings.ToLower(b.Name), q) {
 			continue
 		}
@@ -752,11 +924,21 @@ func (a *App) branchPickerModal(c *ui.Context, p theme.Palette) {
 		}
 		matchedTags = append(matchedTags, tg)
 	}
+	favoriteItems := a.collectFavoriteBranches(filteredLocal, filteredRemote, sortMode)
 	localTree := git.BuildSortedPrefixTree(filteredLocal, sortMode)
 	remoteTree := git.BuildSortedPrefixTree(filteredRemote, sortMode)
 
 	// Flatten visible branch order for silky IDEA ↑/↓/→/←/Enter keyboard flow.
 	var visibleBranches []bpFlatItem
+	seenVisible := make(map[bpFlatItem]bool, len(filteredLocal)+len(filteredRemote))
+	appendVisible := func(name string, remote bool) {
+		it := bpFlatItem{Name: name, Remote: remote}
+		if seenVisible[it] {
+			return
+		}
+		seenVisible[it] = true
+		visibleBranches = append(visibleBranches, it)
+	}
 	var collectFlat func(node *git.PrefixNode, scope string, isRemote bool)
 	collectFlat = func(node *git.PrefixNode, scope string, isRemote bool) {
 		if node == nil {
@@ -771,7 +953,7 @@ func (a *App) branchPickerModal(c *ui.Context, p theme.Palette) {
 		if len(node.Items) > 0 {
 			for _, it := range node.Items {
 				if it.Leaf != nil {
-					visibleBranches = append(visibleBranches, bpFlatItem{Name: it.Leaf.Full, Remote: isRemote})
+					appendVisible(it.Leaf.Full, isRemote)
 				} else if it.Dir != nil {
 					emitDir(it.Dir)
 				}
@@ -779,10 +961,15 @@ func (a *App) branchPickerModal(c *ui.Context, p theme.Palette) {
 			return
 		}
 		for _, lf := range node.Leaves {
-			visibleBranches = append(visibleBranches, bpFlatItem{Name: lf.Full, Remote: isRemote})
+			appendVisible(lf.Full, isRemote)
 		}
 		for _, d := range node.Dirs {
 			emitDir(d)
+		}
+	}
+	if len(favoriteItems) > 0 && (q != "" || !a.branchPickerCollapsed["_fav"]) {
+		for _, fb := range favoriteItems {
+			appendVisible(fb.Name, fb.Remote)
 		}
 	}
 	if q != "" || !a.branchPickerCollapsed["_local"] {
@@ -988,6 +1175,16 @@ func (a *App) branchPickerModal(c *ui.Context, p theme.Palette) {
 
 					ui.Scroll(c.Key("bp-tree-scroll")).Grow(1).FillWidth().Children(func() {
 						ui.Column(c).Padding(6).Gap(2).FillWidth().Children(func() {
+							// IDEA-style Favorites quick-access group (shown whenever favorites exist)
+							if len(favoriteItems) > 0 {
+								a.branchPickerGroup(c, p, "_fav", a.tr("收藏分支", "Favorites"), len(favoriteItems), q != "", func() {
+									for _, fb := range favoriteItems {
+										a.renderBranchPickerLeafRow(c, p, fb, fb.Name, "fav", 0, bpSt)
+									}
+								})
+								ui.Box(c).Height(1).FillWidth().Background(p.Border).Margin(4, 2)
+							}
+
 							// Local Branches Tree
 							a.branchPickerGroup(c, p, "_local", a.tr("本地分支", "Local Branches"), len(filteredLocal), q != "", func() {
 								if len(filteredLocal) == 0 {
@@ -1306,6 +1503,9 @@ func (a *App) branchPickerGroup(c *ui.Context, p theme.Palette, key, title strin
 			chev = theme.IconChevD
 		}
 		theme.DrawIcon(c, chev, 9, p.TextDim)
+		if key == "_fav" {
+			theme.DrawIcon(c, theme.IconStarFill, 10, p.Warning)
+		}
 		ui.Text(c, title).FontSize(11).Bold().TextColor(p.TextDim).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 		ui.Row(c).Height(16).Padding(0, 6).Center().Radius(8).Background(p.Hover).Shrink(0).Children(func() {
 			ui.Textf(c, "%d", count).FontSize(9.5).TextColor(p.TextMuted).FontFeatures("tnum").SingleLine()
@@ -1316,6 +1516,140 @@ func (a *App) branchPickerGroup(c *ui.Context, p theme.Palette, key, title strin
 	}
 	if open {
 		ui.Column(c.Key("bpgb:" + key)).FillWidth().Gap(1).Children(body)
+	}
+}
+
+func (a *App) renderBranchPickerLeafRow(
+	c *ui.Context,
+	p theme.Palette,
+	info git.BranchInfo,
+	displayLabel string,
+	scope string,
+	depth int,
+	bpSt *branchPickerUIState,
+) {
+	isRemote := info.Remote
+	isSel := a.branchPickerSelected == info.Name && a.branchPickerSelRemote == isRemote
+	isFocus := bpSt != nil && bpSt.focusName == info.Name && bpSt.focusRemote == isRemote
+	inOtherWT := !isRemote && info.WorktreePath != "" && a.gitRepo != nil && !git.SamePath(info.WorktreePath, a.gitRepo.Root())
+	pad := float32(6 + depth*14)
+
+	tipParts := []string{info.Name}
+	if info.Favorite {
+		tipParts = append(tipParts, a.tr("★ 已收藏分支", "★ Favorite branch"))
+	}
+	if !info.Current {
+		if info.MergedIntoHead {
+			tipParts = append(tipParts, a.tr("✓ 已完全合入当前分支", "✓ Fully merged into current branch"))
+		} else {
+			tipParts = append(tipParts, a.tr("包含未合入提交", "Contains unmerged commits"))
+		}
+	}
+	if inOtherWT {
+		tipParts = append(tipParts, a.tr("已在工作树中检出: ", "Checked out in worktree: ")+info.WorktreePath)
+	}
+	if !isRemote && info.UpstreamGone {
+		tipParts = append(tipParts, a.tr("远端上游分支已删除 (gone)", "Remote upstream is gone"))
+	}
+
+	rowKey := "bpl:" + scope + ":" + info.Name
+	if scope == "fav" && isRemote {
+		rowKey = "bpl:fav:r:" + info.Name
+	}
+	row := ui.Row(c.Key(rowKey)).Height(27).Padding(0, 8, 0, pad).Gap(5).
+		AlignItems(ui.Center).Radius(theme.RadiusRow).Clip().Cursor(ui.CursorPointer).
+		Transition(theme.HoverTransition()).Tooltip(strings.Join(tipParts, "\n"))
+	hovered := row.Hovered()
+	if isSel {
+		row.Background(p.Selected).BorderWidth(1).BorderColor(p.Accent.Alpha(0.45))
+	} else if isFocus {
+		row.Background(p.Accent.Alpha(0.12)).BorderWidth(1).BorderColor(p.Accent.Alpha(0.28))
+	} else if info.Current {
+		row.Background(p.CurrentFile)
+	} else if hovered {
+		row.Background(p.Hover)
+	}
+
+	var starClicked bool
+	row.Children(func() {
+		if a.renderBranchStarButton(c, p, "bpstar:"+rowKey, info, hovered || isSel || isFocus, 10.5) {
+			starClicked = true
+		}
+
+		if info.Current {
+			theme.DrawIcon(c, theme.IconCheck, 11, p.Accent)
+		} else if isRemote {
+			theme.DrawIcon(c, theme.IconGlobe, 11, p.TextDim)
+		} else {
+			theme.DrawIcon(c, theme.IconGit, 11, p.TextMuted)
+		}
+
+		lbl := ui.Text(c, displayLabel).FontSize(12).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+		if info.Current || isSel {
+			lbl.Bold().TextColor(p.Text)
+		} else if isRemote {
+			lbl.TextColor(p.TextMuted)
+		} else {
+			lbl.TextColor(p.Text)
+		}
+
+		if inOtherWT {
+			ui.Row(c).Height(15).Padding(0, 4).Center().Radius(3.5).
+				Background(p.AIViolet.Alpha(0.14)).Shrink(0).
+				Tooltip(a.tr("已在工作树中检出: ", "Checked out in worktree: ") + info.WorktreePath).Children(func() {
+				ui.Text(c, "WT").FontSize(9).Bold().TextColor(p.AIViolet).SingleLine()
+			})
+		}
+
+		if !isRemote && info.UpstreamGone {
+			ui.Row(c).Height(15).Padding(0, 4).Center().Radius(3.5).
+				Background(p.Warning.Alpha(0.14)).Shrink(0).
+				Tooltip(a.tr("远端上游分支已删除 (gone)", "Remote upstream is gone")).Children(func() {
+				ui.Text(c, "gone").FontSize(9).TextColor(p.Warning).SingleLine()
+			})
+		}
+
+		if !isRemote && (info.Ahead > 0 || info.Behind > 0) {
+			ui.Row(c).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
+				if info.Ahead > 0 {
+					ui.Textf(c, "↑%d", info.Ahead).FontSize(10).Bold().TextColor(p.GitAdd).FontFeatures("tnum").SingleLine()
+				}
+				if info.Behind > 0 {
+					ui.Textf(c, "↓%d", info.Behind).FontSize(10).Bold().TextColor(p.Accent).FontFeatures("tnum").SingleLine()
+				}
+			})
+		}
+
+		if info.TimeAgo != "" {
+			ui.Text(c, info.TimeAgo).FontSize(10.5).TextColor(p.TextDim).Shrink(0).SingleLine()
+		}
+
+		if hovered || isSel {
+			chevCol := p.TextDim
+			if isSel {
+				chevCol = p.Accent
+			}
+			theme.DrawIcon(c, theme.IconChevR, 9.5, chevCol)
+		}
+	})
+
+	row.ContextMenu(func(m *ui.Menu) {
+		a.branchContextMenu(c, m, info, true)
+	})
+
+	// Single click selects branch & opens/switches IDEA Action Pane — NEVER checks out directly!
+	if row.Clicked() && !starClicked {
+		if bpSt != nil {
+			bpSt.focusName = info.Name
+			bpSt.focusRemote = isRemote
+		}
+		if isSel {
+			a.branchPickerSelected = ""
+			a.branchPickerSelRemote = false
+		} else {
+			a.branchPickerSelected = info.Name
+			a.branchPickerSelRemote = isRemote
+		}
 	}
 }
 
@@ -1337,118 +1671,9 @@ func (a *App) renderBranchPickerTree(
 	renderLeaf := func(lf git.PrefixLeaf) {
 		info, ok := infoByName[lf.Full]
 		if !ok {
-			info = git.BranchInfo{Name: lf.Full, Remote: isRemote}
+			info = git.BranchInfo{Name: lf.Full, Remote: isRemote, Favorite: a.isFavoriteBranch(lf.Full, isRemote)}
 		}
-		isSel := a.branchPickerSelected == lf.Full && a.branchPickerSelRemote == isRemote
-		isFocus := bpSt != nil && bpSt.focusName == lf.Full && bpSt.focusRemote == isRemote
-		inOtherWT := !isRemote && info.WorktreePath != "" && a.gitRepo != nil && !git.SamePath(info.WorktreePath, a.gitRepo.Root())
-		pad := float32(10 + depth*14)
-
-		tipParts := []string{lf.Full}
-		if !info.Current {
-			if info.MergedIntoHead {
-				tipParts = append(tipParts, a.tr("✓ 已完全合入当前分支", "✓ Fully merged into current branch"))
-			} else {
-				tipParts = append(tipParts, a.tr("包含未合入提交", "Contains unmerged commits"))
-			}
-		}
-		if inOtherWT {
-			tipParts = append(tipParts, a.tr("已在工作树中检出: ", "Checked out in worktree: ")+info.WorktreePath)
-		}
-		if !isRemote && info.UpstreamGone {
-			tipParts = append(tipParts, a.tr("远端上游分支已删除 (gone)", "Remote upstream is gone"))
-		}
-
-		row := ui.Row(c.Key("bpl:"+scope+":"+lf.Full)).Height(27).Padding(0, 8, 0, pad).Gap(6).
-			AlignItems(ui.Center).Radius(theme.RadiusRow).Clip().Cursor(ui.CursorPointer).
-			Transition(theme.HoverTransition()).Tooltip(strings.Join(tipParts, "\n"))
-		hovered := row.Hovered()
-		if isSel {
-			row.Background(p.Selected).BorderWidth(1).BorderColor(p.Accent.Alpha(0.45))
-		} else if isFocus {
-			row.Background(p.Accent.Alpha(0.12)).BorderWidth(1).BorderColor(p.Accent.Alpha(0.28))
-		} else if info.Current {
-			row.Background(p.CurrentFile)
-		} else if hovered {
-			row.Background(p.Hover)
-		}
-
-		row.Children(func() {
-			if info.Current {
-				theme.DrawIcon(c, theme.IconCheck, 11, p.Accent)
-			} else if isRemote {
-				theme.DrawIcon(c, theme.IconGlobe, 11, p.TextDim)
-			} else {
-				theme.DrawIcon(c, theme.IconGit, 11, p.TextMuted)
-			}
-
-			lbl := ui.Text(c, lf.Leaf).FontSize(12).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-			if info.Current || isSel {
-				lbl.Bold().TextColor(p.Text)
-			} else if isRemote {
-				lbl.TextColor(p.TextMuted)
-			} else {
-				lbl.TextColor(p.Text)
-			}
-
-			if inOtherWT {
-				ui.Row(c).Height(15).Padding(0, 4).Center().Radius(3.5).
-					Background(p.AIViolet.Alpha(0.14)).Shrink(0).
-					Tooltip(a.tr("已在工作树中检出: ", "Checked out in worktree: ") + info.WorktreePath).Children(func() {
-					ui.Text(c, "WT").FontSize(9).Bold().TextColor(p.AIViolet).SingleLine()
-				})
-			}
-
-			if !isRemote && info.UpstreamGone {
-				ui.Row(c).Height(15).Padding(0, 4).Center().Radius(3.5).
-					Background(p.Warning.Alpha(0.14)).Shrink(0).
-					Tooltip(a.tr("远端上游分支已删除 (gone)", "Remote upstream is gone")).Children(func() {
-					ui.Text(c, "gone").FontSize(9).TextColor(p.Warning).SingleLine()
-				})
-			}
-
-			if !isRemote && (info.Ahead > 0 || info.Behind > 0) {
-				ui.Row(c).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
-					if info.Ahead > 0 {
-						ui.Textf(c, "↑%d", info.Ahead).FontSize(10).Bold().TextColor(p.GitAdd).FontFeatures("tnum").SingleLine()
-					}
-					if info.Behind > 0 {
-						ui.Textf(c, "↓%d", info.Behind).FontSize(10).Bold().TextColor(p.Accent).FontFeatures("tnum").SingleLine()
-					}
-				})
-			}
-
-			if info.TimeAgo != "" {
-				ui.Text(c, info.TimeAgo).FontSize(10.5).TextColor(p.TextDim).Shrink(0).SingleLine()
-			}
-
-			if hovered || isSel {
-				chevCol := p.TextDim
-				if isSel {
-					chevCol = p.Accent
-				}
-				theme.DrawIcon(c, theme.IconChevR, 9.5, chevCol)
-			}
-		})
-
-		row.ContextMenu(func(m *ui.Menu) {
-			a.branchContextMenu(c, m, info, true)
-		})
-
-		// Single click selects branch & opens/switches IDEA Action Pane — NEVER checks out directly!
-		if row.Clicked() {
-			if bpSt != nil {
-				bpSt.focusName = lf.Full
-				bpSt.focusRemote = isRemote
-			}
-			if isSel {
-				a.branchPickerSelected = ""
-				a.branchPickerSelRemote = false
-			} else {
-				a.branchPickerSelected = lf.Full
-				a.branchPickerSelRemote = isRemote
-			}
-		}
+		a.renderBranchPickerLeafRow(c, p, info, lf.Leaf, scope, depth, bpSt)
 	}
 
 	renderDir := func(d *git.PrefixNode) {
@@ -1491,6 +1716,9 @@ func (a *App) renderBranchPickerTree(
 						ui.Textf(c, "↓%d", d.TotalBehind).FontSize(9.5).TextColor(p.Accent.Alpha(0.85)).FontFeatures("tnum").SingleLine()
 					}
 				})
+			}
+			if !open && d.HasFavorite {
+				theme.DrawIcon(c, theme.IconStarFill, 9, p.Warning)
 			}
 			ui.Textf(c, "%d", count).FontSize(10).TextColor(p.TextDim).Shrink(0).FontFeatures("tnum").SingleLine()
 		})
@@ -1574,6 +1802,7 @@ func (a *App) branchPickerActionPane(c *ui.Context, p theme.Palette, info git.Br
 					kindCol = p.TextMuted
 				}
 				ui.Text(c, kindLbl).FontSize(10).Bold().TextColor(kindCol).Grow(1).SingleLine()
+				a.renderBranchStarButton(c, p, "bpa-star", info, true, 12)
 				if wincIconBtn(c, p, "bpa-close", theme.IconClose, 18, false, false, a.tr("收起操作栏", "Close Actions")) {
 					a.branchPickerSelected = ""
 					a.branchPickerSelRemote = false
@@ -1649,6 +1878,8 @@ func (a *App) branchPickerActionPane(c *ui.Context, p theme.Palette, info git.Br
 						if danger {
 							icCol = p.Error
 							txtCol = p.Error
+						} else if icon.SFName == theme.IconStarFill.SFName {
+							icCol = p.Warning
 						}
 						theme.DrawIcon(c, icon, 11.5, icCol)
 						ui.Text(c, label).FontSize(11.5).TextColor(txtCol).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
@@ -1731,6 +1962,15 @@ func (a *App) branchPickerActionPane(c *ui.Context, p theme.Palette, info git.Br
 						a.showBranchInGitLog(target)
 					})
 					sep()
+					favIc := theme.IconStar
+					favLbl := a.tr("收藏分支 (Add to Favorites)", "Add to Favorites")
+					if info.Favorite || a.isFavoriteBranch(target, false) {
+						favIc = theme.IconStarFill
+						favLbl = a.tr("取消收藏 (Remove from Favorites)", "Remove from Favorites")
+					}
+					actionItem("fav", favIc, favLbl, false, func() {
+						a.toggleFavoriteBranch(target, false)
+					})
 					actionItem("rename", theme.IconCode, a.tr("重命名分支...", "Rename Branch..."), false, func() {
 						a.openRenameBranchModal(target)
 					})
@@ -1785,6 +2025,15 @@ func (a *App) branchPickerActionPane(c *ui.Context, p theme.Palette, info git.Br
 						a.showBranchInGitLog(target)
 					})
 					sep()
+					favIc := theme.IconStar
+					favLbl := a.tr("收藏分支 (Add to Favorites)", "Add to Favorites")
+					if info.Favorite || a.isFavoriteBranch(target, true) {
+						favIc = theme.IconStarFill
+						favLbl = a.tr("取消收藏 (Remove from Favorites)", "Remove from Favorites")
+					}
+					actionItem("fav", favIc, favLbl, false, func() {
+						a.toggleFavoriteBranch(target, true)
+					})
 					actionItem("copy", theme.IconCopy, a.tr("复制分支名", "Copy Branch Name"), false, func() {
 						c.WriteClipboard(target)
 						a.notifyToast(a.tr("已复制分支名", "Branch Copied"), target, "info")
@@ -1825,8 +2074,24 @@ func (a *App) branchRenameModal(c *ui.Context, p theme.Palette) {
 					return
 				}
 				a.branchRenameOpen = false
+				repoKey := a.favoriteBranchRepoKey()
 				a.runGitOp(a.tr("重命名分支 ", "Rename ")+oldName, func(ctx context.Context) error {
-					return a.gitRepo.RenameBranch(ctx, oldName, newName)
+					err := a.gitRepo.RenameBranch(ctx, oldName, newName)
+					if err == nil {
+						fn := func() {
+							if a.cfg.IsFavoriteBranch(repoKey, oldName, false) {
+								a.cfg.RenameFavoriteBranch(repoKey, oldName, newName)
+								a.persistSettings()
+								a.gitLogState().invalidateBranchCache()
+							}
+						}
+						if a.win == nil {
+							fn()
+						} else {
+							a.postUI(fn)
+						}
+					}
+					return err
 				})
 			}
 			if inp.Submitted() {

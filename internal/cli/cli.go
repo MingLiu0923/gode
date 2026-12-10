@@ -572,7 +572,7 @@ func initWindowRuntime(rootDir string) (*windowRuntime, string, error) {
 		return nil, "", err
 	}
 	cfg := config.Load(config.DefaultPath())
-	eng.ConfigureLSPs(cfg.BuildLSPConfigs())
+	eng.ConfigureLSPs(cfg.BuildLSPConfigsForWorkspace(rootDir))
 	// Lazy LSP startup: language servers start strictly on demand when a document
 	// of that language is opened, and auto-reap when idle with zero open tabs.
 	eng.SetAutoStartLSP(true)
@@ -691,7 +691,7 @@ func runMCP(rootDir string, forceHeadless bool) {
 	}
 
 	cfg := config.Load(config.DefaultPath())
-	eng.ConfigureLSPs(cfg.BuildLSPConfigs())
+	eng.ConfigureLSPs(cfg.BuildLSPConfigsForWorkspace(rootDir))
 	eng.SetAutoStartLSP(true)
 
 	// Start matching workspace LSPs for headless fallback (skipped if we immediately attach to GUI).

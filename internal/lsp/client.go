@@ -127,16 +127,23 @@ type progressEntry struct {
 	message string
 }
 
-const defaultGoplsMemLimit = "2GiB"
+const defaultGoplsMemLimit = "1GiB"
 
-func applyGoplsMemoryEnv(env []string) []string {
+func applyGoplsMemoryEnv(env []string, memLimit string) []string {
 	// Keep Go's default GOGC for gopls so large workspaces don't thrash GC
 	// during initial package loading and cross-workspace symbol/method indexing,
-	// while still bounding runaway heap growth with a generous soft GOMEMLIMIT.
-	if os.Getenv("GOMEMLIMIT") == "" {
-		env = appendOrReplaceEnv(env, "GOMEMLIMIT", defaultGoplsMemLimit)
+	// while bounding steady-state heap growth with a configurable soft GOMEMLIMIT.
+	if os.Getenv("GOMEMLIMIT") != "" {
+		return env
 	}
-	return env
+	limit := strings.TrimSpace(memLimit)
+	if strings.EqualFold(limit, "off") || strings.EqualFold(limit, "unlimited") {
+		return env
+	}
+	if limit == "" {
+		limit = defaultGoplsMemLimit
+	}
+	return appendOrReplaceEnv(env, "GOMEMLIMIT", limit)
 }
 
 // Start spawns the configured LSP server and completes the initialize handshake.
@@ -181,9 +188,9 @@ func Start(ctx context.Context, cfg ServerConfig, rootDir string, onDiag func(ur
 		}
 		if !hasRemoteOrListen {
 			if len(args) == 0 {
-				args = []string{"-remote=auto", "serve", "-remote.listen.timeout=2m"}
+				args = []string{"-remote=auto", "serve", "-remote.listen.timeout=45s"}
 			} else if args[0] == "serve" {
-				args = append([]string{"-remote=auto", "serve", "-remote.listen.timeout=2m"}, args[1:]...)
+				args = append([]string{"-remote=auto", "serve", "-remote.listen.timeout=45s"}, args[1:]...)
 			} else {
 				args = append([]string{"-remote=auto"}, args...)
 			}
@@ -200,7 +207,7 @@ func Start(ctx context.Context, cfg ServerConfig, rootDir string, onDiag func(ur
 		if goBin := ResolveBinary("go"); goBin != "" {
 			env = ensureEnvPathDir(env, filepath.Dir(goBin))
 		}
-		env = applyGoplsMemoryEnv(env)
+		env = applyGoplsMemoryEnv(env, cfg.MemoryLimit)
 	} else if strings.EqualFold(baseCmd, "jdtls") {
 		if javaBin, _ := ResolveJavaRuntime(17); javaBin != "" {
 			env = ensureEnvPathDir(env, filepath.Dir(javaBin))
@@ -872,43 +879,121 @@ func (c *Client) handleServerRequest(msg rpcMessage) {
 	})
 }
 
-func (c *Client) defaultGoplsSettings() map[string]any {
+var defaultGoplsExcludeFilters = []string{
+	"-**/node_modules",
+	"-**/.git",
+	"-**/vendor",
+	"-**/.codegraph",
+	"-**/dist",
+	"-**/build",
+	"-**/target",
+	"-**/.next",
+	"-**/.venv",
+	"-**/venv",
+	"-**/.agents",
+	"-**/.claude",
+	"-**/.cursor",
+	"-**/.idea",
+	"-**/.vscode",
+	"-**/.superpowers",
+	"-**/.worktrees",
+	"-**/.cache",
+	"-**/.gode",
+	"-**/docs",
+	"-**/changes",
+	"-**/coverage",
+	"-**/tmp",
+	"-**/.tmp",
+}
+
+// BuildGoplsDirectoryFilters builds gopls directoryFilters combining optional
+// per-workspace scoped include directories ("-", "+dir", ...) with standard and
+// user-configured exclusions.
+func BuildGoplsDirectoryFilters(scopedDirs, extraExcludes []string) []string {
+	var filters []string
+	seen := make(map[string]bool, len(defaultGoplsExcludeFilters)+len(scopedDirs)+len(extraExcludes)+2)
+	add := func(f string) {
+		f = strings.TrimSpace(f)
+		if f == "" || seen[f] {
+			return
+		}
+		seen[f] = true
+		filters = append(filters, f)
+	}
+
+	var cleanScoped []string
+	for _, d := range scopedDirs {
+		d = strings.Trim(filepath.ToSlash(strings.TrimSpace(d)), "/")
+		d = strings.TrimPrefix(d, "./")
+		if d == "" || d == "." || strings.Contains(d, "..") {
+			continue
+		}
+		cleanScoped = append(cleanScoped, d)
+	}
+	if len(cleanScoped) > 0 {
+		add("-")
+		for _, d := range cleanScoped {
+			add("+" + d)
+		}
+	}
+
+	for _, ex := range defaultGoplsExcludeFilters {
+		add(ex)
+	}
+	for _, raw := range extraExcludes {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if !strings.HasPrefix(raw, "-") && !strings.HasPrefix(raw, "+") {
+			raw = "-" + strings.TrimPrefix(filepath.ToSlash(raw), "./")
+		}
+		add(raw)
+	}
+	return filters
+}
+
+// BuildGoplsSettings constructs the gopls initializationOptions map for cfg.
+func BuildGoplsSettings(cfg ServerConfig, buildFlags []string) map[string]any {
 	opts := map[string]any{
-		"directoryFilters": []string{
-			"-**/node_modules",
-			"-**/.git",
-			"-**/vendor",
-			"-**/.codegraph",
-			"-**/dist",
-			"-**/build",
-			"-**/target",
-			"-**/.next",
-			"-**/.venv",
-			"-**/venv",
-			"-**/.agents",
-			"-**/.claude",
-			"-**/.cursor",
-			"-**/.idea",
-			"-**/.vscode",
-			"-**/.superpowers",
-			"-**/.worktrees",
-			"-**/.cache",
-			"-**/.gode",
+		"directoryFilters": BuildGoplsDirectoryFilters(cfg.ScopedDirs, cfg.ExtraExcludeDirs),
+		"symbolScope":      "workspace",
+		"diagnosticsDelay": "1s",
+		"codelenses": map[string]any{
+			"generate":           false,
+			"regenerate_cgo":     false,
+			"run_govulncheck":    false,
+			"test":               false,
+			"tidy":               false,
+			"upgrade_dependency": false,
+			"vendor":             false,
 		},
-		"diagnosticsDelay": "400ms",
-		"hints": map[string]any{
+	}
+	if cfg.LightweightTagView {
+		// On-demand build-tag views (e.g. -tags=wireinject) only need navigation,
+		// hover, completion, and save-time diagnostics without continuous edit-time
+		// workspace-wide deep analysis or inlay hint overhead.
+		opts["diagnosticsDelay"] = "1500ms"
+		opts["diagnosticsTrigger"] = "Save"
+		opts["staticcheck"] = false
+	} else {
+		opts["hints"] = map[string]any{
 			"assignVariableTypes":    true,
 			"compositeLiteralFields": true,
 			"constantValues":         true,
 			"functionTypeParameters": true,
 			"parameterNames":         true,
 			"rangeVariableTypes":     true,
-		},
+		}
 	}
-	if len(c.buildFlags) > 0 {
-		opts["buildFlags"] = c.buildFlags
+	if len(buildFlags) > 0 {
+		opts["buildFlags"] = buildFlags
 	}
 	return opts
+}
+
+func (c *Client) defaultGoplsSettings() map[string]any {
+	return BuildGoplsSettings(c.cfg, c.buildFlags)
 }
 
 func (c *Client) handleNotification(msg rpcMessage) {

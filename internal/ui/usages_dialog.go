@@ -92,6 +92,9 @@ func (a *App) findUsagesAnchoredWithDefs(doc *engine.Document, offset int, ancho
 	a.usagesScroll.Y = 0
 	a.usagesPanelScroll.Y = 0
 	a.usagesScrollToSel = false
+	if a.usagesCollapsed != nil {
+		clear(a.usagesCollapsed)
+	}
 	a.statusMsg = a.tr("正在通过语言服务器查找用法...", "Finding usages via LSP...")
 
 	go func() {
@@ -1050,8 +1053,137 @@ func renderAmberSymbolSnippet(c *ui.Context, p theme.Palette, line, sym string, 
 	})
 }
 
+type usagesTreeRowKind int
+
+const (
+	usagesTreeDir usagesTreeRowKind = iota
+	usagesTreeFile
+	usagesTreeItem
+)
+
+type usagesTreeRow struct {
+	kind     usagesTreeRowKind
+	key      string
+	label    string
+	relPath  string
+	depth    int
+	count    int
+	itemIdx  int
+	collapse bool
+}
+
+type indexedUsageItem struct {
+	idx  int
+	item engine.UsageItem
+}
+
+func (a *App) buildUsagesTreeRows(items []engine.UsageItem) ([]usagesTreeRow, []string) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	indexed := make([]indexedUsageItem, len(items))
+	for i, it := range items {
+		indexed[i] = indexedUsageItem{idx: i, item: it}
+	}
+	tree := buildCompactDirTree(indexed, func(x indexedUsageItem) string {
+		return x.item.Location.RelPath
+	}, true)
+
+	var rows []usagesTreeRow
+	var allKeys []string
+
+	type fileBucket struct {
+		relPath string
+		base    string
+		items   []indexedUsageItem
+	}
+	groupFiles := func(list []indexedUsageItem) []*fileBucket {
+		var order []*fileBucket
+		byRel := make(map[string]*fileBucket, len(list))
+		for _, x := range list {
+			rel := filepath.ToSlash(x.item.Location.RelPath)
+			fb, ok := byRel[rel]
+			if !ok {
+				fb = &fileBucket{
+					relPath: rel,
+					base:    filepath.Base(rel),
+				}
+				byRel[rel] = fb
+				order = append(order, fb)
+			}
+			fb.items = append(fb.items, x)
+		}
+		return order
+	}
+
+	var emitNode func(n *dirTreeNode[indexedUsageItem], depth int, isRoot bool)
+	emitNode = func(n *dirTreeNode[indexedUsageItem], depth int, isRoot bool) {
+		fileDepth := depth
+		if !isRoot {
+			dirKey := "dir:" + n.FullPath
+			allKeys = append(allKeys, dirKey)
+			collapsed := a.usagesCollapsed != nil && a.usagesCollapsed[dirKey]
+			rows = append(rows, usagesTreeRow{
+				kind:     usagesTreeDir,
+				key:      dirKey,
+				label:    n.Name,
+				relPath:  n.FullPath,
+				depth:    depth,
+				count:    n.Total,
+				collapse: collapsed,
+			})
+			if collapsed {
+				return
+			}
+			fileDepth = depth + 1
+		}
+		for _, d := range n.Dirs {
+			emitNode(d, fileDepth, false)
+		}
+		for _, fb := range groupFiles(n.Items) {
+			fileKey := "file:" + fb.relPath
+			allKeys = append(allKeys, fileKey)
+			collapsed := a.usagesCollapsed != nil && a.usagesCollapsed[fileKey]
+			rows = append(rows, usagesTreeRow{
+				kind:     usagesTreeFile,
+				key:      fileKey,
+				label:    fb.base,
+				relPath:  fb.relPath,
+				depth:    fileDepth,
+				count:    len(fb.items),
+				collapse: collapsed,
+			})
+			if collapsed {
+				continue
+			}
+			for _, x := range fb.items {
+				rows = append(rows, usagesTreeRow{
+					kind:    usagesTreeItem,
+					key:     fmt.Sprintf("item:%s:%d:%d", fb.relPath, x.item.Location.Line, x.idx),
+					relPath: fb.relPath,
+					depth:   fileDepth + 1,
+					itemIdx: x.idx,
+				})
+			}
+		}
+	}
+	emitNode(tree, 0, true)
+	return rows, allKeys
+}
+
+func (a *App) toggleUsagesCollapsed(key string) {
+	if a.usagesCollapsed == nil {
+		a.usagesCollapsed = make(map[string]bool)
+	}
+	if a.usagesCollapsed[key] {
+		delete(a.usagesCollapsed, key)
+	} else {
+		a.usagesCollapsed[key] = true
+	}
+}
+
 // usagesPanelView renders the docked Usages tab inside the Bottom/Right Panel Island
-// (with full side-by-side code context preview for deep multi-callsite auditing).
+// (with a draggable left/right split sash, IDEA-style directory grouping, and side-by-side code context preview).
 func (a *App) usagesPanelView(c *ui.Context, p theme.Palette) {
 	items := a.filteredUsages()
 	if a.usagesSelIdx >= len(items) {
@@ -1059,29 +1191,101 @@ func (a *App) usagesPanelView(c *ui.Context, p theme.Palette) {
 	}
 	calls, tests, _ := a.cachedUsageCounts()
 
-	ui.Row(c).Grow(1).FillWidth().AlignItems(ui.Stretch).Children(func() {
-		ui.Column(c).Grow(1).MinWidth(0).BorderWidth(0, 1, 0, 0).BorderColor(p.Border).Children(func() {
-			ui.Row(c).Height(28).Padding(0, 10).Gap(6).AlignItems(ui.Center).Background(p.GroupBg).
+	rowW := a.usagesRowHandle.Bounds(c).W
+	if rowW < 400 {
+		rowW = 960
+	}
+	minLeftW := float32(220)
+	maxLeftW := rowW - 220
+	if maxLeftW < minLeftW+40 {
+		maxLeftW = minLeftW + 40
+	}
+	defLeftW := rowW * 0.50
+	if defLeftW < minLeftW {
+		defLeftW = minLeftW
+	}
+	if defLeftW > maxLeftW {
+		defLeftW = maxLeftW
+	}
+	if a.usagesListWidth <= 0 {
+		a.usagesListWidth = defLeftW
+	}
+	if a.usagesListWidth < minLeftW {
+		a.usagesListWidth = minLeftW
+	}
+	if a.usagesListWidth > maxLeftW {
+		a.usagesListWidth = maxLeftW
+	}
+
+	var treeRows []usagesTreeRow
+	var allGroupKeys []string
+	if a.cfg.UsagesGroupByDir {
+		treeRows, allGroupKeys = a.buildUsagesTreeRows(items)
+	}
+
+	ui.Row(c.Key("usages-panel-split")).Bind(&a.usagesRowHandle).Grow(1).FillWidth().AlignItems(ui.Stretch).Children(func() {
+		leftCol := ui.Column(c.Key("usages-list-col")).Width(a.usagesListWidth).Shrink(0).FillHeight().
+			BorderWidth(0, 1, 0, 0).BorderColor(p.Border)
+		if !a.usagesDraggingSash && !c.WindowHidden() {
+			leftCol.Transition(theme.NoTransition())
+		}
+		leftCol.Children(func() {
+			ui.Row(c).Height(28).Padding(0, 8, 0, 10).Gap(5).AlignItems(ui.Center).Background(p.GroupBg).
 				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 				lbl := "Usages"
 				if a.usagesSymbol != "" {
 					lbl = fmt.Sprintf("Usages of %s (%d)", a.usagesSymbol, len(a.usagesItems))
 				}
-				ui.Text(c, lbl).FontSize(11).Bold().TextColor(p.TextMuted).Grow(1)
-				if searchOptChip(c, p, "up-all", "全部", a.usagesFilter == "all" || a.usagesFilter == "", "全部") {
+				ui.Text(c, lbl).FontSize(11).Bold().TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				if searchOptChip(c, p, "up-all", a.tr("全部", "All"), a.usagesFilter == "all" || a.usagesFilter == "", a.tr("全部用法", "All usages")) {
 					a.usagesFilter = "all"
 					a.usagesSelIdx = 0
 					a.usagesPanelScroll.Y = 0
 				}
-				if searchOptChip(c, p, "up-call", fmt.Sprintf("生产 %d", calls), a.usagesFilter == "call", "生产调用") {
+				if searchOptChip(c, p, "up-call", fmt.Sprintf(a.tr("生产 %d", "Prod %d"), calls), a.usagesFilter == "call", a.tr("生产调用", "Production calls")) {
 					a.usagesFilter = "call"
 					a.usagesSelIdx = 0
 					a.usagesPanelScroll.Y = 0
 				}
-				if searchOptChip(c, p, "up-test", fmt.Sprintf("测试 %d", tests), a.usagesFilter == "test", "测试") {
+				if searchOptChip(c, p, "up-test", fmt.Sprintf(a.tr("测试 %d", "Tests %d"), tests), a.usagesFilter == "test", a.tr("测试调用", "Test calls")) {
 					a.usagesFilter = "test"
 					a.usagesSelIdx = 0
 					a.usagesPanelScroll.Y = 0
+				}
+				groupTip := a.tr("按目录与文件分组（点击切换平铺列表）", "Group by directory & file (click for flat list)")
+				if !a.cfg.UsagesGroupByDir {
+					groupTip = a.tr("按目录与文件分组", "Group by directory & file")
+				}
+				if searchOptChip(c, p, "up-group-dir", a.tr("按目录", "Dirs"), a.cfg.UsagesGroupByDir, groupTip) {
+					a.cfg.UsagesGroupByDir = !a.cfg.UsagesGroupByDir
+					a.usagesPanelScroll.Y = 0
+					a.persistSettings()
+				}
+				if a.cfg.UsagesGroupByDir && len(allGroupKeys) > 0 {
+					anyCollapsed := false
+					for _, k := range allGroupKeys {
+						if a.usagesCollapsed != nil && a.usagesCollapsed[k] {
+							anyCollapsed = true
+							break
+						}
+					}
+					tip := a.tr("折叠全部目录与文件", "Collapse all directories & files")
+					if anyCollapsed {
+						tip = a.tr("展开全部目录与文件", "Expand all directories & files")
+					}
+					if wincIconBtn(c, p, "up-collapse-all", theme.IconCollapseAll, 20, anyCollapsed, false, tip) {
+						if a.usagesCollapsed == nil {
+							a.usagesCollapsed = make(map[string]bool)
+						}
+						if anyCollapsed {
+							clear(a.usagesCollapsed)
+						} else {
+							for _, k := range allGroupKeys {
+								a.usagesCollapsed[k] = true
+							}
+						}
+						a.usagesPanelScroll.Y = 0
+					}
 				}
 			})
 			const (
@@ -1096,6 +1300,92 @@ func (a *App) usagesPanelView(c *ui.Context, p theme.Palette) {
 			}
 			ui.Scroll(c.Key("usages-panel-scroll")).Bind(&a.usagesPanelHandle).TrackScroll(&a.usagesPanelScroll).Grow(1).FillWidth().Children(func() {
 				ui.Column(c).Padding(panelPadTop, 6).Gap(panelRowGap).FillWidth().Children(func() {
+					if a.cfg.UsagesGroupByDir {
+						first, last := windowedRowRange(a.usagesPanelScroll.Y, panelViewH, panelPadTop, panelRowStride, len(treeRows), 5)
+						if first > 0 {
+							ui.Box(c.Key("up-top-spacer")).Height(float32(first)*panelRowStride - panelRowGap).Shrink(0).FillWidth()
+						}
+						for i := first; i < last; i++ {
+							tr := treeRows[i]
+							indent := float32(6 + tr.depth*14)
+							switch tr.kind {
+							case usagesTreeDir:
+								dirRow := ui.Row(c.Key("upt:"+tr.key)).Height(panelRowH).Padding(0, 8, 0, indent).Gap(5).
+									AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+									Tooltip(tr.relPath).Transition(theme.HoverTransition())
+								if dirRow.Hovered() {
+									dirRow.Background(p.Hover)
+								}
+								dirRow.Children(func() {
+									chev := theme.IconChevD
+									fIcon := theme.IconFolderOpen
+									if tr.collapse {
+										chev = theme.IconChevR
+										fIcon = theme.IconFolder
+									}
+									theme.DrawIcon(c, chev, 9, p.TextDim)
+									theme.DrawIcon(c, fIcon, 12.5, p.Accent.Alpha(0.85))
+									ui.Text(c, tr.label).FontSize(11.5).Bold().TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+									ui.Row(c).Height(16).Padding(0, 6).Center().Radius(8).Background(p.Hover).Shrink(0).Children(func() {
+										ui.Textf(c, "%d", tr.count).FontSize(9.5).TextColor(p.TextDim).FontFeatures("tnum")
+									})
+								})
+								if dirRow.Clicked() {
+									a.toggleUsagesCollapsed(tr.key)
+								}
+							case usagesTreeFile:
+								fileRow := ui.Row(c.Key("upt:"+tr.key)).Height(panelRowH).Padding(0, 8, 0, indent).Gap(5).
+									AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+									Tooltip(tr.relPath).Transition(theme.HoverTransition())
+								if fileRow.Hovered() {
+									fileRow.Background(p.Hover)
+								}
+								fileRow.Children(func() {
+									chev := theme.IconChevD
+									if tr.collapse {
+										chev = theme.IconChevR
+									}
+									theme.DrawIcon(c, chev, 9, p.TextDim)
+									theme.DrawFileIcon(c, tr.label, p)
+									ui.Text(c, tr.label).FontSize(11.5).Bold().TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+									ui.Row(c).Height(16).Padding(0, 6).Center().Radius(8).Background(p.Accent.Alpha(0.14)).Shrink(0).Children(func() {
+										ui.Textf(c, "%d", tr.count).FontSize(9.5).Bold().TextColor(p.Accent).FontFeatures("tnum")
+									})
+								})
+								if fileRow.Clicked() {
+									a.toggleUsagesCollapsed(tr.key)
+								}
+							case usagesTreeItem:
+								it := items[tr.itemIdx]
+								sel := tr.itemIdx == a.usagesSelIdx
+								loc := it.Location
+								row := ui.Row(c.Key("upt:"+tr.key)).Height(panelRowH).Padding(0, 8, 0, indent).Gap(6).
+									AlignItems(ui.Center).Radius(theme.RadiusRow).Clip().Cursor(ui.CursorPointer).
+									Tooltip(strings.TrimSpace(loc.Preview))
+								if sel {
+									row.Background(p.Selected)
+								} else if row.Hovered() {
+									row.Background(p.Hover)
+								}
+								row.Children(func() {
+									kLbl, kCol := usageKindStyle(it.Kind, p)
+									ui.Text(c, kLbl).FontSize(9.5).Bold().TextColor(kCol).Shrink(0).SingleLine()
+									ui.Textf(c, ":%d", loc.Line).FontSize(10.5).TextColor(p.TextDim).Shrink(0).SingleLine().FontFeatures("tnum")
+									renderAmberSymbolSnippet(c, p, loc.Preview, a.usagesSymbol, sel)
+								})
+								if row.Clicked() {
+									a.usagesSelIdx = tr.itemIdx
+									a.pushHistory()
+									a.navigateTo(loc.Path, loc.Line, loc.Col)
+								}
+							}
+						}
+						if last < len(treeRows) {
+							ui.Box(c.Key("up-bot-spacer")).Height(float32(len(treeRows)-last)*panelRowStride - panelRowGap).Shrink(0).FillWidth()
+						}
+						return
+					}
+
 					first, last := windowedRowRange(a.usagesPanelScroll.Y, panelViewH, panelPadTop, panelRowStride, len(items), 5)
 					if first > 0 {
 						ui.Box(c.Key("up-top-spacer")).Height(float32(first)*panelRowStride - panelRowGap).Shrink(0).FillWidth()
@@ -1132,7 +1422,9 @@ func (a *App) usagesPanelView(c *ui.Context, p theme.Palette) {
 			})
 		})
 
-		ui.Column(c).Grow(1).MinWidth(0).Children(func() {
+		a.usagesDraggingSash = wincVerticalSash(c, p, "usages-split-sash", &a.usagesListWidth, minLeftW, maxLeftW, defLeftW, false)
+
+		ui.Column(c.Key("usages-preview-col")).Grow(1).MinWidth(180).FillHeight().Children(func() {
 			a.usagePreviewPane(c, p, items)
 		})
 	})

@@ -53,6 +53,8 @@ func TestRemoteCheckoutUpdatePushDeleteAndCompareRefs(t *testing.T) {
 
 	runGitCmd(t, tmp, "init", "--bare", bareDir)
 	runGitCmd(t, tmp, "clone", bareDir, seedDir)
+	runGitCmd(t, seedDir, "config", "user.name", "Tester")
+	runGitCmd(t, seedDir, "config", "user.email", "test@example.com")
 	runGitCmd(t, seedDir, "checkout", "-b", "main")
 	if err := os.WriteFile(filepath.Join(seedDir, "app.txt"), []byte("v1\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -72,6 +74,8 @@ func TestRemoteCheckoutUpdatePushDeleteAndCompareRefs(t *testing.T) {
 
 	// Clone working repo on main.
 	runGitCmd(t, tmp, "clone", "-b", "main", bareDir, workDir)
+	runGitCmd(t, workDir, "config", "user.name", "Tester")
+	runGitCmd(t, workDir, "config", "user.email", "test@example.com")
 	repo := NewRepo(workDir)
 
 	// 1. CompareRefsDiff between main and origin/feat/remote-item finds feature.txt.

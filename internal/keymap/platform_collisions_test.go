@@ -85,6 +85,8 @@ var fixedAppShortcuts = []fixedShortcut{
 	{"⌘\\", "app:SplitEditor", false},
 	{"⌘W", "app:CloseTab", false},
 	{"⌘S", "app:Save", false},
+	{"⇧⌘S", "app:SaveAll", false},
+	{"⌥⇧⌘T", "app:ReopenClosedTab", false},
 	{"⌥⌘F7", string(ActionFindUsages), false},
 	{"⌘-", "app:Fold", false},
 	{"⌘=", "app:Unfold", false},

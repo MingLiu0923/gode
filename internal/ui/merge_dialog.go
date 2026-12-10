@@ -20,6 +20,7 @@ import (
 type ideaMergeUIState struct {
 	modalHandle       ui.Handle
 	needsModalFocus   bool
+	loadSeq           uint64
 	vScroll           ui.ScrollState
 	hScrollL          ui.ScrollState
 	hScrollM          ui.ScrollState
@@ -28,9 +29,39 @@ type ideaMergeUIState struct {
 	expandedGaps      map[int]bool
 	editHunk          int
 	editLine          int
+	editBufHunk       int
+	editBufLine       int
+	editBuf           string
 	editSaved         bool
 	redoStack         [][]git.MergeHunk
 	needsAutoScroll   bool
+}
+
+func (st *ideaMergeUIState) clearInlineEdit() {
+	st.editHunk = -1
+	st.editLine = -1
+	st.editBufHunk = -1
+	st.editBufLine = -1
+	st.editBuf = ""
+	st.editSaved = false
+}
+
+func (st *ideaMergeUIState) startInlineEdit(mf *git.MergeFile, hunkIdx, lineIdx int, alreadySaved bool) {
+	if mf == nil || hunkIdx < 0 || hunkIdx >= len(mf.Hunks) {
+		st.clearInlineEdit()
+		return
+	}
+	lines := mf.Hunks[hunkIdx].ResultLines
+	if lineIdx < 0 || lineIdx >= len(lines) {
+		st.clearInlineEdit()
+		return
+	}
+	st.editHunk = hunkIdx
+	st.editLine = lineIdx
+	st.editBufHunk = hunkIdx
+	st.editBufLine = lineIdx
+	st.editBuf = lines[lineIdx]
+	st.editSaved = alreadySaved
 }
 
 var (
@@ -48,6 +79,8 @@ func (a *App) ideaMergeState() *ideaMergeUIState {
 			expandedGaps:      map[int]bool{},
 			editHunk:          -1,
 			editLine:          -1,
+			editBufHunk:       -1,
+			editBufLine:       -1,
 		}
 		ideaMergeStates[a] = st
 	}
@@ -70,18 +103,21 @@ func (a *App) openIdeaMergeModal(relPath string) {
 	a.conflictsModalOpen = false
 	a.ideaMergeOpen = true
 	a.ideaMergeRelPath = relPath
+	a.ideaMergeFile = nil
+	a.ideaMergeInitial = nil
 	a.ideaMergeUndo = nil
 	a.ideaMergeErr = ""
 	a.ideaMergeFocusIdx = 0
 
 	st := a.ideaMergeState()
+	st.loadSeq++
+	loadSeq := st.loadSeq
 	st.expandedGaps = map[int]bool{}
-	st.editHunk = -1
-	st.editLine = -1
-	st.editSaved = false
+	st.clearInlineEdit()
 	st.redoStack = nil
 	st.needsAutoScroll = true
 	st.needsModalFocus = true
+	st.vScroll.ScrollTo(0, 0, ui.Animation{})
 	st.hScrollL.ScrollTo(0, 0, ui.Animation{})
 	st.hScrollM.ScrollTo(0, 0, ui.Animation{})
 	st.hScrollR.ScrollTo(0, 0, ui.Animation{})
@@ -101,12 +137,13 @@ func (a *App) openIdeaMergeModal(relPath string) {
 		}
 		return
 	}
+	repo := a.gitRepo
 	go func() {
 		mf, err := load()
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
+		a.postUI(func() {
+			if st.loadSeq != loadSeq || !a.ideaMergeOpen || a.ideaMergeRelPath != relPath || a.gitRepo != repo {
+				return
+			}
 			if err != nil {
 				a.ideaMergeErr = err.Error()
 				return
@@ -146,9 +183,7 @@ func (a *App) ideaMergeUndoStep() {
 		return
 	}
 	st := a.ideaMergeState()
-	st.editHunk = -1
-	st.editLine = -1
-	st.editSaved = false
+	st.clearInlineEdit()
 	st.needsModalFocus = true
 	st.redoStack = append(st.redoStack, cloneMergeHunks(a.ideaMergeFile.Hunks))
 	if len(st.redoStack) > 50 {
@@ -166,9 +201,7 @@ func (a *App) ideaMergeRedoStep() {
 		a.statusMsg = a.tr("没有可重做的合并操作", "Nothing to redo in merge")
 		return
 	}
-	st.editHunk = -1
-	st.editLine = -1
-	st.editSaved = false
+	st.clearInlineEdit()
 	st.needsModalFocus = true
 	a.ideaMergeUndo = append(a.ideaMergeUndo, cloneMergeHunks(a.ideaMergeFile.Hunks))
 	if len(a.ideaMergeUndo) > 50 {
@@ -185,9 +218,7 @@ func (a *App) ideaMergeResetAll() {
 		return
 	}
 	st := a.ideaMergeState()
-	st.editHunk = -1
-	st.editLine = -1
-	st.editSaved = false
+	st.clearInlineEdit()
 	st.needsModalFocus = true
 	a.pushIdeaMergeUndo()
 	a.ideaMergeFile.Hunks = cloneMergeHunks(a.ideaMergeInitial)
@@ -203,9 +234,7 @@ func (a *App) ideaMergeApplySide(hunkIdx int, side, op string) {
 		return
 	}
 	st := a.ideaMergeState()
-	st.editHunk = -1
-	st.editLine = -1
-	st.editSaved = false
+	st.clearInlineEdit()
 	st.needsModalFocus = true
 	a.pushIdeaMergeUndo()
 	h := &a.ideaMergeFile.Hunks[hunkIdx]
@@ -251,9 +280,7 @@ func (a *App) ideaResolveSimpleConflicts() {
 		return
 	}
 	st := a.ideaMergeState()
-	st.editHunk = -1
-	st.editLine = -1
-	st.editSaved = false
+	st.clearInlineEdit()
 	st.needsModalFocus = true
 	a.pushIdeaMergeUndo()
 	for i := range a.ideaMergeFile.Hunks {
@@ -287,9 +314,7 @@ func (a *App) ideaAcceptAll(side string) {
 		return
 	}
 	st := a.ideaMergeState()
-	st.editHunk = -1
-	st.editLine = -1
-	st.editSaved = false
+	st.clearInlineEdit()
 	st.needsModalFocus = true
 	a.pushIdeaMergeUndo()
 	for i := range a.ideaMergeFile.Hunks {
@@ -591,9 +616,34 @@ func (a *App) ideaMergeModal(c *ui.Context, p theme.Palette) {
 	st := a.ideaMergeState()
 
 	mf := a.ideaMergeFile
-	conflictsCnt, simpleCnt := 0, 0
-	var navHunks []int // conflict hunks first; falls back to all hunks if 0 conflicts
-	if mf != nil {
+	font := a.diffCodeFont()
+	charW := font.Size * 0.62
+	if charW < 6.5 {
+		charW = 7.4
+	}
+
+	var (
+		conflictsCnt int
+		simpleCnt    int
+		navHunks     []int // conflict hunks first; falls back to all hunks if 0 conflicts
+		plan         mergeLayoutPlan
+		focusedHunk  = -1
+	)
+	recomputeMergeView := func() {
+		mf = a.ideaMergeFile
+		conflictsCnt, simpleCnt = 0, 0
+		navHunks = navHunks[:0]
+		focusedHunk = -1
+		plan = mergeLayoutPlan{}
+		if mf == nil {
+			st.clearInlineEdit()
+			return
+		}
+		if st.editHunk >= 0 {
+			if st.editHunk >= len(mf.Hunks) || st.editLine < 0 || st.editLine >= len(mf.Hunks[st.editHunk].ResultLines) {
+				st.clearInlineEdit()
+			}
+		}
 		for hi, h := range mf.Hunks {
 			if h.IsConflict() {
 				conflictsCnt++
@@ -607,22 +657,15 @@ func (a *App) ideaMergeModal(c *ui.Context, p theme.Palette) {
 				navHunks = append(navHunks, hi)
 			}
 		}
-	}
-
-	font := a.diffCodeFont()
-	charW := font.Size * 0.62
-	if charW < 6.5 {
-		charW = 7.4
-	}
-	var plan mergeLayoutPlan
-	if mf != nil {
 		plan = buildMergeLayoutPlan(mf, st, theme.MergeLineHeight, charW)
 		if len(navHunks) > 0 {
 			if a.ideaMergeFocusIdx < 0 || a.ideaMergeFocusIdx >= len(navHunks) {
 				a.ideaMergeFocusIdx = 0
 			}
+			focusedHunk = navHunks[a.ideaMergeFocusIdx]
 		}
 	}
+	recomputeMergeView()
 
 	scrollToHunk := func(hunkIdx int, smooth bool) {
 		for _, b := range plan.bands {
@@ -644,12 +687,8 @@ func (a *App) ideaMergeModal(c *ui.Context, p theme.Palette) {
 	if mf != nil && st.needsAutoScroll && len(navHunks) > 0 {
 		st.needsAutoScroll = false
 		a.ideaMergeFocusIdx = 0
+		focusedHunk = navHunks[0]
 		scrollToHunk(navHunks[0], false)
-	}
-
-	focusedHunk := -1
-	if len(navHunks) > 0 && a.ideaMergeFocusIdx >= 0 && a.ideaMergeFocusIdx < len(navHunks) {
-		focusedHunk = navHunks[a.ideaMergeFocusIdx]
 	}
 
 	applyResolved := func() {
@@ -727,9 +766,7 @@ func (a *App) ideaMergeModal(c *ui.Context, p theme.Palette) {
 		if back.OverlayShortcut(0, ui.KeyEscape) {
 			if st.editHunk >= 0 {
 				// First Escape exits inline line edit cleanly without discarding merge progress.
-				st.editHunk = -1
-				st.editLine = -1
-				st.editSaved = false
+				st.clearInlineEdit()
 				st.needsModalFocus = true
 			} else {
 				a.ideaMergeOpen = false
@@ -737,19 +774,20 @@ func (a *App) ideaMergeModal(c *ui.Context, p theme.Palette) {
 			}
 		}
 		if back.OverlayShortcut(ui.Cmd, ui.KeyS) || back.OverlayShortcut(ui.Cmd, ui.KeyEnter) {
-			st.editHunk = -1
-			st.editLine = -1
-			st.editSaved = false
+			st.clearInlineEdit()
 			applyResolved()
 			if !a.ideaMergeOpen {
 				return
 			}
 		}
 		if st.editHunk < 0 {
+			mutated := false
 			if back.OverlayShortcut(ui.Cmd|ui.Shift, ui.KeyZ) || back.OverlayShortcut(ui.Cmd, ui.KeyY) {
 				doRedo()
+				mutated = true
 			} else if back.OverlayShortcut(ui.Cmd, ui.KeyZ) {
 				doUndo()
+				mutated = true
 			} else if back.OverlayShortcut(ui.Cmd, ui.KeyC) {
 				doCopyFocused()
 			}
@@ -763,21 +801,29 @@ func (a *App) ideaMergeModal(c *ui.Context, p theme.Palette) {
 				if back.OverlayShortcut(ui.Alt, ui.KeyRight) || back.OverlayShortcut(ui.Ctrl, ui.KeyRight) {
 					if fh.LeftState == git.SidePending {
 						a.ideaMergeApplySide(focusedHunk, "left", "accept")
+						mutated = true
 					}
 				} else if back.OverlayShortcut(ui.Alt, ui.KeyLeft) || back.OverlayShortcut(ui.Ctrl, ui.KeyLeft) {
 					if fh.RightState == git.SidePending {
 						a.ideaMergeApplySide(focusedHunk, "right", "accept")
+						mutated = true
 					}
 				} else if back.OverlayShortcut(ui.Alt, ui.KeyBackspace) {
 					if fh.LeftState == git.SidePending {
 						a.ideaMergeApplySide(focusedHunk, "left", "ignore")
+						mutated = true
 					} else if fh.RightState == git.SidePending {
 						a.ideaMergeApplySide(focusedHunk, "right", "ignore")
+						mutated = true
 					}
 				}
 			}
 			if back.OverlayShortcut(ui.Cmd|ui.Alt, ui.KeyR) {
 				a.ideaResolveSimpleConflicts()
+				mutated = true
+			}
+			if mutated {
+				recomputeMergeView()
 			}
 		}
 		if back.Clicked() {
@@ -1097,20 +1143,43 @@ func (a *App) renderIdeaMergeBody(
 				})
 
 				// 2. LEFT GPU BEZIER RIBBON (46px) + » / × buttons
+				type ribbonDrawSpec struct {
+					a0, a1, b0, b1 float32
+					fill, edge     ui.Color
+					pending        bool
+				}
+				leftRibbons := make([]ribbonDrawSpec, 0, len(plan.bands))
+				for _, b := range plan.bands {
+					if b.hunkIdx < 0 || b.hunkIdx >= len(mf.Hunks) {
+						continue
+					}
+					h := mf.Hunks[b.hunkIdx]
+					if h.LeftState == git.SideNone {
+						continue
+					}
+					fill, edge := mergeRibbonColors(h, "left", p)
+					leftRibbons = append(leftRibbons, ribbonDrawSpec{
+						a0: b.l0, a1: b.l1, b0: b.m0, b1: b.m1,
+						fill: fill, edge: edge, pending: h.LeftState == git.SidePending,
+					})
+				}
+				visY0 := max(float32(0), st.vScroll.Y-160)
+				visY1 := st.vScroll.Y + 1200
 				ui.Box(c).Width(46).Height(plan.totalH).Shrink(0).Background(p.CardBg).
 					BorderWidth(0, 1, 0, 1).BorderColor(p.Border).Children(func() {
 					canvas := ui.Box(c).Fill()
 					canvas.Draw(func(pt *ui.Painter, r ui.Rect) {
-						for _, b := range plan.bands {
-							h := mf.Hunks[b.hunkIdx]
-							if h.LeftState == git.SideNone {
+						for _, rb := range leftRibbons {
+							if max(rb.a1, rb.b1)+4 < visY0 || min(rb.a0, rb.b0) > visY1 {
 								continue
 							}
-							fill, edge := mergeRibbonColors(h, "left", p)
-							drawBezierBand(pt, r, b.l0, b.l1, b.m0, b.m1, fill, edge, h.LeftState == git.SidePending)
+							drawBezierBand(pt, r, rb.a0, rb.a1, rb.b0, rb.b1, rb.fill, rb.edge, rb.pending)
 						}
 					})
 					for _, b := range plan.bands {
+						if b.hunkIdx < 0 || b.hunkIdx >= len(mf.Hunks) {
+							continue
+						}
 						h := mf.Hunks[b.hunkIdx]
 						if h.LeftState != git.SidePending {
 							continue
@@ -1181,13 +1250,20 @@ func (a *App) renderIdeaMergeBody(
 									if emptyRow.Clicked() {
 										a.pushIdeaMergeUndo()
 										h.ResultLines = []string{""}
-										st.editHunk = hi
-										st.editLine = 0
-										st.editSaved = true
+										st.startInlineEdit(mf, hi, 0, true)
 									}
 								} else {
+									// Defer structural mutations of h.ResultLines (insert/delete line) until
+									// AFTER iterating the slice so we never index out of bounds mid-loop.
+									pendingInsertAfter := -1
+									pendingDeleteAt := -1
+									pendingMoveToLine := -1
+									pendingStartEditLine := -1
+									pendingExitEdit := false
+
 									for mi := range h.ResultLines {
 										hunkI, lineI := hi, mi
+										lineText := h.ResultLines[lineI]
 										editing := st.editHunk == hunkI && st.editLine == lineI
 										row := ui.Row(c.Key(fmt.Sprintf("mm-%d-%d", hunkI, lineI))).
 											Height(lh).MinWidth(plan.mMinW).FillWidth().Padding(0, 8).AlignItems(ui.Center).Clip()
@@ -1201,15 +1277,23 @@ func (a *App) renderIdeaMergeBody(
 											row.Background(p.CurrentLine)
 											row.Children(func() {
 												prev := h.ResultLines[lineI]
-												inp := ui.TextInput(c.Key(fmt.Sprintf("mminp-%d-%d", hunkI, lineI)), &h.ResultLines[lineI]).
+												if st.editBufHunk != hunkI || st.editBufLine != lineI {
+													st.editBuf = prev
+													st.editBufHunk = hunkI
+													st.editBufLine = lineI
+												}
+												inp := ui.TextInput(c.Key(fmt.Sprintf("mminp-%d-%d", hunkI, lineI)), &st.editBuf).
 													Grow(1).MinWidth(0).AutoFocus().
 													Font(font.Family).FontSize(font.Size).
 													Background(ui.Transparent).BorderWidth(0).
 													Label(a.tr("编辑合并结果", "Edit merge result"))
-												if h.ResultLines[lineI] != prev {
+												if st.editBuf != prev && lineI >= 0 && lineI < len(h.ResultLines) {
+													h.ResultLines[lineI] = st.editBuf
 													if !st.editSaved {
 														snap := cloneMergeHunks(mf.Hunks)
-														snap[hunkI].ResultLines[lineI] = prev
+														if hunkI >= 0 && hunkI < len(snap) && lineI < len(snap[hunkI].ResultLines) {
+															snap[hunkI].ResultLines[lineI] = prev
+														}
 														a.ideaMergeUndo = append(a.ideaMergeUndo, snap)
 														if len(a.ideaMergeUndo) > 50 {
 															a.ideaMergeUndo = a.ideaMergeUndo[1:]
@@ -1220,60 +1304,31 @@ func (a *App) renderIdeaMergeBody(
 													a.statusMsg = fmt.Sprintf(a.tr("已手工编辑合并结果（%s 可撤销）", "Edited merge result (%s to undo)"), keymap.DisplayStroke("⌘Z"))
 												}
 												if inp.Shortcut(ui.Shift, ui.KeyEnter) || row.OverlayShortcut(ui.Shift, ui.KeyEnter) {
-													a.pushIdeaMergeUndo()
-													next := make([]string, 0, len(h.ResultLines)+1)
-													next = append(next, h.ResultLines[:lineI+1]...)
-													next = append(next, "")
-													next = append(next, h.ResultLines[lineI+1:]...)
-													h.ResultLines = next
-													st.editLine = lineI + 1
-													st.editSaved = true
+													pendingInsertAfter = lineI
 												} else if (inp.Shortcut(0, ui.KeyDown) || row.OverlayShortcut(0, ui.KeyDown)) && lineI+1 < len(h.ResultLines) {
-													st.editLine = lineI + 1
-													st.editSaved = false
+													pendingMoveToLine = lineI + 1
 												} else if (inp.Shortcut(0, ui.KeyUp) || row.OverlayShortcut(0, ui.KeyUp)) && lineI > 0 {
-													st.editLine = lineI - 1
-													st.editSaved = false
-												} else if h.ResultLines[lineI] == "" && len(h.ResultLines) > 1 && (inp.Shortcut(0, ui.KeyBackspace) || row.OverlayShortcut(0, ui.KeyBackspace)) {
-													a.pushIdeaMergeUndo()
-													h.ResultLines = append(h.ResultLines[:lineI], h.ResultLines[lineI+1:]...)
-													if lineI > 0 {
-														st.editLine = lineI - 1
-													} else {
-														st.editLine = 0
-													}
-													st.editSaved = true
+													pendingMoveToLine = lineI - 1
+												} else if st.editBuf == "" && len(h.ResultLines) > 1 && (inp.Shortcut(0, ui.KeyBackspace) || row.OverlayShortcut(0, ui.KeyBackspace)) {
+													pendingDeleteAt = lineI
 												} else if inp.Submitted() {
-													st.editHunk = -1
-													st.editLine = -1
-													st.editSaved = false
-													st.needsModalFocus = true
+													pendingExitEdit = true
 												}
 											})
 										} else {
-											row.Cursor(ui.CursorPointer).Tooltip(a.tr("点击编辑此行：", "Click to edit: ") + h.ResultLines[lineI])
+											row.Cursor(ui.CursorPointer).Tooltip(a.tr("点击编辑此行：", "Click to edit: ") + lineText)
 											if row.Hovered() {
 												row.Background(p.Hover)
 											}
 											row.Children(func() {
-												renderSyntaxDiffLineNamed(c, p, langName, tok, h.ResultLines[lineI], nil, ui.Transparent, font)
+												renderSyntaxDiffLineNamed(c, p, langName, tok, lineText, nil, ui.Transparent, font)
 											})
 											row.ContextMenu(func(m *ui.Menu) {
 												if m.Item(a.tr("编辑此行", "Edit This Line")).Chosen() {
-													st.editHunk = hunkI
-													st.editLine = lineI
-													st.editSaved = false
+													pendingStartEditLine = lineI
 												}
 												if m.Item(a.tr("在下方插入新行", "Insert Line Below")).Chosen() {
-													a.pushIdeaMergeUndo()
-													next := make([]string, 0, len(h.ResultLines)+1)
-													next = append(next, h.ResultLines[:lineI+1]...)
-													next = append(next, "")
-													next = append(next, h.ResultLines[lineI+1:]...)
-													h.ResultLines = next
-													st.editHunk = hunkI
-													st.editLine = lineI + 1
-													st.editSaved = true
+													pendingInsertAfter = lineI
 												}
 												if m.Item(a.tr("复制此块合并结果 (⌘C)", "Copy Result Block (⌘C)")).Chosen() {
 													c.WriteClipboard(strings.Join(h.ResultLines, "\n"))
@@ -1291,11 +1346,38 @@ func (a *App) renderIdeaMergeBody(
 												}
 											})
 											if row.Clicked() {
-												st.editHunk = hunkI
-												st.editLine = lineI
-												st.editSaved = false
+												pendingStartEditLine = lineI
 											}
 										}
+									}
+
+									switch {
+									case pendingInsertAfter >= 0 && pendingInsertAfter < len(h.ResultLines):
+										a.pushIdeaMergeUndo()
+										next := make([]string, 0, len(h.ResultLines)+1)
+										next = append(next, h.ResultLines[:pendingInsertAfter+1]...)
+										next = append(next, "")
+										next = append(next, h.ResultLines[pendingInsertAfter+1:]...)
+										h.ResultLines = next
+										st.startInlineEdit(mf, hi, pendingInsertAfter+1, true)
+									case pendingDeleteAt >= 0 && pendingDeleteAt < len(h.ResultLines) && len(h.ResultLines) > 1:
+										a.pushIdeaMergeUndo()
+										next := make([]string, 0, len(h.ResultLines)-1)
+										next = append(next, h.ResultLines[:pendingDeleteAt]...)
+										next = append(next, h.ResultLines[pendingDeleteAt+1:]...)
+										h.ResultLines = next
+										nextLine := pendingDeleteAt - 1
+										if nextLine < 0 {
+											nextLine = 0
+										}
+										st.startInlineEdit(mf, hi, nextLine, true)
+									case pendingMoveToLine >= 0 && pendingMoveToLine < len(h.ResultLines):
+										st.startInlineEdit(mf, hi, pendingMoveToLine, false)
+									case pendingStartEditLine >= 0 && pendingStartEditLine < len(h.ResultLines):
+										st.startInlineEdit(mf, hi, pendingStartEditLine, false)
+									case pendingExitEdit:
+										st.clearInlineEdit()
+										st.needsModalFocus = true
 									}
 								}
 							}
@@ -1305,20 +1387,36 @@ func (a *App) renderIdeaMergeBody(
 				})
 
 				// 4. RIGHT GPU BEZIER RIBBON (46px) + × / « buttons
+				rightRibbons := make([]ribbonDrawSpec, 0, len(plan.bands))
+				for _, b := range plan.bands {
+					if b.hunkIdx < 0 || b.hunkIdx >= len(mf.Hunks) {
+						continue
+					}
+					h := mf.Hunks[b.hunkIdx]
+					if h.RightState == git.SideNone {
+						continue
+					}
+					fill, edge := mergeRibbonColors(h, "right", p)
+					rightRibbons = append(rightRibbons, ribbonDrawSpec{
+						a0: b.m0, a1: b.m1, b0: b.r0, b1: b.r1,
+						fill: fill, edge: edge, pending: h.RightState == git.SidePending,
+					})
+				}
 				ui.Box(c).Width(46).Height(plan.totalH).Shrink(0).Background(p.CardBg).
 					BorderWidth(0, 1, 0, 1).BorderColor(p.Border).Children(func() {
 					canvas := ui.Box(c).Fill()
 					canvas.Draw(func(pt *ui.Painter, r ui.Rect) {
-						for _, b := range plan.bands {
-							h := mf.Hunks[b.hunkIdx]
-							if h.RightState == git.SideNone {
+						for _, rb := range rightRibbons {
+							if max(rb.a1, rb.b1)+4 < visY0 || min(rb.a0, rb.b0) > visY1 {
 								continue
 							}
-							fill, edge := mergeRibbonColors(h, "right", p)
-							drawBezierBand(pt, r, b.m0, b.m1, b.r0, b.r1, fill, edge, h.RightState == git.SidePending)
+							drawBezierBand(pt, r, rb.a0, rb.a1, rb.b0, rb.b1, rb.fill, rb.edge, rb.pending)
 						}
 					})
 					for _, b := range plan.bands {
+						if b.hunkIdx < 0 || b.hunkIdx >= len(mf.Hunks) {
+							continue
+						}
 						h := mf.Hunks[b.hunkIdx]
 						if h.RightState != git.SidePending {
 							continue
@@ -1382,28 +1480,40 @@ func (a *App) renderIdeaMergeBody(
 		})
 
 		// Right-edge 10px Conflict & Change Overview Map (click to jump!)
+		type overviewMark struct {
+			m0, m1 float32
+			col    ui.Color
+		}
+		ovMarks := make([]overviewMark, 0, len(plan.bands))
+		for _, b := range plan.bands {
+			if b.hunkIdx < 0 || b.hunkIdx >= len(mf.Hunks) {
+				continue
+			}
+			h := mf.Hunks[b.hunkIdx]
+			col := p.Accent.Alpha(0.70)
+			if h.IsConflict() {
+				col = p.Error
+			} else if !h.IsSimplePending() {
+				col = p.TextDim.Alpha(0.35)
+			} else if strings.HasSuffix(h.Kind, "_add") {
+				col = p.GitAdd
+			}
+			ovMarks = append(ovMarks, overviewMark{m0: b.m0, m1: b.m1, col: col})
+		}
+		totalH := plan.totalH
 		ov := ui.Box(c.Key("im-overview")).Width(10).Shrink(0).FillHeight().Background(p.GroupBg).
 			BorderWidth(0, 0, 0, 1).BorderColor(p.Border).Cursor(ui.CursorPointer)
 		ov.Draw(func(pt *ui.Painter, r ui.Rect) {
-			if plan.totalH <= 0 || r.H <= 0 {
+			if totalH <= 0 || r.H <= 0 {
 				return
 			}
-			for _, b := range plan.bands {
-				h := mf.Hunks[b.hunkIdx]
-				col := p.Accent.Alpha(0.70)
-				if h.IsConflict() {
-					col = p.Error
-				} else if !h.IsSimplePending() {
-					col = p.TextDim.Alpha(0.35)
-				} else if strings.HasSuffix(h.Kind, "_add") {
-					col = p.GitAdd
-				}
-				y0 := r.Y + (b.m0/plan.totalH)*r.H
-				bh := ((b.m1 - b.m0) / plan.totalH) * r.H
+			for _, m := range ovMarks {
+				y0 := r.Y + (m.m0/totalH)*r.H
+				bh := ((m.m1 - m.m0) / totalH) * r.H
 				if bh < 4 {
 					bh = 4
 				}
-				pt.Fill(ui.Rect{X: r.X + 2, Y: y0, W: r.W - 3, H: bh}, col, 1.5)
+				pt.Fill(ui.Rect{X: r.X + 2, Y: y0, W: r.W - 3, H: bh}, m.col, 1.5)
 			}
 		})
 		if ov.Clicked() && plan.totalH > 0 {

@@ -35,6 +35,7 @@ type BranchInfo struct {
 	UpstreamGone     bool
 	Current          bool
 	Remote           bool
+	Favorite         bool   // true when pinned/starred by the user for this repository (IDEA-style favorites)
 	MergedIntoHead   bool   // true when branch tip is an ancestor of current HEAD
 	WorktreePath     string // canonical path of the worktree where this local branch is currently checked out (if any)
 }
@@ -62,6 +63,7 @@ type PrefixNode struct {
 	Name              string
 	FullPath          string
 	HasCurrent        bool
+	HasFavorite       bool
 	BestCheckoutOrder int
 	MaxCommitUnix     int64
 	TotalAhead        int  // sum of Ahead across descendant branches
@@ -834,6 +836,12 @@ func compareBranchInfo(a, b BranchInfo, mode BranchSortMode) int {
 		}
 		return 1
 	}
+	if a.Favorite != b.Favorite {
+		if a.Favorite {
+			return -1
+		}
+		return 1
+	}
 	if mode == BranchSortRecent {
 		if (a.CheckoutOrder > 0) != (b.CheckoutOrder > 0) {
 			if a.CheckoutOrder > 0 {
@@ -901,6 +909,7 @@ func BuildSortedPrefixTree(branches []BranchInfo, mode BranchSortMode) *PrefixNo
 		dirs              map[string]*tmpNode
 		leaves            []tmpLeaf
 		hasCurrent        bool
+		hasFavorite       bool
 		bestCheckoutOrder int
 		maxCommitUnix     int64
 		totalAhead        int
@@ -910,6 +919,9 @@ func BuildSortedPrefixTree(branches []BranchInfo, mode BranchSortMode) *PrefixNo
 	root := &tmpNode{dirs: map[string]*tmpNode{}}
 	for _, info := range branches {
 		unmerged := !info.Current && !info.MergedIntoHead
+		if info.Favorite {
+			root.hasFavorite = true
+		}
 		root.totalAhead += info.Ahead
 		root.totalBehind += info.Behind
 		if unmerged {
@@ -931,6 +943,9 @@ func BuildSortedPrefixTree(branches []BranchInfo, mode BranchSortMode) *PrefixNo
 			}
 			if info.Current {
 				next.hasCurrent = true
+			}
+			if info.Favorite {
+				next.hasFavorite = true
 			}
 			if info.CheckoutOrder > 0 && (next.bestCheckoutOrder == 0 || info.CheckoutOrder < next.bestCheckoutOrder) {
 				next.bestCheckoutOrder = info.CheckoutOrder
@@ -970,6 +985,9 @@ func BuildSortedPrefixTree(branches []BranchInfo, mode BranchSortMode) *PrefixNo
 			if a.hasCurrent != b.hasCurrent {
 				return a.hasCurrent
 			}
+			if a.hasFavorite != b.hasFavorite {
+				return a.hasFavorite
+			}
 			if mode == BranchSortRecent {
 				if (a.bestCheckoutOrder > 0) != (b.bestCheckoutOrder > 0) {
 					return a.bestCheckoutOrder > 0
@@ -994,6 +1012,7 @@ func BuildSortedPrefixTree(branches []BranchInfo, mode BranchSortMode) *PrefixNo
 			item          PrefixItem
 			isDir         bool
 			hasCurrent    bool
+			hasFavorite   bool
 			checkoutOrder int
 			commitUnix    int64
 			defPrio       int
@@ -1007,6 +1026,7 @@ func BuildSortedPrefixTree(branches []BranchInfo, mode BranchSortMode) *PrefixNo
 				item:          PrefixItem{Leaf: &lf},
 				isDir:         false,
 				hasCurrent:    info.Current,
+				hasFavorite:   info.Favorite,
 				checkoutOrder: info.CheckoutOrder,
 				commitUnix:    info.CommitUnix,
 				defPrio:       branchDefaultPriority(info.Name, info.Remote),
@@ -1018,6 +1038,7 @@ func BuildSortedPrefixTree(branches []BranchInfo, mode BranchSortMode) *PrefixNo
 				item:          PrefixItem{Dir: pd},
 				isDir:         true,
 				hasCurrent:    pd.HasCurrent,
+				hasFavorite:   pd.HasFavorite,
 				checkoutOrder: pd.BestCheckoutOrder,
 				commitUnix:    pd.MaxCommitUnix,
 				defPrio:       2,
@@ -1029,6 +1050,10 @@ func BuildSortedPrefixTree(branches []BranchInfo, mode BranchSortMode) *PrefixNo
 			// 1. Current branch (or the prefix folder containing it) ALWAYS goes to the very top!
 			if a.hasCurrent != b.hasCurrent {
 				return a.hasCurrent
+			}
+			// 2. IDEA-style favorited branches (or folders containing favorites) pin right beneath Current.
+			if a.hasFavorite != b.hasFavorite {
+				return a.hasFavorite
 			}
 			if mode == BranchSortRecent {
 				// 2. Recently checked-out branches/folders float right beneath current in exact switch order.
@@ -1073,6 +1098,7 @@ func BuildSortedPrefixTree(branches []BranchInfo, mode BranchSortMode) *PrefixNo
 			Name:              n.name,
 			FullPath:          n.fullPath,
 			HasCurrent:        n.hasCurrent,
+			HasFavorite:       n.hasFavorite,
 			BestCheckoutOrder: n.bestCheckoutOrder,
 			MaxCommitUnix:     n.maxCommitUnix,
 			TotalAhead:        n.totalAhead,

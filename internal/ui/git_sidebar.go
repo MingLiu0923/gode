@@ -33,7 +33,11 @@ func (a *App) scheduleGitRefreshFromWatcher() {
 		uiSt.watcherRefreshTimer.Stop()
 	}
 	repo := a.gitRepo
-	uiSt.watcherRefreshTimer = time.AfterFunc(150*time.Millisecond, func() {
+	delay := 150 * time.Millisecond
+	if len(a.activeGitOps()) > 0 {
+		delay = 280 * time.Millisecond
+	}
+	uiSt.watcherRefreshTimer = time.AfterFunc(delay, func() {
 		a.postUI(func() {
 			if a.gitRepo != repo {
 				return
@@ -67,9 +71,40 @@ func (a *App) refreshGit() {
 	if a.gitRepo == nil {
 		return
 	}
+	repo := a.gitRepo
+	uiSt := a.gitLogState()
+	if uiSt.watcherRefreshTimer != nil {
+		uiSt.watcherRefreshTimer.Stop()
+		uiSt.watcherRefreshTimer = nil
+	}
+	if a.win != nil && uiSt.refreshRunning {
+		if uiSt.refreshRepo == repo && !uiSt.refreshStage1Done {
+			// Coalesce burst refreshes while Stage 1 (status/numstat) is in-flight instead
+			// of killing the running git process mid-flight; one trailing refresh runs right after.
+			uiSt.refreshPending = true
+			return
+		}
+		if uiSt.stage2Cancel != nil {
+			uiSt.stage2Cancel()
+			uiSt.stage2Cancel = nil
+		}
+		if uiSt.refreshRepo != repo && uiSt.refreshCancel != nil {
+			uiSt.refreshCancel()
+			uiSt.refreshCancel = nil
+		}
+		uiSt.refreshPending = false
+	} else if a.win == nil {
+		if uiSt.refreshCancel != nil {
+			uiSt.refreshCancel()
+			uiSt.refreshCancel = nil
+		}
+		if uiSt.stage2Cancel != nil {
+			uiSt.stage2Cancel()
+			uiSt.stage2Cancel = nil
+		}
+	}
 	a.gitRefreshSeq++
 	refreshSeq := a.gitRefreshSeq
-	repo := a.gitRepo
 	activeRoot := filepath.Clean(a.activeGitRootDir())
 	roots := a.eng.WorkspaceRoots()
 	filter := git.LogFilter{
@@ -85,15 +120,6 @@ func (a *App) refreshGit() {
 	compareSide := strings.TrimSpace(a.gitCompareSide)
 	includeUpstream := a.gitLogIncludeUpstream
 	localSnapshot := append([]git.BranchInfo(nil), a.gitLocalBranches...)
-	uiSt := a.gitLogState()
-	if uiSt.refreshCancel != nil {
-		uiSt.refreshCancel()
-		uiSt.refreshCancel = nil
-	}
-	if uiSt.watcherRefreshTimer != nil {
-		uiSt.watcherRefreshTimer.Stop()
-		uiSt.watcherRefreshTimer = nil
-	}
 	uiSt.lastRefreshAt = time.Now()
 	uiSt.statusRefreshSeq++
 	statusSeq := uiSt.statusRefreshSeq
@@ -380,59 +406,110 @@ func (a *App) refreshGit() {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	uiSt.refreshCancel = cancel
+	stage1Ctx, stage1Cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	stage2Ctx, stage2Cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	uiSt.refreshCancel = stage1Cancel
+	uiSt.stage2Cancel = stage2Cancel
+	uiSt.refreshRunning = true
+	uiSt.refreshStage1Done = false
+	uiSt.refreshPending = false
+	uiSt.refreshRepo = repo
 	go func() {
-		defer cancel()
+		defer stage1Cancel()
+		defer stage2Cancel()
 
 		// Stage 1: Status + NumStat (fast, publishes immediately to statusbar & sidebar).
-		st, byRoot, numStaged, numUnstaged := fetchStage1(ctx)
-		if ctx.Err() != nil {
+		st, byRoot, numStaged, numUnstaged := fetchStage1(stage1Ctx)
+		if stage1Ctx.Err() != nil {
+			a.postUI(func() {
+				if a.gitRefreshSeq == refreshSeq {
+					uiSt.refreshRunning = false
+					uiSt.refreshStage1Done = false
+					if uiSt.refreshPending && a.gitRepo == repo {
+						uiSt.refreshPending = false
+						a.refreshGit()
+					}
+				}
+			})
 			return
 		}
+		stage1Posted := make(chan bool, 1)
 		a.postUI(func() {
-			if a.gitRepo != repo || uiSt.statusRefreshSeq != statusSeq {
+			var rerun bool
+			if a.gitRefreshSeq == refreshSeq {
+				uiSt.refreshStage1Done = true
+				if uiSt.refreshPending && a.gitRepo == repo {
+					rerun = true
+					uiSt.refreshRunning = false
+					uiSt.refreshPending = false
+				}
+			}
+			if a.gitRepo == repo && uiSt.statusRefreshSeq == statusSeq {
+				prevStatus := a.gitStatus
+				a.gitStatus = st
+				a.gitStatusByRoot = byRoot
+				a.gitNumStatStaged = numStaged
+				a.gitNumStatUnstaged = numUnstaged
+				invalidateTreeModTimeCache()
+				if !st.IsRepo {
+					a.gitLocalBranches = nil
+					a.gitRemoteBranches = nil
+					a.gitTags = nil
+					a.gitWorktrees = nil
+					a.gitCommits = nil
+					a.gitCompareResult = nil
+					a.gitFilterRelTarget = ""
+					a.gitFilterRelAhead = 0
+					a.gitFilterRelBehind = 0
+					a.gitFilterRelValid = false
+					a.gitSelectedSHA = ""
+					a.gitSelectedFiles = nil
+					a.gitSelectedBranches = nil
+					uiSt.invalidateBranchCache()
+				} else {
+					headChanged := prevStatus.Branch != st.Branch ||
+						prevStatus.HeadSHA != st.HeadSHA ||
+						prevStatus.Upstream != st.Upstream ||
+						prevStatus.Ahead != st.Ahead ||
+						prevStatus.Behind != st.Behind
+					if a.gitPushModalOpen && !a.gitPushModalLoading && headChanged {
+						a.reloadGitPushPreview()
+					}
+				}
+			}
+			if rerun {
+				a.refreshGit()
+			}
+			stage1Posted <- rerun
+		})
+
+		select {
+		case rerun := <-stage1Posted:
+			if rerun {
 				return
 			}
-			prevStatus := a.gitStatus
-			a.gitStatus = st
-			a.gitStatusByRoot = byRoot
-			a.gitNumStatStaged = numStaged
-			a.gitNumStatUnstaged = numUnstaged
-			invalidateTreeModTimeCache()
-			if !st.IsRepo {
-				a.gitLocalBranches = nil
-				a.gitRemoteBranches = nil
-				a.gitTags = nil
-				a.gitWorktrees = nil
-				a.gitCommits = nil
-				a.gitCompareResult = nil
-				a.gitFilterRelTarget = ""
-				a.gitFilterRelAhead = 0
-				a.gitFilterRelBehind = 0
-				a.gitFilterRelValid = false
-				a.gitSelectedSHA = ""
-				a.gitSelectedFiles = nil
-				a.gitSelectedBranches = nil
-				uiSt.invalidateBranchCache()
-				return
-			}
-			headChanged := prevStatus.Branch != st.Branch ||
-				prevStatus.HeadSHA != st.HeadSHA ||
-				prevStatus.Upstream != st.Upstream ||
-				prevStatus.Ahead != st.Ahead ||
-				prevStatus.Behind != st.Behind
-			if a.gitPushModalOpen && !a.gitPushModalLoading && headChanged {
-				a.reloadGitPushPreview()
+		case <-stage2Ctx.Done():
+			return
+		}
+
+		defer a.postUI(func() {
+			if a.gitRefreshSeq == refreshSeq {
+				uiSt.refreshRunning = false
+				uiSt.refreshStage1Done = false
+				if uiSt.refreshPending && a.gitRepo == repo {
+					uiSt.refreshPending = false
+					a.refreshGit()
+				}
 			}
 		})
 
-		if !st.IsRepo || ctx.Err() != nil {
+		if !st.IsRepo || stage2Ctx.Err() != nil {
 			return
 		}
 
 		// Stage 2: Branches/Worktrees, Commit Log + Detail, and DistinctAuthors run concurrently
 		// and each publishes immediately when ready.
+		ctx := stage2Ctx
 		var stage2WG sync.WaitGroup
 
 		// 2A: Branches + Tags + Worktrees
@@ -1525,6 +1602,14 @@ func (a *App) changesSidebarBody(c *ui.Context, p theme.Palette) {
 				if wincIconBtn(c, p, "git-all-diff", theme.IconDiff, 21, a.activeDiffKey == "diff:all", false, a.tr("查看所有未提交更改 Diff", "View All Changes Diff")) {
 					a.openAllChangesDiffTab(false)
 				}
+				grpTip := a.tr("按目录分组显示变更文件（点击切换平铺列表）", "Group changed files by directory (click for flat list)")
+				if !a.cfg.GitGroupByDir {
+					grpTip = a.tr("按目录分组显示变更文件", "Group changed files by directory")
+				}
+				if wincIconBtn(c, p, "git-group-dir", theme.IconFolder, 21, a.cfg.GitGroupByDir, false, grpTip) {
+					a.cfg.GitGroupByDir = !a.cfg.GitGroupByDir
+					a.persistSettings()
+				}
 				if wincIconBtn(c, p, "git-sb-refresh", theme.IconRefresh, 21, false, false, a.tr("刷新 Git 状态", "Refresh Git Status")) {
 					a.refreshGit()
 				}
@@ -1612,9 +1697,7 @@ func (a *App) changesSidebarBody(c *ui.Context, p theme.Palette) {
 								return false
 							},
 							func() {
-								for _, f := range stagedFiltered {
-									a.gitFileRow(c, p, f, true)
-								}
+								a.gitRenderFileList(c, p, "_sb_staged", stagedFiltered, true)
 							},
 						)
 					}
@@ -1644,9 +1727,7 @@ func (a *App) changesSidebarBody(c *ui.Context, p theme.Palette) {
 								return false
 							},
 							func() {
-								for _, f := range trackedUnstaged {
-									a.gitFileRow(c, p, f, false)
-								}
+								a.gitRenderFileList(c, p, "_sb_unstaged", trackedUnstaged, false)
 							},
 						)
 					}
@@ -1676,9 +1757,7 @@ func (a *App) changesSidebarBody(c *ui.Context, p theme.Palette) {
 								return false
 							},
 							func() {
-								for _, f := range untracked {
-									a.gitFileRow(c, p, f, false)
-								}
+								a.gitRenderFileList(c, p, "_sb_untracked", untracked, false)
 							},
 						)
 					}
@@ -1837,19 +1916,22 @@ func (a *App) gitConflictsSection(c *ui.Context, p theme.Palette, st git.StatusS
 			a.openConflictsDialog()
 		}
 	})
-	for _, f := range st.Conflicts {
-		cf := f
-		row := ui.Row(c.Key("cf:"+cf.RelPath)).Height(26).Padding(0, 8).Gap(6).
+	renderConflictRow := func(cf git.FileStatus, leftPad float32, hideDir bool) {
+		row := ui.Row(c.Key("cf:"+cf.RelPath)).Height(26).Padding(0, 8, 0, leftPad).Gap(6).
 			AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
-			Transition(theme.HoverTransition())
+			Tooltip(cf.RelPath).Transition(theme.HoverTransition())
 		if row.Hovered() {
 			row.Background(p.Hover)
 		}
 		row.Children(func() {
 			theme.DrawFileIcon(c, filepath.Base(cf.RelPath), p)
 			ui.Text(c, filepath.Base(cf.RelPath)).FontSize(11.5).Bold().TextColor(p.Error).SingleLine().Ellipsis("…")
-			if dir := formatCompactParentDir(filepath.Dir(cf.RelPath)); dir != "" {
-				ui.Text(c, dir).FontSize(10.5).TextColor(p.TextDim).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+			if !hideDir {
+				if dir := formatCompactParentDir(filepath.Dir(cf.RelPath)); dir != "" {
+					ui.Text(c, dir).FontSize(10.5).TextColor(p.TextDim).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				} else {
+					ui.Box(c).Grow(1)
+				}
 			} else {
 				ui.Box(c).Grow(1)
 			}
@@ -1885,6 +1967,48 @@ func (a *App) gitConflictsSection(c *ui.Context, p theme.Palette, st git.StatusS
 			a.openIdeaMergeModal(cf.RelPath)
 		}
 	}
+	if !a.cfg.GitGroupByDir {
+		for _, f := range st.Conflicts {
+			renderConflictRow(f, 8, false)
+		}
+		return
+	}
+	tree := buildCompactDirTree(st.Conflicts, func(f git.FileStatus) string { return f.RelPath }, false)
+	var walkConflicts func(n *dirTreeNode[git.FileStatus], depth int)
+	walkConflicts = func(n *dirTreeNode[git.FileStatus], depth int) {
+		for _, d := range n.Dirs {
+			dirKey := "_sb_conflicts:dir:" + d.FullPath
+			open := !a.btCollapsed[dirKey]
+			dRow := ui.Row(c.Key("gsdir:"+dirKey)).Height(24).Padding(0, 6, 0, float32(8+depth*12)).Gap(5).
+				AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+				Tooltip(d.FullPath).Transition(theme.HoverTransition())
+			if dRow.Hovered() {
+				dRow.Background(p.Hover)
+			}
+			dRow.Children(func() {
+				chev := theme.IconChevR
+				fIcon := theme.IconFolder
+				if open {
+					chev = theme.IconChevD
+					fIcon = theme.IconFolderOpen
+				}
+				theme.DrawIcon(c, chev, 8.5, p.TextDim)
+				theme.DrawIcon(c, fIcon, 12, p.Error.Alpha(0.8))
+				ui.Text(c, d.Name).FontSize(11).Bold().TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				ui.Textf(c, "%d", d.Total).FontSize(10).TextColor(p.Error.Alpha(0.85)).SingleLine()
+			})
+			if dRow.Clicked() {
+				a.btCollapsed[dirKey] = open
+			}
+			if open {
+				walkConflicts(d, depth+1)
+			}
+		}
+		for _, f := range n.Items {
+			renderConflictRow(f, float32(8+depth*12), true)
+		}
+	}
+	walkConflicts(tree, 0)
 }
 
 func (a *App) gitSidebarCheckSection(
@@ -1950,7 +2074,178 @@ func (a *App) gitSidebarCheckSection(
 	}
 }
 
+// gitRenderFileList renders a section's changed files either as a flat list or
+// as an IDEA-style compacted directory tree with per-directory staging/unstaging.
+func (a *App) gitRenderFileList(c *ui.Context, p theme.Palette, sectionKey string, files []git.FileStatus, staged bool) {
+	if !a.cfg.GitGroupByDir {
+		for _, f := range files {
+			a.gitFileRow(c, p, f, staged)
+		}
+		return
+	}
+	tree := buildCompactDirTree(files, func(f git.FileStatus) string { return f.RelPath }, false)
+	allDirPaths := collectDirTreePaths(tree, nil)
+	statMap := a.gitNumStatUnstaged
+	if staged {
+		statMap = a.gitNumStatStaged
+	}
+
+	var walk func(n *dirTreeNode[git.FileStatus], depth int)
+	walk = func(n *dirTreeNode[git.FileStatus], depth int) {
+		for _, d := range n.Dirs {
+			dirNode := d
+			dirKey := sectionKey + ":dir:" + dirNode.FullPath
+			open := !a.btCollapsed[dirKey]
+			dirFiles := collectDirTreeItems(dirNode, nil)
+			dirPaths := make([]string, len(dirFiles))
+			for i, df := range dirFiles {
+				dirPaths[i] = df.RelPath
+			}
+			dAdd, dDel := sumSectionNumStat(dirFiles, statMap)
+
+			var acted bool
+			leftPad := float32(10 + depth*12)
+			dRow := ui.Row(c.Key("gsdir:"+dirKey)).Height(24).Padding(0, 6, 0, leftPad).Gap(5).
+				AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+				Tooltip(dirNode.FullPath).Transition(theme.HoverTransition())
+			hovered := dRow.Hovered()
+			if hovered {
+				dRow.Background(p.Hover)
+			}
+
+			toggleDirStage := func() {
+				ps := append([]string(nil), dirPaths...)
+				dirLbl := dirNode.Name
+				if staged {
+					a.runGitStageOp(a.tr("取消暂存 ", "Unstage ")+dirLbl, func(ctx context.Context) error {
+						return a.gitRepo.Unstage(ctx, ps...)
+					})
+				} else {
+					a.runGitStageOp(a.tr("暂存 ", "Stage ")+dirLbl, func(ctx context.Context) error {
+						return a.gitRepo.Stage(ctx, ps...)
+					})
+				}
+			}
+			confirmDiscardDir := func() {
+				ps := append([]string(nil), dirPaths...)
+				dirLbl := dirNode.FullPath
+				a.openGitConfirmModal(
+					a.tr("放弃目录更改", "Discard Directory Changes"),
+					fmt.Sprintf(a.tr("确定要放弃目录 '%s' 下的 %d 个文件更改吗？此操作无法撤销。", "Discard changes across %d file(s) in '%s'? This cannot be undone."), len(ps), dirLbl),
+					a.tr("放弃更改", "Discard"),
+					true,
+					func() {
+						a.runGitOp(a.tr("放弃目录 ", "Discard ")+dirNode.Name, func(ctx context.Context) error {
+							for _, rp := range ps {
+								if err := a.gitRepo.DiscardFileExact(ctx, rp); err != nil {
+									return err
+								}
+							}
+							return nil
+						})
+					},
+				)
+			}
+
+			dRow.Children(func() {
+				chev := theme.IconChevR
+				fIcon := theme.IconFolder
+				if open {
+					chev = theme.IconChevD
+					fIcon = theme.IconFolderOpen
+				}
+				theme.DrawIcon(c, chev, 8.5, p.TextDim)
+
+				chkTip := a.tr("暂存此目录全部文件", "Stage all files in directory")
+				if staged {
+					chkTip = a.tr("取消暂存此目录全部文件", "Unstage all files in directory")
+				}
+				if wincMicroCheckbox(c, p, "dchk:"+dirKey, staged, chkTip) {
+					acted = true
+					toggleDirStage()
+				}
+
+				theme.DrawIcon(c, fIcon, 12, p.TextMuted)
+				ui.Text(c, dirNode.Name).FontSize(11).Bold().TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+
+				ui.Row(c).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
+					if hovered {
+						if !staged {
+							if wincIconBtn(c, p, "ddisc:"+dirKey, theme.IconUndo, 18, false, false, a.tr("放弃此目录更改...", "Discard Directory Changes...")) {
+								acted = true
+								confirmDiscardDir()
+							}
+							if wincIconBtn(c, p, "dstg:"+dirKey, theme.IconPlus, 18, false, false, a.tr("暂存此目录全部文件", "Stage Directory")) {
+								acted = true
+								toggleDirStage()
+							}
+						} else {
+							if wincIconBtn(c, p, "dunstg:"+dirKey, theme.IconMinus, 18, false, false, a.tr("取消暂存此目录全部文件", "Unstage Directory")) {
+								acted = true
+								toggleDirStage()
+							}
+						}
+					} else {
+						if dAdd > 0 {
+							ui.Textf(c, "+%d", dAdd).FontSize(10).TextColor(p.GitAdd).SingleLine()
+						}
+						if dDel > 0 {
+							ui.Textf(c, "-%d", dDel).FontSize(10).TextColor(p.GitDel).SingleLine()
+						}
+					}
+					ui.Textf(c, "%d", dirNode.Total).FontSize(10).TextColor(p.TextDim).Padding(0, 0, 0, 1).SingleLine()
+				})
+			})
+			dRow.ContextMenu(func(m *ui.Menu) {
+				if staged {
+					if m.Item(fmt.Sprintf(a.tr("取消暂存此目录 (%d 个文件)", "Unstage Directory (%d files)"), len(dirPaths))).Chosen() {
+						toggleDirStage()
+					}
+				} else {
+					if m.Item(fmt.Sprintf(a.tr("暂存此目录 (%d 个文件)", "Stage Directory (%d files)"), len(dirPaths))).Chosen() {
+						toggleDirStage()
+					}
+					if m.Item(a.tr("放弃此目录更改...", "Discard Directory Changes...")).Danger().Chosen() {
+						confirmDiscardDir()
+					}
+				}
+				m.Separator()
+				if m.Item(a.tr("折叠全部目录", "Collapse All Directories")).Chosen() {
+					for _, dp := range allDirPaths {
+						a.btCollapsed[sectionKey+":dir:"+dp] = true
+					}
+				}
+				if m.Item(a.tr("展开全部目录", "Expand All Directories")).Chosen() {
+					for _, dp := range allDirPaths {
+						delete(a.btCollapsed, sectionKey+":dir:"+dp)
+					}
+				}
+				m.Separator()
+				if m.Item(a.tr("复制目录路径", "Copy Directory Path")).Chosen() {
+					c.WriteClipboard(dirNode.FullPath)
+					a.notifyToast(a.tr("已复制路径", "Path Copied"), dirNode.FullPath, "info")
+				}
+			})
+			if dRow.Clicked() && !acted {
+				a.btCollapsed[dirKey] = open
+			}
+			if open {
+				walk(dirNode, depth+1)
+			}
+		}
+
+		for _, f := range n.Items {
+			a.gitFileRowWithIndent(c, p, f, staged, float32(14+depth*12), true)
+		}
+	}
+	walk(tree, 0)
+}
+
 func (a *App) gitFileRow(c *ui.Context, p theme.Palette, f git.FileStatus, staged bool) {
+	a.gitFileRowWithIndent(c, p, f, staged, 14, false)
+}
+
+func (a *App) gitFileRowWithIndent(c *ui.Context, p theme.Palette, f git.FileStatus, staged bool, leftPad float32, hideDir bool) {
 	prefix := "u:"
 	diffKey := "diff:" + f.RelPath
 	if staged {
@@ -1961,9 +2256,9 @@ func (a *App) gitFileRow(c *ui.Context, p theme.Palette, f git.FileStatus, stage
 		(a.activeDiffKey == previewDiffTabKey && a.isPreviewWorkingDiffShowing(f.RelPath, staged)) ||
 		(a.activeDiffKey == "" && a.page == 1 && a.gitDiffRelPath == f.RelPath && a.gitDiffStaged == staged)
 
-	row := ui.Row(c.Key(prefix+f.RelPath)).Height(24).Padding(0, 6, 0, 14).Gap(5).
+	row := ui.Row(c.Key(prefix+f.RelPath)).Height(24).Padding(0, 6, 0, leftPad).Gap(5).
 		AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
-		Transition(theme.HoverTransition())
+		Tooltip(f.RelPath).Transition(theme.HoverTransition())
 	hovered := row.Hovered()
 	if selected {
 		row.Background(p.Accent.Alpha(0.16))
@@ -1982,7 +2277,10 @@ func (a *App) gitFileRow(c *ui.Context, p theme.Palette, f git.FileStatus, stage
 	var acted bool
 	row.Children(func() {
 		base := filepath.Base(f.RelPath)
-		dir := formatCompactParentDir(filepath.Dir(f.RelPath))
+		dir := ""
+		if !hideDir {
+			dir = formatCompactParentDir(filepath.Dir(f.RelPath))
+		}
 
 		// Winc Checkbox: checked when staged (click unstages), unchecked when unstaged (click stages)
 		chkTip := a.tr("暂存文件", "Stage file")

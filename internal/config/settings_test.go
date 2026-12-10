@@ -331,3 +331,133 @@ func TestAutoSaveAndFormatterSettingsPersistenceAndMigration(t *testing.T) {
 		t.Fatalf("unexpected formatters map: %+v", got.Formatters)
 	}
 }
+
+func TestGoplsMemoryProfileExcludeAndScopedDirsPersistence(t *testing.T) {
+	cfg := Default()
+	if cfg.EffectiveGoplsMemoryProfile() != "balanced" {
+		t.Fatalf("default GoplsMemoryProfile = %q, want balanced", cfg.EffectiveGoplsMemoryProfile())
+	}
+	if cfg.EffectiveGoplsMemLimit() != "1GiB" {
+		t.Fatalf("default EffectiveGoplsMemLimit = %q, want 1GiB", cfg.EffectiveGoplsMemLimit())
+	}
+
+	cases := map[string]string{
+		"low":         "768MiB",
+		"balanced":    "1GiB",
+		"performance": "2GiB",
+		"unlimited":   "off",
+	}
+	for prof, wantLimit := range cases {
+		cfg.GoplsMemoryProfile = prof
+		if got := cfg.EffectiveGoplsMemLimit(); got != wantLimit {
+			t.Fatalf("profile %q -> EffectiveGoplsMemLimit() = %q, want %q", prof, got, wantLimit)
+		}
+	}
+
+	wsA := filepath.Join(t.TempDir(), "repo-a")
+	wsB := filepath.Join(t.TempDir(), "repo-b")
+	cfg.GoplsMemoryProfile = "low"
+	cfg.GoplsExcludeDirs = []string{"gen", "mock/out"}
+	cfg.SetScopedDirsForWorkspace(wsA, []string{"cmd/serve", "app", "./app/", "pkg"})
+
+	cfgPath := filepath.Join(t.TempDir(), "settings.json")
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded := Load(cfgPath)
+	if loaded.EffectiveGoplsMemoryProfile() != "low" || loaded.EffectiveGoplsMemLimit() != "768MiB" {
+		t.Fatalf("loaded profile=%q limit=%q", loaded.GoplsMemoryProfile, loaded.EffectiveGoplsMemLimit())
+	}
+	if !slices.Equal(loaded.GoplsExcludeDirs, []string{"gen", "mock/out"}) {
+		t.Fatalf("loaded GoplsExcludeDirs = %v", loaded.GoplsExcludeDirs)
+	}
+	wantScoped := []string{"app", "cmd/serve", "pkg"}
+	if got := loaded.ScopedDirsForWorkspace(wsA); !slices.Equal(got, wantScoped) {
+		t.Fatalf("ScopedDirsForWorkspace(wsA) = %v, want %v", got, wantScoped)
+	}
+	if got := loaded.ScopedDirsForWorkspace(wsB); len(got) != 0 {
+		t.Fatalf("ScopedDirsForWorkspace(wsB) = %v, want empty", got)
+	}
+
+	var goCfgAFound, goCfgBFound bool
+	for _, s := range loaded.BuildLSPConfigsForWorkspace(wsA) {
+		if s.CanonicalKey() == "go" {
+			goCfgAFound = true
+			if s.MemoryLimit != "768MiB" {
+				t.Fatalf("go ServerConfig.MemoryLimit = %q, want 768MiB", s.MemoryLimit)
+			}
+			if !slices.Equal(s.ExtraExcludeDirs, []string{"gen", "mock/out"}) {
+				t.Fatalf("go ServerConfig.ExtraExcludeDirs = %v", s.ExtraExcludeDirs)
+			}
+			if !slices.Equal(s.ScopedDirs, wantScoped) {
+				t.Fatalf("go ServerConfig.ScopedDirs = %v, want %v", s.ScopedDirs, wantScoped)
+			}
+		}
+	}
+	for _, s := range loaded.BuildLSPConfigsForWorkspace(wsB) {
+		if s.CanonicalKey() == "go" {
+			goCfgBFound = true
+			if len(s.ScopedDirs) != 0 {
+				t.Fatalf("wsB go ServerConfig.ScopedDirs = %v, want empty", s.ScopedDirs)
+			}
+		}
+	}
+	if !goCfgAFound || !goCfgBFound {
+		t.Fatalf("expected built-in go LSP server config in BuildLSPConfigsForWorkspace")
+	}
+}
+
+func TestGitFavoriteBranchesToggleRenameRemoveAndPersistence(t *testing.T) {
+	cfg := Default()
+	repoA := t.TempDir()
+	repoB := t.TempDir()
+
+	// Star local & remote branches with the same short suffix; must stay separate.
+	if !cfg.ToggleFavoriteBranch(repoA, "develop", false) {
+		t.Fatalf("expected ToggleFavoriteBranch(develop, local) = true")
+	}
+	if !cfg.ToggleFavoriteBranch(repoA, "origin/develop", true) {
+		t.Fatalf("expected ToggleFavoriteBranch(origin/develop, remote) = true")
+	}
+	if !cfg.ToggleFavoriteBranch(repoA, "feat/auth/oauth", false) {
+		t.Fatalf("expected ToggleFavoriteBranch(feat/auth/oauth, local) = true")
+	}
+
+	if !cfg.IsFavoriteBranch(repoA, "develop", false) || cfg.IsFavoriteBranch(repoA, "develop", true) {
+		t.Fatalf("expected local develop starred and remote develop unstarred")
+	}
+	if !cfg.IsFavoriteBranch(repoA, "origin/develop", true) || cfg.IsFavoriteBranch(repoA, "origin/develop", false) {
+		t.Fatalf("expected remote origin/develop starred and local origin/develop unstarred")
+	}
+	if cfg.IsFavoriteBranch(repoB, "develop", false) {
+		t.Fatalf("favorites must be scoped per repository")
+	}
+
+	// Rename migrates favorite flag cleanly.
+	cfg.RenameFavoriteBranch(repoA, "feat/auth/oauth", "feat/auth/oidc")
+	if cfg.IsFavoriteBranch(repoA, "feat/auth/oauth", false) || !cfg.IsFavoriteBranch(repoA, "feat/auth/oidc", false) {
+		t.Fatalf("expected RenameFavoriteBranch to move star from oauth to oidc")
+	}
+
+	// Round-trip save & reload.
+	cfgPath := filepath.Join(t.TempDir(), "settings.json")
+	if err := Save(cfgPath, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded := Load(cfgPath)
+	if !loaded.IsFavoriteBranch(repoA, "develop", false) ||
+		!loaded.IsFavoriteBranch(repoA, "origin/develop", true) ||
+		!loaded.IsFavoriteBranch(repoA, "feat/auth/oidc", false) {
+		t.Fatalf("favorites lost after Save/Load: %+v", loaded.GitFavoriteBranches)
+	}
+
+	// Unstar + Remove prunes empty repo key.
+	if loaded.ToggleFavoriteBranch(repoA, "develop", false) {
+		t.Fatalf("expected second toggle to unstar develop")
+	}
+	loaded.RemoveFavoriteBranch(repoA, "origin/develop", true)
+	loaded.RemoveFavoriteBranch(repoA, "feat/auth/oidc", false)
+	if len(loaded.GitFavoriteBranches) != 0 {
+		t.Fatalf("expected empty repo favorites map after removing all, got %+v", loaded.GitFavoriteBranches)
+	}
+}

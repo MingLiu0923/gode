@@ -650,6 +650,11 @@ func (a *App) commitTreeEdit() {
 			a.treeEditErr = err.Error()
 			return
 		}
+		a.pushFSUndo(fsUndoEntry{
+			Kind:    fsUndoCreate,
+			Label:   a.tr("新建文件 ", "New File ") + filepath.Base(rel),
+			Creates: []fsCreateRecord{{RelPath: rel, IsDir: false}},
+		})
 		a.treeEditMode = ""
 		a.treeEditErr = ""
 		a.refreshFiles()
@@ -665,6 +670,11 @@ func (a *App) commitTreeEdit() {
 			a.treeEditErr = err.Error()
 			return
 		}
+		a.pushFSUndo(fsUndoEntry{
+			Kind:    fsUndoCreate,
+			Label:   a.tr("新建目录 ", "New Folder ") + filepath.Base(rel),
+			Creates: []fsCreateRecord{{RelPath: rel, IsDir: true}},
+		})
 		a.treeEditMode = ""
 		a.treeEditErr = ""
 		a.expandAncestors(rel + "/_")
@@ -681,31 +691,26 @@ func (a *App) commitTreeEdit() {
 			newRel = parent + "/" + name
 		}
 		oldAbs := a.resolveTreeAbsPath(oldRel)
-		newAbs, err := a.eng.RenamePath(oldRel, newRel)
-		if err != nil {
+		isDir := false
+		if info, statErr := os.Lstat(oldAbs); statErr == nil {
+			isDir = info.IsDir()
+		}
+		if _, err := a.renameTreeEntry(oldRel, newRel, isDir); err != nil {
 			a.treeEditErr = err.Error()
 			return
 		}
-		// Keep open tab maps consistent when renaming an open file.
-		if tab, ok := a.tabs[oldAbs]; ok {
-			delete(a.tabs, oldAbs)
-			a.tabs[newAbs] = tab
-			for i, p := range a.openOrder {
-				if p == oldAbs {
-					a.openOrder[i] = newAbs
-				}
-			}
-			for i, p := range a.tabMRU {
-				if p == oldAbs {
-					a.tabMRU[i] = newAbs
-				}
-			}
-			if a.activeAbs == oldAbs {
-				a.activeAbs = newAbs
-			}
+		if oldRel != newRel {
+			label := fmt.Sprintf(a.tr("重命名 %s → %s", "Rename %s → %s"), filepath.Base(oldRel), filepath.Base(newRel))
+			entryID := a.pushFSUndo(fsUndoEntry{
+				Kind:  fsUndoMove,
+				Label: label,
+				Moves: []fsMoveRecord{{OldRel: oldRel, NewRel: newRel, IsDir: isDir}},
+			})
+			a.notifyUndoableFSToast(a.tr("已重命名", "Renamed"), fmt.Sprintf("%s → %s", oldRel, newRel), entryID)
 		}
 		a.treeEditMode = ""
 		a.treeEditErr = ""
+		a.focusFileTree()
 		a.refreshFiles()
 		a.refreshGit()
 		a.revealFileInTree(newRel)
@@ -1268,18 +1273,24 @@ func (a *App) moveTreeItemToDir(item treeDragItem, dstDir string) {
 	}
 	if len(item.Items) > 1 {
 		dstDir = strings.TrimSuffix(filepath.ToSlash(strings.TrimSpace(dstDir)), "/")
-		moved := 0
+		var moves []fsMoveRecord
 		var errs []string
 		for _, sub := range item.Items {
 			if !canDropSingleTreeEntry(sub.RelPath, sub.IsDir, dstDir) {
 				continue
 			}
-			if err := a.moveSingleTreeEntry(sub.RelPath, sub.IsDir, dstDir); err != nil {
-				errs = append(errs, fmt.Sprintf("%s: %v", filepath.Base(sub.RelPath), err))
+			subSrc := strings.TrimSuffix(filepath.ToSlash(strings.TrimSpace(sub.RelPath)), "/")
+			subDst := filepath.Base(subSrc)
+			if dstDir != "" {
+				subDst = dstDir + "/" + subDst
+			}
+			if err := a.moveSingleTreeEntry(subSrc, sub.IsDir, dstDir); err != nil {
+				errs = append(errs, fmt.Sprintf("%s: %v", filepath.Base(subSrc), err))
 			} else {
-				moved++
+				moves = append(moves, fsMoveRecord{OldRel: subSrc, NewRel: subDst, IsDir: sub.IsDir})
 			}
 		}
+		moved := len(moves)
 		if dstDir != "" && moved > 0 {
 			a.expandAncestors(dstDir + "/_")
 			a.expandedDirs[dstDir] = true
@@ -1292,6 +1303,16 @@ func (a *App) moveTreeItemToDir(item treeDragItem, dstDir string) {
 		if dstDir != "" {
 			destLabel = dstDir
 		}
+		var entryID uint64
+		if moved > 0 {
+			label := fmt.Sprintf(a.tr("移动 %d 项 → %s", "Move %d items → %s"), moved, destLabel)
+			entryID = a.pushFSUndo(fsUndoEntry{
+				Kind:  fsUndoMove,
+				Label: label,
+				Moves: moves,
+			})
+			a.focusFileTree()
+		}
 		if len(errs) > 0 {
 			msg := fmt.Sprintf(a.tr("已移动 %d 项，%d 项失败", "Moved %d, %d failed"), moved, len(errs))
 			a.statusMsg = msg
@@ -1299,7 +1320,7 @@ func (a *App) moveTreeItemToDir(item treeDragItem, dstDir string) {
 		} else if moved > 0 {
 			msg := fmt.Sprintf(a.tr("已移动 %d 项 → %s", "Moved %d items → %s"), moved, destLabel)
 			a.statusMsg = msg
-			a.notifyToast(a.tr("批量移动完成", "Items Moved"), msg, "success")
+			a.notifyUndoableFSToast(a.tr("批量移动完成", "Items Moved"), msg, entryID)
 		}
 		return
 	}
@@ -1320,16 +1341,22 @@ func (a *App) moveTreeItemToDir(item treeDragItem, dstDir string) {
 		a.expandAncestors(dstDir + "/_")
 		a.expandedDirs[dstDir] = true
 	}
-	invalidateTreeModTimeCache()
-	a.refreshFiles()
-	a.refreshGit()
-	a.revealFileInTree(dstRel)
 	destLabel := a.tr("根目录", "root")
 	if dstDir != "" {
 		destLabel = dstDir
 	}
-	a.statusMsg = fmt.Sprintf(a.tr("已移动 %s → %s", "Moved %s → %s"), base, destLabel)
-	a.notifyToast(a.tr("文件已移动", "Item Moved"), fmt.Sprintf("%s → %s", srcRel, dstRel), "success")
+	entryID := a.pushFSUndo(fsUndoEntry{
+		Kind:  fsUndoMove,
+		Label: fmt.Sprintf(a.tr("移动 %s → %s", "Move %s → %s"), base, destLabel),
+		Moves: []fsMoveRecord{{OldRel: srcRel, NewRel: dstRel, IsDir: item.IsDir}},
+	})
+	a.focusFileTree()
+	invalidateTreeModTimeCache()
+	a.refreshFiles()
+	a.refreshGit()
+	a.revealFileInTree(dstRel)
+	a.statusMsg = fmt.Sprintf(a.tr("已移动 %s → %s（%s 可撤销）", "Moved %s → %s (%s to undo)"), base, destLabel, keymap.DisplayStroke("⌘Z"))
+	a.notifyUndoableFSToast(a.tr("文件已移动", "Item Moved"), fmt.Sprintf("%s → %s", srcRel, dstRel), entryID)
 }
 
 func (a *App) moveSingleTreeEntry(srcRel string, isDir bool, dstDir string) error {
@@ -1340,58 +1367,8 @@ func (a *App) moveSingleTreeEntry(srcRel string, isDir bool, dstDir string) erro
 	if dstDir != "" {
 		dstRel = dstDir + "/" + base
 	}
-
-	oldAbs := a.resolveTreeAbsPath(srcRel)
-	newAbs, err := a.eng.RenamePath(srcRel, dstRel)
-	if err != nil {
-		return err
-	}
-	newAbs = filepath.Clean(newAbs)
-
-	// Keep open tab maps consistent when moving an open file or a directory containing open files.
-	movedTabs := make([]struct {
-		oldPath string
-		newPath string
-		tab     *editorTab
-	}, 0)
-	for abs, tab := range a.tabs {
-		if mapped, ok := remapMovedAbsPath(abs, oldAbs, newAbs, isDir); ok {
-			movedTabs = append(movedTabs, struct {
-				oldPath string
-				newPath string
-				tab     *editorTab
-			}{abs, mapped, tab})
-		}
-	}
-	for _, mt := range movedTabs {
-		delete(a.tabs, mt.oldPath)
-		a.tabs[mt.newPath] = mt.tab
-	}
-	for i, p := range a.openOrder {
-		if mapped, ok := remapMovedAbsPath(p, oldAbs, newAbs, isDir); ok {
-			a.openOrder[i] = mapped
-		}
-	}
-	for i, p := range a.tabMRU {
-		if mapped, ok := remapMovedAbsPath(p, oldAbs, newAbs, isDir); ok {
-			a.tabMRU[i] = mapped
-		}
-	}
-	for i, p := range a.splitOpenOrder {
-		if mapped, ok := remapMovedAbsPath(p, oldAbs, newAbs, isDir); ok {
-			a.splitOpenOrder[i] = mapped
-		}
-	}
-	if mapped, ok := remapMovedAbsPath(a.activeAbs, oldAbs, newAbs, isDir); ok {
-		a.activeAbs = mapped
-	}
-	if mapped, ok := remapMovedAbsPath(a.provisionalAbs, oldAbs, newAbs, isDir); ok {
-		a.provisionalAbs = mapped
-	}
-	if mapped, ok := remapMovedAbsPath(a.splitAbs, oldAbs, newAbs, isDir); ok {
-		a.splitAbs = mapped
-	}
-	return nil
+	_, err := a.renameTreeEntry(srcRel, dstRel, isDir)
+	return err
 }
 
 func revealInOSFileManager(absPath string) {
@@ -1670,9 +1647,25 @@ func (a *App) explorerSidebarBody(c *ui.Context, p theme.Palette) {
 	}
 
 	treeScrollEl := ui.Scroll(c.Key("tree-root-drop")).Grow(1).FillWidth().Focusable().TrackScroll(&a.treeScroll)
+	if a.pendingFocusTree {
+		treeScrollEl.Focus(ui.FocusOptions{PreventScroll: true})
+		a.pendingFocusTree = false
+	}
 	treeFocused := treeScrollEl.FocusWithin()
 
-	// Keyboard multi-selection, navigation, and batch delete shortcuts while the file tree is focused.
+	// File tree Undo/Redo (⌘Z / ⇧⌘Z) works even when the tree is currently empty.
+	if a.treeEditMode == "" && !a.hasBlockingModal() {
+		if treeScrollEl.Shortcut(ui.Cmd|ui.Shift, ui.KeyZ) && !c.ShortcutRepeated() {
+			a.redoWorkspaceFS()
+		} else if treeScrollEl.Shortcut(ui.Cmd, ui.KeyZ) && !c.ShortcutRepeated() {
+			a.undoWorkspaceFS()
+		} else if ui.Cmd == ui.Ctrl && treeScrollEl.Shortcut(ui.Ctrl, ui.KeyY) && !c.ShortcutRepeated() {
+			a.redoWorkspaceFS()
+		}
+	}
+
+	// Keyboard multi-selection, navigation, clipboard (⌘C/⌘X/⌘V/⌘D), new file/folder,
+	// rename, and batch delete shortcuts while the file tree is focused.
 	if a.treeEditMode == "" && !a.hasBlockingModal() && len(flat) > 0 {
 		moveTreeFocus := func(delta int, extend bool) {
 			curIdx := -1
@@ -1713,11 +1706,38 @@ func (a *App) explorerSidebarBody(c *ui.Context, p theme.Palette) {
 			a.pendingTreeFocusScroll = target.relPath
 		}
 
+		targetTreeDir := func() string {
+			if idx := findFlatTreeRow(flat, a.treeFocusedRel); idx >= 0 {
+				n := flat[idx].node
+				if n.isDir {
+					return n.relPath
+				}
+				parent := filepath.ToSlash(filepath.Dir(n.relPath))
+				if parent == "." {
+					return ""
+				}
+				return parent
+			}
+			return a.treeSelectedDir
+		}
+		activeTargets := func() []string {
+			targets := a.selectedTreePaths(flat)
+			if len(targets) == 0 && a.treeFocusedRel != "" {
+				targets = []string{a.treeFocusedRel}
+			}
+			return targets
+		}
+
 		if treeScrollEl.Shortcut(ui.Cmd, ui.KeyA) {
 			a.selectAllVisibleTree(flat)
 		}
-		if treeScrollEl.Shortcut(0, ui.KeyEscape) && len(a.treeSelected) > 0 {
-			a.clearTreeSelection()
+		if treeScrollEl.Shortcut(0, ui.KeyEscape) {
+			if a.treeClipCut && len(a.treeClipPaths) > 0 {
+				a.clearTreeClipboard()
+				a.statusMsg = a.tr("已取消剪切", "Cut canceled")
+			} else if len(a.treeSelected) > 0 {
+				a.clearTreeSelection()
+			}
 		}
 		if treeScrollEl.Shortcut(0, ui.KeyDown) {
 			moveTreeFocus(+1, false)
@@ -1762,7 +1782,7 @@ func (a *App) explorerSidebarBody(c *ui.Context, p theme.Palette) {
 				}
 			}
 		}
-		if treeScrollEl.Shortcut(0, ui.KeyEnter) {
+		if treeScrollEl.Shortcut(0, ui.KeyEnter) || treeScrollEl.Shortcut(ui.Cmd, ui.KeyDown) {
 			if idx := findFlatTreeRow(flat, a.treeFocusedRel); idx >= 0 {
 				n := flat[idx].node
 				if n.isDir {
@@ -1773,29 +1793,67 @@ func (a *App) explorerSidebarBody(c *ui.Context, p theme.Palette) {
 				}
 			}
 		}
+		if treeScrollEl.Shortcut(0, ui.KeySpace) {
+			if idx := findFlatTreeRow(flat, a.treeFocusedRel); idx >= 0 {
+				n := flat[idx].node
+				if !n.isDir && n.entry != nil {
+					a.openFilePreview(n.entry.AbsPath)
+					a.suppressAutoFocusAbs = filepath.Clean(n.entry.AbsPath)
+				}
+			}
+		}
 		if treeScrollEl.Shortcut(ui.Cmd, ui.KeyBackspace) ||
 			treeScrollEl.Shortcut(0, ui.KeyDelete) ||
 			treeScrollEl.Shortcut(0, ui.KeyBackspace) {
-			targets := a.selectedTreePaths(flat)
-			if len(targets) == 0 && a.treeFocusedRel != "" {
-				targets = []string{a.treeFocusedRel}
-			}
-			if len(targets) > 0 {
+			if targets := activeTargets(); len(targets) > 0 {
 				a.requestDeleteTreePaths(targets)
 			}
 		}
 		if treeScrollEl.Shortcut(0, ui.KeyF2) || treeScrollEl.Shortcut(ui.Shift, ui.KeyF6) {
-			targets := a.selectedTreePaths(flat)
-			if len(targets) == 1 {
+			if targets := activeTargets(); len(targets) == 1 {
 				a.beginTreeRename(targets[0])
-			} else if len(targets) == 0 && a.treeFocusedRel != "" {
-				a.beginTreeRename(a.treeFocusedRel)
 			}
 		}
 		if treeScrollEl.Shortcut(ui.Cmd, ui.KeyC) {
-			if targets := a.selectedTreePaths(flat); len(targets) > 0 {
+			if targets := activeTargets(); len(targets) > 0 {
+				a.copyTreeSelection(c, targets)
+			}
+		}
+		if treeScrollEl.Shortcut(ui.Cmd, ui.KeyX) {
+			if targets := activeTargets(); len(targets) > 0 {
+				a.cutTreeSelection(targets)
+			}
+		}
+		if treeScrollEl.Shortcut(ui.Cmd, ui.KeyV) {
+			if len(a.treeClipPaths) > 0 {
+				a.pasteTreeClipboard(targetTreeDir())
+			}
+		}
+		if treeScrollEl.Shortcut(ui.Cmd, ui.KeyD) {
+			if targets := activeTargets(); len(targets) == 1 {
+				a.duplicateTreePath(targets[0])
+			}
+		}
+		if treeScrollEl.Shortcut(ui.Cmd, ui.KeyN) {
+			a.beginTreeCreate("new_file", targetTreeDir())
+		}
+		if treeScrollEl.Shortcut(ui.Alt|ui.Cmd, ui.KeyN) {
+			a.beginTreeCreate("new_folder", targetTreeDir())
+		}
+		if treeScrollEl.Shortcut(ui.Alt|ui.Cmd, ui.KeyC) {
+			if targets := activeTargets(); len(targets) > 0 {
 				c.WriteClipboard(strings.Join(targets, "\n"))
-				a.statusMsg = fmt.Sprintf(a.tr("已复制 %d 个路径", "Copied %d path(s)"), len(targets))
+				a.statusMsg = fmt.Sprintf(a.tr("已复制 %d 个相对路径", "Copied %d relative path(s)"), len(targets))
+			}
+		}
+		if treeScrollEl.Shortcut(ui.Shift|ui.Alt|ui.Cmd, ui.KeyC) {
+			if targets := activeTargets(); len(targets) > 0 {
+				absList := make([]string, 0, len(targets))
+				for _, rel := range targets {
+					absList = append(absList, a.resolveTreeAbsPath(rel))
+				}
+				c.WriteClipboard(strings.Join(absList, "\n"))
+				a.statusMsg = fmt.Sprintf(a.tr("已复制 %d 个绝对路径", "Copied %d absolute path(s)"), len(absList))
 			}
 		}
 	}
@@ -1804,11 +1862,35 @@ func (a *App) explorerSidebarBody(c *ui.Context, p theme.Palette) {
 		treeScrollEl.BorderWidth(1).BorderColor(p.Accent.Alpha(0.55))
 	}
 	treeScrollEl.ContextMenu(func(m *ui.Menu) {
-		if m.Item("新建文件").Chosen() {
+		if m.Item("新建文件").Trailing(keymap.DisplayStroke("⌘N")).Chosen() {
 			a.beginTreeCreate("new_file", "")
 		}
-		if m.Item("新建目录").Chosen() {
+		if m.Item("新建目录").Trailing(keymap.DisplayStroke("⌥⌘N")).Chosen() {
 			a.beginTreeCreate("new_folder", "")
+		}
+		if len(a.treeClipPaths) > 0 {
+			pasteLbl := a.tr("粘贴到根目录", "Paste into Root")
+			if a.treeClipCut {
+				pasteLbl = a.tr("移动到根目录", "Move into Root")
+			}
+			if m.Item(pasteLbl).Trailing(keymap.DisplayStroke("⌘V")).Chosen() {
+				a.pasteTreeClipboard("")
+			}
+		}
+		if len(a.fsUndoStack) > 0 || len(a.fsRedoStack) > 0 {
+			m.Separator()
+			if len(a.fsUndoStack) > 0 {
+				top := a.fsUndoStack[len(a.fsUndoStack)-1]
+				if m.Item(a.tr("撤销：", "Undo: ") + top.Label).Trailing(keymap.DisplayStroke("⌘Z")).Chosen() {
+					a.undoWorkspaceFS()
+				}
+			}
+			if len(a.fsRedoStack) > 0 {
+				top := a.fsRedoStack[len(a.fsRedoStack)-1]
+				if m.Item(a.tr("重做：", "Redo: ") + top.Label).Trailing(keymap.DisplayStroke("⇧⌘Z")).Chosen() {
+					a.redoWorkspaceFS()
+				}
+			}
 		}
 		m.Separator()
 		if m.Item("刷新文件树与 Git 状态").Chosen() {
@@ -1973,6 +2055,13 @@ func (a *App) renderMultiSelectContextMenu(c *ui.Context, m *ui.Menu, targets []
 		}
 		m.Separator()
 	}
+	if m.Item(fmt.Sprintf(a.tr("剪切选中的 %d 项", "Cut %d Selected Items"), len(deduped))).Trailing(keymap.DisplayStroke("⌘X")).Chosen() {
+		a.cutTreeSelection(deduped)
+	}
+	if m.Item(fmt.Sprintf(a.tr("复制选中的 %d 项", "Copy %d Selected Items"), len(deduped))).Trailing(keymap.DisplayStroke("⌘C")).Chosen() {
+		a.copyTreeSelection(c, deduped)
+	}
+	m.Separator()
 	if m.Item(fmt.Sprintf(a.tr("复制 %d 个相对路径", "Copy %d Relative Paths"), len(targets))).Chosen() {
 		c.WriteClipboard(strings.Join(targets, "\n"))
 		a.statusMsg = fmt.Sprintf(a.tr("已复制 %d 个相对路径", "Copied %d relative path(s)"), len(targets))
@@ -2006,6 +2095,9 @@ func (a *App) renderTreeDirRow(c *ui.Context, p theme.Palette, n *treeNode, dept
 		Transition(theme.HoverTransition())
 	if !n.isWorkspaceRoot {
 		row.Drag(a.makeTreeDragItem(n, flat))
+		if a.isTreeCutPath(n.relPath) {
+			row.Opacity(0.5)
+		}
 	} else {
 		row.Height(26)
 	}
@@ -2138,7 +2230,26 @@ func (a *App) renderTreeDirRow(c *ui.Context, p theme.Palette, n *treeNode, dept
 				a.removeFolderFromWorkspace(absDir)
 			}
 		} else {
-			if m.Item("重命名").Chosen() {
+			if m.Item(a.tr("剪切", "Cut")).Trailing(keymap.DisplayStroke("⌘X")).Chosen() {
+				a.cutTreeSelection([]string{n.relPath})
+			}
+			if m.Item(a.tr("复制", "Copy")).Trailing(keymap.DisplayStroke("⌘C")).Chosen() {
+				a.copyTreeSelection(c, []string{n.relPath})
+			}
+			if len(a.treeClipPaths) > 0 {
+				pasteLbl := a.tr("粘贴到此目录", "Paste Here")
+				if a.treeClipCut {
+					pasteLbl = a.tr("移动到此目录", "Move Here")
+				}
+				if m.Item(pasteLbl).Trailing(keymap.DisplayStroke("⌘V")).Chosen() {
+					a.pasteTreeClipboard(n.relPath)
+				}
+			}
+			if m.Item(a.tr("创建副本 (Duplicate)", "Duplicate")).Trailing(keymap.DisplayStroke("⌘D")).Chosen() {
+				a.duplicateTreePath(n.relPath)
+			}
+			m.Separator()
+			if m.Item("重命名").Trailing("F2").Chosen() {
 				a.beginTreeRename(n.relPath)
 			}
 			if m.Item("删除目录").Danger().Trailing(keymap.DisplayStroke("⌘⌫")).Chosen() {
@@ -2191,6 +2302,9 @@ func (a *App) renderTreeFileRow(c *ui.Context, p theme.Palette, n *treeNode, dep
 		AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
 		Transition(theme.HoverTransition()).
 		Drag(a.makeTreeDragItem(n, flat))
+	if a.isTreeCutPath(n.relPath) {
+		row.Opacity(0.5)
+	}
 	if highlightSelected {
 		if p.Dark {
 			row.Background(p.Accent.Alpha(0.24))
@@ -2259,15 +2373,23 @@ func (a *App) renderTreeFileRow(c *ui.Context, p theme.Palette, n *treeNode, dep
 		if m.Item("在所在目录新建文件").Chosen() {
 			a.beginTreeCreate("new_file", parent)
 		}
-		if m.Item("创建副本 (Duplicate)").Chosen() {
-			if dupAbs, err := a.eng.DuplicateFile(n.relPath); err != nil {
-				a.statusMsg = "创建副本失败: " + err.Error()
-			} else {
-				a.refreshFiles()
-				a.refreshGit()
-				a.openFileTab(dupAbs)
-				a.statusMsg = "已创建副本 " + filepath.Base(dupAbs)
+		if m.Item(a.tr("剪切", "Cut")).Trailing(keymap.DisplayStroke("⌘X")).Chosen() {
+			a.cutTreeSelection([]string{n.relPath})
+		}
+		if m.Item(a.tr("复制", "Copy")).Trailing(keymap.DisplayStroke("⌘C")).Chosen() {
+			a.copyTreeSelection(c, []string{n.relPath})
+		}
+		if len(a.treeClipPaths) > 0 {
+			pasteLbl := a.tr("粘贴到所在目录", "Paste Here")
+			if a.treeClipCut {
+				pasteLbl = a.tr("移动到所在目录", "Move Here")
 			}
+			if m.Item(pasteLbl).Trailing(keymap.DisplayStroke("⌘V")).Chosen() {
+				a.pasteTreeClipboard(parent)
+			}
+		}
+		if m.Item("创建副本 (Duplicate)").Trailing(keymap.DisplayStroke("⌘D")).Chosen() {
+			a.duplicateTreePath(n.relPath)
 		}
 		m.Separator()
 		if m.Item("审阅文件 Diff").Chosen() {

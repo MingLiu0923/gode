@@ -194,16 +194,18 @@ type Engine struct {
 	cursorLine    int // 1-based
 	cursorCol     int // 1-based
 
-	lspMu          sync.RWMutex
-	closed         bool
-	lspConfigs     map[string]lsp.ServerConfig
-	lspConfigOrd   []string
-	lspLangToKey   map[string]string
-	lspExtToLang   map[string]string
-	lspEntries     map[string]*lspEntry
-	lspPrimaryKey  string
-	lspAutoStart   bool
-	lspIdleTimeout time.Duration
+	lspMu                sync.RWMutex
+	closed               bool
+	lspConfigs           map[string]lsp.ServerConfig
+	lspConfigOrd         []string
+	lspLangToKey         map[string]string
+	lspExtToLang         map[string]string
+	lspEntries           map[string]*lspEntry
+	lspPrimaryKey        string
+	lspAutoStart         bool
+	lspIdleTimeout       time.Duration
+	lspTaggedIdleTimeout time.Duration
+	lspHotSet            map[string]bool // nil = no hibernation (sync all e.docs); non-nil = active hot absPaths
 
 	logMu           sync.RWMutex
 	logs            []LogEntry
@@ -268,21 +270,22 @@ func New(rootDir string, mode string) (*Engine, error) {
 		mode = "headless"
 	}
 	eng := &Engine{
-		rootDir:        absRoot,
-		roots:          []WorkspaceRoot{{Name: workspaceRootBaseName(absRoot), Dir: absRoot}},
-		mode:           mode,
-		docs:           make(map[string]*Document),
-		diags:          make(map[string][]lsp.Diagnostic),
-		compCache:      make(map[string][]lsp.CompletionItem),
-		breakpoints:    make(map[string]map[int]Breakpoint),
-		aiEdited:       make(map[string]bool),
-		aiBaselines:    make(map[string]*FileSnapshot),
-		lspConfigs:     make(map[string]lsp.ServerConfig),
-		lspLangToKey:   make(map[string]string),
-		lspExtToLang:   make(map[string]string),
-		lspEntries:     make(map[string]*lspEntry),
-		lspPrimaryKey:  "go",
-		lspIdleTimeout: 2 * time.Minute,
+		rootDir:              absRoot,
+		roots:                []WorkspaceRoot{{Name: workspaceRootBaseName(absRoot), Dir: absRoot}},
+		mode:                 mode,
+		docs:                 make(map[string]*Document),
+		diags:                make(map[string][]lsp.Diagnostic),
+		compCache:            make(map[string][]lsp.CompletionItem),
+		breakpoints:          make(map[string]map[int]Breakpoint),
+		aiEdited:             make(map[string]bool),
+		aiBaselines:          make(map[string]*FileSnapshot),
+		lspConfigs:           make(map[string]lsp.ServerConfig),
+		lspLangToKey:         make(map[string]string),
+		lspExtToLang:         make(map[string]string),
+		lspEntries:           make(map[string]*lspEntry),
+		lspPrimaryKey:        "go",
+		lspIdleTimeout:       2 * time.Minute,
+		lspTaggedIdleTimeout: 30 * time.Second,
 		formatterCfg: FormatterConfig{
 			Formatters:      map[string]string{},
 			OrganizeImports: true,
@@ -412,10 +415,16 @@ func (e *Engine) ConfigureLSPs(configs []lsp.ServerConfig) {
 }
 
 func sameServerConfig(a, b lsp.ServerConfig) bool {
-	if a.Command != b.Command || a.DisableAutoModReadonly != b.DisableAutoModReadonly || a.LanguageID != b.LanguageID {
+	if a.Command != b.Command ||
+		a.DisableAutoModReadonly != b.DisableAutoModReadonly ||
+		a.LanguageID != b.LanguageID ||
+		a.MemoryLimit != b.MemoryLimit ||
+		a.LightweightTagView != b.LightweightTagView {
 		return false
 	}
-	return slices.Equal(a.Args, b.Args)
+	return slices.Equal(a.Args, b.Args) &&
+		slices.Equal(a.ExtraExcludeDirs, b.ExtraExcludeDirs) &&
+		slices.Equal(a.ScopedDirs, b.ScopedDirs)
 }
 
 func (e *Engine) lspEntryKey(rootDir, serverKey string) string {
@@ -479,6 +488,7 @@ func (e *Engine) startLSPForEntry(ctx context.Context, cfg lsp.ServerConfig, roo
 	rootDir = filepath.Clean(rootDir)
 
 	if buildTags != "" {
+		cfg.LightweightTagView = true
 		tagFlag := "-tags=" + buildTags
 		if !slices.Contains(cfg.ExtraBuildFlags, tagFlag) {
 			cfg.ExtraBuildFlags = append(slices.Clone(cfg.ExtraBuildFlags), tagFlag)
@@ -599,13 +609,22 @@ func (e *Engine) startLSPForEntry(ctx context.Context, cfg lsp.ServerConfig, roo
 	}
 	e.lspMu.Unlock()
 
-	// Sync any open documents belonging to this server's root, language(s), and build tags.
+	// Sync hot open documents belonging to this server's root, language(s), and build tags.
+	// When GUI cold-tab hibernation (lspHotSet) is active, avoid sending didOpen for cold
+	// background tabs so gopls doesn't pin dozens of inactive packages in RAM.
+	e.lspMu.RLock()
+	hotSet := e.lspHotSet
+	e.lspMu.RUnlock()
+
 	e.mu.RLock()
 	docs := make([]*Document, 0, len(e.docs))
 	for _, d := range e.docs {
 		if e.serverKeyForLang(d.LanguageID) == key &&
 			sameDirPath(e.RootDirForPath(d.AbsPath), rootDir) &&
 			e.docLSPBuildTags(d) == buildTags {
+			if hotSet != nil && !hotSet[d.AbsPath] && (d.Buffer == nil || !d.Buffer.Modified()) {
+				continue
+			}
 			docs = append(docs, d)
 		}
 	}
@@ -785,6 +804,9 @@ func (e *Engine) ensureLSPForLangInRootWithTags(langID, rootDir, buildTags strin
 	if ent != nil && (ent.client != nil || ent.starting || ent.status != "" && ent.status != "idle") {
 		e.lspMu.Unlock()
 		return
+	}
+	if buildTags != "" {
+		cfg.LightweightTagView = true
 	}
 	if ent == nil {
 		ent = &lspEntry{key: entryKey, serverKey: key, rootDir: rootDir, buildTags: buildTags, cfg: cfg}
@@ -1217,6 +1239,17 @@ func (e *Engine) SetActiveCursor(absPath string, line, col int) {
 // skipping LSP DidOpen/DidChange; binary files are flagged doc.BinaryFile=true
 // with empty buffers and skipped from LSP.
 func (e *Engine) GetOrOpenDocument(path string) (*Document, error) {
+	return e.getOrOpenDocument(path, false)
+}
+
+// GetOrOpenDocumentDeferredLSP loads a file into the shared Document cache without
+// immediately starting an LSP or sending textDocument/didOpen. Used by session restore
+// for background tabs so cold tabs stay hibernated until activated.
+func (e *Engine) GetOrOpenDocumentDeferredLSP(path string) (*Document, error) {
+	return e.getOrOpenDocument(path, true)
+}
+
+func (e *Engine) getOrOpenDocument(path string, deferLSP bool) (*Document, error) {
 	abs, rel, err := e.ResolvePath(path)
 	if err != nil {
 		return nil, err
@@ -1283,7 +1316,7 @@ func (e *Engine) GetOrOpenDocument(path string) (*Document, error) {
 	}
 	e.mu.Unlock()
 
-	if !doc.LargeFile && !doc.BinaryFile {
+	if !deferLSP && !doc.LargeFile && !doc.BinaryFile {
 		e.EnsureLSPForDoc(doc)
 		e.syncDocToLSP(doc)
 	}
@@ -1342,10 +1375,243 @@ func (e *Engine) SetLSPIdleTimeout(d time.Duration) {
 	e.lspMu.Unlock()
 }
 
+// SetLSPTaggedIdleTimeout configures how long a build-tag-specific LSP view
+// (such as -tags=wireinject) stays alive after no tagged document is focused/dirty.
+func (e *Engine) SetLSPTaggedIdleTimeout(d time.Duration) {
+	e.lspMu.Lock()
+	e.lspTaggedIdleTimeout = d
+	e.lspMu.Unlock()
+}
+
+// HibernateColdLSPDocs keeps LSP textDocument/didOpen active only for pinned
+// (currently visible active/split) tabs, dirty buffers, and up to maxHotClean
+// most-recently-visited normal tabs. Background cold clean tabs—and unfocused
+// clean build-tag files such as wire.go—receive textDocument/didClose while
+// staying open in UI tabs, dramatically cutting gopls steady-state RAM.
+func (e *Engine) HibernateColdLSPDocs(pinnedAbs, mruAbs []string, maxHotClean int) int {
+	if maxHotClean <= 0 {
+		maxHotClean = 8
+	}
+	pinnedSet := make(map[string]bool, len(pinnedAbs))
+	for _, p := range pinnedAbs {
+		if clean := filepath.Clean(strings.TrimSpace(p)); clean != "" && clean != "." {
+			pinnedSet[clean] = true
+		}
+	}
+
+	e.mu.Lock()
+	if len(pinnedAbs) > 0 {
+		if first := filepath.Clean(strings.TrimSpace(pinnedAbs[0])); first != "" && first != "." {
+			if _, ok := e.docs[first]; ok {
+				e.activeFile = first
+			}
+		}
+	}
+	docs := make([]*Document, 0, len(e.docs))
+	docByPath := make(map[string]*Document, len(e.docs))
+	for abs, d := range e.docs {
+		if d != nil {
+			docs = append(docs, d)
+			docByPath[abs] = d
+		}
+	}
+	e.mu.Unlock()
+
+	hotSet := make(map[string]bool, maxHotClean+len(pinnedSet)+4)
+	cleanCount := 0
+	for p := range pinnedSet {
+		if d := docByPath[p]; d != nil && !d.LargeFile && !d.BinaryFile {
+			hotSet[p] = true
+			if d.Buffer == nil || !d.Buffer.Modified() {
+				cleanCount++
+			}
+		}
+	}
+	// Dirty buffers are always kept hot so unsaved diagnostics and completions stay live.
+	for _, d := range docs {
+		if !d.LargeFile && !d.BinaryFile && d.Buffer != nil && d.Buffer.Modified() {
+			hotSet[d.AbsPath] = true
+		}
+	}
+	// Fill remaining hot slots from MRU (most recent first), excluding background clean
+	// build-tag files so -tags=wireinject views can be reaped promptly when unfocused.
+	for _, p := range mruAbs {
+		if cleanCount >= maxHotClean {
+			break
+		}
+		clean := filepath.Clean(strings.TrimSpace(p))
+		if hotSet[clean] {
+			continue
+		}
+		d := docByPath[clean]
+		if d == nil || d.LargeFile || d.BinaryFile {
+			continue
+		}
+		if e.docLSPBuildTags(d) != "" {
+			continue
+		}
+		hotSet[clean] = true
+		cleanCount++
+	}
+
+	e.lspMu.Lock()
+	e.lspHotSet = hotSet
+	e.lspMu.Unlock()
+
+	// Ensure pinned docs are awake in their LSP.
+	for p := range pinnedSet {
+		if d := docByPath[p]; d != nil && !d.LargeFile && !d.BinaryFile {
+			e.EnsureLSPForDoc(d)
+			e.syncDocToLSP(d)
+		}
+	}
+
+	// Hibernate any cold doc currently attached to an LSP via textDocument/didClose.
+	hibernated := 0
+	type reapTarget struct {
+		langID    string
+		rootDir   string
+		buildTags string
+	}
+	var toReap []reapTarget
+	seenReap := map[reapTarget]bool{}
+
+	for _, d := range docs {
+		if d.LargeFile || d.BinaryFile || hotSet[d.AbsPath] {
+			continue
+		}
+		d.mu.Lock()
+		client := d.lspClient
+		uri := d.URI
+		if client != nil {
+			d.lspClient = nil
+			d.lspVersion = 0
+		}
+		d.mu.Unlock()
+		if client != nil && uri != "" {
+			_ = client.DidClose(uri)
+			hibernated++
+			rt := reapTarget{
+				langID:    d.LanguageID,
+				rootDir:   e.RootDirForPath(d.AbsPath),
+				buildTags: e.docLSPBuildTags(d),
+			}
+			if !seenReap[rt] {
+				seenReap[rt] = true
+				toReap = append(toReap, rt)
+			}
+		}
+	}
+	for _, rt := range toReap {
+		e.maybeScheduleIdleLSPReapInRootWithTags(rt.langID, rt.rootDir, rt.buildTags)
+	}
+	return hibernated
+}
+
+// RestartLSP cleanly shuts down all running LSP entries for serverKey (e.g. "go")
+// across all workspace roots and build-tag views, releasing server heap memory,
+// and restarts the server on demand for currently focused documents.
+func (e *Engine) RestartLSP(serverKey string) {
+	serverKey = strings.ToLower(strings.TrimSpace(serverKey))
+	if serverKey == "" {
+		serverKey = "go"
+	}
+	var toClose []*lsp.Client
+	e.lspMu.Lock()
+	for _, ent := range e.lspEntries {
+		if ent == nil || ent.serverKey != serverKey {
+			continue
+		}
+		if ent.idleTimer != nil {
+			ent.idleTimer.Stop()
+			ent.idleTimer = nil
+		}
+		if ent.client != nil {
+			toClose = append(toClose, ent.client)
+			ent.client = nil
+		}
+		ent.starting = false
+		ent.status = "idle"
+		ent.gen++
+	}
+	hotSet := e.lspHotSet
+	e.lspMu.Unlock()
+
+	e.mu.Lock()
+	var wakeDocs []*Document
+	activeAbs := e.activeFile
+	for abs, d := range e.docs {
+		if d == nil || e.serverKeyForLang(d.LanguageID) != serverKey {
+			continue
+		}
+		d.mu.Lock()
+		d.lspClient = nil
+		d.lspVersion = 0
+		d.mu.Unlock()
+		delete(e.diags, abs)
+		if !d.LargeFile && !d.BinaryFile {
+			if abs == activeAbs || (hotSet != nil && hotSet[abs]) {
+				wakeDocs = append(wakeDocs, d)
+			}
+		}
+	}
+	e.mu.Unlock()
+
+	for _, c := range toClose {
+		_ = c.Close()
+	}
+	e.Log("info", "LSP", "已重启语言服务器", fmt.Sprintf("已关闭 %d 个 %s 会话以释放内存", len(toClose), serverKey))
+	for _, d := range wakeDocs {
+		e.EnsureLSPForDoc(d)
+	}
+	e.notifyChange()
+}
+
+// ActiveLSPDocStats reports how many workspace documents are open vs. currently
+// active (didOpen) in LSP vs. hibernated, plus active build-tag LSP views.
+func (e *Engine) ActiveLSPDocStats() (totalOpen, activeInLSP, hibernated, taggedViews int) {
+	e.mu.RLock()
+	docs := make([]*Document, 0, len(e.docs))
+	for _, d := range e.docs {
+		if d != nil && !d.LargeFile && !d.BinaryFile {
+			docs = append(docs, d)
+		}
+	}
+	e.mu.RUnlock()
+
+	for _, d := range docs {
+		if e.serverKeyForLang(d.LanguageID) == "" {
+			continue
+		}
+		totalOpen++
+		d.mu.Lock()
+		attached := d.lspClient != nil
+		d.mu.Unlock()
+		if attached {
+			activeInLSP++
+		} else {
+			hibernated++
+		}
+	}
+
+	e.lspMu.RLock()
+	for _, ent := range e.lspEntries {
+		if ent != nil && ent.buildTags != "" && (ent.client != nil || ent.starting) {
+			taggedViews++
+		}
+	}
+	e.lspMu.RUnlock()
+	return totalOpen, activeInLSP, hibernated, taggedViews
+}
+
 func (e *Engine) openDocsCountForEntry(serverKey, rootDir, buildTags string) int {
 	if serverKey == "" {
 		return 0
 	}
+	e.lspMu.RLock()
+	hotSet := e.lspHotSet
+	e.lspMu.RUnlock()
+
 	e.mu.RLock()
 	docs := make([]*Document, 0, len(e.docs))
 	for _, d := range e.docs {
@@ -1359,6 +1625,14 @@ func (e *Engine) openDocsCountForEntry(serverKey, rootDir, buildTags string) int
 			e.serverKeyForLang(d.LanguageID) == serverKey &&
 			sameDirPath(e.RootDirForPath(d.AbsPath), rootDir) &&
 			e.docLSPBuildTags(d) == buildTags {
+			if hotSet != nil {
+				d.mu.Lock()
+				attached := d.lspClient != nil
+				d.mu.Unlock()
+				if !attached && !hotSet[d.AbsPath] && (d.Buffer == nil || !d.Buffer.Modified()) {
+					continue
+				}
+			}
 			count++
 		}
 	}
@@ -1373,6 +1647,9 @@ func (e *Engine) maybeScheduleIdleLSPReapInRootWithTags(langID, rootDir, buildTa
 	entryKey := e.lspEntryKeyWithTags(rootDir, serverKey, buildTags)
 	e.lspMu.Lock()
 	timeout := e.lspIdleTimeout
+	if buildTags != "" && e.lspTaggedIdleTimeout > 0 {
+		timeout = e.lspTaggedIdleTimeout
+	}
 	ent := e.lspEntries[entryKey]
 	if timeout <= 0 || ent == nil || ent.client == nil {
 		e.lspMu.Unlock()

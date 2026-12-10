@@ -63,17 +63,23 @@ type gitCommitDetailCacheEntry struct {
 }
 
 type gitLogUIState struct {
-	detailHidden   bool
-	draggingDetail bool
-	listHandle     ui.Handle
-	searchHandle   ui.Handle
-	searchTimer    *time.Timer
+	detailHidden       bool
+	draggingDetail     bool
+	draggingBranchTree bool
+	listHandle         ui.Handle
+	searchHandle       ui.Handle
+	searchTimer        *time.Timer
 
 	// Incremental refresh sequencing & short-lived caches for IDEA-snappy responsiveness.
 	logRefreshSeq       uint64
 	statusRefreshSeq    uint64
 	branchesRefreshSeq  uint64
 	refreshCancel       context.CancelFunc
+	stage2Cancel        context.CancelFunc
+	refreshRunning      bool
+	refreshStage1Done   bool
+	refreshPending      bool
+	refreshRepo         *git.Repo
 	watcherRefreshTimer *time.Timer
 	lastRefreshAt       time.Time
 	authorsRepo         string
@@ -94,6 +100,7 @@ type gitLogUIState struct {
 	btCacheRemoteTree   *git.PrefixNode
 	btCacheLocalInfo    map[string]git.BranchInfo
 	btCacheRemoteInfo   map[string]git.BranchInfo
+	btCacheFavorites    []git.BranchInfo
 
 	tagOpen bool
 	tagName string
@@ -166,6 +173,14 @@ func (st *gitLogUIState) resetForRepoSwitch() {
 		st.refreshCancel()
 		st.refreshCancel = nil
 	}
+	if st.stage2Cancel != nil {
+		st.stage2Cancel()
+		st.stage2Cancel = nil
+	}
+	st.refreshRunning = false
+	st.refreshStage1Done = false
+	st.refreshPending = false
+	st.refreshRepo = nil
 	if st.watcherRefreshTimer != nil {
 		st.watcherRefreshTimer.Stop()
 		st.watcherRefreshTimer = nil
@@ -179,6 +194,7 @@ func (st *gitLogUIState) resetForRepoSwitch() {
 	st.btCacheRemoteTree = nil
 	st.btCacheLocalInfo = nil
 	st.btCacheRemoteInfo = nil
+	st.btCacheFavorites = nil
 	st.btCacheLocalLen = -1
 	st.btCacheRemoteLen = -1
 	st.detailCacheMu.Lock()
@@ -198,6 +214,7 @@ func (st *gitLogUIState) invalidateBranchCache() {
 	st.btCacheRemoteTree = nil
 	st.btCacheLocalInfo = nil
 	st.btCacheRemoteInfo = nil
+	st.btCacheFavorites = nil
 	st.btCacheLocalLen = -1
 	st.btCacheRemoteLen = -1
 	st.detailCacheMu.Lock()
@@ -1124,7 +1141,13 @@ func (a *App) gitLogBodyView(c *ui.Context, p theme.Palette, standaloneToolbar b
 		ui.Row(c).Grow(1).FillWidth().MinHeight(0).AlignItems(ui.Stretch).Children(func() {
 			// Column 1: Collapsible Branch Tree (200px)
 			if a.branchTreeOpen {
+				if a.gitLogBranchW < 150 {
+					a.gitLogBranchW = 212
+				}
 				a.gitLogBranchTreeCol(c, p, uiSt)
+				uiSt.draggingBranchTree = wincVerticalSash(c, p, "gitlog-bt-sash", &a.gitLogBranchW, 150, 420, 212, false)
+			} else {
+				uiSt.draggingBranchTree = false
 			}
 
 			// Column 2: True Multi-Lane Parallel Commit Graph + Commit Rows
@@ -1148,11 +1171,15 @@ func (a *App) gitLogBodyView(c *ui.Context, p theme.Palette, standaloneToolbar b
 }
 
 func (a *App) gitLogBranchTreeCol(c *ui.Context, p theme.Palette, uiSt *gitLogUIState) {
+	btW := a.gitLogBranchW
+	if btW < 150 {
+		btW = 212
+	}
 	btTrans := theme.SidebarTransition()
-	if c.WindowHidden() {
+	if uiSt.draggingBranchTree || c.WindowHidden() {
 		btTrans = theme.NoTransition()
 	}
-	ui.Column(c.Key("gitlog-bt-col")).Width(212).Shrink(0).FillHeight().
+	ui.Column(c.Key("gitlog-bt-col")).Width(btW).Shrink(0).FillHeight().
 		Background(p.GroupBg).BorderWidth(0, 1, 0, 0).BorderColor(p.Border).
 		Transition(btTrans).Children(func() {
 		// IDEA-style Branch / Tag Search Input pinned at top of Branch Tree
@@ -1247,12 +1274,14 @@ func (a *App) gitLogBranchTreeCol(c *ui.Context, p theme.Palette, uiSt *gitLogUI
 					uiSt.btCacheSort != sortMode ||
 					uiSt.btCacheLocalLen != len(localFiltered) ||
 					uiSt.btCacheRemoteLen != len(remoteFiltered) {
-					li := make(map[string]git.BranchInfo, len(localFiltered))
-					for _, b := range localFiltered {
+					localAnn := a.annotateBranchFavorites(localFiltered)
+					remoteAnn := a.annotateBranchFavorites(remoteFiltered)
+					li := make(map[string]git.BranchInfo, len(localAnn))
+					for _, b := range localAnn {
 						li[b.Name] = b
 					}
-					ri := make(map[string]git.BranchInfo, len(remoteFiltered))
-					for _, b := range remoteFiltered {
+					ri := make(map[string]git.BranchInfo, len(remoteAnn))
+					for _, b := range remoteAnn {
 						ri[b.Name] = b
 					}
 					uiSt.btCacheSeq = uiSt.branchesDataVersion
@@ -1262,8 +1291,9 @@ func (a *App) gitLogBranchTreeCol(c *ui.Context, p theme.Palette, uiSt *gitLogUI
 					uiSt.btCacheRemoteLen = len(remoteFiltered)
 					uiSt.btCacheLocalInfo = li
 					uiSt.btCacheRemoteInfo = ri
-					uiSt.btCacheLocalTree = git.BuildSortedPrefixTree(localFiltered, sortMode)
-					uiSt.btCacheRemoteTree = git.BuildSortedPrefixTree(remoteFiltered, sortMode)
+					uiSt.btCacheLocalTree = git.BuildSortedPrefixTree(localAnn, sortMode)
+					uiSt.btCacheRemoteTree = git.BuildSortedPrefixTree(remoteAnn, sortMode)
+					uiSt.btCacheFavorites = a.collectFavoriteBranches(localAnn, remoteAnn, sortMode)
 				}
 				localInfo := uiSt.btCacheLocalInfo
 				remoteInfo := uiSt.btCacheRemoteInfo
@@ -1291,6 +1321,15 @@ func (a *App) gitLogBranchTreeCol(c *ui.Context, p theme.Palette, uiSt *gitLogUI
 						a.toggleBranchSortMode()
 					}
 				})
+
+				// IDEA-style Favorite branches quick-access group
+				if len(uiSt.btCacheFavorites) > 0 {
+					a.branchTreeGroup(c, p, "_fav", a.tr("收藏", "Favorites"), len(uiSt.btCacheFavorites), nil, func() {
+						for _, fb := range uiSt.btCacheFavorites {
+							a.renderBranchTreeLeafRow(c, p, fb, fb.Name, "fav", 1, sortMode, !fb.Remote)
+						}
+					})
+				}
 
 				// Local branches ('/' prefix tree, consistently sorted & cached)
 				a.branchTreeGroup(c, p, "_local", a.tr("本地", "Local"), len(localFiltered), nil, func() {
@@ -2575,6 +2614,14 @@ func (a *App) gitLogDetailCol(c *ui.Context, p theme.Palette, uiSt *gitLogUIStat
 				ui.Textf(c, "%d", len(a.gitSelectedFiles)).FontSize(9.5).Bold().TextColor(p.TextMuted).FontFeatures("tnum")
 			})
 			ui.Box(c).Grow(1)
+			grpTip := a.tr("按目录分组显示变更文件（点击切换平铺列表）", "Group changed files by directory (click for flat list)")
+			if !a.cfg.GitGroupByDir {
+				grpTip = a.tr("按目录分组显示变更文件", "Group changed files by directory")
+			}
+			if wincIconBtn(c, p, "cm-group-dir", theme.IconFolder, 20, a.cfg.GitGroupByDir, false, grpTip) {
+				a.cfg.GitGroupByDir = !a.cfg.GitGroupByDir
+				a.persistSettings()
+			}
 			if len(a.gitSelectedFiles) > 0 {
 				sha := selected.FullSHA
 				short := selected.SHA
@@ -2593,15 +2640,17 @@ func (a *App) gitLogDetailCol(c *ui.Context, p theme.Palette, uiSt *gitLogUIStat
 						FontSize(11).TextColor(p.TextDim).Padding(10, 6)
 					return
 				}
-				for _, cf := range a.gitSelectedFiles {
-					f := cf
+				renderCommitFileRow := func(f git.CommitFile, leftPad float32, hideDir bool) {
 					base := filepath.Base(f.RelPath)
-					dir := formatCompactParentDir(filepath.Dir(f.RelPath))
+					dir := ""
+					if !hideDir {
+						dir = formatCompactParentDir(filepath.Dir(f.RelPath))
+					}
 					tip := f.RelPath
 					if f.OldPath != "" && f.OldPath != f.RelPath {
 						tip = f.OldPath + " → " + f.RelPath
 					}
-					r := ui.Row(c.Key("cfdet:"+selected.SHA+":"+f.RelPath)).Height(24).Padding(0, 6).Gap(5).
+					r := ui.Row(c.Key("cfdet:"+selected.SHA+":"+f.RelPath)).Height(24).Padding(0, 6, 0, leftPad).Gap(5).
 						AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
 						Tooltip(tip).Transition(theme.HoverTransition())
 					if a.activeDiffKey == "diff:commitfile:"+selected.FullSHA+":"+f.RelPath ||
@@ -2693,6 +2742,49 @@ func (a *App) gitLogDetailCol(c *ui.Context, p theme.Palette, uiSt *gitLogUIStat
 						a.openCommitFileDiffTab(selected.FullSHA, selected.SHA, firstParent, selected.Subject, f.RelPath, f.OldPath)
 					}
 				}
+				if !a.cfg.GitGroupByDir {
+					for _, cf := range a.gitSelectedFiles {
+						renderCommitFileRow(cf, 6, false)
+					}
+					return
+				}
+				tree := buildCompactDirTree(a.gitSelectedFiles, func(f git.CommitFile) string { return f.RelPath }, false)
+				var walkCommitFiles func(n *dirTreeNode[git.CommitFile], depth int)
+				walkCommitFiles = func(n *dirTreeNode[git.CommitFile], depth int) {
+					for _, d := range n.Dirs {
+						dirNode := d
+						dirKey := "_cm_files:" + selected.SHA + ":" + dirNode.FullPath
+						open := !a.btCollapsed[dirKey]
+						dRow := ui.Row(c.Key("cfdir:"+dirKey)).Height(23).Padding(0, 6, 0, float32(6+depth*12)).Gap(5).
+							AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+							Tooltip(dirNode.FullPath).Transition(theme.HoverTransition())
+						if dRow.Hovered() {
+							dRow.Background(p.Hover)
+						}
+						dRow.Children(func() {
+							chev := theme.IconChevR
+							fIcon := theme.IconFolder
+							if open {
+								chev = theme.IconChevD
+								fIcon = theme.IconFolderOpen
+							}
+							theme.DrawIcon(c, chev, 8.5, p.TextDim)
+							theme.DrawIcon(c, fIcon, 12, p.TextMuted)
+							ui.Text(c, dirNode.Name).FontSize(11).Bold().TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+							ui.Textf(c, "%d", dirNode.Total).FontSize(9.5).TextColor(p.TextDim).FontFeatures("tnum").SingleLine()
+						})
+						if dRow.Clicked() {
+							a.btCollapsed[dirKey] = open
+						}
+						if open {
+							walkCommitFiles(dirNode, depth+1)
+						}
+					}
+					for _, cf := range n.Items {
+						renderCommitFileRow(cf, float32(6+depth*12), true)
+					}
+				}
+				walkCommitFiles(tree, 0)
 			})
 		})
 
@@ -2942,6 +3034,9 @@ func (a *App) branchTreeGroup(c *ui.Context, p theme.Palette, key, title string,
 			chev = theme.IconChevD
 		}
 		theme.DrawIcon(c, chev, 9, p.TextDim)
+		if key == "_fav" {
+			theme.DrawIcon(c, theme.IconStarFill, 9.5, p.Warning)
+		}
 		ui.Text(c, title).FontSize(11).Bold().TextColor(p.TextDim).Grow(1).SingleLine()
 		if hovered && trailing != nil {
 			wrap := ui.Row(c.Key("btga:" + key)).Gap(2).AlignItems(ui.Center).Shrink(0)
@@ -2977,6 +3072,9 @@ func (a *App) renderPrefixTree(c *ui.Context, p theme.Palette, uiSt *gitLogUISta
 		dirTip := d.FullPath
 		if d.TotalBehind > 0 || d.TotalAhead > 0 {
 			var parts []string
+			if !open && d.HasFavorite {
+				theme.DrawIcon(c, theme.IconStarFill, 8.5, p.Warning)
+			}
 			if d.TotalBehind > 0 {
 				parts = append(parts, fmt.Sprintf(a.tr("待拉取 ↓%d", "Behind ↓%d"), d.TotalBehind))
 			}
@@ -3008,6 +3106,9 @@ func (a *App) renderPrefixTree(c *ui.Context, p theme.Palette, uiSt *gitLogUISta
 			} else {
 				dirTxt.TextColor(p.TextMuted)
 			}
+			if !open && d.HasFavorite {
+				theme.DrawIcon(c, theme.IconStarFill, 8.5, p.Warning)
+			}
 			if d.TotalBehind > 0 {
 				col := p.Accent
 				if open {
@@ -3033,145 +3134,17 @@ func (a *App) renderPrefixTree(c *ui.Context, p theme.Palette, uiSt *gitLogUISta
 		}
 	}
 	renderLeaf := func(lf git.PrefixLeaf) {
-		pad := float32(10 + depth*12)
 		isCur := allowCheckout && lf.Full == a.gitStatus.Branch
-		isSel := strings.TrimSpace(a.gitCompareTarget) == "" && a.gitBranchFilter == lf.Full
 		info, hasInfo := infoByName[lf.Full]
 		if !hasInfo {
 			info = git.BranchInfo{
-				Name:    lf.Full,
-				Current: isCur,
-				Remote:  !allowCheckout,
+				Name:     lf.Full,
+				Current:  isCur,
+				Remote:   !allowCheckout,
+				Favorite: a.isFavoriteBranch(lf.Full, !allowCheckout),
 			}
 		}
-		curRoot := ""
-		if a.gitRepo != nil {
-			curRoot = a.gitRepo.Root()
-		}
-		inOtherWT := allowCheckout && info.WorktreePath != "" && curRoot != "" && !git.SamePath(info.WorktreePath, curRoot)
-
-		var tipLines []string
-		tipLines = append(tipLines, lf.Full)
-		if allowCheckout && strings.TrimSpace(info.Upstream) != "" {
-			if info.UpstreamGone {
-				tipLines = append(tipLines, fmt.Sprintf(a.tr("上游: %s — 远程上游已删除 (gone)", "Upstream: %s — upstream gone"), info.Upstream))
-			} else {
-				var ab []string
-				if info.Ahead > 0 {
-					ab = append(ab, fmt.Sprintf("↑%d", info.Ahead))
-				}
-				if info.Behind > 0 {
-					ab = append(ab, fmt.Sprintf("↓%d", info.Behind))
-				}
-				if len(ab) > 0 {
-					tipLines = append(tipLines, fmt.Sprintf(a.tr("上游: %s (%s)", "Upstream: %s (%s)"), info.Upstream, strings.Join(ab, " ")))
-				} else {
-					tipLines = append(tipLines, fmt.Sprintf(a.tr("上游: %s (已同步)", "Upstream: %s (up to date)"), info.Upstream))
-				}
-			}
-		}
-		if !isCur {
-			if info.MergedIntoHead {
-				tipLines = append(tipLines, a.tr("✓ 已完全合入当前分支", "✓ Fully merged into current branch"))
-			} else {
-				tipLines = append(tipLines, a.tr("○ 包含未合入当前分支的提交", "○ Has commits not yet merged into current branch"))
-			}
-		}
-		if inOtherWT {
-			tipLines = append(tipLines, a.tr("已在其他工作树检出: ", "Checked out in worktree: ")+info.WorktreePath)
-		}
-
-		row := ui.Row(c.Key("btl:"+scope+":"+lf.Full)).Height(23).Padding(0, 6, 0, pad).Gap(4).
-			AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
-			Tooltip(strings.Join(tipLines, "\n")).Transition(theme.HoverTransition())
-		hovered := row.Hovered()
-		if isSel {
-			row.Background(p.Accent.Alpha(0.16))
-		} else if hovered {
-			row.Background(p.Hover)
-		}
-		var coClicked bool
-		row.Children(func() {
-			if isCur {
-				theme.DrawIcon(c, theme.IconCheck, 10, p.Accent)
-			} else if !allowCheckout {
-				theme.DrawIcon(c, theme.IconGlobe, 10, p.TextDim)
-			} else if inOtherWT {
-				theme.DrawIcon(c, theme.IconFolder, 10, p.AIViolet)
-			} else {
-				theme.DrawIcon(c, theme.IconGit, 10, p.TextDim)
-			}
-			txt := ui.Text(c, lf.Leaf).FontSize(11.5).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-			if isCur || isSel {
-				txt.Bold().TextColor(p.Text)
-			} else {
-				txt.TextColor(p.TextMuted)
-			}
-			if allowCheckout && !isCur && hovered {
-				if inOtherWT {
-					swBtn := ui.Row(c.Key("btsw:"+lf.Full)).Height(17).Padding(0, 6).Center().
-						Radius(4).Background(p.AIViolet.Alpha(0.16)).BorderWidth(1).BorderColor(p.AIViolet.Alpha(0.38)).
-						Cursor(ui.CursorPointer).Shrink(0).Transition(theme.HoverTransition()).
-						Tooltip(a.tr("在新窗口打开此分支所在工作树: ", "Open worktree in new window: ") + info.WorktreePath)
-					if swBtn.Hovered() {
-						swBtn.Background(p.AIViolet.Alpha(0.26))
-					}
-					swBtn.Children(func() {
-						ui.Text(c, a.tr("打开", "Open")).FontSize(10).Bold().TextColor(p.AIViolet).SingleLine()
-					})
-					if swBtn.Clicked() {
-						coClicked = true
-						a.openWorkspaceInNewWindow(info.WorktreePath)
-					}
-				} else {
-					coBtn := ui.Row(c.Key("btco:"+lf.Full)).Height(17).Padding(0, 6).Center().
-						Radius(4).Background(p.Hover).Cursor(ui.CursorPointer).Shrink(0).Transition(theme.HoverTransition())
-					if coBtn.Hovered() {
-						coBtn.Background(p.CurrentFile)
-					}
-					coBtn.Children(func() {
-						ui.Text(c, a.tr("切换", "Checkout")).FontSize(10).TextColor(p.Text).SingleLine()
-					})
-					if coBtn.Clicked() {
-						coClicked = true
-						target := lf.Full
-						a.expandBranchPrefixFolders(target)
-						a.runGitOp(a.tr("切换分支 ", "Checkout ")+target, func(ctx context.Context) error {
-							return a.gitRepo.Checkout(ctx, target)
-						})
-					}
-				}
-			} else {
-				if allowCheckout {
-					if inOtherWT {
-						ui.Row(c).Height(15).Padding(0, 4).Center().Radius(3.5).
-							Background(p.AIViolet.Alpha(0.16)).Shrink(0).Children(func() {
-							ui.Text(c, "WT").FontSize(8.5).Bold().TextColor(p.AIViolet).SingleLine()
-						})
-					}
-					if info.Behind > 0 {
-						ui.Textf(c, "↓%d", info.Behind).FontSize(9.5).Bold().TextColor(p.Accent).FontFeatures("tnum").Shrink(0).SingleLine()
-					}
-					if info.Ahead > 0 {
-						ui.Textf(c, "↑%d", info.Ahead).FontSize(9.5).Bold().TextColor(p.GitAdd).FontFeatures("tnum").Shrink(0).SingleLine()
-					}
-				}
-				if info.Behind == 0 && info.Ahead == 0 && !inOtherWT && sortMode == git.BranchSortRecent && info.TimeAgo != "" {
-					ui.Text(c, info.TimeAgo).FontSize(9.5).TextColor(p.TextDim).Shrink(0).SingleLine()
-				}
-			}
-		})
-		row.ContextMenu(func(m *ui.Menu) {
-			a.branchContextMenu(c, m, info, false)
-		})
-		if row.Clicked() && !coClicked {
-			a.gitCompareTarget = ""
-			a.gitCompareSide = ""
-			a.gitCompareResult = nil
-			a.gitLogIncludeUpstream = false
-			a.gitBranchFilter = lf.Full
-			a.refreshGitLogOnly()
-		}
+		a.renderBranchTreeLeafRow(c, p, info, lf.Leaf, scope, depth, sortMode, allowCheckout)
 	}
 
 	if len(node.Items) > 0 {
@@ -3189,6 +3162,160 @@ func (a *App) renderPrefixTree(c *ui.Context, p theme.Palette, uiSt *gitLogUISta
 	}
 	for _, d := range node.Dirs {
 		renderDir(d)
+	}
+}
+
+func (a *App) renderBranchTreeLeafRow(
+	c *ui.Context,
+	p theme.Palette,
+	info git.BranchInfo,
+	displayLabel string,
+	scope string,
+	depth int,
+	sortMode git.BranchSortMode,
+	allowCheckout bool,
+) {
+	pad := float32(6 + depth*12)
+	isCur := allowCheckout && (info.Current || info.Name == a.gitStatus.Branch)
+	isSel := strings.TrimSpace(a.gitCompareTarget) == "" && a.gitBranchFilter == info.Name
+	curRoot := ""
+	if a.gitRepo != nil {
+		curRoot = a.gitRepo.Root()
+	}
+	inOtherWT := allowCheckout && info.WorktreePath != "" && curRoot != "" && !git.SamePath(info.WorktreePath, curRoot)
+
+	var tipLines []string
+	tipLines = append(tipLines, info.Name)
+	if info.Favorite {
+		tipLines = append(tipLines, a.tr("★ 已收藏分支", "★ Favorite branch"))
+	}
+	if allowCheckout && strings.TrimSpace(info.Upstream) != "" {
+		if info.UpstreamGone {
+			tipLines = append(tipLines, fmt.Sprintf(a.tr("上游: %s — 远程上游已删除 (gone)", "Upstream: %s — upstream gone"), info.Upstream))
+		} else {
+			var ab []string
+			if info.Ahead > 0 {
+				ab = append(ab, fmt.Sprintf("↑%d", info.Ahead))
+			}
+			if info.Behind > 0 {
+				ab = append(ab, fmt.Sprintf("↓%d", info.Behind))
+			}
+			if len(ab) > 0 {
+				tipLines = append(tipLines, fmt.Sprintf(a.tr("上游: %s (%s)", "Upstream: %s (%s)"), info.Upstream, strings.Join(ab, " ")))
+			} else {
+				tipLines = append(tipLines, fmt.Sprintf(a.tr("上游: %s (已同步)", "Upstream: %s (up to date)"), info.Upstream))
+			}
+		}
+	}
+	if !isCur {
+		if info.MergedIntoHead {
+			tipLines = append(tipLines, a.tr("✓ 已完全合入当前分支", "✓ Fully merged into current branch"))
+		} else {
+			tipLines = append(tipLines, a.tr("○ 包含未合入当前分支的提交", "○ Has commits not yet merged into current branch"))
+		}
+	}
+	if inOtherWT {
+		tipLines = append(tipLines, a.tr("已在其他工作树检出: ", "Checked out in worktree: ")+info.WorktreePath)
+	}
+
+	rowKey := "btl:" + scope + ":" + info.Name
+	if scope == "fav" && info.Remote {
+		rowKey = "btl:fav:r:" + info.Name
+	}
+	row := ui.Row(c.Key(rowKey)).Height(23).Padding(0, 6, 0, pad).Gap(4).
+		AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+		Tooltip(strings.Join(tipLines, "\n")).Transition(theme.HoverTransition())
+	hovered := row.Hovered()
+	if isSel {
+		row.Background(p.Accent.Alpha(0.16))
+	} else if hovered {
+		row.Background(p.Hover)
+	}
+	var coClicked bool
+	var starClicked bool
+	row.Children(func() {
+		if a.renderBranchStarButton(c, p, "btstar:"+rowKey, info, hovered || isSel, 9.5) {
+			starClicked = true
+		}
+		if isCur {
+			theme.DrawIcon(c, theme.IconCheck, 10, p.Accent)
+		} else if !allowCheckout {
+			theme.DrawIcon(c, theme.IconGlobe, 10, p.TextDim)
+		} else if inOtherWT {
+			theme.DrawIcon(c, theme.IconFolder, 10, p.AIViolet)
+		} else {
+			theme.DrawIcon(c, theme.IconGit, 10, p.TextDim)
+		}
+		txt := ui.Text(c, displayLabel).FontSize(11.5).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+		if isCur || isSel {
+			txt.Bold().TextColor(p.Text)
+		} else {
+			txt.TextColor(p.TextMuted)
+		}
+		if allowCheckout && !isCur && hovered {
+			if inOtherWT {
+				swBtn := ui.Row(c.Key("btsw:"+rowKey)).Height(17).Padding(0, 6).Center().
+					Radius(4).Background(p.AIViolet.Alpha(0.16)).BorderWidth(1).BorderColor(p.AIViolet.Alpha(0.38)).
+					Cursor(ui.CursorPointer).Shrink(0).Transition(theme.HoverTransition()).
+					Tooltip(a.tr("在新窗口打开此分支所在工作树: ", "Open worktree in new window: ") + info.WorktreePath)
+				if swBtn.Hovered() {
+					swBtn.Background(p.AIViolet.Alpha(0.26))
+				}
+				swBtn.Children(func() {
+					ui.Text(c, a.tr("打开", "Open")).FontSize(10).Bold().TextColor(p.AIViolet).SingleLine()
+				})
+				if swBtn.Clicked() {
+					coClicked = true
+					a.openWorkspaceInNewWindow(info.WorktreePath)
+				}
+			} else {
+				coBtn := ui.Row(c.Key("btco:"+rowKey)).Height(17).Padding(0, 6).Center().
+					Radius(4).Background(p.Hover).Cursor(ui.CursorPointer).Shrink(0).Transition(theme.HoverTransition())
+				if coBtn.Hovered() {
+					coBtn.Background(p.CurrentFile)
+				}
+				coBtn.Children(func() {
+					ui.Text(c, a.tr("切换", "Checkout")).FontSize(10).TextColor(p.Text).SingleLine()
+				})
+				if coBtn.Clicked() {
+					coClicked = true
+					target := info.Name
+					a.expandBranchPrefixFolders(target)
+					a.runGitOp(a.tr("切换分支 ", "Checkout ")+target, func(ctx context.Context) error {
+						return a.gitRepo.Checkout(ctx, target)
+					})
+				}
+			}
+		} else {
+			if allowCheckout {
+				if inOtherWT {
+					ui.Row(c).Height(15).Padding(0, 4).Center().Radius(3.5).
+						Background(p.AIViolet.Alpha(0.16)).Shrink(0).Children(func() {
+						ui.Text(c, "WT").FontSize(8.5).Bold().TextColor(p.AIViolet).SingleLine()
+					})
+				}
+				if info.Behind > 0 {
+					ui.Textf(c, "↓%d", info.Behind).FontSize(9.5).Bold().TextColor(p.Accent).FontFeatures("tnum").Shrink(0).SingleLine()
+				}
+				if info.Ahead > 0 {
+					ui.Textf(c, "↑%d", info.Ahead).FontSize(9.5).Bold().TextColor(p.GitAdd).FontFeatures("tnum").Shrink(0).SingleLine()
+				}
+			}
+			if info.Behind == 0 && info.Ahead == 0 && !inOtherWT && sortMode == git.BranchSortRecent && info.TimeAgo != "" {
+				ui.Text(c, info.TimeAgo).FontSize(9.5).TextColor(p.TextDim).Shrink(0).SingleLine()
+			}
+		}
+	})
+	row.ContextMenu(func(m *ui.Menu) {
+		a.branchContextMenu(c, m, info, false)
+	})
+	if row.Clicked() && !coClicked && !starClicked {
+		a.gitCompareTarget = ""
+		a.gitCompareSide = ""
+		a.gitCompareResult = nil
+		a.gitLogIncludeUpstream = false
+		a.gitBranchFilter = info.Name
+		a.refreshGitLogOnly()
 	}
 }
 

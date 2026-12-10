@@ -464,6 +464,10 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				_, canInstall := lsp.PresetInstallSpec(lspLangKey)
 				isMissing := strings.Contains(lspStat, "not installed")
 				if (lspName != "" && lspStat != "" && lspStat != "idle") || instRun {
+					isGopls := strings.Contains(strings.ToLower(lspName), "gopls")
+					if isGopls && !isMissing && !instRun {
+						a.refreshGoplsRSSAsync()
+					}
 					lspBusy := instRun || strings.Contains(lspStat, "start") || strings.Contains(lspStat, "index") || lspProgress != ""
 					lspDot := p.TextDim
 					if instRun {
@@ -475,6 +479,14 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					} else if strings.Contains(lspStat, "err") || strings.Contains(lspStat, "fail") || strings.Contains(lspStat, "unavailable") || isMissing {
 						lspDot = p.Error
 					}
+					rssText := ""
+					if isGopls && a.goplsRSSBytes > 0 {
+						rssText = lsp.FormatBytesShort(a.goplsRSSBytes)
+					}
+					scopedDirs := []string(nil)
+					if isGopls && a.eng != nil {
+						scopedDirs = a.cfg.ScopedDirsForWorkspace(a.eng.RootDir())
+					}
 					lspTip := fmt.Sprintf("%s · %s", lspName, lspStat)
 					if instRun {
 						lspTip = fmt.Sprintf(a.tr("正在安装 %s：%s", "Installing %s: %s"), lspName, instMsg)
@@ -483,7 +495,28 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					} else if isMissing && canInstall {
 						lspTip = fmt.Sprintf(a.tr("%s 未安装 · 点击打开设置一键安装（或右键直接安装）", "%s not installed · Click to open settings or right-click to install"), lspName)
 					}
-					lspBtn := ui.Row(c.Key("sb-lsp")).Height(26).Padding(0, 7).Gap(6).AlignItems(ui.Center).
+					if isGopls {
+						var extra []string
+						extra = append(extra, a.tr("档位: ", "Profile: ")+a.goplsProfileLabel(a.cfg.EffectiveGoplsMemoryProfile()))
+						if rssText != "" {
+							extra = append(extra, fmt.Sprintf(a.tr("内存: %s (%d 进程)", "RSS: %s (%d proc)"), rssText, a.goplsProcCount))
+						}
+						if a.eng != nil {
+							totalOpen, activeLSP, hibernated, taggedViews := a.eng.ActiveLSPDocStats()
+							if totalOpen > 0 {
+								docPart := fmt.Sprintf(a.tr("文件: 活跃 %d / 休眠 %d", "Docs: %d active / %d hibernated"), activeLSP, hibernated)
+								if taggedViews > 0 {
+									docPart += fmt.Sprintf(a.tr(" · 标签视图 %d", " · %d tag view(s)"), taggedViews)
+								}
+								extra = append(extra, docPart)
+							}
+						}
+						if len(scopedDirs) > 0 {
+							extra = append(extra, a.tr("聚焦目录: ", "Scope: ")+strings.Join(scopedDirs, ", "))
+						}
+						lspTip += "\n" + strings.Join(extra, " · ") + "\n" + a.tr("左键打开设置 · 右键重启 / 切换内存档位或聚焦目录", "Click for settings · Right-click to restart, change limit, or scope dirs")
+					}
+					lspBtn := ui.Row(c.Key("sb-lsp")).Height(26).Padding(0, 7).Gap(5).AlignItems(ui.Center).
 						Shrink(0).Radius(5).Cursor(ui.CursorPointer).Transition(theme.HoverTransition()).
 						Tooltip(lspTip)
 					if lspBtn.Hovered() {
@@ -502,6 +535,18 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 							label = lspName + a.tr(" · 未安装", " · Missing")
 						}
 						ui.Text(c, label).FontSize(12.5).TextColor(p.TextMuted).SingleLine()
+						if !instRun && !isMissing {
+							if rssText != "" {
+								rssCol := p.TextDim
+								if a.goplsRSSBytes >= 1536*1024*1024 {
+									rssCol = p.Warning
+								}
+								ui.Text(c, "· "+rssText).FontSize(11.5).TextColor(rssCol).SingleLine()
+							}
+							if len(scopedDirs) > 0 {
+								ui.Text(c, fmt.Sprintf(a.tr("· 聚焦 %d", "· Scope %d"), len(scopedDirs))).FontSize(11).TextColor(p.Accent).SingleLine()
+							}
+						}
 					})
 					if lspBtn.Clicked() {
 						a.openSettings("lsp")
@@ -510,6 +555,22 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 						if isMissing && canInstall && !instRun {
 							if m.Item(fmt.Sprintf(a.tr("一键安装 %s 到 Gode 托管目录", "Install %s into Gode Managed Dir"), lspName)).Chosen() {
 								a.startManagedLSPInstall(lspLangKey)
+							}
+							m.Separator()
+						}
+						if isGopls && !isMissing && !instRun {
+							if m.Item(a.tr("重启 gopls 释放内存", "Restart gopls & Free Memory")).Chosen() {
+								a.restartGoplsAndNotify()
+							}
+							if m.Item(a.tr("目录聚焦范围 (Scoped Workspace)...", "Directory Scope (Scoped Workspace)...")).Chosen() {
+								a.openLSPScopeModal()
+							}
+							m.Separator()
+							curProf := a.cfg.EffectiveGoplsMemoryProfile()
+							for _, prof := range []string{"low", "balanced", "performance", "unlimited"} {
+								if m.Item(a.tr("内存档位：", "Memory Limit: ") + a.goplsProfileLabel(prof)).Checked(curProf == prof).Chosen() {
+									a.setGoplsMemoryProfile(prof)
+								}
 							}
 							m.Separator()
 						}

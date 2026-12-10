@@ -24,6 +24,10 @@ type ServerConfig struct {
 	Settings               map[string]any // Optional workspace/configuration payload
 	DisableAutoModReadonly bool
 	ExtraBuildFlags        []string `json:"-"` // Runtime-only Go buildFlags (e.g. "-tags=wireinject")
+	MemoryLimit            string   `json:"-"` // Soft GOMEMLIMIT for gopls (e.g. "768MiB", "1GiB", "2GiB", "off")
+	ExtraExcludeDirs       []string `json:"-"` // Additional gopls directoryFilters exclusions
+	ScopedDirs             []string `json:"-"` // Optional per-workspace top-level include dirs (Scoped Workspace)
+	LightweightTagView     bool     `json:"-"` // True for on-demand build-tag views (e.g. -tags=wireinject)
 }
 
 // CanonicalKey returns the normalized routing key for this server configuration.

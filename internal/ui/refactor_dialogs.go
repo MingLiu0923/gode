@@ -706,10 +706,20 @@ func (a *App) switchWorkspace(dir string) {
 	a.closeNavChoices()
 	a.searchResults = nil
 	a.usagesItems = nil
+	a.usagesCollapsed = nil
 	a.findBarOpen = false
 	a.renameOpen = false
 	a.quickFixOpen = false
 	a.projectPickerOpen = false
+	a.lspScopeOpen = false
+	a.goplsRSSCheckedAt = time.Time{}
+	a.fsUndoStack = nil
+	a.fsRedoStack = nil
+	a.lastFSActionAt = time.Time{}
+	a.lastTextUndoAt = time.Time{}
+	a.treeClipPaths = nil
+	a.treeClipCut = false
+	a.closedTabs = nil
 	clear(a.mediaCache)
 	a.gitCommitMsg = ""
 	a.gitAmend = false
@@ -731,7 +741,7 @@ func (a *App) switchWorkspace(dir string) {
 	}
 
 	// Configure multi-language LSPs (lazy on-demand start!) before opening the initial file.
-	lspConfigs := a.cfg.BuildLSPConfigs()
+	lspConfigs := a.cfg.BuildLSPConfigsForWorkspace(dir)
 	newEng.ConfigureLSPs(lspConfigs)
 	a.applyFormatterConfig(newEng)
 	newEng.SetAutoStartLSP(true)

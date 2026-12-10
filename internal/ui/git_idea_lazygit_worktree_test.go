@@ -288,6 +288,8 @@ func TestGitLogSyncBadgesBranchCompareHighlightAndContainingBranches(t *testing.
 func TestLazygitAmendPrefillUndoRewordStashReflogAndGitIgnore(t *testing.T) {
 	ws := t.TempDir()
 	runGitForUI(t, ws, "init", "-b", "main")
+	runGitForUI(t, ws, "config", "user.name", "Tester")
+	runGitForUI(t, ws, "config", "user.email", "test@example.com")
 	if err := os.WriteFile(filepath.Join(ws, "a.go"), []byte("package main\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}

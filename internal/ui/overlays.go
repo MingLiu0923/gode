@@ -812,6 +812,26 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 			},
 		},
 		{
+			ID: "undo-fs-op", Category: "文件", Title: "撤销上次文件/目录移动或重命名 (Undo File Operation)",
+			Shortcut: keymap.DisplayStroke("⌘Z"),
+			Run:      func() { a.undoWorkspaceFS() },
+		},
+		{
+			ID: "redo-fs-op", Category: "文件", Title: "重做上次撤销的文件/目录操作 (Redo File Operation)",
+			Shortcut: keymap.DisplayStroke("⇧⌘Z"),
+			Run:      func() { a.redoWorkspaceFS() },
+		},
+		{
+			ID: "save-all-tabs", Category: "文件", Title: "保存全部已修改文件 (Save All)",
+			Shortcut: keymap.DisplayStroke("⇧⌘S"),
+			Run:      func() { a.saveAllTabs() },
+		},
+		{
+			ID: "reopen-closed-tab", Category: "标签页", Title: "重新打开刚刚关闭的标签页 (Reopen Closed Tab)",
+			Shortcut: keymap.DisplayStroke("⌥⇧⌘T"),
+			Run:      func() { a.reopenLastClosedTab() },
+		},
+		{
 			ID: "install-cli", Category: "系统", Title: "安装 'gode' 命令行工具 (Install CLI)",
 			Shortcut: "",
 			Run: func() {

@@ -233,6 +233,107 @@ func (e *Engine) CreateDir(relPath string) (string, error) {
 	return abs, nil
 }
 
+// CopyPath copies a file or directory recursively within the workspace, refusing
+// to overwrite an existing destination or copy a directory into itself.
+func (e *Engine) CopyPath(srcRel, dstRel string) (string, error) {
+	srcAbs, _, err := e.ensureWithinRoot(srcRel)
+	if err != nil {
+		return "", err
+	}
+	dstAbs, _, err := e.ensureWithinRoot(dstRel)
+	if err != nil {
+		return "", err
+	}
+	if srcAbs == dstAbs {
+		return "", fmt.Errorf("目标路径与源路径相同: %s", filepath.Base(dstAbs))
+	}
+	if _, statErr := os.Lstat(dstAbs); statErr == nil {
+		return "", fmt.Errorf("目标已存在: %s", filepath.Base(dstAbs))
+	}
+	info, err := os.Lstat(srcAbs)
+	if err != nil {
+		return "", err
+	}
+	if info.IsDir() {
+		srcPrefix := srcAbs + string(os.PathSeparator)
+		if strings.HasPrefix(dstAbs, srcPrefix) {
+			return "", errors.New("不能将目录复制到其自身子目录中")
+		}
+		if err := copyDirRecursive(srcAbs, dstAbs); err != nil {
+			_ = os.RemoveAll(dstAbs)
+			return "", err
+		}
+	} else {
+		if err := os.MkdirAll(filepath.Dir(dstAbs), 0o755); err != nil {
+			return "", err
+		}
+		if err := copySingleEntry(srcAbs, dstAbs, info); err != nil {
+			return "", err
+		}
+	}
+	e.notifyChange()
+	return dstAbs, nil
+}
+
+func copySingleEntry(srcAbs, dstAbs string, info fs.FileInfo) error {
+	if info.Mode()&os.ModeSymlink != 0 {
+		target, err := os.Readlink(srcAbs)
+		if err != nil {
+			return err
+		}
+		return os.Symlink(target, dstAbs)
+	}
+	data, err := os.ReadFile(srcAbs)
+	if err != nil {
+		return err
+	}
+	perm := info.Mode().Perm()
+	if perm == 0 {
+		perm = 0o644
+	}
+	return os.WriteFile(dstAbs, data, perm)
+}
+
+func copyDirRecursive(srcDir, dstDir string) error {
+	srcInfo, err := os.Lstat(srcDir)
+	if err != nil {
+		return err
+	}
+	perm := srcInfo.Mode().Perm()
+	if perm == 0 {
+		perm = 0o755
+	}
+	if err := os.MkdirAll(dstDir, perm); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		return err
+	}
+	for _, ent := range entries {
+		name := ent.Name()
+		if name == ".git" {
+			continue
+		}
+		sPath := filepath.Join(srcDir, name)
+		dPath := filepath.Join(dstDir, name)
+		info, err := os.Lstat(sPath)
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			if err := copyDirRecursive(sPath, dPath); err != nil {
+				return err
+			}
+		} else {
+			if err := copySingleEntry(sPath, dPath, info); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 // RenamePath renames a file or directory within the workspace, closes old LSP
 // document URIs via CloseDocument, and updates open Document entries (including
 // files nested inside a renamed directory).

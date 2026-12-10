@@ -63,16 +63,17 @@ func SidebarTransition() ui.ElementTransition {
 	}
 }
 
-// PanelTransition returns Winc's smooth 200ms vertical slide/height collapse transition
+// PanelTransition returns Winc's smooth 200ms vertical slide-in/out drawer transition
 // for the bottom-docked Island panel (Terminal, Git Log, Debug, etc.).
 func PanelTransition() ui.ElementTransition {
 	return ui.ElementTransition{
-		Duration: DurSidebar,
-		Ease:     ui.EaseOut,
-		Height:   true,
-		Position: true,
-		Enter:    &ui.Motion{Collapse: true, Opacity: 0},
-		Exit:     &ui.Motion{Collapse: true, Opacity: 0},
+		Duration:     DurSidebar,
+		ExitDuration: 150 * time.Millisecond,
+		Ease:         ui.EaseOut,
+		Height:       true,
+		Position:     true,
+		Enter:        &ui.Motion{YPercent: 100, Opacity: 0},
+		Exit:         &ui.Motion{YPercent: 100, Opacity: 0},
 	}
 }
 

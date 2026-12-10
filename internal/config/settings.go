@@ -72,6 +72,9 @@ type Settings struct {
 	TestCodeLens          bool                        `json:"test_code_lens"`
 	ErrorLens             bool                        `json:"error_lens"`
 	LSPServers            map[string]LSPServerSetting `json:"lsp_servers,omitempty"`
+	GoplsMemoryProfile    string                      `json:"gopls_memory_profile,omitempty"`  // "low" (768MiB), "balanced" (1GiB), "performance" (2GiB), "unlimited"
+	GoplsExcludeDirs      []string                    `json:"gopls_exclude_dirs,omitempty"`    // Extra directoryFilters exclusions for gopls
+	WorkspaceScopedDirs   map[string][]string         `json:"workspace_scoped_dirs,omitempty"` // Per-workspace scoped top-level dirs for gopls
 
 	// Debug & Terminal
 	InlineDebugVars          bool   `json:"inline_debug_vars"`
@@ -84,14 +87,17 @@ type Settings struct {
 	TerminalShellIntegration bool   `json:"terminal_shell_integration"`
 
 	// Git
-	DiffStyle               string `json:"diff_style"` // "split", "inline", or legacy "unified"
-	DiffIgnoreWhitespace    bool   `json:"diff_ignore_whitespace,omitempty"`
-	InlineBlame             bool   `json:"inline_blame"`
-	GutterBlame             bool   `json:"gutter_blame"`
-	GitAutoFetch            bool   `json:"git_auto_fetch"`
-	GitAutoFetchIntervalSec int    `json:"git_auto_fetch_interval_sec"`
-	GitBranchSort           string `json:"git_branch_sort,omitempty"`   // "name" (natural A-Z) or "recent" (latest commit)
-	GitPullStrategy         string `json:"git_pull_strategy,omitempty"` // "ask", "merge", "rebase", "ff-only"
+	DiffStyle               string              `json:"diff_style"` // "split", "inline", or legacy "unified"
+	DiffIgnoreWhitespace    bool                `json:"diff_ignore_whitespace,omitempty"`
+	InlineBlame             bool                `json:"inline_blame"`
+	GutterBlame             bool                `json:"gutter_blame"`
+	GitAutoFetch            bool                `json:"git_auto_fetch"`
+	GitAutoFetchIntervalSec int                 `json:"git_auto_fetch_interval_sec"`
+	GitBranchSort           string              `json:"git_branch_sort,omitempty"`       // "name" (natural A-Z) or "recent" (latest commit)
+	GitPullStrategy         string              `json:"git_pull_strategy,omitempty"`     // "ask", "merge", "rebase", "ff-only"
+	GitGroupByDir           bool                `json:"git_group_by_dir"`                // IDEA-style compacted directory tree in Git changes & commit files
+	GitFavoriteBranches     map[string][]string `json:"git_favorite_branches,omitempty"` // Per-repository IDEA-style favorite branches ("local:<name>" or "remote:<name>")
+	UsagesGroupByDir        bool                `json:"usages_group_by_dir"`             // IDEA-style compacted directory tree in Find Usages panel
 
 	// Passenger MCP (external MCP clients via Unix socket IPC — kept independent from Built-in AI Agent)
 	MCPMode     string `json:"mcp_mode"` // "Ask" or "Auto"
@@ -274,6 +280,9 @@ func Default() Settings {
 		GutterBlame:              false,
 		GitAutoFetch:             true,
 		GitAutoFetchIntervalSec:  180,
+		GitGroupByDir:            true,
+		GitFavoriteBranches:      map[string][]string{},
+		UsagesGroupByDir:         true,
 		MCPMode:                  "Ask",
 		AI:                       DefaultAISettings(),
 		FollowAgent:              true,
@@ -281,6 +290,8 @@ func Default() Settings {
 		KeymapPreset:             "idea",
 		KeymapOverrides:          map[string]string{},
 		LSPServers:               map[string]LSPServerSetting{},
+		GoplsMemoryProfile:       "balanced",
+		WorkspaceScopedDirs:      map[string][]string{},
 	}
 }
 
@@ -529,6 +540,13 @@ func Load(path string) Settings {
 	if cfg.LSPServers == nil {
 		cfg.LSPServers = map[string]LSPServerSetting{}
 	}
+	if cfg.WorkspaceScopedDirs == nil {
+		cfg.WorkspaceScopedDirs = map[string][]string{}
+	}
+	if cfg.GitFavoriteBranches == nil {
+		cfg.GitFavoriteBranches = map[string][]string{}
+	}
+	cfg.GoplsMemoryProfile = cfg.EffectiveGoplsMemoryProfile()
 	if cfg.Formatters == nil {
 		cfg.Formatters = map[string]string{}
 	}
@@ -719,14 +737,290 @@ func RecordRecentWorkspace(cfg *Settings, dir string) {
 	cfg.RecentWorkspaces = out
 }
 
+// EffectiveGoplsMemoryProfile returns the normalized gopls memory profile
+// ("low", "balanced", "performance", or "unlimited").
+func (s Settings) EffectiveGoplsMemoryProfile() string {
+	switch strings.ToLower(strings.TrimSpace(s.GoplsMemoryProfile)) {
+	case "low":
+		return "low"
+	case "performance":
+		return "performance"
+	case "unlimited", "off":
+		return "unlimited"
+	default:
+		return "balanced"
+	}
+}
+
+// EffectiveGoplsMemLimit maps GoplsMemoryProfile to a soft GOMEMLIMIT string.
+func (s Settings) EffectiveGoplsMemLimit() string {
+	switch s.EffectiveGoplsMemoryProfile() {
+	case "low":
+		return "768MiB"
+	case "performance":
+		return "2GiB"
+	case "unlimited":
+		return "off"
+	default:
+		return "1GiB"
+	}
+}
+
+// ScopedDirsForWorkspace returns the configured scoped include directories for rootDir,
+// or nil when full-repository indexing is active.
+func (s Settings) ScopedDirsForWorkspace(rootDir string) []string {
+	if len(s.WorkspaceScopedDirs) == 0 {
+		return nil
+	}
+	clean := filepath.Clean(strings.TrimSpace(rootDir))
+	if clean == "" || clean == "." {
+		return nil
+	}
+	if dirs, ok := s.WorkspaceScopedDirs[clean]; ok && len(dirs) > 0 {
+		return append([]string(nil), dirs...)
+	}
+	if abs, err := filepath.Abs(clean); err == nil {
+		if dirs, ok := s.WorkspaceScopedDirs[filepath.Clean(abs)]; ok && len(dirs) > 0 {
+			return append([]string(nil), dirs...)
+		}
+	}
+	return nil
+}
+
+// SetScopedDirsForWorkspace stores (or clears when empty) scoped include directories for rootDir.
+func (s *Settings) SetScopedDirsForWorkspace(rootDir string, dirs []string) {
+	if s == nil {
+		return
+	}
+	clean := filepath.Clean(strings.TrimSpace(rootDir))
+	if clean == "" || clean == "." {
+		return
+	}
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = filepath.Clean(abs)
+	}
+	if s.WorkspaceScopedDirs == nil {
+		s.WorkspaceScopedDirs = map[string][]string{}
+	}
+	var cleaned []string
+	seen := make(map[string]bool, len(dirs))
+	for _, d := range dirs {
+		d = strings.Trim(filepath.ToSlash(strings.TrimSpace(d)), "/")
+		d = strings.TrimPrefix(d, "./")
+		if d == "" || d == "." || strings.Contains(d, "..") || seen[d] {
+			continue
+		}
+		seen[d] = true
+		cleaned = append(cleaned, d)
+	}
+	if len(cleaned) == 0 {
+		delete(s.WorkspaceScopedDirs, clean)
+		return
+	}
+	sort.Strings(cleaned)
+	s.WorkspaceScopedDirs[clean] = cleaned
+}
+
+// FavoriteBranchKey encodes a local or remote Git branch name for per-repo favorites storage.
+func FavoriteBranchKey(name string, remote bool) string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ""
+	}
+	if remote {
+		return "remote:" + name
+	}
+	return "local:" + name
+}
+
+func normalizeFavoriteRepoKey(repoRoot string) string {
+	clean := filepath.Clean(strings.TrimSpace(repoRoot))
+	if clean == "" || clean == "." {
+		return ""
+	}
+	if abs, err := filepath.Abs(clean); err == nil {
+		clean = filepath.Clean(abs)
+	}
+	if eval, err := filepath.EvalSymlinks(clean); err == nil && strings.TrimSpace(eval) != "" {
+		clean = filepath.Clean(eval)
+	}
+	return clean
+}
+
+func (s Settings) favoriteBranchRepoKeys(repoRoot string) []string {
+	clean := filepath.Clean(strings.TrimSpace(repoRoot))
+	if clean == "" || clean == "." {
+		return nil
+	}
+	var keys []string
+	add := func(k string) {
+		if k == "" || k == "." {
+			return
+		}
+		for _, existing := range keys {
+			if existing == k {
+				return
+			}
+		}
+		keys = append(keys, k)
+	}
+	add(normalizeFavoriteRepoKey(clean))
+	if abs, err := filepath.Abs(clean); err == nil {
+		add(filepath.Clean(abs))
+	}
+	add(clean)
+	return keys
+}
+
+// FavoriteBranchSet returns the set of favorited branch keys ("local:<name>" / "remote:<name>")
+// configured for repoRoot.
+func (s Settings) FavoriteBranchSet(repoRoot string) map[string]bool {
+	if len(s.GitFavoriteBranches) == 0 {
+		return nil
+	}
+	var set map[string]bool
+	for _, repoKey := range s.favoriteBranchRepoKeys(repoRoot) {
+		list, ok := s.GitFavoriteBranches[repoKey]
+		if !ok || len(list) == 0 {
+			continue
+		}
+		if set == nil {
+			set = make(map[string]bool, len(list))
+		}
+		for _, item := range list {
+			item = strings.TrimSpace(item)
+			if item == "" {
+				continue
+			}
+			// Support legacy bare branch names gracefully as local branches.
+			if !strings.HasPrefix(item, "local:") && !strings.HasPrefix(item, "remote:") {
+				item = "local:" + item
+			}
+			set[item] = true
+		}
+	}
+	return set
+}
+
+// IsFavoriteBranch reports whether (name, remote) is starred for repoRoot.
+func (s Settings) IsFavoriteBranch(repoRoot, name string, remote bool) bool {
+	key := FavoriteBranchKey(name, remote)
+	if key == "" {
+		return false
+	}
+	set := s.FavoriteBranchSet(repoRoot)
+	return set[key]
+}
+
+// ToggleFavoriteBranch adds or removes (name, remote) from repoRoot's favorite branches
+// and returns the resulting favorite state.
+func (s *Settings) ToggleFavoriteBranch(repoRoot, name string, remote bool) bool {
+	if s == nil {
+		return false
+	}
+	repoKey := normalizeFavoriteRepoKey(repoRoot)
+	branchKey := FavoriteBranchKey(name, remote)
+	if repoKey == "" || branchKey == "" {
+		return false
+	}
+	set := s.FavoriteBranchSet(repoRoot)
+	if set == nil {
+		set = map[string]bool{}
+	}
+	nowFav := !set[branchKey]
+	if nowFav {
+		set[branchKey] = true
+	} else {
+		delete(set, branchKey)
+	}
+	s.writeFavoriteBranchSet(repoRoot, repoKey, set)
+	return nowFav
+}
+
+// RenameFavoriteBranch migrates a local branch's favorite flag when the branch is renamed.
+func (s *Settings) RenameFavoriteBranch(repoRoot, oldName, newName string) {
+	if s == nil {
+		return
+	}
+	repoKey := normalizeFavoriteRepoKey(repoRoot)
+	oldKey := FavoriteBranchKey(oldName, false)
+	newKey := FavoriteBranchKey(newName, false)
+	if repoKey == "" || oldKey == "" || newKey == "" || oldKey == newKey {
+		return
+	}
+	set := s.FavoriteBranchSet(repoRoot)
+	if !set[oldKey] {
+		return
+	}
+	delete(set, oldKey)
+	set[newKey] = true
+	s.writeFavoriteBranchSet(repoRoot, repoKey, set)
+}
+
+// RemoveFavoriteBranch removes (name, remote) from repoRoot's favorite branches if present.
+func (s *Settings) RemoveFavoriteBranch(repoRoot, name string, remote bool) {
+	if s == nil {
+		return
+	}
+	repoKey := normalizeFavoriteRepoKey(repoRoot)
+	branchKey := FavoriteBranchKey(name, remote)
+	if repoKey == "" || branchKey == "" {
+		return
+	}
+	set := s.FavoriteBranchSet(repoRoot)
+	if !set[branchKey] {
+		return
+	}
+	delete(set, branchKey)
+	s.writeFavoriteBranchSet(repoRoot, repoKey, set)
+}
+
+func (s *Settings) writeFavoriteBranchSet(rawRoot, canonicalKey string, set map[string]bool) {
+	if s.GitFavoriteBranches == nil {
+		s.GitFavoriteBranches = map[string][]string{}
+	}
+	// Clean any alias keys (e.g. non-symlink-resolved path) so only canonicalKey remains.
+	for _, k := range s.favoriteBranchRepoKeys(rawRoot) {
+		if k != canonicalKey {
+			delete(s.GitFavoriteBranches, k)
+		}
+	}
+	if len(set) == 0 {
+		delete(s.GitFavoriteBranches, canonicalKey)
+		return
+	}
+	list := make([]string, 0, len(set))
+	for k := range set {
+		list = append(list, k)
+	}
+	sort.Strings(list)
+	s.GitFavoriteBranches[canonicalKey] = list
+}
+
 // BuildLSPConfigs merges built-in presets (Go, TypeScript/JS, Python, Rust, Java)
 // with custom overrides and extra language definitions from Settings.LSPServers.
 func (s Settings) BuildLSPConfigs() []lsp.ServerConfig {
+	return s.BuildLSPConfigsForWorkspace("")
+}
+
+// BuildLSPConfigsForWorkspace merges built-in presets with user overrides and
+// applies gopls memory profile, extra directory exclusions, and per-workspace
+// scoped include directories for rootDir.
+func (s Settings) BuildLSPConfigsForWorkspace(rootDir string) []lsp.ServerConfig {
 	builtins := lsp.BuiltinServerConfigs(s.AutoModReadonly)
 	byKey := make(map[string]lsp.ServerConfig, len(builtins)+len(s.LSPServers))
 	order := make([]string, 0, len(builtins)+len(s.LSPServers))
 	for _, cfg := range builtins {
 		key := cfg.CanonicalKey()
+		if key == "go" {
+			cfg.MemoryLimit = s.EffectiveGoplsMemLimit()
+			if len(s.GoplsExcludeDirs) > 0 {
+				cfg.ExtraExcludeDirs = append([]string(nil), s.GoplsExcludeDirs...)
+			}
+			if scoped := s.ScopedDirsForWorkspace(rootDir); len(scoped) > 0 {
+				cfg.ScopedDirs = scoped
+			}
+		}
 		byKey[key] = cfg
 		order = append(order, key)
 	}

@@ -281,3 +281,56 @@ func TestBranchCheckoutOrderFromRealReflog(t *testing.T) {
 		t.Fatalf("expected main at #3, got %+v", tree.Items[2])
 	}
 }
+
+func TestBranchSortAndPrefixTreePrioritizesFavoritesBeneathCurrent(t *testing.T) {
+	branches := []BranchInfo{
+		{Name: "alpha", CommitUnix: 900, CheckoutOrder: 2},
+		{Name: "main", CommitUnix: 800, Current: true, CheckoutOrder: 1},
+		{Name: "zebra", CommitUnix: 100, Favorite: true},
+		{Name: "feat/old-fav", CommitUnix: 50, Favorite: true},
+		{Name: "feat/unstarred", CommitUnix: 700},
+		{Name: "hotfix/recent", CommitUnix: 950, CheckoutOrder: 3},
+	}
+
+	// Both Name and Recent sort must rank: Current #1 -> Favorites #2 -> others.
+	for _, mode := range []BranchSortMode{BranchSortRecent, BranchSortName} {
+		sorted := SortBranches(branches, mode)
+		if sorted[0].Name != "main" {
+			t.Fatalf("mode=%s: expected Current 'main' at index 0, got %q", mode, sorted[0].Name)
+		}
+		if !sorted[1].Favorite || !sorted[2].Favorite {
+			t.Fatalf("mode=%s: expected favorited branches at indices 1..2, got %+v", mode, sorted[:4])
+		}
+		if sorted[3].Favorite {
+			t.Fatalf("mode=%s: unexpected favorite at index 3: %+v", mode, sorted[3])
+		}
+
+		tree := BuildSortedPrefixTree(branches, mode)
+		if len(tree.Items) < 3 {
+			t.Fatalf("mode=%s: unexpected items len=%d", mode, len(tree.Items))
+		}
+		// Item 0 must be Current leaf ("main").
+		if tree.Items[0].Leaf == nil || tree.Items[0].Leaf.Full != "main" {
+			t.Fatalf("mode=%s: expected current 'main' at Items[0], got %+v", mode, tree.Items[0])
+		}
+		// Items 1 & 2 must be the favorited leaf ("zebra") and the folder holding a favorite ("feat").
+		favNames := map[string]bool{}
+		for _, it := range tree.Items[1:3] {
+			if it.Leaf != nil {
+				favNames["leaf:"+it.Leaf.Full] = true
+			} else if it.Dir != nil {
+				if !it.Dir.HasFavorite {
+					t.Fatalf("mode=%s: expected dir %q to have HasFavorite=true", mode, it.Dir.Name)
+				}
+				favNames["dir:"+it.Dir.Name] = true
+				// Inside "feat/", "old-fav" must sort before "unstarred".
+				if len(it.Dir.Leaves) != 2 || it.Dir.Leaves[0].Full != "feat/old-fav" {
+					t.Fatalf("mode=%s: expected feat/old-fav first inside feat/, got %+v", mode, it.Dir.Leaves)
+				}
+			}
+		}
+		if !favNames["leaf:zebra"] || !favNames["dir:feat"] {
+			t.Fatalf("mode=%s: expected leaf:zebra and dir:feat in Items[1:3], got %+v", mode, favNames)
+		}
+	}
+}

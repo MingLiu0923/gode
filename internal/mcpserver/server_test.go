@@ -396,6 +396,12 @@ func initGitRepoForTest(t *testing.T, dir, msg string) bool {
 	if err := run("init"); err != nil {
 		return false
 	}
+	if err := run("config", "user.name", "GodeTest"); err != nil {
+		return false
+	}
+	if err := run("config", "user.email", "test@example.com"); err != nil {
+		return false
+	}
 	if err := run("add", "."); err != nil {
 		return false
 	}

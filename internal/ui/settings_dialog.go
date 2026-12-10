@@ -34,7 +34,7 @@ var settingsNavItems = []settingsNavItem{
 	{id: "appearance", zhLabel: "外观", enLabel: "Appearance", icon: theme.IconPalette, keywords: "appearance theme light dark vscode custom layout"},
 	{id: "editor", zhLabel: "编辑器", enLabel: "Editor", icon: theme.IconCode, keywords: "editor font size thicken ligatures minimap sticky wrap cursor tab blame inlay error lens codelens"},
 	{id: "formatting", zhLabel: "格式化", enLabel: "Formatting", icon: theme.IconSymbol, keywords: "format formatting formatter autosave auto save fmt gofmt goimports gofumpt gopls prettier biome ruff black rustfmt java imports"},
-	{id: "lsp", zhLabel: "语言服务器", enLabel: "LSP Servers", icon: theme.IconCube, keywords: "lsp gopls vtsls pyright rust jdtls language server"},
+	{id: "lsp", zhLabel: "语言服务器", enLabel: "LSP Servers", icon: theme.IconCube, keywords: "lsp gopls vtsls pyright rust jdtls language server memory rss gomemlimit scope exclude 内存 聚焦 休眠 排除"},
 	{id: "git", zhLabel: "Git", enLabel: "Git", icon: theme.IconGit, keywords: "git diff split unified blame whitespace pull merge rebase strategy sync fetch"},
 	{id: "terminal", zhLabel: "终端", enLabel: "Terminal", icon: theme.IconTerm, keywords: "terminal shell zsh bash fish venv prompt cursor blink weight debug"},
 	{id: "keymap", zhLabel: "快捷键", enLabel: "Keymap", icon: theme.IconKeyboard, keywords: "keymap shortcut idea goland vscode winc xml"},
@@ -67,6 +67,7 @@ func (a *App) openSettings(page string) {
 	}
 	a.settingsOpen = true
 	a.editingActionID = ""
+	a.lspExcludeSynced = false
 }
 
 func (a *App) persistSettings() {
@@ -74,7 +75,7 @@ func (a *App) persistSettings() {
 	a.bindings = keymap.Resolve(a.cfg.KeymapPreset, a.cfg.KeymapOverrides)
 	if a.eng != nil {
 		a.eng.SetMCPPolicy(a.cfg.MCPMode, a.eng.MCPSessionAllowed())
-		a.eng.ConfigureLSPs(a.cfg.BuildLSPConfigs())
+		a.reconfigureLSPs()
 		a.applyFormatterConfig(a.eng)
 	}
 	_ = config.Save(a.cfgPath, a.cfg)
@@ -1241,6 +1242,119 @@ func (a *App) settingsFormattingPage(c *ui.Context, p theme.Palette) {
 }
 
 func (a *App) settingsGoLSPPage(c *ui.Context, p theme.Palette) {
+	a.refreshGoplsRSSAsync()
+
+	settingsCard(c, p, a.tr("gopls 内存与大仓库优化", "gopls Memory & Large Repo Optimization"), func() {
+		totalOpen, activeLSP, hibernated, taggedViews := 0, 0, 0, 0
+		if a.eng != nil {
+			totalOpen, activeLSP, hibernated, taggedViews = a.eng.ActiveLSPDocStats()
+		}
+		rssLine := a.tr("当前未检测到运行中的 gopls 进程（打开 Go 文件时按需启动）", "No running gopls process detected (starts on demand for Go files)")
+		if a.goplsRSSBytes > 0 {
+			rssLine = fmt.Sprintf(
+				a.tr("gopls 实时常驻内存 %s（%d 个进程）", "Live gopls RSS %s (%d process(es))"),
+				lsp.FormatBytesShort(a.goplsRSSBytes), a.goplsProcCount,
+			)
+		}
+		docSummary := fmt.Sprintf(
+			a.tr("已打开 %d 个 LSP 文件：活跃 %d · 冷标签休眠 %d", "%d open LSP file(s): %d active · %d hibernated"),
+			totalOpen, activeLSP, hibernated,
+		)
+		if taggedViews > 0 {
+			docSummary += fmt.Sprintf(a.tr(" · 标签视图 %d", " · %d build-tag view(s)"), taggedViews)
+		}
+
+		// Row 1: Live RSS & Cold-Tab Hibernation Dashboard + 1-click Restart
+		ui.Row(c.Key("gopls-mem-live")).Padding(10, 14).Gap(12).AlignItems(ui.Center).
+			BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+				ui.Text(c, a.tr("实时内存与冷标签休眠", "Live Memory & Cold-Tab Hibernation")).FontSize(12.5).TextColor(p.Text)
+				ui.Text(c, rssLine+" · "+docSummary).FontSize(11).TextColor(p.TextMuted)
+				ui.Text(c, a.tr("仅对当前/分屏/未保存及最近 8 个普通标签保持 didOpen；离焦的 build-tag 文件（如 wire.go）会自动休眠并在 30 秒后回收重复视图。", "Keeps didOpen active only for focused, split, dirty, and up to 8 recent tabs; unfocused build-tag views (e.g. wire.go) hibernate and reap after 30s.")).
+					FontSize(10.5).TextColor(p.TextDim)
+			})
+			if wincPillBtn(c, p, "gopls-restart-btn", a.tr("重启 gopls 释放内存", "Restart gopls"), false) {
+				a.restartGoplsAndNotify()
+			}
+		})
+
+		// Row 2: Soft GOMEMLIMIT Tier Selector
+		a.settingsSegRow(
+			c, p, "gopls-mem-profile",
+			a.tr("gopls 内存软上限 (GOMEMLIMIT)", "gopls Soft Memory Limit (GOMEMLIMIT)"),
+			a.tr("保持默认 GOGC=100 避免高频 GC 拖慢补全与跳转；达到软上限时由 Go 运行时平滑回收堆内存", "Keeps Go default GOGC=100 to prevent GC thrashing while gently bounding peak heap memory"),
+			a.cfg.EffectiveGoplsMemoryProfile(),
+			[]wincSegOption{
+				{Value: "low", Label: "768M"},
+				{Value: "balanced", Label: "1G"},
+				{Value: "performance", Label: "2G"},
+				{Value: "unlimited", Label: a.tr("不限制", "Unlimited")},
+			},
+			false,
+			func(v string) {
+				a.setGoplsMemoryProfile(v)
+			},
+		)
+
+		// Row 3: Per-Workspace Scoped Directories (Scoped Workspace)
+		var scopedDirs []string
+		if a.eng != nil {
+			scopedDirs = a.cfg.ScopedDirsForWorkspace(a.eng.RootDir())
+		}
+		scopeDesc := a.tr("当前工作区：全仓库索引（超大型单体仓可按顶层目录聚焦，仅索引选中目录以大幅降内存）", "Current workspace: full repository index (scope top-level dirs on large monorepos to drastically cut RAM)")
+		if len(scopedDirs) > 0 {
+			scopeDesc = fmt.Sprintf(
+				a.tr("当前工作区已聚焦 %d 个目录：%s（未选目录仍支持按需跳转与补全，不做后台全量分析）", "Scoped to %d directorie(s): %s (imports still resolve on demand without full background diagnostics)"),
+				len(scopedDirs), strings.Join(scopedDirs, ", "),
+			)
+		}
+		ui.Row(c.Key("gopls-scope-row")).Padding(10, 14).Gap(12).AlignItems(ui.Center).
+			BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+				ui.Text(c, a.tr("大仓库目录聚焦 (Scoped Workspace)", "Scoped Workspace Directories")).FontSize(12.5).TextColor(p.Text)
+				ui.Text(c, scopeDesc).FontSize(11).TextColor(p.TextMuted)
+			})
+			if wincPillBtn(c, p, "gopls-scope-open", a.tr("选择聚焦目录...", "Choose Scope..."), len(scopedDirs) > 0) {
+				a.openLSPScopeModal()
+			}
+		})
+
+		// Row 4: Extra Excluded Directories (directoryFilters)
+		if !a.lspExcludeSynced {
+			a.lspExcludeInput = strings.Join(a.cfg.GoplsExcludeDirs, ", ")
+			a.lspExcludeSynced = true
+		}
+		ui.Column(c.Key("gopls-exclude-row")).Padding(10, 14).Gap(6).FillWidth().Children(func() {
+			ui.Text(c, a.tr("额外排除目录 (directoryFilters)", "Additional Excluded Directories (directoryFilters)")).FontSize(12.5).TextColor(p.Text)
+			ui.Text(c, a.tr("默认已排除 .git / node_modules / dist / docs / coverage / tmp 等非源码目录，可追加逗号分隔目录名（如 gen, mock, e2e）", "Built-in filters skip .git, node_modules, dist, docs, coverage, tmp; add comma-separated dirs here (e.g. gen, mock, e2e)")).
+				FontSize(11).TextColor(p.TextMuted)
+			ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
+				inp := ui.TextInput(c.Key("gopls-exclude-input"), &a.lspExcludeInput).Grow(1).
+					Placeholder(a.tr("例如：gen, mock, proto/gen", "e.g. gen, mock, proto/gen"))
+				applyExcludes := func() {
+					dirs := parseCommaDirList(a.lspExcludeInput)
+					a.cfg.GoplsExcludeDirs = dirs
+					a.lspExcludeInput = strings.Join(dirs, ", ")
+					a.persistSettings()
+					if a.eng != nil {
+						a.eng.RestartLSP("go")
+					}
+					a.notifyToast(
+						a.tr("已更新 gopls 排除目录", "Updated gopls Excluded Directories"),
+						a.tr("已重启 gopls 应用新的 directoryFilters", "Restarted gopls to apply updated directoryFilters"),
+						"info",
+					)
+				}
+				if inp.Submitted() {
+					applyExcludes()
+				}
+				if wincPillBtn(c, p, "gopls-exclude-apply", a.tr("应用并重启", "Apply & Restart"), false) {
+					applyExcludes()
+				}
+			})
+		})
+	})
+
 	settingsCard(c, p, a.tr("语言服务器通用策略", "Language Server Policy"), func() {
 		a.settingsSwitchRow(c, p, "go-mod", a.tr("Go vendor 不一致时自动降级 -mod=readonly", "Auto fallback -mod=readonly"), a.tr("无缝打开带过期 vendor/ 的 Go 仓库", "Open Go repos with stale vendor/ seamlessly"), &a.cfg.AutoModReadonly, false)
 		cmdClick := "⌘Click"

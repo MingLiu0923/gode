@@ -1,0 +1,383 @@
+package ui
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+
+	"gode/internal/lsp"
+	"gode/internal/theme"
+)
+
+type lspScopeDirEntry struct {
+	Name    string
+	HasGo   bool
+	FileCnt int
+}
+
+const maxHotCleanLSPDocs = 8
+
+// syncLSPHotTabs keeps LSP textDocument/didOpen active only for the focused tab,
+// visible split tab, dirty buffers, and up to maxHotCleanLSPDocs recent normal tabs,
+// hibernating cold background tabs and unfocused build-tag files (like wire.go).
+func (a *App) syncLSPHotTabs() {
+	if a.eng == nil {
+		return
+	}
+	var pinned []string
+	if a.activeAbs != "" {
+		pinned = append(pinned, a.activeAbs)
+	}
+	if a.splitOpen && a.splitAbs != "" && a.splitAbs != a.activeAbs {
+		pinned = append(pinned, a.splitAbs)
+	}
+	a.eng.HibernateColdLSPDocs(pinned, a.tabMRU, maxHotCleanLSPDocs)
+}
+
+// reconfigureLSPs pushes workspace-aware LSP server settings (including gopls memory
+// profile, extra directory exclusions, and per-workspace Scoped Workspace directories).
+func (a *App) reconfigureLSPs() {
+	if a.eng == nil {
+		return
+	}
+	a.eng.ConfigureLSPs(a.cfg.BuildLSPConfigsForWorkspace(a.eng.RootDir()))
+}
+
+// setGoplsMemoryProfile switches the gopls soft GOMEMLIMIT tier and restarts gopls
+// so the new limit takes effect cleanly without GC thrashing.
+func (a *App) setGoplsMemoryProfile(profile string) {
+	a.cfg.GoplsMemoryProfile = profile
+	a.cfg.GoplsMemoryProfile = a.cfg.EffectiveGoplsMemoryProfile()
+	a.persistSettings()
+	a.reconfigureLSPs()
+	if a.eng != nil {
+		a.eng.RestartLSP("go")
+	}
+	a.goplsRSSCheckedAt = time.Time{}
+	a.notifyToast(
+		a.tr("已更新 gopls 内存档位", "Updated gopls Memory Profile"),
+		fmt.Sprintf("%s (%s)", a.goplsProfileLabel(a.cfg.GoplsMemoryProfile), a.cfg.EffectiveGoplsMemLimit()),
+		"info",
+	)
+}
+
+func (a *App) goplsProfileLabel(profile string) string {
+	switch profile {
+	case "low":
+		return a.tr("省内存 (768 MB)", "Low Memory (768 MB)")
+	case "performance":
+		return a.tr("高性能 (2 GB)", "Performance (2 GB)")
+	case "unlimited":
+		return a.tr("不限制", "Unlimited")
+	default:
+		return a.tr("均衡 (1 GB)", "Balanced (1 GB)")
+	}
+}
+
+func (a *App) restartGoplsAndNotify() {
+	if a.eng == nil {
+		return
+	}
+	a.reconfigureLSPs()
+	a.eng.RestartLSP("go")
+	a.goplsRSSCheckedAt = time.Time{}
+	a.notifyToast(
+		a.tr("已重启 gopls", "Restarted gopls"),
+		a.tr("已释放旧缓存内存，正在按需恢复当前文件索引", "Released old heap memory; restoring index on demand for active files"),
+		"info",
+	)
+}
+
+// refreshGoplsRSSAsync periodically samples live gopls RSS memory off the UI thread
+// (at most once every 10 seconds) for the status bar pill and LSP settings dashboard.
+func (a *App) refreshGoplsRSSAsync() {
+	if a.win == nil || a.goplsRSSFetching {
+		return
+	}
+	if !a.goplsRSSCheckedAt.IsZero() && time.Since(a.goplsRSSCheckedAt) < 10*time.Second {
+		return
+	}
+	a.goplsRSSFetching = true
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		defer cancel()
+		stats := lsp.QueryGoplsMemory(ctx)
+		a.postUI(func() {
+			a.goplsRSSFetching = false
+			a.goplsRSSCheckedAt = time.Now()
+			a.goplsRSSBytes = stats.TotalRSSBytes
+			a.goplsProcCount = stats.ProcessCount
+		})
+	}()
+}
+
+// scanTopLevelScopeDirs lists selectable top-level directories under rootDir for
+// gopls Scoped Workspace focusing.
+func scanTopLevelScopeDirs(rootDir string) []lspScopeDirEntry {
+	entries, err := os.ReadDir(rootDir)
+	if err != nil {
+		return nil
+	}
+	skip := map[string]bool{
+		".git": true, "node_modules": true, "vendor": true, "dist": true, "build": true,
+		"target": true, ".next": true, ".venv": true, "venv": true, ".agents": true,
+		".claude": true, ".cursor": true, ".idea": true, ".vscode": true, ".superpowers": true,
+		".worktrees": true, ".cache": true, ".gode": true, ".codegraph": true,
+		"docs": true, "changes": true, "coverage": true, "tmp": true, ".tmp": true,
+	}
+	var out []lspScopeDirEntry
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		name := ent.Name()
+		if strings.HasPrefix(name, ".") || skip[name] {
+			continue
+		}
+		subPath := filepath.Join(rootDir, name)
+		hasGo := false
+		cnt := 0
+		if subEnts, sErr := os.ReadDir(subPath); sErr == nil {
+			for _, se := range subEnts {
+				if !se.IsDir() {
+					cnt++
+					if strings.HasSuffix(se.Name(), ".go") {
+						hasGo = true
+					}
+				} else if !strings.HasPrefix(se.Name(), ".") {
+					// Peek one level deeper to detect Go packages like cmd/serve, app/service.
+					if deep, dErr := os.ReadDir(filepath.Join(subPath, se.Name())); dErr == nil {
+						for _, de := range deep {
+							if !de.IsDir() && strings.HasSuffix(de.Name(), ".go") {
+								hasGo = true
+								break
+							}
+						}
+					}
+				}
+			}
+		}
+		out = append(out, lspScopeDirEntry{
+			Name:    name,
+			HasGo:   hasGo,
+			FileCnt: cnt,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].HasGo != out[j].HasGo {
+			return out[i].HasGo
+		}
+		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+	})
+	return out
+}
+
+func (a *App) openLSPScopeModal() {
+	if a.eng == nil {
+		return
+	}
+	a.lspScopeDirs = scanTopLevelScopeDirs(a.eng.RootDir())
+	a.lspScopeSelected = make(map[string]bool)
+	for _, d := range a.cfg.ScopedDirsForWorkspace(a.eng.RootDir()) {
+		a.lspScopeSelected[d] = true
+	}
+	a.lspScopeOpen = true
+	a.refreshGoplsRSSAsync()
+}
+
+func (a *App) lspScopeModal(c *ui.Context, p theme.Palette) {
+	if !a.lspScopeOpen || a.eng == nil {
+		return
+	}
+	selectedCount := 0
+	for _, v := range a.lspScopeSelected {
+		if v {
+			selectedCount++
+		}
+	}
+
+	wincDialog(c, p, &a.lspScopeOpen, 520, 0, true, func() {
+		ui.Column(c.Key("lsp-scope-modal")).FillWidth().Children(func() {
+			// Header
+			ui.Row(c).Height(42).Padding(0, 14).Gap(8).AlignItems(ui.Center).Background(p.GroupBg).
+				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+				theme.DrawIcon(c, theme.IconFolder, 14, p.Accent)
+				ui.Text(c, a.tr("gopls 目录聚焦 (Scoped Workspace)", "gopls Scoped Workspace")).
+					FontSize(13).Bold().TextColor(p.Text).Shrink(0)
+				ui.Box(c).Grow(1)
+				badgeLbl := a.tr("全仓库索引", "Full Repo")
+				badgeBg := p.Hover
+				badgeFg := p.TextMuted
+				if selectedCount > 0 {
+					badgeLbl = fmt.Sprintf(a.tr("聚焦 %d 个目录", "%d dir(s) scoped"), selectedCount)
+					badgeBg = p.Accent.Alpha(0.16)
+					badgeFg = p.Accent
+				}
+				ui.Row(c).Height(20).Padding(0, 7).Center().Radius(4).Background(badgeBg).Children(func() {
+					ui.Text(c, badgeLbl).FontSize(10.5).Bold().TextColor(badgeFg).SingleLine()
+				})
+				if wincIconBtn(c, p, "lsp-scope-close", theme.IconClose, 22, false, false, a.tr("关闭", "Close")) {
+					a.lspScopeOpen = false
+				}
+			})
+
+			ui.Column(c).Padding(14, 16, 16, 16).Gap(10).FillWidth().Children(func() {
+				ui.Text(c, a.tr(
+					"勾选当前重点开发的顶层目录后，gopls 仅对这些目录执行全量工作区诊断与符号索引，未勾选目录仍支持按需跳转定义与补全，大仓库可节省 50%~75% 内存。全部不选则恢复全仓库索引。",
+					"Select top-level directories to restrict workspace-wide gopls diagnostics and symbol indexing. Imported packages outside the scope still support go-to-definition and completion on demand, saving 50–75% RAM on large repos. Leave all unchecked for full-repo indexing.",
+				)).FontSize(11.5).TextColor(p.TextMuted)
+
+				// Live memory & hibernation summary bar
+				totalOpen, activeLSP, hibernated, taggedViews := a.eng.ActiveLSPDocStats()
+				ui.Row(c).FillWidth().Padding(7, 10).Gap(10).AlignItems(ui.Center).
+					Radius(6).Background(p.CardBg).BorderWidth(1).BorderColor(p.Border).Children(func() {
+					memLbl := a.goplsProfileLabel(a.cfg.EffectiveGoplsMemoryProfile())
+					if rss := lsp.FormatBytesShort(a.goplsRSSBytes); rss != "" {
+						memLbl = fmt.Sprintf("gopls RSS: %s · %s", rss, memLbl)
+					} else {
+						memLbl = a.tr("内存档位: ", "Memory profile: ") + memLbl
+					}
+					ui.Text(c, memLbl).FontSize(11).Bold().TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+					docStat := fmt.Sprintf(a.tr("活跃 %d / 休眠 %d", "Active %d / Idle %d"), activeLSP, hibernated)
+					if taggedViews > 0 {
+						docStat += fmt.Sprintf(a.tr(" · 标签视图 %d", " · Tag Views %d"), taggedViews)
+					}
+					if totalOpen > 0 || taggedViews > 0 {
+						ui.Text(c, docStat).FontSize(10.5).TextColor(p.TextDim).SingleLine()
+					}
+				})
+
+				// Quick actions row
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+					ui.Text(c, a.tr("项目顶层目录", "Top-level directories")).FontSize(11).Bold().TextColor(p.TextMuted)
+					ui.Box(c).Grow(1)
+					if selectedCount > 0 {
+						if diffMicroTextBtn(c, p, "lsp-scope-clear", a.tr("清空（恢复全仓库）", "Clear (Full Repo)"), false, "") {
+							clear(a.lspScopeSelected)
+						}
+					}
+					if diffMicroTextBtn(c, p, "lsp-scope-go-only", a.tr("仅勾选含 Go 目录", "Go Dirs Only"), false, "") {
+						clear(a.lspScopeSelected)
+						for _, d := range a.lspScopeDirs {
+							if d.HasGo {
+								a.lspScopeSelected[d.Name] = true
+							}
+						}
+					}
+				})
+
+				// Scrollable directory checklist
+				ui.Scroll(c.Key("lsp-scope-scroll")).FillWidth().MaxHeight(240).
+					Background(p.CardBg).Radius(6).BorderWidth(1).BorderColor(p.Border).Children(func() {
+					if len(a.lspScopeDirs) == 0 {
+						ui.Column(c).FillWidth().Padding(20, 12).Center().Children(func() {
+							ui.Text(c, a.tr("当前项目根目录下没有可选子目录", "No selectable subdirectories in workspace root")).
+								FontSize(11.5).TextColor(p.TextDim)
+						})
+						return
+					}
+					ui.Column(c).FillWidth().Padding(5, 6).Gap(2).Children(func() {
+						for _, item := range a.lspScopeDirs {
+							d := item
+							checked := a.lspScopeSelected[d.Name]
+							row := ui.Row(c.Key("lsp-sc-dir:"+d.Name)).FillWidth().Height(27).Padding(0, 8).Gap(7).
+								AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+								Transition(theme.HoverTransition())
+							if checked {
+								row.Background(p.Accent.Alpha(0.12))
+							} else if row.Hovered() {
+								row.Background(p.Hover)
+							}
+							var chkClicked bool
+							row.Children(func() {
+								if wincMicroCheckbox(c, p, "lsp-sc-chk:"+d.Name, checked, d.Name) {
+									chkClicked = true
+									if checked {
+										delete(a.lspScopeSelected, d.Name)
+									} else {
+										a.lspScopeSelected[d.Name] = true
+									}
+								}
+								icCol := p.TextMuted
+								if checked {
+									icCol = p.Accent
+								}
+								theme.DrawIcon(c, theme.IconFolder, 12.5, icCol)
+								ui.Text(c, d.Name).FontSize(12).Bold().TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+								if d.HasGo {
+									ui.Row(c).Height(16).Padding(0, 6).Center().Radius(4).Background(p.Accent.Alpha(0.14)).Shrink(0).Children(func() {
+										ui.Text(c, "Go").FontSize(9.5).Bold().TextColor(p.Accent).SingleLine()
+									})
+								}
+							})
+							if row.Clicked() && !chkClicked {
+								if checked {
+									delete(a.lspScopeSelected, d.Name)
+								} else {
+									a.lspScopeSelected[d.Name] = true
+								}
+							}
+						}
+					})
+				})
+
+				// Footer
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Padding(4, 0, 0, 0).Children(func() {
+					if wincPillBtn(c, p, "lsp-scope-restart-only", a.tr("仅重启 gopls", "Restart gopls"), false) {
+						a.lspScopeOpen = false
+						a.restartGoplsAndNotify()
+					}
+					ui.Box(c).Grow(1)
+					if wincPillBtn(c, p, "lsp-scope-cancel", a.tr("取消", "Cancel"), false) {
+						a.lspScopeOpen = false
+					}
+					if wincPillBtn(c, p, "lsp-scope-apply", a.tr("应用并重启 gopls", "Apply & Restart gopls"), true) {
+						var chosen []string
+						for _, d := range a.lspScopeDirs {
+							if a.lspScopeSelected[d.Name] {
+								chosen = append(chosen, d.Name)
+							}
+						}
+						a.cfg.SetScopedDirsForWorkspace(a.eng.RootDir(), chosen)
+						a.persistSettings()
+						a.lspScopeOpen = false
+						a.reconfigureLSPs()
+						a.eng.RestartLSP("go")
+						a.goplsRSSCheckedAt = time.Time{}
+						if len(chosen) == 0 {
+							a.notifyToast(a.tr("已恢复全仓库索引", "Restored Full-Repo Indexing"), "gopls", "info")
+						} else {
+							a.notifyToast(
+								a.tr("已应用 gopls 目录聚焦", "Applied gopls Scoped Workspace"),
+								strings.Join(chosen, ", "),
+								"success",
+							)
+						}
+					}
+				})
+			})
+		})
+	})
+}
+
+func parseCommaDirList(raw string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
+		return r == ',' || r == '，' || r == ';' || r == '\n'
+	}) {
+		s := strings.TrimSpace(part)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
+}

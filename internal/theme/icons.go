@@ -328,6 +328,16 @@ var (
 		Weight:   sfsymbols.Regular,
 		Fallback: svg24(`<rect width="18" height="18" x="3" y="3" rx="2.5"/><circle cx="9" cy="9" r="1.8"/><path d="m21 15-4.5-4.5a2 2 0 0 0-2.83 0L6 18.2"/>`),
 	}
+	IconStar = IconSpec{
+		SFName:   "star",
+		Weight:   sfsymbols.Regular,
+		Fallback: svg24(`<polygon points="12 2.5 15.09 8.76 22 9.77 17 14.64 18.18 21.52 12 18.27 5.82 21.52 7 14.64 2 9.77 8.91 8.76 12 2.5"/>`),
+	}
+	IconStarFill = IconSpec{
+		SFName:   "star.fill",
+		Weight:   sfsymbols.Regular,
+		Fallback: svg24Fill(`<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>`),
+	}
 )
 
 // DrawIcon draws ic via MyGo's pixel-snapped vector SVG glyph renderer (`ui.Icon`),
