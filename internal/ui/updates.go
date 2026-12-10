@@ -12,10 +12,20 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/markdown"
 
 	"gode/internal/buildinfo"
 	"gode/internal/theme"
 )
+
+type aboutUIState struct {
+	mdOpts            *markdown.Options
+	mdThemeSig        string
+	notesLang         string // "", "zh", "en", "all"
+	changelogExpanded bool
+}
+
+const defaultVisibleChangelogReleases = 5
 
 var (
 	relaunchAppFunc       = buildinfo.Relaunch
@@ -395,47 +405,301 @@ func (a *App) settingsAboutPage(c *ui.Context, p theme.Palette) {
 			}
 
 			if notes := strings.TrimSpace(a.updateResult.ReleaseNotes); notes != "" {
-				ui.Column(c).FillWidth().Padding(10, 12).Gap(4).Background(p.CardBg).Radius(theme.RadiusRow).
+				effectiveLang := a.effectiveAboutNotesLang()
+				renderedNotes, isBilingual := filterBilingualReleaseMarkdown(notes, effectiveLang)
+				mdOpts := a.ensureAboutMarkdownOptions(c, p)
+				ui.Column(c).FillWidth().Padding(10, 12).Gap(8).Background(p.CardBg).Radius(theme.RadiusRow).
 					BorderWidth(1).BorderColor(p.Border).Children(func() {
-					ui.Text(c, "发布说明 (Release Notes)").FontSize(11).Bold().TextColor(p.TextDim)
-					for idx, line := range strings.Split(notes, "\n") {
-						if idx >= 18 {
-							ui.Text(c, "… 完整说明请点击「前往 Release 页面」查看").FontSize(10.5).TextColor(p.TextDim)
-							break
+					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, a.tr("发布说明 (Release Notes)", "Release Notes")).FontSize(11).Bold().TextColor(p.TextDim).Grow(1)
+						if isBilingual {
+							a.aboutLangPills(c, p, "about-rel-lang", effectiveLang)
 						}
-						trimmed := strings.TrimSpace(line)
-						if trimmed == "" {
-							continue
-						}
-						ui.Text(c, trimmed).FontSize(11).TextColor(p.TextMuted)
-					}
+					})
+					markdown.View(c.Key("about-release-notes:"+a.updateResult.Latest+":"+effectiveLang), renderedNotes, mdOpts).FillWidth()
 				})
 			}
 		})
 	}
 
-	// 3. Embedded Changelog Highlights
+	// 3. Embedded Changelog Highlights (Native Markdown + Bilingual Toggle + Full History Expansion)
 	if cl := strings.TrimSpace(buildinfo.Changelog()); cl != "" {
-		settingsCard(c, p, "更新日志 (CHANGELOG.md)", func() {
-			ui.Column(c).Padding(12, 14).Gap(4).FillWidth().Children(func() {
-				shown := 0
-				for _, line := range strings.Split(cl, "\n") {
-					trimmed := strings.TrimSpace(line)
-					if trimmed == "" || trimmed == "# Changelog" {
-						continue
+		effectiveLang := a.effectiveAboutNotesLang()
+		renderedCL, totalReleases, clBilingual := formatChangelogMarkdown(cl, effectiveLang, a.about.changelogExpanded)
+		mdOpts := a.ensureAboutMarkdownOptions(c, p)
+		settingsCard(c, p, a.tr("更新日志 (CHANGELOG.md)", "Changelog (CHANGELOG.md)"), func() {
+			ui.Column(c).Padding(12, 14).Gap(10).FillWidth().Children(func() {
+				if clBilingual {
+					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+						shownCount := totalReleases
+						if !a.about.changelogExpanded && shownCount > defaultVisibleChangelogReleases {
+							shownCount = defaultVisibleChangelogReleases
+						}
+						ui.Textf(c, a.tr("显示最近 %d / %d 个版本", "Showing %d of %d releases"), shownCount, totalReleases).
+							FontSize(10.5).TextColor(p.TextDim).Grow(1)
+						a.aboutLangPills(c, p, "about-cl-lang", effectiveLang)
+					})
+				}
+				markdown.View(c.Key(fmt.Sprintf("about-changelog:%s:%v", effectiveLang, a.about.changelogExpanded)), renderedCL, mdOpts).FillWidth()
+				if totalReleases > defaultVisibleChangelogReleases {
+					toggleLabel := fmt.Sprintf(
+						a.tr("展开全部历史版本（共 %d 个版本）", "Show all releases (%d total)"),
+						totalReleases,
+					)
+					if a.about.changelogExpanded {
+						toggleLabel = fmt.Sprintf(
+							a.tr("收起历史版本（仅显示最近 %d 个）", "Collapse history (show latest %d)"),
+							defaultVisibleChangelogReleases,
+						)
 					}
-					if shown >= 24 {
-						ui.Text(c, "… 查看完整历史请打开仓库 CHANGELOG.md").FontSize(10.5).TextColor(p.TextDim)
-						break
-					}
-					if strings.HasPrefix(trimmed, "## ") {
-						ui.Text(c, strings.TrimPrefix(trimmed, "## ")).FontSize(12).Bold().TextColor(p.Text).Padding(4, 0, 2, 0)
-					} else {
-						ui.Text(c, trimmed).FontSize(11).TextColor(p.TextMuted)
-					}
-					shown++
+					ui.Row(c).FillWidth().Padding(4, 0, 0, 0).Children(func() {
+						if wincPillBtn(c, p, "about-cl-toggle", toggleLabel, false) {
+							a.about.changelogExpanded = !a.about.changelogExpanded
+						}
+					})
 				}
 			})
 		})
 	}
+}
+
+func (a *App) effectiveAboutNotesLang() string {
+	switch a.about.notesLang {
+	case "zh", "en", "all":
+		return a.about.notesLang
+	default:
+		if UILocale() == "en" {
+			return "en"
+		}
+		return "zh"
+	}
+}
+
+func (a *App) ensureAboutMarkdownOptions(c *ui.Context, p theme.Palette) *markdown.Options {
+	sig := fmt.Sprintf("%s:%v", p.ID, p.Dark)
+	if a.about.mdOpts == nil {
+		services := c.Services()
+		a.about.mdOpts = &markdown.Options{
+			WrapCode: true,
+			OnLink: func(dest string) {
+				dest = strings.TrimSpace(dest)
+				if strings.HasPrefix(dest, "http://") || strings.HasPrefix(dest, "https://") {
+					services.OpenURL(dest)
+				}
+			},
+		}
+	}
+	if a.about.mdThemeSig != sig || a.about.mdOpts.Theme == nil {
+		a.about.mdOpts.Theme = buildMarkdownTheme(p, 12)
+		a.about.mdThemeSig = sig
+	}
+	return a.about.mdOpts
+}
+
+func (a *App) aboutLangPills(c *ui.Context, p theme.Palette, keyPrefix, activeLang string) {
+	opts := []struct {
+		id    string
+		label string
+	}{
+		{id: "zh", label: "中文"},
+		{id: "en", label: "English"},
+		{id: "all", label: a.tr("全部", "All")},
+	}
+	ui.Row(c.Key(keyPrefix)).Gap(3).Padding(2).Radius(6).Background(p.GroupBg).
+		BorderWidth(1).BorderColor(p.Border).Shrink(0).Children(func() {
+		for _, opt := range opts {
+			active := activeLang == opt.id
+			btn := ui.Row(c.Key(keyPrefix+":"+opt.id)).Height(20).Padding(0, 8).Center().
+				Radius(4).Cursor(ui.CursorPointer)
+			if active {
+				btn.Background(p.AccentFill.Alpha(0.22))
+			} else if btn.Hovered() {
+				btn.Background(p.Hover)
+			}
+			btn.Children(func() {
+				col := p.TextMuted
+				if active {
+					col = p.Accent
+				}
+				t := ui.Text(c, opt.label).FontSize(10.5).TextColor(col).SingleLine()
+				if active {
+					t.Bold()
+				}
+			})
+			if btn.Clicked() {
+				a.about.notesLang = opt.id
+			}
+		}
+	})
+}
+
+type mdSubSection struct {
+	kind    string // "preamble", "zh", "en", "other"
+	heading string
+	lines   []string
+}
+
+func classifyBilingualHeading(line string) (kind string, ok bool) {
+	trimmed := strings.TrimSpace(line)
+	var title string
+	switch {
+	case strings.HasPrefix(trimmed, "### "):
+		title = strings.TrimSpace(strings.TrimPrefix(trimmed, "### "))
+	case strings.HasPrefix(trimmed, "## "):
+		title = strings.TrimSpace(strings.TrimPrefix(trimmed, "## "))
+	default:
+		return "", false
+	}
+	title = strings.Trim(title, "#* ")
+	lower := strings.ToLower(title)
+	switch {
+	case title == "中文" || strings.HasPrefix(title, "中文") || lower == "chinese" || strings.HasPrefix(lower, "zh"):
+		return "zh", true
+	case lower == "english" || strings.HasPrefix(lower, "english"):
+		return "en", true
+	default:
+		return "other", true
+	}
+}
+
+func isMarkdownFenceLine(trimmed string) bool {
+	return strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~")
+}
+
+// filterBilingualReleaseMarkdown detects `### 中文` / `### English` sections inside
+// release notes and filters according to lang ("zh", "en", or "all"), while leaving
+// single-language notes untouched.
+func filterBilingualReleaseMarkdown(md, lang string) (string, bool) {
+	norm := strings.ReplaceAll(strings.TrimSpace(md), "\r\n", "\n")
+	if norm == "" {
+		return "", false
+	}
+	var sections []mdSubSection
+	cur := mdSubSection{kind: "preamble"}
+	hasZH, hasEN := false, false
+	inFence := false
+	for _, line := range strings.Split(norm, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if isMarkdownFenceLine(trimmed) {
+			inFence = !inFence
+		}
+		if !inFence {
+			if kind, ok := classifyBilingualHeading(line); ok {
+				if len(cur.lines) > 0 || cur.heading != "" {
+					sections = append(sections, cur)
+				}
+				if kind == "zh" {
+					hasZH = true
+				} else if kind == "en" {
+					hasEN = true
+				}
+				cur = mdSubSection{kind: kind, heading: line}
+				continue
+			}
+		}
+		cur.lines = append(cur.lines, line)
+	}
+	if len(cur.lines) > 0 || cur.heading != "" {
+		sections = append(sections, cur)
+	}
+	if !hasZH || !hasEN {
+		return norm, false
+	}
+	if lang == "all" {
+		return norm, true
+	}
+	var out []string
+	for _, sec := range sections {
+		switch sec.kind {
+		case "zh":
+			if lang != "zh" {
+				continue
+			}
+			body := strings.TrimSpace(strings.Join(sec.lines, "\n"))
+			if body != "" {
+				out = append(out, body)
+			}
+		case "en":
+			if lang != "en" {
+				continue
+			}
+			body := strings.TrimSpace(strings.Join(sec.lines, "\n"))
+			if body != "" {
+				out = append(out, body)
+			}
+		default:
+			body := strings.TrimSpace(strings.Join(sec.lines, "\n"))
+			if sec.heading != "" {
+				if body != "" {
+					out = append(out, sec.heading+"\n\n"+body)
+				} else {
+					out = append(out, sec.heading)
+				}
+			} else if body != "" {
+				out = append(out, body)
+			}
+		}
+	}
+	if len(out) == 0 {
+		return norm, true
+	}
+	return strings.Join(out, "\n\n"), true
+}
+
+// formatChangelogMarkdown splits CHANGELOG.md into version entries, applies
+// bilingual filtering to any entry containing both Chinese and English sections,
+// and optionally limits the rendered entries to the latest few releases.
+func formatChangelogMarkdown(raw, lang string, showAll bool) (rendered string, totalReleases int, hasBilingual bool) {
+	norm := strings.ReplaceAll(strings.TrimSpace(raw), "\r\n", "\n")
+	if norm == "" {
+		return "", 0, false
+	}
+	type releaseBlock struct {
+		heading string
+		lines   []string
+	}
+	var blocks []releaseBlock
+	var cur *releaseBlock
+	inFence := false
+	for _, line := range strings.Split(norm, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if isMarkdownFenceLine(trimmed) {
+			inFence = !inFence
+		}
+		if !inFence && cur == nil && strings.HasPrefix(trimmed, "# ") {
+			// Skip top-level "# Changelog" title because the card header already displays it.
+			continue
+		}
+		if !inFence && strings.HasPrefix(trimmed, "## ") {
+			blocks = append(blocks, releaseBlock{heading: trimmed})
+			cur = &blocks[len(blocks)-1]
+			continue
+		}
+		if cur != nil {
+			cur.lines = append(cur.lines, line)
+		}
+	}
+	if len(blocks) == 0 {
+		filtered, bi := filterBilingualReleaseMarkdown(norm, lang)
+		return filtered, 1, bi
+	}
+	totalReleases = len(blocks)
+	visible := blocks
+	if !showAll && len(visible) > defaultVisibleChangelogReleases {
+		visible = visible[:defaultVisibleChangelogReleases]
+	}
+	parts := make([]string, 0, len(visible))
+	for _, b := range visible {
+		body := strings.TrimSpace(strings.Join(b.lines, "\n"))
+		filtered, bi := filterBilingualReleaseMarkdown(body, lang)
+		if bi {
+			hasBilingual = true
+		}
+		if filtered != "" {
+			parts = append(parts, b.heading+"\n\n"+filtered)
+		} else {
+			parts = append(parts, b.heading)
+		}
+	}
+	return strings.Join(parts, "\n\n"), totalReleases, hasBilingual
 }

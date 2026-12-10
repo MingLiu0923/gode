@@ -1776,13 +1776,36 @@ func (a *App) debugDebuggerView(c *ui.Context, p theme.Palette, dbg *dap.Snapsho
 					Background(p.CardBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 					ui.Column(c).Padding(4, 10).Gap(2).FillWidth().Children(func() {
 						for i, item := range a.evalHistory {
-							ui.Row(c.Key(fmt.Sprintf("evh-%d", i))).Gap(6).Children(func() {
-								ui.Text(c, "> "+item.Expr).FontSize(11).Bold().TextColor(p.Accent).Shrink(0)
+							evItem := item
+							evRow := ui.Row(c.Key(fmt.Sprintf("evh-%d", i))).Gap(6).Padding(1, 4).Radius(theme.RadiusRow).AlignItems(ui.Center)
+							if evRow.Hovered() {
+								evRow.Background(p.Hover)
+							}
+							evRow.Children(func() {
+								ui.Text(c, "> "+evItem.Expr).FontSize(11).Bold().TextColor(p.Accent).Shrink(0)
 								outCol := p.GitAdd
-								if item.IsErr {
+								if evItem.IsErr {
 									outCol = p.Error
 								}
-								ui.Text(c, "=> "+item.Output).FontSize(11).TextColor(outCol).Grow(1).MinWidth(0)
+								ui.Text(c, "=> "+evItem.Output).FontSize(11).TextColor(outCol).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+								if evRow.Hovered() {
+									if wincIconBtn(c, p, fmt.Sprintf("evh-view-%d", i), theme.IconMax, 18, false, false, a.tr("查看完整结果", "View Full Result")) {
+										a.openDebugEvalInspector(evItem.Expr, evItem.Output)
+									}
+									if wincIconBtn(c, p, fmt.Sprintf("evh-copy-%d", i), theme.IconCopy, 18, false, false, a.tr("复制结果", "Copy Result")) {
+										c.WriteClipboard(evItem.Output)
+										a.notifyToast(a.tr("已复制求值结果", "Copied Eval Result"), evItem.Expr, "info")
+									}
+								}
+							})
+							evRow.ContextMenu(func(m *ui.Menu) {
+								if m.Item(a.tr("查看完整结果", "View Full Result")).Chosen() {
+									a.openDebugEvalInspector(evItem.Expr, evItem.Output)
+								}
+								if m.Item(a.tr("复制结果", "Copy Result")).Chosen() {
+									c.WriteClipboard(evItem.Output)
+									a.notifyToast(a.tr("已复制求值结果", "Copied Eval Result"), evItem.Expr, "info")
+								}
 							})
 						}
 						if a.evalOutput != "" && len(a.evalHistory) == 0 {
@@ -1805,14 +1828,16 @@ func (a *App) debugDebuggerView(c *ui.Context, p theme.Palette, dbg *dap.Snapsho
 					}
 					var drawVar func(v dap.Variable, depth int, keyPrefix string)
 					drawVar = func(v dap.Variable, depth int, keyPrefix string) {
-						isRet := strings.HasPrefix(v.Name, "~r")
-						expandable := v.Ref > 0
-						expanded := expandable && a.expandedVars[v.Ref]
+						curVar := v
+						isRet := strings.HasPrefix(curVar.Name, "~r")
+						expandable := curVar.Ref > 0
+						expanded := expandable && a.expandedVars[curVar.Ref]
 						indent := float32(4 + depth*14)
 						row := ui.Row(c.Key(keyPrefix)).Padding(2, 4, 2, indent).Gap(6).AlignItems(ui.Center).Radius(theme.RadiusRow)
-						if expandable && row.Hovered() {
+						if row.Hovered() {
 							row.Background(p.Hover)
 						}
+						actionClicked := false
 						row.Children(func() {
 							if expandable {
 								chev := theme.IconChevR
@@ -1828,34 +1853,74 @@ func (a *App) debugDebuggerView(c *ui.Context, p theme.Palette, dbg *dap.Snapsho
 								nameCol = p.Success
 								ui.Text(c, "↩").FontSize(10.5).Bold().TextColor(p.Success)
 							}
-							ui.Text(c, v.Name).FontSize(11).Bold().TextColor(nameCol)
-							ui.Text(c, v.Value).FontSize(11).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-							if v.Type != "" {
-								ui.Text(c, v.Type).FontSize(10).TextColor(p.TextDim)
-							}
-						})
-						if expandable && row.Clicked() {
-							ref := v.Ref
-							if a.expandedVars[ref] {
-								delete(a.expandedVars, ref)
-							} else {
-								a.expandedVars[ref] = true
-								if _, loaded := a.varChildren[ref]; !loaded {
-									go func() {
-										ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-										defer cancel()
-										children, err := a.eng.DebugExpandVariable(ctx, ref)
-										a.postUI(func() {
-											if err == nil {
-												a.varChildren[ref] = children
-											}
-										})
-									}()
+							ui.Text(c, curVar.Name).FontSize(11).Bold().TextColor(nameCol).Shrink(0)
+							ui.Text(c, curVar.Value).FontSize(11).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+							if row.Hovered() {
+								if wincIconBtn(c, p, keyPrefix+"-view", theme.IconMax, 18, false, false, a.tr("查看完整值", "View Full Value")) {
+									actionClicked = true
+									a.openDebugVarInspector(curVar)
+								}
+								if wincIconBtn(c, p, keyPrefix+"-copy", theme.IconCopy, 18, false, false, a.tr("复制值", "Copy Value")) {
+									actionClicked = true
+									a.copyDebugVarValue(c, curVar, false)
 								}
 							}
+							if curVar.Type != "" {
+								ui.Text(c, curVar.Type).FontSize(10).TextColor(p.TextDim).Shrink(0)
+							}
+						})
+						row.ContextMenu(func(m *ui.Menu) {
+							if m.Item(a.tr("查看完整值", "View Full Value")).Chosen() {
+								a.openDebugVarInspector(curVar)
+							}
+							if m.Item(a.tr("复制值", "Copy Value")).Chosen() {
+								a.copyDebugVarValue(c, curVar, false)
+							}
+							if _, uErr := strconv.Unquote(curVar.Value); uErr == nil || strings.HasPrefix(strings.TrimSpace(curVar.Value), `"`) {
+								if m.Item(a.tr("复制纯文本值", "Copy Unquoted Text")).Chosen() {
+									a.copyDebugVarValue(c, curVar, true)
+								}
+							}
+							m.Separator()
+							expr := strings.TrimSpace(curVar.EvaluateName)
+							if expr == "" {
+								expr = curVar.Name
+							}
+							if m.Item(a.tr("复制表达式", "Copy Expression")).Chosen() {
+								c.WriteClipboard(expr)
+								a.notifyToast(a.tr("已复制表达式", "Copied Expression"), expr, "info")
+							}
+							if m.Item(a.tr("复制 Name = Value", "Copy Name = Value")).Chosen() {
+								c.WriteClipboard(curVar.Name + " = " + curVar.Value)
+								a.notifyToast(a.tr("已复制", "Copied"), curVar.Name, "info")
+							}
+						})
+						if !actionClicked && row.Clicked() {
+							if expandable {
+								ref := curVar.Ref
+								if a.expandedVars[ref] {
+									delete(a.expandedVars, ref)
+								} else {
+									a.expandedVars[ref] = true
+									if _, loaded := a.varChildren[ref]; !loaded {
+										go func() {
+											ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+											defer cancel()
+											children, err := a.eng.DebugExpandVariable(ctx, ref)
+											a.postUI(func() {
+												if err == nil {
+													a.varChildren[ref] = children
+												}
+											})
+										}()
+									}
+								}
+							} else {
+								a.openDebugVarInspector(curVar)
+							}
 						}
-						if expanded && depth < 4 {
-							children := a.varChildren[v.Ref]
+						if expanded && depth < 10 {
+							children := a.varChildren[curVar.Ref]
 							if len(children) == 0 {
 								ui.Text(c, "…").FontSize(10.5).TextColor(p.TextDim).Padding(1, 4, 1, indent+16)
 							} else {

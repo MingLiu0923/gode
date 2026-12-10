@@ -266,10 +266,14 @@ func (a *App) debugConsoleView(c *ui.Context, p theme.Palette, dbg *dap.Snapshot
 				if a.eng != nil {
 					a.eng.DebugClearOutput()
 				}
-				a.debugConsoleScroll.Y = 0
-				a.debugConsoleHScroll.X = 0
+				a.debugConsoleScroll = ui.ScrollState{}
+				a.debugConsoleHScroll = ui.ScrollState{}
+				a.debugConsolePrevY = 0
 				a.debugConsoleLastCount = 0
 				a.debugConsoleSeenCount = 0
+				a.debugConsoleMounted = false
+				a.debugConsolePinBottom = a.debugConsoleFollow
+				a.debugConsoleFilterCache = debugConsoleFilterCache{}
 			}
 			if wincPillBtn(c, p, "dbg-con-copy", a.tr("复制", "Copy"), false) {
 				if totalFiltered > 0 {
@@ -294,7 +298,12 @@ func (a *App) debugConsoleView(c *ui.Context, p theme.Palette, dbg *dap.Snapshot
 				}
 				ui.Text(c, empty).FontSize(12).TextColor(p.TextDim)
 			})
+			a.debugConsoleScroll = ui.ScrollState{}
+			a.debugConsoleHScroll = ui.ScrollState{}
+			a.debugConsolePrevY = 0
 			a.debugConsoleLastCount = 0
+			a.debugConsoleMounted = false
+			a.debugConsolePinBottom = a.debugConsoleFollow
 			return
 		}
 
@@ -329,7 +338,10 @@ func (a *App) debugConsoleView(c *ui.Context, p theme.Palette, dbg *dap.Snapshot
 			if targetY < 0 {
 				targetY = 0
 			}
-			if a.debugConsoleScroll.MaxY > targetY {
+			// Only trust the layout-reported MaxY when the scroll container has stayed
+			// mounted and the line count did not shrink; otherwise a stale MaxY from
+			// before Clear/filter would scroll past the new lines.
+			if !justMounted && totalFiltered >= a.debugConsoleLastCount && a.debugConsoleScroll.MaxY > targetY {
 				targetY = a.debugConsoleScroll.MaxY
 			}
 			a.debugConsoleScroll.Y = targetY

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -272,4 +273,182 @@ func TestDetachAllTerminalsClearsState(t *testing.T) {
 		t.Fatalf("expected terminal UI state cleared after detachAllTerminals")
 	}
 	closeTerminalSessions(detached)
+}
+
+func TestFilterBilingualReleaseMarkdownAndChangelog(t *testing.T) {
+	bilingual := strings.Join([]string{
+		"### 中文",
+		"",
+		"- **修复重启卡死**：支持退出后原子替换 `.app` 包。",
+		"```bash",
+		"### English",
+		"echo inside-code-fence",
+		"```",
+		"",
+		"### English",
+		"",
+		"- **Fix Restart Hang**: Atomic post-exit `.app` bundle swap.",
+		"",
+		"### Downloads & Installation",
+		"",
+		"- Download `gode.dmg`.",
+	}, "\n")
+
+	zh, isBi := filterBilingualReleaseMarkdown(bilingual, "zh")
+	if !isBi {
+		t.Fatalf("expected bilingual detection=true")
+	}
+	if !strings.Contains(zh, "修复重启卡死") || !strings.Contains(zh, "echo inside-code-fence") || !strings.Contains(zh, "Downloads & Installation") {
+		t.Fatalf("unexpected zh output:\n%s", zh)
+	}
+	if strings.Contains(zh, "Fix Restart Hang") {
+		t.Fatalf("expected English section omitted in zh mode, got:\n%s", zh)
+	}
+
+	en, isBi := filterBilingualReleaseMarkdown(bilingual, "en")
+	if !isBi || !strings.Contains(en, "Fix Restart Hang") || strings.Contains(en, "修复重启卡死") {
+		t.Fatalf("unexpected en output:\n%s", en)
+	}
+
+	all, isBi := filterBilingualReleaseMarkdown(bilingual, "all")
+	if !isBi || !strings.Contains(all, "修复重启卡死") || !strings.Contains(all, "Fix Restart Hang") {
+		t.Fatalf("unexpected all output:\n%s", all)
+	}
+
+	single, isBi := filterBilingualReleaseMarkdown("- Single language note", "zh")
+	if isBi || single != "- Single language note" {
+		t.Fatalf("expected single-language notes untouched, got isBi=%v text=%q", isBi, single)
+	}
+
+	// Build a 7-version changelog to verify default cap (5) and full expansion.
+	var cl strings.Builder
+	cl.WriteString("# Changelog\n\n")
+	for v := 7; v >= 1; v-- {
+		fmt.Fprintf(&cl, "## v0.6.%d (2026-12-10)\n\n### 中文\n\n- 中文条目 %d\n\n### English\n\n- English item %d\n\n", v, v, v)
+	}
+	shortCL, total, hasBi := formatChangelogMarkdown(cl.String(), "zh", false)
+	if total != 7 || !hasBi {
+		t.Fatalf("formatChangelogMarkdown(short) total=%d hasBi=%v, want 7/true", total, hasBi)
+	}
+	if !strings.Contains(shortCL, "中文条目 7") || !strings.Contains(shortCL, "中文条目 3") {
+		t.Fatalf("expected latest 5 releases in collapsed changelog:\n%s", shortCL)
+	}
+	if strings.Contains(shortCL, "中文条目 2") || strings.Contains(shortCL, "English item 7") {
+		t.Fatalf("unexpected hidden release or English text in collapsed zh changelog:\n%s", shortCL)
+	}
+
+	fullCL, total, _ := formatChangelogMarkdown(cl.String(), "en", true)
+	if total != 7 || !strings.Contains(fullCL, "English item 1") || strings.Contains(fullCL, "中文条目 1") {
+		t.Fatalf("expected all 7 English releases in expanded changelog:\n%s", fullCL)
+	}
+}
+
+func TestAboutPageRendersBilingualMarkdownAndSwitchesLanguage(t *testing.T) {
+	prevLocale := UILocale()
+	SetUILocale("zh-Hans")
+	t.Cleanup(func() { SetUILocale(prevLocale) })
+
+	prevCL := buildinfo.Changelog()
+	t.Cleanup(func() { buildinfo.SetChangelog(prevCL) })
+
+	dir := t.TempDir()
+	eng, err := engine.New(dir, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	// Create >20 lines of Chinese notes so we verify zero 18-line truncation.
+	var notes strings.Builder
+	notes.WriteString("### 中文\n\n")
+	notes.WriteString("- **修复重启卡死**：退出后原子替换 `gode.app`。\n")
+	for i := 1; i <= 20; i++ {
+		fmt.Fprintf(&notes, "- 中文优化详情条目 %02d\n", i)
+	}
+	notes.WriteString("\n### English\n\n- **Fix Restart Hang**: Atomic post-exit swap for `gode.app`.\n")
+
+	var cl strings.Builder
+	cl.WriteString("# Changelog\n\n")
+	for v := 7; v >= 1; v-- {
+		fmt.Fprintf(&cl, "## v0.6.%d (2026-12-10)\n\n### 中文\n\n- 历史中文版本 %d\n\n### English\n\n- History English release %d\n\n", v, v, v)
+	}
+	buildinfo.SetChangelog(cl.String())
+
+	app := NewApp(eng, "MCP: ready", filepath.Join(t.TempDir(), "settings.json"))
+	cleanupTestApp(t, app)
+	app.updateChecked = true
+	app.updateResult = buildinfo.UpdateResult{
+		Current:      "v0.6.9",
+		Latest:       "v0.6.10",
+		ReleaseURL:   "https://github.com/banmashushu/gode/releases/tag/v0.6.10",
+		ReleaseNotes: notes.String(),
+		AssetName:    "gode-0.6.10-darwin-arm64.zip",
+		AssetURL:     "https://github.com/banmashushu/gode/releases/download/v0.6.10/gode-0.6.10-darwin-arm64.zip",
+		HasUpdate:    true,
+	}
+	app.openSettings("about")
+
+	tester := mygoui.NewTester(app.view, 1280, 820)
+	tester.Frame()
+
+	joined := strings.Join(tester.Texts(), "\n")
+	if strings.Contains(joined, "**修复重启卡死**") || strings.Contains(joined, "### 中文") {
+		t.Fatalf("expected raw markdown syntax to be rendered natively, not shown literally; texts=%q", joined)
+	}
+	if !strings.Contains(joined, "修复重启卡死") || !strings.Contains(joined, "中文优化详情条目 20") {
+		t.Fatalf("expected full Chinese release notes without 18-line truncation; texts=%q", joined)
+	}
+	if strings.Contains(joined, "Fix Restart Hang") {
+		t.Fatalf("expected English section hidden by default on Chinese locale")
+	}
+
+	// Switch to English via the pill toggle.
+	if err := tester.Click("English"); err != nil {
+		t.Fatalf("click English pill: %v", err)
+	}
+	tester.Frame()
+	joinedEN := strings.Join(tester.Texts(), "\n")
+	if !strings.Contains(joinedEN, "Fix Restart Hang") || strings.Contains(joinedEN, "中文优化详情条目 20") {
+		t.Fatalf("expected English release notes after clicking English pill; texts=%q", joinedEN)
+	}
+
+	// Switch to All (全部) via the pill toggle.
+	if err := tester.Click("全部"); err != nil {
+		t.Fatalf("click 全部 pill: %v", err)
+	}
+	tester.Frame()
+	joinedAll := strings.Join(tester.Texts(), "\n")
+	if !strings.Contains(joinedAll, "修复重启卡死") || !strings.Contains(joinedAll, "Fix Restart Hang") {
+		t.Fatalf("expected both Chinese and English release notes in All mode")
+	}
+
+	// Reset explicit override and switch UI locale to English -> auto-defaults to English.
+	app.about.notesLang = ""
+	SetUILocale("en")
+	tester.Frame()
+	joinedAutoEN := strings.Join(tester.Texts(), "\n")
+	if !strings.Contains(joinedAutoEN, "Fix Restart Hang") || strings.Contains(joinedAutoEN, "中文优化详情条目 20") {
+		t.Fatalf("expected English locale to auto-select English release notes")
+	}
+
+	// Expand full changelog history beyond the default 5 versions by scrolling the Settings body.
+	if strings.Contains(joinedAutoEN, "History English release 1") {
+		t.Fatalf("expected oldest release collapsed by default")
+	}
+	var clickErr error
+	for i := 0; i < 8; i++ {
+		if clickErr = tester.Click("Show all releases (7 total)"); clickErr == nil {
+			break
+		}
+		tester.Scroll(760, 460, 0, 240)
+		tester.Frame()
+	}
+	if clickErr != nil {
+		t.Fatalf("click expand changelog after scrolling: %v", clickErr)
+	}
+	tester.Frame()
+	joinedExpanded := strings.Join(tester.Texts(), "\n")
+	if !strings.Contains(joinedExpanded, "History English release 1") {
+		t.Fatalf("expected oldest release visible after expanding full changelog")
+	}
 }

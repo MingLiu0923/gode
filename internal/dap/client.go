@@ -55,10 +55,11 @@ type StackFrame struct {
 
 // Variable represents a local variable, argument, or struct field.
 type Variable struct {
-	Name  string `json:"name"`
-	Value string `json:"value"`
-	Type  string `json:"type,omitempty"`
-	Ref   int    `json:"variables_reference,omitempty"`
+	Name         string `json:"name"`
+	Value        string `json:"value"`
+	Type         string `json:"type,omitempty"`
+	EvaluateName string `json:"evaluate_name,omitempty"`
+	Ref          int    `json:"variables_reference,omitempty"`
 }
 
 // Snapshot is an immutable view of the active debug session for GUI and MCP.
@@ -848,6 +849,16 @@ func (c *Client) Pause(ctx context.Context) error {
 
 // Evaluate evaluates a Go expression in the top paused stack frame (or frameID if > 0).
 func (c *Client) Evaluate(ctx context.Context, expr string, frameID int) (string, string, error) {
+	return c.evaluateWithContext(ctx, expr, frameID, "repl")
+}
+
+// EvaluateClipboard evaluates an expression using the DAP "clipboard" context so
+// Delve returns the full untruncated string/value rather than its short preview.
+func (c *Client) EvaluateClipboard(ctx context.Context, expr string, frameID int) (string, string, error) {
+	return c.evaluateWithContext(ctx, expr, frameID, "clipboard")
+}
+
+func (c *Client) evaluateWithContext(ctx context.Context, expr string, frameID int, evalCtx string) (string, string, error) {
 	if frameID <= 0 {
 		c.stateMu.RLock()
 		if len(c.snap.Stack) > 0 {
@@ -857,7 +868,7 @@ func (c *Client) Evaluate(ctx context.Context, expr string, frameID int) (string
 	}
 	args := map[string]any{
 		"expression": expr,
-		"context":    "repl",
+		"context":    evalCtx,
 	}
 	if frameID > 0 {
 		args["frameId"] = frameID
@@ -943,6 +954,7 @@ func (c *Client) ExpandVariable(ctx context.Context, varRef int) ([]Variable, er
 			Name               string `json:"name"`
 			Value              string `json:"value"`
 			Type               string `json:"type"`
+			EvaluateName       string `json:"evaluateName"`
 			VariablesReference int    `json:"variablesReference"`
 		} `json:"variables"`
 	}
@@ -952,10 +964,11 @@ func (c *Client) ExpandVariable(ctx context.Context, varRef int) ([]Variable, er
 	out := make([]Variable, 0, len(vb.Variables))
 	for _, v := range vb.Variables {
 		out = append(out, Variable{
-			Name:  v.Name,
-			Value: v.Value,
-			Type:  v.Type,
-			Ref:   v.VariablesReference,
+			Name:         v.Name,
+			Value:        v.Value,
+			Type:         v.Type,
+			EvaluateName: v.EvaluateName,
+			Ref:          v.VariablesReference,
 		})
 	}
 	return out, nil
@@ -1407,6 +1420,7 @@ func (c *Client) fetchFrameVariables(ctx context.Context, frameID int) ([]Variab
 				Name               string `json:"name"`
 				Value              string `json:"value"`
 				Type               string `json:"type"`
+				EvaluateName       string `json:"evaluateName"`
 				VariablesReference int    `json:"variablesReference"`
 			} `json:"variables"`
 		}
@@ -1415,10 +1429,11 @@ func (c *Client) fetchFrameVariables(ctx context.Context, frameID int) ([]Variab
 		}
 		for _, v := range vb.Variables {
 			all = append(all, Variable{
-				Name:  v.Name,
-				Value: v.Value,
-				Type:  v.Type,
-				Ref:   v.VariablesReference,
+				Name:         v.Name,
+				Value:        v.Value,
+				Type:         v.Type,
+				EvaluateName: v.EvaluateName,
+				Ref:          v.VariablesReference,
 			})
 		}
 	}

@@ -352,6 +352,7 @@ type App struct {
 	updateNeedsRelaunch bool
 	updateRelaunching   bool
 	updateActionErr     string
+	about               aboutUIState
 
 	navChoices            []engine.NavChoice
 	navChoicesDataSeq     uint64
@@ -394,6 +395,7 @@ type App struct {
 	selectedFrameID         int
 	expandedVars            map[int]bool
 	varChildren             map[int][]dap.Variable
+	debugVarModal           debugVarModalState
 	smartStepOpen           bool
 	smartStepTargets        []dap.StepInTarget
 	breakpointsOpen         bool
@@ -4342,6 +4344,9 @@ func (a *App) view(c *ui.Context) {
 	}
 	if a.breakpointsOpen {
 		a.breakpointsModal(c, p)
+	}
+	if a.debugVarModal.open {
+		a.debugVarInspectorModal(c, p)
 	}
 	if a.aiReviewOpen {
 		a.aiReviewModal(c, p)

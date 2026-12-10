@@ -216,7 +216,12 @@ type Engine struct {
 	dapClient       *dap.Client
 	dapLaunchSeq    uint64
 	dapLaunchCancel context.CancelFunc
-	lastDebug       dap.Snapshot
+	// dapCloseDone and dapLaunchDone let a new DebugLaunch wait for any
+	// in-flight Stop/Close or superseded launch teardown to finish releasing
+	// the old process and its listening ports before starting Delve again.
+	dapCloseDone  chan struct{}
+	dapLaunchDone chan struct{}
+	lastDebug     dap.Snapshot
 	// dapBpMu serializes breakpoint pushes to Delve (see pushFileBreakpoints).
 	dapBpMu sync.Mutex
 
@@ -3261,15 +3266,33 @@ func (e *Engine) DebugLaunch(ctx context.Context, cfg dap.LaunchConfig) (*dap.Sn
 	}
 
 	launchCtx, launchCancel := context.WithCancel(ctx)
+	myLaunchDone := make(chan struct{})
+	defer func() {
+		close(myLaunchDone)
+		e.dapMu.Lock()
+		if e.dapLaunchDone == myLaunchDone {
+			e.dapLaunchDone = nil
+		}
+		e.dapMu.Unlock()
+	}()
 
-	// Cancel any in-flight launch & close any previous session first.
+	// Cancel any in-flight launch & close any previous session first, waiting for
+	// prior teardown to complete so listening ports are released before relaunch.
 	e.dapMu.Lock()
 	prev := e.dapClient
 	prevCancel := e.dapLaunchCancel
+	prevCloseDone := e.dapCloseDone
+	prevLaunchDone := e.dapLaunchDone
 	e.dapClient = nil
 	e.dapLaunchSeq++
 	mySeq := e.dapLaunchSeq
 	e.dapLaunchCancel = launchCancel
+	e.dapLaunchDone = myLaunchDone
+	var myCloseDone chan struct{}
+	if prev != nil {
+		myCloseDone = make(chan struct{})
+		e.dapCloseDone = myCloseDone
+	}
 	startLine := fmt.Sprintf("正在编译并启动 Delve (%s · %s)...", cfg.Mode, cfg.Program)
 	if cfg.Mode == "attach" || cfg.ProcessID > 0 {
 		startLine = fmt.Sprintf("正在 Attach Delve 到进程 PID %d...", cfg.ProcessID)
@@ -3284,8 +3307,30 @@ func (e *Engine) DebugLaunch(ctx context.Context, cfg dap.LaunchConfig) (*dap.Sn
 	if prevCancel != nil {
 		prevCancel()
 	}
+	if prevCloseDone != nil {
+		select {
+		case <-prevCloseDone:
+		case <-launchCtx.Done():
+		}
+	}
+	if prevLaunchDone != nil {
+		select {
+		case <-prevLaunchDone:
+		case <-launchCtx.Done():
+		}
+	}
 	if prev != nil {
 		_ = prev.Close()
+		close(myCloseDone)
+		e.dapMu.Lock()
+		if e.dapCloseDone == myCloseDone {
+			e.dapCloseDone = nil
+		}
+		e.dapMu.Unlock()
+	}
+	if launchCtx.Err() != nil {
+		launchCancel()
+		return nil, launchCtx.Err()
 	}
 	e.notifyChange()
 
@@ -3409,6 +3454,7 @@ func (e *Engine) applyDebugSnapshot(seq uint64, snap dap.Snapshot) {
 // DebugClear resets an idle/exited/errored debug snapshot back to the clean idle state.
 func (e *Engine) DebugClear() {
 	var stale *dap.Client
+	var closeDone chan struct{}
 	e.dapMu.Lock()
 	if e.dapLaunchCancel == nil {
 		if e.dapClient == nil {
@@ -3417,12 +3463,20 @@ func (e *Engine) DebugClear() {
 			stale = e.dapClient
 			e.dapClient = nil
 			e.dapLaunchSeq++
+			closeDone = make(chan struct{})
+			e.dapCloseDone = closeDone
 			e.lastDebug = dap.Snapshot{State: "idle"}
 		}
 	}
 	e.dapMu.Unlock()
 	if stale != nil {
 		_ = stale.Close()
+		close(closeDone)
+		e.dapMu.Lock()
+		if e.dapCloseDone == closeDone {
+			e.dapCloseDone = nil
+		}
+		e.dapMu.Unlock()
 	}
 	e.notifyChange()
 }
@@ -3463,11 +3517,16 @@ func (e *Engine) DebugState(_ context.Context) (*dap.Snapshot, error) {
 func (e *Engine) DebugControl(ctx context.Context, action string) (*dap.Snapshot, error) {
 	act := strings.ToLower(strings.TrimSpace(action))
 	if act == "stop" || act == "terminate" || act == "disconnect" {
+		var closeDone chan struct{}
 		e.dapMu.Lock()
 		dc := e.dapClient
 		cancelLaunch := e.dapLaunchCancel
 		e.dapClient = nil
 		e.dapLaunchCancel = nil
+		if dc != nil {
+			closeDone = make(chan struct{})
+			e.dapCloseDone = closeDone
+		}
 		if cancelLaunch != nil || dc != nil {
 			// Retire the session: snapshots it still emits (a late paused-state
 			// refresh, exit events) must not overwrite the state published here.
@@ -3491,7 +3550,14 @@ func (e *Engine) DebugControl(ctx context.Context, action string) (*dap.Snapshot
 			e.notifyChange()
 		}
 		if dc != nil {
-			if err := dc.Close(); err != nil {
+			err := dc.Close()
+			close(closeDone)
+			e.dapMu.Lock()
+			if e.dapCloseDone == closeDone {
+				e.dapCloseDone = nil
+			}
+			e.dapMu.Unlock()
+			if err != nil {
 				return nil, err
 			}
 			snap := dc.Snapshot()
@@ -3560,6 +3626,22 @@ func (e *Engine) DebugEval(ctx context.Context, expr string, frameID int) (*Eval
 		return nil, errors.New("no active debug session")
 	}
 	val, typ, err := dc.Evaluate(ctx, expr, frameID)
+	if err != nil {
+		return nil, err
+	}
+	return &EvalResult{Expression: expr, Result: val, Type: typ}, nil
+}
+
+// DebugEvaluateFull evaluates expr using Delve's "clipboard" DAP context so
+// long strings and fields are returned untruncated for inspection & copying.
+func (e *Engine) DebugEvaluateFull(ctx context.Context, expr string, frameID int) (*EvalResult, error) {
+	e.dapMu.RLock()
+	dc := e.dapClient
+	e.dapMu.RUnlock()
+	if dc == nil {
+		return nil, errors.New("no active debug session")
+	}
+	val, typ, err := dc.EvaluateClipboard(ctx, expr, frameID)
 	if err != nil {
 		return nil, err
 	}
