@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.6.10 (2026-12-10)
+
+### 中文
+
+- **修复应用内更新重启卡死与退出死锁**：
+  - macOS 自动更新改为下载校验后暂存至同目录隐藏目录，由独立会话的 post-exit helper 在旧进程退出后再原子替换 `.app` 包（失败自动回滚）并通过 `open` 无 `-n` 参数平滑拉起，不再破坏运行中的 `.app` 与 TCC 权限；同时为更新下载增加 HTTP 响应头超时与 60 秒断流检测。
+  - 为 `gopls`、`dlv` 与登录 Shell 环境变量探测启用独立进程组隔离（`Setpgid`）、`WaitDelay` 与限时退出回收，彻底解决子孙进程持有 `stderr`/`stdout` 导致关闭或启动无限阻塞的问题。
+  - 将「立即重启」改为离帧去重执行：冻结多窗口快照并保存全部窗口会话，保留完整多窗口恢复并走优雅 `Quit`（附带 4 秒兜底看门狗）；将窗口关闭时的终端、AI 后端与引擎销毁移出 AppKit 主线程并做 2.5 秒并行限时收尾；后台恢复窗口改用 `ShowInactive()` 避免抢焦点。
+- **活跃调试期间自动推迟后台 `gopls` 休眠**：当窗口存在活跃 Debug 会话（`starting` / `running` / `paused`）时，自动推迟失焦窗口的 `gopls` 休眠，保证后台联调切回断点零延迟；待调试结束后再重新按失焦时长正常计时释放内存。
+- **IDEA 风格调试面板与虚拟化 ANSI 控制台**：重构底部调试面板，支持 Debugger / Console 子标签页、分屏视图与高性能虚拟化 ANSI 彩色输出控制台。
+
+### English
+
+- **Fix In-App Update Restart Hang & Shutdown Deadlocks**:
+  - Switched macOS self-updates to stage the verified `.app` bundle beside the running app without touching the live bundle; a detached post-exit helper waits for the current PID to exit, atomically swaps the bundle (with rollback on failure), cleans up staging files, and relaunches cleanly via `open` (without `-n`), alongside HTTP response-header and 60s stalled-download timeouts.
+  - Isolated `gopls`, `dlv`, and login-shell env probe subprocesses in their own process groups (`Setpgid`) with `WaitDelay` and bounded teardown waits, preventing `cmd.Wait()` deadlocks when grandchild processes inherit `stderr`/`stdout`.
+  - Moved `relaunchAfterUpdate` off the UI render frame with deduplication, full multi-window session saving & restore preservation, graceful `mygo.App.Quit()` with a 4s failsafe watchdog, non-blocking off-main-thread window teardown (parallel bounded 2.5s `cleanupAll`), and `ShowInactive()` on restored background windows to prevent focus stealing.
+- **Defer Background `gopls` Auto-Hibernation While Debugging**: Automatically defers unfocused-window `gopls` auto-hibernation whenever that window has an active debug session (`starting` / `running` / `paused`), resuming a fresh idle countdown once debugging ends.
+- **IDEA-Style Debugger/Console Sub-Tabs, Split View & Virtualized ANSI Console**: Upgraded the bottom Debug panel with Debugger/Console sub-tabs, side-by-side split view, and a virtualized ANSI color console.
+
 ## v0.6.9 (2026-12-10)
 
 - **Multi-Window Project Session Restore**: Persists all open project windows in focus order (`sessions/open_windows.json`) and automatically restores every open project window & its tabs on relaunch from Finder / Dock / Spotlight, protecting the full multi-window snapshot across `⌘Q` / `SIGTERM` shutdowns while still shrinking when individual windows are closed manually.
