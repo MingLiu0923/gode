@@ -246,6 +246,8 @@ func Start(ctx context.Context, cfg ServerConfig, rootDir string, onDiag func(ur
 		}
 	}
 	cmd.Env = env
+	startInOwnProcessGroup(cmd)
+	cmd.WaitDelay = 500 * time.Millisecond
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -629,15 +631,25 @@ func (c *Client) PID() int {
 
 // Close shuts down the language server gracefully by attempting a best-effort
 // LSP shutdown request (500ms timeout) before sending the exit notification.
-// Gives the process up to 1.5s to clean up temp dirs (e.g. gopls-tempmod*) before Kill.
+// Gives the process up to 1.2s to clean up temp dirs (e.g. gopls-tempmod*)
+// before killing the entire process group, and strictly bounds cmd.Wait so a
+// lingering child holding stderr can never hang shutdown or restart.
 func (c *Client) Close() error {
 	if !c.closing.CompareAndSwap(false, true) {
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-	_ = c.Call(ctx, "shutdown", nil, nil)
-	cancel()
-	_ = c.Notify("exit", nil)
+	graceDone := make(chan struct{})
+	go func() {
+		defer close(graceDone)
+		ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		_ = c.Call(ctx, "shutdown", nil, nil)
+		cancel()
+		_ = c.Notify("exit", nil)
+	}()
+	select {
+	case <-graceDone:
+	case <-time.After(600 * time.Millisecond):
+	}
 
 	c.closed.Store(true)
 	if c.stdin != nil {
@@ -650,9 +662,13 @@ func (c *Client) Close() error {
 		}()
 		select {
 		case <-waitCh:
-		case <-time.After(1500 * time.Millisecond):
-			_ = c.cmd.Process.Kill()
-			<-waitCh
+			killProcessGroup(c.cmd)
+		case <-time.After(1200 * time.Millisecond):
+			killProcessGroup(c.cmd)
+			select {
+			case <-waitCh:
+			case <-time.After(800 * time.Millisecond):
+			}
 		}
 	}
 	return nil

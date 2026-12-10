@@ -1312,7 +1312,7 @@ func (a *App) settingsGoLSPPage(c *ui.Context, p theme.Palette) {
 		a.settingsSegRow(
 			c, p, "gopls-bg-hibernate",
 			a.tr("后台失焦窗口自动休眠 gopls", "Auto-Hibernate Unfocused Window gopls"),
-			a.tr("窗口切到后台超过设定时间后自动停止该窗口的 gopls 将内存降至 0 MB；切回窗口时依托磁盘 filecache 快速唤醒", "Stops an unfocused window's gopls after the timeout to reclaim 100% RAM; wakes quickly via disk filecache on focus"),
+			a.tr("窗口切到后台超过设定时间后自动停止该窗口的 gopls 将内存降至 0 MB（活跃调试期间自动推迟）；切回窗口时依托磁盘 filecache 快速唤醒", "Stops an unfocused window's gopls after the timeout to reclaim 100% RAM (deferred during active debug sessions); wakes quickly via disk filecache on focus"),
 			formatBgHibernateSecValue(a.cfg.GoplsBgHibernateSec),
 			[]wincSegOption{
 				{Value: "-1", Label: a.tr("关闭", "Off")},

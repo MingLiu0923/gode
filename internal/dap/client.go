@@ -172,6 +172,7 @@ func StartWithBreakpoints(ctx context.Context, rootDir string, cfg LaunchConfig,
 	}
 	cmd.Env = ensurePathInEnv(os.Environ(), extraPathDirs...)
 	startInOwnProcessGroup(cmd)
+	cmd.WaitDelay = 500 * time.Millisecond
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -992,7 +993,10 @@ func (c *Client) Close() error {
 			killProcessGroup(c.cmd)
 		case <-time.After(500 * time.Millisecond):
 			killProcessGroup(c.cmd)
-			<-waitCh
+			select {
+			case <-waitCh:
+			case <-time.After(1 * time.Second):
+			}
 		}
 	}
 	if c.tempDir != "" {

@@ -13,9 +13,35 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"gode/internal/dap"
+	"gode/internal/engine"
 	"gode/internal/lsp"
 	"gode/internal/theme"
 )
+
+var debugStateForHibernateFunc = func(eng *engine.Engine) (*dap.Snapshot, error) {
+	if eng == nil {
+		return nil, nil
+	}
+	return eng.DebugState(context.Background())
+}
+
+func isActiveDebugState(state string) bool {
+	switch state {
+	case "starting", "running", "paused":
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *App) hasActiveDebugSession() bool {
+	if a.eng == nil {
+		return false
+	}
+	dbg, err := debugStateForHibernateFunc(a.eng)
+	return err == nil && dbg != nil && isActiveDebugState(dbg.State)
+}
 
 type lspScopeDirEntry struct {
 	Name    string
@@ -192,6 +218,7 @@ func (a *App) onWindowFocus() {
 	a.winFocused = true
 	wasDeferred := a.deferLSPUntilFocus
 	a.deferLSPUntilFocus = false
+	a.goplsBgDeferredByDebug = false
 	if a.goplsBgTimer != nil {
 		a.goplsBgTimer.Stop()
 		a.goplsBgTimer = nil
@@ -213,15 +240,26 @@ func (a *App) onWindowBlur() {
 
 func (a *App) scheduleBackgroundGoplsHibernate() {
 	dur := a.cfg.EffectiveGoplsBgHibernateDuration()
+	activeDebug := dur > 0 && a.hasActiveDebugSession()
 	a.syncMu.Lock()
 	if a.goplsBgTimer != nil {
 		a.goplsBgTimer.Stop()
 		a.goplsBgTimer = nil
 	}
 	if dur <= 0 || a.winFocused {
+		a.goplsBgDeferredByDebug = false
 		a.syncMu.Unlock()
 		return
 	}
+	if activeDebug {
+		// Defer background gopls hibernation while this window has an active
+		// debug session (starting / running / paused); once debugging stops,
+		// syncBackgroundGoplsHibernateForDebug starts a fresh idle countdown.
+		a.goplsBgDeferredByDebug = true
+		a.syncMu.Unlock()
+		return
+	}
+	a.goplsBgDeferredByDebug = false
 	a.goplsBgTimer = time.AfterFunc(dur, func() {
 		a.postUI(func() {
 			a.maybeHibernateBackgroundGopls()
@@ -230,12 +268,46 @@ func (a *App) scheduleBackgroundGoplsHibernate() {
 	a.syncMu.Unlock()
 }
 
+func (a *App) syncBackgroundGoplsHibernateForDebug(debugActive bool) {
+	dur := a.cfg.EffectiveGoplsBgHibernateDuration()
+	a.syncMu.Lock()
+	focused := a.winFocused
+	if focused || dur <= 0 {
+		a.goplsBgDeferredByDebug = false
+		a.syncMu.Unlock()
+		return
+	}
+	if debugActive {
+		if a.goplsBgTimer != nil {
+			a.goplsBgTimer.Stop()
+			a.goplsBgTimer = nil
+		}
+		a.goplsBgDeferredByDebug = true
+		a.syncMu.Unlock()
+		return
+	}
+	wasDeferred := a.goplsBgDeferredByDebug
+	a.goplsBgDeferredByDebug = false
+	a.syncMu.Unlock()
+	if wasDeferred {
+		a.scheduleBackgroundGoplsHibernate()
+	}
+}
+
 func (a *App) maybeHibernateBackgroundGopls() {
 	a.syncMu.Lock()
 	focused := a.winFocused
 	a.goplsBgTimer = nil
 	a.syncMu.Unlock()
 	if focused || a.eng == nil {
+		return
+	}
+	if a.hasActiveDebugSession() {
+		a.syncMu.Lock()
+		if !a.winFocused {
+			a.goplsBgDeferredByDebug = true
+		}
+		a.syncMu.Unlock()
 		return
 	}
 	if !a.eng.HasActiveLSP("go") {

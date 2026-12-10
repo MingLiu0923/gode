@@ -590,11 +590,11 @@ type windowRuntime struct {
 	closed bool
 }
 
-func (w *windowRuntime) close() {
+func (w *windowRuntime) beginClose() (*ipc.Server, *engine.Engine) {
 	w.mu.Lock()
 	if w.closed {
 		w.mu.Unlock()
-		return
+		return nil, nil
 	}
 	w.closed = true
 	srv := w.ipcSrv
@@ -602,14 +602,20 @@ func (w *windowRuntime) close() {
 	eng := w.eng
 	w.eng = nil
 	w.mu.Unlock()
+	return srv, eng
+}
 
+func (w *windowRuntime) close() {
+	srv, eng := w.beginClose()
 	if srv != nil {
 		_ = srv.Close()
 	}
 	if eng != nil {
 		_ = eng.Close()
 	}
-	debug.FreeOSMemory()
+	if srv != nil || eng != nil {
+		debug.FreeOSMemory()
+	}
 }
 
 func (w *windowRuntime) rebindWorkspace(newEng *engine.Engine) {
@@ -656,19 +662,40 @@ func initWindowRuntime(rootDir string) (*windowRuntime, string, error) {
 	return &windowRuntime{eng: eng, ipcSrv: ipcSrv}, mcpLabel, nil
 }
 
+const shutdownCleanupTimeout = 2500 * time.Millisecond
+
 func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []string, skipWindowSessionPersist bool) {
 	var rtMu sync.Mutex
+	var cleanupWG sync.WaitGroup
 	runtimes := map[*windowRuntime]bool{}
 	registerRT := func(rt *windowRuntime) {
 		rtMu.Lock()
 		runtimes[rt] = true
 		rtMu.Unlock()
 	}
+	closeRTAsync := func(rt *windowRuntime) {
+		srv, eng := rt.beginClose()
+		// Unlink the Unix IPC socket immediately on the calling thread so a
+		// relaunching instance never collides with stale sockets, then close
+		// the engine (LSP/DAP/watcher) asynchronously so AppKit never stalls.
+		if srv != nil {
+			_ = srv.Close()
+		}
+		if eng == nil {
+			return
+		}
+		cleanupWG.Add(1)
+		go func() {
+			defer cleanupWG.Done()
+			_ = eng.Close()
+			debug.FreeOSMemory()
+		}()
+	}
 	cleanupRT := func(rt *windowRuntime) {
 		rtMu.Lock()
 		delete(runtimes, rt)
 		rtMu.Unlock()
-		rt.close()
+		closeRTAsync(rt)
 	}
 	cleanupAll := func() {
 		rtMu.Lock()
@@ -679,7 +706,17 @@ func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []s
 		runtimes = map[*windowRuntime]bool{}
 		rtMu.Unlock()
 		for _, rt := range all {
-			rt.close()
+			closeRTAsync(rt)
+		}
+		done := make(chan struct{})
+		go func() {
+			cleanupWG.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(shutdownCleanupTimeout):
+			log.Printf("shutdown cleanup timed out after %v; exiting cleanly", shutdownCleanupTimeout)
 		}
 	}
 	defer cleanupAll()

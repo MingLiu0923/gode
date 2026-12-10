@@ -10,6 +10,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"gode/internal/dap"
 	"gode/internal/engine"
 	"gode/internal/lsp"
 )
@@ -314,4 +315,91 @@ func TestLiveDualWindowGoplsIsolationRSSAndHibernate(t *testing.T) {
 	}
 	t.Logf("AFTER PROFILE SWITCH (low=768MiB): win1 restarted pid=%d -> %d | win2 still untouched pid=%d",
 		wokenPIDs1[0], newPID1, pids2[0])
+}
+
+func TestBackgroundGoplsHibernateDeferredDuringActiveDebugSession(t *testing.T) {
+	ws := t.TempDir()
+	eng, err := engine.New(ws, "gui")
+	if err != nil {
+		t.Fatalf("engine.New: %v", err)
+	}
+	t.Cleanup(func() { eng.Close() })
+
+	app := NewApp(eng, "MCP", filepath.Join(t.TempDir(), "settings.json"))
+	cleanupTestApp(t, app)
+	app.cfg.GoplsBgHibernateSec = 300
+
+	curState := "idle"
+	prevDebugStateFn := debugStateForHibernateFunc
+	debugStateForHibernateFunc = func(*engine.Engine) (*dap.Snapshot, error) {
+		return &dap.Snapshot{State: curState}, nil
+	}
+	t.Cleanup(func() {
+		debugStateForHibernateFunc = prevDebugStateFn
+	})
+
+	// 1. Blurring while debugging in starting / running / paused defers hibernation
+	//    instead of starting a timer or hibernating gopls.
+	for _, activeState := range []string{"starting", "running", "paused"} {
+		curState = activeState
+		app.onWindowFocus()
+		app.onWindowBlur()
+
+		app.syncMu.Lock()
+		hasTimer := app.goplsBgTimer != nil
+		deferred := app.goplsBgDeferredByDebug
+		app.syncMu.Unlock()
+		if hasTimer {
+			t.Fatalf("state=%q: expected no bg hibernate timer while debug session is active", activeState)
+		}
+		if !deferred {
+			t.Fatalf("state=%q: expected goplsBgDeferredByDebug=true while blurred during active debug", activeState)
+		}
+
+		// Even if maybeHibernateBackgroundGopls fires directly, it must keep deferring.
+		app.maybeHibernateBackgroundGopls()
+		if _, st := eng.LSPStatusForLanguage("go"); st == "hibernated" {
+			t.Fatalf("state=%q: gopls must not hibernate while debug session is active", activeState)
+		}
+	}
+
+	// 2. When the debug session stops while the window is still blurred,
+	//    onEngineChanged resumes scheduling a fresh idle hibernate timer.
+	curState = "exited"
+	app.onEngineChanged()
+	app.syncMu.Lock()
+	hasTimerAfterStop := app.goplsBgTimer != nil
+	deferredAfterStop := app.goplsBgDeferredByDebug
+	app.syncMu.Unlock()
+	if deferredAfterStop {
+		t.Fatalf("expected goplsBgDeferredByDebug=false after debug exited")
+	}
+	if !hasTimerAfterStop {
+		t.Fatalf("expected fresh bg hibernate timer scheduled after debug exited while unfocused")
+	}
+
+	// 3. If a new debug session starts while unfocused and a timer is already ticking,
+	//    onEngineChanged cancels the timer and defers hibernation again.
+	curState = "running"
+	app.onEngineChanged()
+	app.syncMu.Lock()
+	hasTimerDuringRestart := app.goplsBgTimer != nil
+	deferredDuringRestart := app.goplsBgDeferredByDebug
+	app.syncMu.Unlock()
+	if hasTimerDuringRestart {
+		t.Fatalf("expected ticking bg hibernate timer to be canceled when debug starts")
+	}
+	if !deferredDuringRestart {
+		t.Fatalf("expected goplsBgDeferredByDebug=true when debug starts while blurred")
+	}
+
+	// 4. Focusing the window clears the deferred flag cleanly.
+	app.onWindowFocus()
+	app.syncMu.Lock()
+	deferredOnFocus := app.goplsBgDeferredByDebug
+	hasTimerOnFocus := app.goplsBgTimer != nil
+	app.syncMu.Unlock()
+	if deferredOnFocus || hasTimerOnFocus {
+		t.Fatalf("expected onWindowFocus to clear deferred=%v and timer=%v", deferredOnFocus, hasTimerOnFocus)
+	}
 }

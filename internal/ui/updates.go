@@ -6,12 +6,26 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"gode/internal/buildinfo"
 	"gode/internal/theme"
+)
+
+var (
+	relaunchAppFunc       = buildinfo.Relaunch
+	quitAppFunc           = func() { mygo.App.Quit() }
+	forceExitAppFunc      = os.Exit
+	relaunchWatchdogDelay = 4 * time.Second
+
+	relaunchMu       sync.Mutex
+	relaunchWatchdog *time.Timer
+	relaunchStarted  atomic.Bool
 )
 
 // checkForUpdatesAsync checks GitHub Releases (banmashushu/gode) for a newer version.
@@ -113,8 +127,23 @@ func (a *App) startSelfUpdateAsync() {
 			a.updateDLProgress = 1
 			a.updateNeedsRelaunch = needsRelaunch
 			if needsRelaunch {
-				a.updateDLText = fmt.Sprintf("已校验 SHA256 并安装 %s，点击「立即重启」完成更新", res.Latest)
-				a.statusMsg = fmt.Sprintf("Gode %s 已安装就绪，重启后生效", res.Latest)
+				dlText := fmt.Sprintf("已校验 SHA256 并就绪 %s，点击「立即重启」完成更新", res.Latest)
+				statusText := fmt.Sprintf("Gode %s 已就绪，重启后生效", res.Latest)
+				a.updateDLText = dlText
+				a.statusMsg = statusText
+				for _, other := range snapshotWindowApps() {
+					if other == nil || other == a {
+						continue
+					}
+					otherApp := other
+					otherApp.postUI(func() {
+						otherApp.updateResult = res
+						otherApp.updateNeedsRelaunch = true
+						otherApp.updateDLProgress = 1
+						otherApp.updateDLText = dlText
+						otherApp.statusMsg = statusText
+					})
+				}
 			} else {
 				a.updateDLText = fmt.Sprintf("已启动 %s 安装程序", res.Latest)
 				a.statusMsg = a.updateDLText
@@ -128,19 +157,110 @@ func (a *App) startSelfUpdateAsync() {
 	}()
 }
 
-// relaunchAfterUpdate saves the workspace session and launches the updated binary.
-func (a *App) relaunchAfterUpdate() {
-	a.saveSession()
-	a.closeAllTerminals()
-	rootDir := ""
-	if a.eng != nil {
-		rootDir = a.eng.RootDir()
+func stopRelaunchWatchdog() {
+	relaunchMu.Lock()
+	if relaunchWatchdog != nil {
+		relaunchWatchdog.Stop()
+		relaunchWatchdog = nil
 	}
-	if err := buildinfo.Relaunch(rootDir); err != nil {
-		a.updateActionErr = "重启失败: " + err.Error()
+	relaunchMu.Unlock()
+}
+
+func cancelPendingRelaunchUI() {
+	stopRelaunchWatchdog()
+	relaunchStarted.Store(false)
+	buildinfo.CancelPendingRelaunch()
+	for _, app := range snapshotWindowApps() {
+		if app == nil {
+			continue
+		}
+		target := app
+		target.postUI(func() {
+			target.updateRelaunching = false
+		})
+	}
+}
+
+// relaunchAfterUpdate preserves all open workspace windows/sessions, arms the
+// post-exit updater/relaunch helper, and triggers a graceful application quit
+// off the current UI render frame so AppKit/MyGo never deadlocks on restart.
+func (a *App) relaunchAfterUpdate() {
+	if !relaunchStarted.CompareAndSwap(false, true) {
 		return
 	}
-	os.Exit(0)
+	a.updateRelaunching = true
+	a.updateActionErr = ""
+	a.statusMsg = "正在保存会话并重启 Gode..."
+	a.updateDLText = "正在保存会话并准备重启..."
+	for _, other := range snapshotWindowApps() {
+		if other == nil || other == a {
+			continue
+		}
+		target := other
+		target.postUI(func() {
+			target.updateRelaunching = true
+			target.statusMsg = "正在保存会话并重启 Gode..."
+		})
+	}
+
+	a.winMu.RLock()
+	hasWin := a.win != nil
+	a.winMu.RUnlock()
+
+	doRelaunch := func() {
+		// Freeze open_windows.json with every open window before quitting.
+		MarkAppQuitting()
+
+		// Save workspace sessions for every open window (deduplicated).
+		seen := make(map[*App]bool)
+		for _, app := range snapshotWindowApps() {
+			if app != nil && !seen[app] {
+				seen[app] = true
+				app.saveSession()
+			}
+		}
+		if !seen[a] {
+			a.saveSession()
+		}
+
+		// When RestoreLastWorkspace is enabled, pass "" so the relaunched Gode
+		// restores ALL open project windows from open_windows.json instead of
+		// collapsing down to a single CLI-target directory.
+		workspaceDir := ""
+		if !a.cfg.RestoreLastWorkspace && a.eng != nil {
+			workspaceDir = a.eng.RootDir()
+		}
+
+		if err := relaunchAppFunc(workspaceDir); err != nil {
+			cancelPendingRelaunchUI()
+			clearAppQuitting()
+			a.updateRelaunching = false
+			a.updateActionErr = "重启失败: " + err.Error()
+			a.statusMsg = a.updateActionErr
+			return
+		}
+
+		// Failsafe watchdog: if AppKit / fullscreen teardown stalls during Quit(),
+		// exit cleanly after relaunchWatchdogDelay so the detached post-exit helper
+		// swaps the .app bundle and relaunches without hanging forever.
+		if hasWin && relaunchWatchdogDelay > 0 {
+			relaunchMu.Lock()
+			if relaunchWatchdog != nil {
+				relaunchWatchdog.Stop()
+			}
+			relaunchWatchdog = time.AfterFunc(relaunchWatchdogDelay, func() {
+				forceExitAppFunc(0)
+			})
+			relaunchMu.Unlock()
+		}
+		quitAppFunc()
+	}
+
+	if hasWin {
+		a.postUI(doRelaunch)
+	} else {
+		doRelaunch()
+	}
 }
 
 func (a *App) settingsAboutPage(c *ui.Context, p theme.Palette) {
@@ -225,7 +345,11 @@ func (a *App) settingsAboutPage(c *ui.Context, p theme.Palette) {
 					}
 				})
 				if a.updateNeedsRelaunch {
-					if wincPillBtn(c, p, "about-relaunch", "立即重启应用更新", true) {
+					btnTxt := "立即重启应用更新"
+					if a.updateRelaunching {
+						btnTxt = "正在重启..."
+					}
+					if wincPillBtn(c, p, "about-relaunch", btnTxt, true) && !a.updateRelaunching {
 						a.relaunchAfterUpdate()
 					}
 				} else if a.updateResult.AssetURL != "" {

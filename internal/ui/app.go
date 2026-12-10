@@ -194,151 +194,152 @@ type App struct {
 	diffLayout      int // 0 = Split, 1 = Unified
 
 	// Overlays & modals
-	quickOpen           bool
-	quickQuery          string
-	quickSelIdx         int
-	cmdPaletteOpen      bool
-	cmdPaletteQuery     string
-	cmdPaletteIdx       int
-	symbolPickerOpen    bool
-	symbolPickerQuery   string
-	symbolPickerIdx     int
-	findBarOpen         bool
-	findReplaceOpen     bool
-	findQuery           string
-	findReplaceText     string
-	findCase            bool
-	findRegex           bool
-	findMatchIdx        int
-	renameOpen          bool
-	renameDoc           *engine.Document
-	renameOffset        int
-	renameOldName       string
-	renameNewName       string
-	renameLoading       bool
-	renameErr           string
-	quickFixOpen        bool
-	quickFixItems       []engine.CodeActionInfo
-	quickFixSelIdx      int
-	quickFixLoading     bool
-	quickFixErr         string
-	projectPickerOpen   bool
-	dirtyCloseOpen      bool
-	dirtyCloseAbs       string
-	gotoLineOpen        bool
-	gotoLineInput       string
-	aiReviewOpen        bool
-	wsSymbolsOpen       bool
-	wsSymbolsQuery      string
-	wsSymbolsItems      []engine.SymbolEntry
-	wsSymbolsIdx        int
-	wsSymbolsLoading    bool
-	wsSymbolsErr        string
-	bookmarks           []bookmarkEntry
-	bookmarksOpen       bool
-	attachPIDInput      string
-	mediaCache          map[string]*mediaAsset
-	svgSourceMode       bool
-	mdPreviewMode       int // 0=Source, 1=Preview, 2=Split
-	gutterRunMenuOpen   bool
-	gutterRunTarget     gutterRunnable
-	runConfigs          config.RunConfigStore
-	runConfigOpen       bool
-	runConfigSelIdx     int
-	recentFilesOpen     bool
-	recentFilesQuery    string
-	recentFilesIdx      int
-	peekDefOpen         bool
-	peekDefLoading      bool
-	peekDefTitle        string
-	peekDefPath         string
-	peekDefRelPath      string
-	peekDefLine         int
-	peekDefLines        []string
-	peekDefErr          string
-	peekDefSeq          uint64
-	peekDefCancel       context.CancelFunc
-	searchDialogOpen    bool
-	searchReplaceOpen   bool
-	searchQuery         string
-	searchReplaceText   string
-	searchMask          string
-	searchCase          bool
-	searchRegex         bool
-	searchWholeWord     bool
-	searchTreeMode      bool
-	searchResults       []engine.SearchMatch
-	searchSelIdx        int
-	searchRunning       bool
-	searchErr           string
-	searchSeq           uint64
-	searchCancel        context.CancelFunc
-	usagesOpen          bool
-	usagesLoading       bool
-	usagesSymbol        string
-	usagesItems         []engine.UsageItem
-	usagesDataSeq       uint64
-	usagesSelIdx        int
-	usagesFilter        string
-	usagesQuery         string
-	usagesErr           string
-	usagesSeq           uint64
-	usagesCancel        context.CancelFunc
-	usagesScroll        ui.ScrollState
-	usagesScrollToSel   bool
-	usagesPanelScroll   ui.ScrollState
-	usagesPanelHandle   ui.Handle
-	usagesRowHandle     ui.Handle
-	usagesListWidth     float32
-	usagesDraggingSash  bool
-	usagesCollapsed     map[string]bool
-	usagesAnchor        popupAnchor
-	usagesCache         usagesFilterCache
-	usagePreviewCache   usagePreviewCache
-	lastPointerX        float32
-	lastPointerY        float32
-	hasLastPointer      bool
-	lastEditorRect      ui.Rect
-	lastSplitEditorRect ui.Rect
-	tabSwitcherOpen     bool
-	tabSwitchIdx        int
-	settingsOpen        bool
-	settingsPage        string
-	settingsFilter      string
-	discoveredKeymaps   []string
-	ideaXMLPathInput    string
-	ideaImportNote      string
-	ideaImportErr       string
-	editingActionID     string
-	editingStrokeText   string
-	lspCustomLang       string
-	lspCustomCmd        string
-	lspCustomArgs       string
-	lspCustomExts       string
-	lspCustomErr        string
-	lspInstallMu        sync.Mutex
-	lspInstalls         map[string]*lspInstallTask
-	lspInstallFunc      func(context.Context, string, func(lsp.InstallProgress)) (*lsp.InstallResult, error)
-	goplsRSSBytes       int64
-	goplsProcCount      int
-	goplsTotalRSSBytes  int64
-	goplsTotalProcCount int
-	goplsActiveWinCount int
-	goplsRSSCheckedAt   time.Time
-	goplsRSSFetching    bool
-	winFocused          bool
-	deferLSPUntilFocus  bool
-	goplsBgTimer        *time.Timer
-	lspScopeOpen        bool
-	lspScopeDirs        []lspScopeDirEntry
-	lspScopeSelected    map[string]bool
-	lspExcludeInput     string
-	lspExcludeSynced    bool
-	themeImportErr      string
-	themeImportNote     string
-	newThemeNameInput   string
-	pendingToasts       []ui.Toast
-	fileDragDropHover   bool
+	quickOpen              bool
+	quickQuery             string
+	quickSelIdx            int
+	cmdPaletteOpen         bool
+	cmdPaletteQuery        string
+	cmdPaletteIdx          int
+	symbolPickerOpen       bool
+	symbolPickerQuery      string
+	symbolPickerIdx        int
+	findBarOpen            bool
+	findReplaceOpen        bool
+	findQuery              string
+	findReplaceText        string
+	findCase               bool
+	findRegex              bool
+	findMatchIdx           int
+	renameOpen             bool
+	renameDoc              *engine.Document
+	renameOffset           int
+	renameOldName          string
+	renameNewName          string
+	renameLoading          bool
+	renameErr              string
+	quickFixOpen           bool
+	quickFixItems          []engine.CodeActionInfo
+	quickFixSelIdx         int
+	quickFixLoading        bool
+	quickFixErr            string
+	projectPickerOpen      bool
+	dirtyCloseOpen         bool
+	dirtyCloseAbs          string
+	gotoLineOpen           bool
+	gotoLineInput          string
+	aiReviewOpen           bool
+	wsSymbolsOpen          bool
+	wsSymbolsQuery         string
+	wsSymbolsItems         []engine.SymbolEntry
+	wsSymbolsIdx           int
+	wsSymbolsLoading       bool
+	wsSymbolsErr           string
+	bookmarks              []bookmarkEntry
+	bookmarksOpen          bool
+	attachPIDInput         string
+	mediaCache             map[string]*mediaAsset
+	svgSourceMode          bool
+	mdPreviewMode          int // 0=Source, 1=Preview, 2=Split
+	gutterRunMenuOpen      bool
+	gutterRunTarget        gutterRunnable
+	runConfigs             config.RunConfigStore
+	runConfigOpen          bool
+	runConfigSelIdx        int
+	recentFilesOpen        bool
+	recentFilesQuery       string
+	recentFilesIdx         int
+	peekDefOpen            bool
+	peekDefLoading         bool
+	peekDefTitle           string
+	peekDefPath            string
+	peekDefRelPath         string
+	peekDefLine            int
+	peekDefLines           []string
+	peekDefErr             string
+	peekDefSeq             uint64
+	peekDefCancel          context.CancelFunc
+	searchDialogOpen       bool
+	searchReplaceOpen      bool
+	searchQuery            string
+	searchReplaceText      string
+	searchMask             string
+	searchCase             bool
+	searchRegex            bool
+	searchWholeWord        bool
+	searchTreeMode         bool
+	searchResults          []engine.SearchMatch
+	searchSelIdx           int
+	searchRunning          bool
+	searchErr              string
+	searchSeq              uint64
+	searchCancel           context.CancelFunc
+	usagesOpen             bool
+	usagesLoading          bool
+	usagesSymbol           string
+	usagesItems            []engine.UsageItem
+	usagesDataSeq          uint64
+	usagesSelIdx           int
+	usagesFilter           string
+	usagesQuery            string
+	usagesErr              string
+	usagesSeq              uint64
+	usagesCancel           context.CancelFunc
+	usagesScroll           ui.ScrollState
+	usagesScrollToSel      bool
+	usagesPanelScroll      ui.ScrollState
+	usagesPanelHandle      ui.Handle
+	usagesRowHandle        ui.Handle
+	usagesListWidth        float32
+	usagesDraggingSash     bool
+	usagesCollapsed        map[string]bool
+	usagesAnchor           popupAnchor
+	usagesCache            usagesFilterCache
+	usagePreviewCache      usagePreviewCache
+	lastPointerX           float32
+	lastPointerY           float32
+	hasLastPointer         bool
+	lastEditorRect         ui.Rect
+	lastSplitEditorRect    ui.Rect
+	tabSwitcherOpen        bool
+	tabSwitchIdx           int
+	settingsOpen           bool
+	settingsPage           string
+	settingsFilter         string
+	discoveredKeymaps      []string
+	ideaXMLPathInput       string
+	ideaImportNote         string
+	ideaImportErr          string
+	editingActionID        string
+	editingStrokeText      string
+	lspCustomLang          string
+	lspCustomCmd           string
+	lspCustomArgs          string
+	lspCustomExts          string
+	lspCustomErr           string
+	lspInstallMu           sync.Mutex
+	lspInstalls            map[string]*lspInstallTask
+	lspInstallFunc         func(context.Context, string, func(lsp.InstallProgress)) (*lsp.InstallResult, error)
+	goplsRSSBytes          int64
+	goplsProcCount         int
+	goplsTotalRSSBytes     int64
+	goplsTotalProcCount    int
+	goplsActiveWinCount    int
+	goplsRSSCheckedAt      time.Time
+	goplsRSSFetching       bool
+	winFocused             bool
+	deferLSPUntilFocus     bool
+	goplsBgTimer           *time.Timer
+	goplsBgDeferredByDebug bool
+	lspScopeOpen           bool
+	lspScopeDirs           []lspScopeDirEntry
+	lspScopeSelected       map[string]bool
+	lspExcludeInput        string
+	lspExcludeSynced       bool
+	themeImportErr         string
+	themeImportNote        string
+	newThemeNameInput      string
+	pendingToasts          []ui.Toast
+	fileDragDropHover      bool
 
 	// In-app update check & SHA256-verified self-updater state
 	updateChecking      bool
@@ -349,6 +350,7 @@ type App struct {
 	updateDLProgress    float32
 	updateDLText        string
 	updateNeedsRelaunch bool
+	updateRelaunching   bool
 	updateActionErr     string
 
 	navChoices            []engine.NavChoice
@@ -934,6 +936,7 @@ func (a *App) onEngineChanged() {
 		a.lastDebugPausedPath = ""
 		a.lastDebugPausedLine = 0
 	}
+	a.syncBackgroundGoplsHibernateForDebug(a.hasActiveDebugSession())
 }
 
 func (a *App) bindEngineHooks(eng *engine.Engine) {
@@ -1012,6 +1015,7 @@ func RunWithOptions(eng *engine.Engine, mcpLabel string, opts RunOptions) error 
 	})
 	mygo.App.OnQuitCanceled(func() {
 		clearAppQuitting()
+		cancelPendingRelaunchUI()
 	})
 	mygo.App.WhenReady(func() {
 		installAppMenuBar()
@@ -2336,6 +2340,7 @@ func (a *App) stopAllTimers() {
 		a.goplsBgTimer.Stop()
 		a.goplsBgTimer = nil
 	}
+	a.goplsBgDeferredByDebug = false
 	for k, t := range a.syncTimers {
 		t.Stop()
 		delete(a.syncTimers, k)

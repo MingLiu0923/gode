@@ -1,10 +1,12 @@
 package cli
 
 import (
+	"context"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseMarkedShellEnv(t *testing.T) {
@@ -103,5 +105,23 @@ func TestApplyCapturedShellEnv(t *testing.T) {
 			t.Fatalf("duplicate entry %q in merged PATH %q", p, env["PATH"])
 		}
 		seen[p] = true
+	}
+}
+
+func TestRunShellEnvProbeDoesNotHangOnLeakedBackgroundChild(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell env probe test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	start := time.Now()
+	got := runShellEnvProbe(ctx, "/bin/sh", "-c", "sleep 30 & printf 'GODE_PROBE_OK=yes\\n'", false)
+	elapsed := time.Since(start)
+	if elapsed > 2500*time.Millisecond {
+		t.Fatalf("runShellEnvProbe hung on leaked background child: took %v", elapsed)
+	}
+	if got["GODE_PROBE_OK"] != "yes" {
+		t.Fatalf("expected captured env value GODE_PROBE_OK=yes, got %#v", got)
 	}
 }

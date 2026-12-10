@@ -392,6 +392,7 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 		Title:                title,
 		Width:                winW,
 		Height:               winH,
+		Hidden:               isRestoredBg,
 		TitleBarStyle:        mygo.TitleBarHidden,
 		TrafficLightPosition: &mygo.Point{X: 14, Y: 19},
 		TitleBarHeight:       int(theme.TopBarHeight + theme.IslandMargin),
@@ -415,19 +416,30 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 	win.OnClosed(func() {
 		a.stopAllTimers()
 		a.saveSession()
-		a.closeAllTerminals()
-		if a.ai.mgr != nil {
-			a.ai.mgr.Close()
-		}
+		terms := a.detachAllTerminals()
+		aiMgr := a.ai.mgr
+		onClosed := a.onWindowClosed
 		unregisterWindowApp(win)
 		a.winMu.Lock()
 		a.win = nil
 		a.winMu.Unlock()
 		a.cleanupPerAppCaches()
-		if a.onWindowClosed != nil {
-			a.onWindowClosed()
+		if len(terms) > 0 || aiMgr != nil {
+			go func() {
+				closeTerminalSessions(terms)
+				if aiMgr != nil {
+					aiMgr.Close()
+				}
+			}()
+		}
+		if onClosed != nil {
+			onClosed()
 		}
 	})
+
+	if isRestoredBg {
+		win.ShowInactive()
+	}
 
 	// Populate file tree and Git state off the UI thread so every window opens immediately.
 	initEng := a.eng
@@ -465,4 +477,28 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 		a.syncMu.Unlock()
 	}
 	return win
+}
+
+// detachAllTerminals removes all embedded terminal sessions from UI state so
+// their underlying PTYs can be closed off the AppKit main thread on window close.
+func (a *App) detachAllTerminals() []*termSession {
+	if len(a.termSessions) == 0 {
+		return nil
+	}
+	sessions := a.termSessions
+	a.termSessions = nil
+	a.activeTermID = 0
+	a.termSplitOpen = false
+	a.termSplitID = 0
+	a.termSearchOpen = false
+	a.termSearchQuery = ""
+	return sessions
+}
+
+func closeTerminalSessions(sessions []*termSession) {
+	for _, s := range sessions {
+		if s != nil && s.term != nil {
+			_ = s.term.Close()
+		}
+	}
 }

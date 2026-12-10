@@ -250,12 +250,14 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				}
 				updBtn.Children(func() {
 					lbl := "↑ " + a.updateResult.Latest
-					if a.updateNeedsRelaunch {
+					if a.updateRelaunching {
+						lbl = "↻ 重启中..."
+					} else if a.updateNeedsRelaunch {
 						lbl = "↻ 重启更新"
 					}
 					ui.Text(c, lbl).FontSize(12.5).Bold().TextColor(p.Accent).SingleLine()
 				})
-				if updBtn.Clicked() {
+				if updBtn.Clicked() && !a.updateRelaunching {
 					if a.updateNeedsRelaunch {
 						a.relaunchAfterUpdate()
 					} else {

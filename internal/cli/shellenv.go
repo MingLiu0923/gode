@@ -101,8 +101,14 @@ func captureShellEnv(ctx context.Context, shell string) map[string]string {
 	// Prefer interactive login shell (-ilc) so ~/.zshrc / ~/.bashrc toolchain managers
 	// (voidint/g, sdkman, nvm, volta, pyenv, cargo, GOPATH/GOROOT/GOPRIVATE) are loaded.
 	for _, flagArg := range []string{"-ilc", "-lc"} {
+		if ctx.Err() != nil {
+			return nil
+		}
 		if parsed := runShellEnvProbe(ctx, shell, flagArg, "/usr/bin/env -0", true); len(parsed) > 0 {
 			return parsed
+		}
+		if ctx.Err() != nil {
+			return nil
 		}
 		if parsed := runShellEnvProbe(ctx, shell, flagArg, "env", false); len(parsed) > 0 {
 			return parsed
@@ -112,10 +118,20 @@ func captureShellEnv(ctx context.Context, shell string) map[string]string {
 }
 
 func runShellEnvProbe(ctx context.Context, shell, flagArg, envCmd string, nulDelim bool) map[string]string {
+	probeCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+
 	script := `printf '` + shellEnvBeginMarker + `'; ` + envCmd + `; printf '` + shellEnvEndMarker + `'`
-	cmd := exec.CommandContext(ctx, shell, flagArg, script)
+	cmd := exec.CommandContext(probeCtx, shell, flagArg, script)
 	cmd.Stdin = nil
+	startInOwnProcessGroup(cmd)
+	cmd.WaitDelay = 300 * time.Millisecond
+	cmd.Cancel = func() error {
+		killProcessGroup(cmd)
+		return nil
+	}
 	out, _ := cmd.Output()
+	killProcessGroup(cmd)
 	return parseMarkedShellEnv(out, nulDelim)
 }
 

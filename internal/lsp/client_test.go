@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -305,5 +307,54 @@ func TestClientCallSendsCancelRequestOnTimeout(t *testing.T) {
 	}
 	if cancelParams.ID != wantID {
 		t.Fatalf("cancelRequest id = %d, want %d", cancelParams.ID, wantID)
+	}
+}
+
+func TestClientCloseDoesNotHangWhenGrandchildHoldsStderr(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX process-group grandchild stderr test")
+	}
+
+	// Simulate gopls spawning a background helper (e.g. telemetry/go list) that
+	// inherits stderr while the parent ignores shutdown and stays blocked reading stdin.
+	cmd := exec.Command("/bin/sh", "-c", "sleep 30 & cat")
+	startInOwnProcessGroup(cmd)
+	cmd.WaitDelay = 500 * time.Millisecond
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatalf("stdin pipe: %v", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatalf("stdout pipe: %v", err)
+	}
+
+	c := &Client{
+		cmd:           cmd,
+		stdin:         stdin,
+		stdout:        bufio.NewReader(stdout),
+		stderr:        boundedBuffer{max: maxStderrBytes},
+		pending:       make(map[int64]chan pendingResponse),
+		progressItems: make(map[string]progressEntry),
+		done:          make(chan struct{}),
+	}
+	cmd.Stderr = &c.stderr
+
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start child: %v", err)
+	}
+	go c.readLoop()
+
+	// Give the shell a moment to fork the background sleep grandchild holding stderr.
+	time.Sleep(80 * time.Millisecond)
+
+	start := time.Now()
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close returned error: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed > 4*time.Second {
+		t.Fatalf("Client.Close() hung waiting for grandchild stderr: took %v", elapsed)
 	}
 }
