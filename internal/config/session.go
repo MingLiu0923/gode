@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // CursorPos stores a 0-based line and column for session restoration.
@@ -73,4 +74,96 @@ func SaveSession(rootDir string, s WorkspaceSession) error {
 		return err
 	}
 	return writeFileAtomic(p, append(b, '\n'), 0o644)
+}
+
+const maxRestorableWindows = 8
+
+// OpenWindowsSession stores the ordered list of workspace directories open
+// across Gode windows so quitting and relaunching restores all open projects.
+// Index 0 is the most recently focused (primary) window.
+type OpenWindowsSession struct {
+	Workspaces []string `json:"workspaces,omitempty"`
+}
+
+func openWindowsSessionPath() string {
+	return filepath.Join(filepath.Dir(DefaultPath()), "sessions", "open_windows.json")
+}
+
+// sanitizeOpenWorkspaces cleans, deduplicates, filters unsafe/home directories,
+// and caps the list to maxRestorableWindows. When requireExisting is true, only
+// directories currently present on disk are kept.
+func sanitizeOpenWorkspaces(dirs []string, requireExisting bool) []string {
+	home, _ := os.UserHomeDir()
+	cleanHome := ""
+	if home != "" {
+		cleanHome = filepath.Clean(home)
+	}
+	seen := make(map[string]bool, len(dirs))
+	out := make([]string, 0, min(len(dirs), maxRestorableWindows))
+	for _, raw := range dirs {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		abs, err := filepath.Abs(trimmed)
+		if err != nil {
+			abs = trimmed
+		}
+		clean := filepath.Clean(abs)
+		if IsUnsafeWorkspaceDir(clean) || (cleanHome != "" && clean == cleanHome) {
+			continue
+		}
+		if seen[clean] {
+			continue
+		}
+		if requireExisting {
+			info, err := os.Stat(clean)
+			if err != nil || !info.IsDir() {
+				continue
+			}
+		}
+		seen[clean] = true
+		out = append(out, clean)
+		if len(out) >= maxRestorableWindows {
+			break
+		}
+	}
+	return out
+}
+
+// LoadOpenWindows returns the ordered list of existing workspace directories
+// saved from the previous Gode session.
+func LoadOpenWindows() []string {
+	return LoadOpenWindowsFrom(openWindowsSessionPath())
+}
+
+// LoadOpenWindowsFrom reads saved open window workspaces from a specific file path.
+func LoadOpenWindowsFrom(path string) []string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil
+	}
+	var s OpenWindowsSession
+	if err := json.Unmarshal(data, &s); err != nil {
+		return nil
+	}
+	return sanitizeOpenWorkspaces(s.Workspaces, true)
+}
+
+// SaveOpenWindows atomically persists the currently open window workspace roots.
+func SaveOpenWindows(workspaces []string) error {
+	return SaveOpenWindowsTo(openWindowsSessionPath(), workspaces)
+}
+
+// SaveOpenWindowsTo atomically persists open window workspace roots to path.
+func SaveOpenWindowsTo(path string, workspaces []string) error {
+	clean := sanitizeOpenWorkspaces(workspaces, false)
+	if len(clean) == 0 {
+		return nil
+	}
+	b, err := json.MarshalIndent(OpenWindowsSession{Workspaces: clean}, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, append(b, '\n'), 0o644)
 }

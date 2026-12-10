@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -16,35 +17,139 @@ import (
 )
 
 var (
-	winRegMu      sync.Mutex
-	windowApps    = map[*mygo.Window]*App{}
-	primaryApp    *App
-	menuInstalled bool
+	winRegMu            sync.Mutex
+	windowApps          = map[*mygo.Window]*App{}
+	windowOrder         []*mygo.Window
+	lastFocusedWin      *mygo.Window
+	primaryApp          *App
+	menuInstalled       bool
+	appQuitting         atomic.Bool
+	restoringWindows    atomic.Bool
+	saveOpenWindowsFunc = config.SaveOpenWindows
 )
+
+// MarkAppQuitting freezes the saved open-windows snapshot so closing windows
+// sequentially during Cmd+Q / SIGTERM preserves every open project window.
+func MarkAppQuitting() {
+	appQuitting.Store(true)
+	persistOpenWindowsSnapshot()
+}
+
+func clearAppQuitting() {
+	appQuitting.Store(false)
+}
+
+func collectOpenWindowWorkspacesLocked() []string {
+	if len(windowApps) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(windowApps))
+	out := make([]string, 0, len(windowApps))
+	addWin := func(w *mygo.Window) {
+		if w == nil {
+			return
+		}
+		app := windowApps[w]
+		if app == nil || app.eng == nil {
+			return
+		}
+		root := filepath.Clean(app.eng.RootDir())
+		if root == "" || seen[root] {
+			return
+		}
+		seen[root] = true
+		out = append(out, root)
+	}
+	// Put the most recently focused window first so it restores as the active window.
+	addWin(lastFocusedWin)
+	for _, w := range windowOrder {
+		addWin(w)
+	}
+	return out
+}
+
+func persistOpenWindowsSnapshot() {
+	if restoringWindows.Load() {
+		return
+	}
+	winRegMu.Lock()
+	roots := collectOpenWindowWorkspacesLocked()
+	winRegMu.Unlock()
+	if len(roots) == 0 {
+		return
+	}
+	_ = saveOpenWindowsFunc(roots)
+}
 
 func registerWindowApp(win *mygo.Window, app *App) {
 	winRegMu.Lock()
 	windowApps[win] = app
+	found := false
+	for _, w := range windowOrder {
+		if w == win {
+			found = true
+			break
+		}
+	}
+	if !found {
+		windowOrder = append(windowOrder, win)
+	}
+	lastFocusedWin = win
 	if primaryApp == nil {
 		primaryApp = app
 	}
 	winRegMu.Unlock()
+	persistOpenWindowsSnapshot()
 	ensureGoplsMemLoopRunning()
+}
+
+func markWindowFocused(win *mygo.Window) {
+	if win == nil {
+		return
+	}
+	winRegMu.Lock()
+	if _, ok := windowApps[win]; ok {
+		lastFocusedWin = win
+	}
+	winRegMu.Unlock()
+	if !appQuitting.Load() {
+		persistOpenWindowsSnapshot()
+	}
 }
 
 func unregisterWindowApp(win *mygo.Window) {
 	winRegMu.Lock()
 	app := windowApps[win]
 	delete(windowApps, win)
-	remaining := len(windowApps)
-	if primaryApp == app {
-		primaryApp = nil
-		for _, other := range windowApps {
-			primaryApp = other
+	for i, w := range windowOrder {
+		if w == win {
+			windowOrder = append(windowOrder[:i], windowOrder[i+1:]...)
 			break
 		}
 	}
+	if lastFocusedWin == win {
+		if len(windowOrder) > 0 {
+			lastFocusedWin = windowOrder[len(windowOrder)-1]
+		} else {
+			lastFocusedWin = nil
+		}
+	}
+	remaining := len(windowApps)
+	if primaryApp == app {
+		primaryApp = nil
+		if len(windowOrder) > 0 {
+			primaryApp = windowApps[windowOrder[0]]
+		}
+	}
 	winRegMu.Unlock()
+
+	// Only shrink the persisted open-windows list when the user explicitly closed
+	// an individual window while other windows stay open. During Cmd+Q (appQuitting)
+	// or when closing the very last window (remaining == 0), preserve the snapshot
+	// so the next launch restores the full set of projects.
+	if !appQuitting.Load() && remaining > 0 {
+		persistOpenWindowsSnapshot()
+	}
 	if remaining == 0 {
 		stopGoplsMemLoop()
 	} else {
@@ -199,6 +304,10 @@ func windowBackgroundColorForConfig(cfg config.Settings) string {
 // OpenWorkspaceWindow creates and attaches a full independent Gode IDE window
 // inside the running MyGo application, enabling simultaneous multi-project editing.
 func OpenWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) {
+	_ = openWorkspaceWindow(eng, mcpLabel, opts)
+}
+
+func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *mygo.Window {
 	a := newApp(eng, mcpLabel, config.DefaultPath(), true)
 	a.onWorkspaceSwitch = opts.OnWorkspaceSwitch
 	a.onOpenNewWindow = opts.OnOpenNewWindow
@@ -240,6 +349,7 @@ func OpenWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) {
 	registerWindowApp(win, a)
 
 	win.OnFocus(func() {
+		markWindowFocused(win)
 		a.onWindowFocus()
 		a.refreshGitOnWindowFocus()
 	})
@@ -295,4 +405,5 @@ func OpenWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) {
 		})
 	})
 	a.syncMu.Unlock()
+	return win
 }

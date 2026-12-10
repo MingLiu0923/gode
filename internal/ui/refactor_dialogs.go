@@ -734,6 +734,7 @@ func (a *App) switchWorkspace(dir string) {
 
 	config.RecordRecentWorkspace(&a.cfg, dir)
 	a.persistSettings()
+	persistOpenWindowsSnapshot()
 
 	if a.win != nil {
 		a.win.SetTitle(fmt.Sprintf("Gode — %s", filepath.Base(dir)))

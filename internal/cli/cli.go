@@ -147,12 +147,13 @@ func Run() {
 		_ = os.Setenv("GODE_DIFF_LEFT", absA)
 		_ = os.Setenv("GODE_DIFF_RIGHT", absB)
 		rootDir := findWorkspaceRoot(filepath.Dir(absA))
-		runGUI(rootDir, absA, 0, 0)
+		runGUI(rootDir, absA, 0, 0, nil)
 		return
 	}
 
 	var rootDir, initFile string
 	var initLine, initCol int
+	var extraWorkspaces []string
 	if parsed.Target != "" {
 		rootDir, initFile, initLine, initCol = resolveCLIArg(parsed.Target)
 	} else {
@@ -160,7 +161,16 @@ func Run() {
 		if parsed.MCP {
 			rootDir, initFile, initLine, initCol = resolveCLIArg(".")
 		} else {
-			rootDir = resolveDefaultGUIWorkspace(cwd, config.Load(config.DefaultPath()))
+			cfg := config.Load(config.DefaultPath())
+			var savedOpen []string
+			if cfg.RestoreLastWorkspace {
+				savedOpen = config.LoadOpenWindows()
+			}
+			workspaces := resolveDefaultGUIWorkspaces(cwd, cfg, savedOpen)
+			rootDir = workspaces[0]
+			if len(workspaces) > 1 {
+				extraWorkspaces = workspaces[1:]
+			}
 		}
 	}
 
@@ -183,7 +193,7 @@ func Run() {
 		}
 	}
 
-	runGUI(rootDir, initFile, initLine, initCol)
+	runGUI(rootDir, initFile, initLine, initCol, extraWorkspaces)
 }
 
 func printUsage(w io.Writer) {
@@ -437,6 +447,23 @@ func filterLaunchArgs(args []string) []string {
 // launched without an explicit path argument. macOS Finder/Spotlight launches
 // .app bundles with CWD="/", which would otherwise scan the entire root disk.
 func resolveDefaultGUIWorkspace(cwd string, cfg config.Settings) string {
+	ws := resolveDefaultGUIWorkspaces(cwd, cfg, nil)
+	if len(ws) > 0 {
+		return ws[0]
+	}
+	return ""
+}
+
+// resolveDefaultGUIWorkspaces determines the workspace window(s) to open when
+// Gode is launched without an explicit path argument:
+//  1. If launched from a specific project terminal directory (not / or $HOME),
+//     open only that directory.
+//  2. Otherwise (Finder / Dock / Spotlight launch), when RestoreLastWorkspace is
+//     enabled and savedOpen contains valid directories from the previous session,
+//     restore all of those windows in focus order.
+//  3. Otherwise fall back to the first valid RecentWorkspaces entry or the
+//     lightweight empty fallback workspace.
+func resolveDefaultGUIWorkspaces(cwd string, cfg config.Settings, savedOpen []string) []string {
 	home, _ := os.UserHomeDir()
 	cleanHome := ""
 	if home != "" {
@@ -451,19 +478,39 @@ func resolveDefaultGUIWorkspace(cwd string, cfg config.Settings) string {
 			clean := filepath.Clean(abs)
 			if !config.IsUnsafeWorkspaceDir(clean) && !isHome(clean) {
 				if info, err := os.Stat(clean); err == nil && info.IsDir() {
-					return clean
+					return []string{clean}
 				}
 			}
 		}
 	}
 
-	for _, cand := range cfg.RecentWorkspaces {
-		clean := filepath.Clean(cand)
-		if config.IsUnsafeWorkspaceDir(clean) || isHome(clean) {
-			continue
+	if cfg.RestoreLastWorkspace && len(savedOpen) > 0 {
+		seen := make(map[string]bool, len(savedOpen))
+		restored := make([]string, 0, len(savedOpen))
+		for _, cand := range savedOpen {
+			clean := filepath.Clean(cand)
+			if config.IsUnsafeWorkspaceDir(clean) || isHome(clean) || seen[clean] {
+				continue
+			}
+			if info, err := os.Stat(clean); err == nil && info.IsDir() {
+				seen[clean] = true
+				restored = append(restored, clean)
+			}
 		}
-		if info, err := os.Stat(clean); err == nil && info.IsDir() {
-			return clean
+		if len(restored) > 0 {
+			return restored
+		}
+	}
+
+	if cfg.RestoreLastWorkspace {
+		for _, cand := range cfg.RecentWorkspaces {
+			clean := filepath.Clean(cand)
+			if config.IsUnsafeWorkspaceDir(clean) || isHome(clean) {
+				continue
+			}
+			if info, err := os.Stat(clean); err == nil && info.IsDir() {
+				return []string{clean}
+			}
 		}
 	}
 
@@ -471,11 +518,11 @@ func resolveDefaultGUIWorkspace(cwd string, cfg config.Settings) string {
 	// first-time Finder launches open immediately without scanning / or ~.
 	fallback := filepath.Join(filepath.Dir(config.DefaultPath()), "workspace")
 	if err := os.MkdirAll(fallback, 0o755); err == nil {
-		return fallback
+		return []string{fallback}
 	}
 	tmpFallback := filepath.Join(os.TempDir(), "gode-workspace")
 	_ = os.MkdirAll(tmpFallback, 0o755)
-	return tmpFallback
+	return []string{tmpFallback}
 }
 
 var workspaceRootMarkers = []string{
@@ -587,7 +634,7 @@ func initWindowRuntime(rootDir string) (*windowRuntime, string, error) {
 	return &windowRuntime{eng: eng, ipcSrv: ipcSrv}, mcpLabel, nil
 }
 
-func runGUI(rootDir, initFile string, initLine, initCol int) {
+func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []string) {
 	var rtMu sync.Mutex
 	runtimes := map[*windowRuntime]bool{}
 	registerRT := func(rt *windowRuntime) {
@@ -620,6 +667,7 @@ func runGUI(rootDir, initFile string, initLine, initCol int) {
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		<-sigCh
+		godeui.MarkAppQuitting()
 		cleanupAll()
 		os.Exit(0)
 	}()
@@ -653,6 +701,7 @@ func runGUI(rootDir, initFile string, initLine, initCol int) {
 		InitialCol:        initCol,
 		DiffLeft:          diffL,
 		DiffRight:         diffR,
+		RestoreWorkspaces: extraWorkspaces,
 		OnWorkspaceSwitch: primaryRT.rebindWorkspace,
 		OnOpenNewWindow:   openExtraWindow,
 		OnWindowClosed:    func() { cleanupRT(primaryRT) },

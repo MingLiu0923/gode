@@ -285,8 +285,8 @@ func (a *App) settingsGeneralPage(c *ui.Context, p theme.Palette) {
 
 	settingsCard(c, p, a.tr("启动、保存与会话", "Startup, Save & Session"), func() {
 		a.settingsSwitchRow(c, p, "gen-restore",
-			a.tr("恢复上次打开的目录", "Restore Last Workspace"),
-			a.tr("启动 Gode 时自动重新打开上次使用的项目文件夹", "Automatically reopen the previous project folder on launch"),
+			a.tr("恢复上次打开的工作区与窗口", "Restore Last Workspaces & Windows"),
+			a.tr("启动 Gode 时自动重新打开上次退出前的所有项目窗口与标签页", "Automatically reopen all project windows and tabs from the previous session on launch"),
 			&a.cfg.RestoreLastWorkspace, false)
 		a.settingsSwitchRow(c, p, "gen-bounds",
 			a.tr("记住窗口位置和大小", "Remember Window Bounds"),

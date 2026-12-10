@@ -52,6 +52,36 @@ func TestResolveDefaultGUIWorkspaceFallbackWhenNoRecent(t *testing.T) {
 	}
 }
 
+func TestResolveDefaultGUIWorkspacesMultiWindowRestore(t *testing.T) {
+	projA := t.TempDir()
+	projB := t.TempDir()
+	projC := t.TempDir()
+	cfg := config.Default()
+	cfg.RestoreLastWorkspace = true
+	cfg.RecentWorkspaces = []string{projA}
+
+	// 1. Finder/Dock launch (cwd="/") restores all valid saved open windows in focus order.
+	got := resolveDefaultGUIWorkspaces("/", cfg, []string{projB, projA, "/nonexistent/gode/dir", projB})
+	want := []string{filepath.Clean(projB), filepath.Clean(projA)}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("resolveDefaultGUIWorkspaces(/) = %v, want %v", got, want)
+	}
+
+	// 2. Explicit terminal project cwd opens ONLY that project, not unrelated saved windows.
+	gotCWD := resolveDefaultGUIWorkspaces(projC, cfg, []string{projB, projA})
+	wantCWD := []string{filepath.Clean(projC)}
+	if !reflect.DeepEqual(gotCWD, wantCWD) {
+		t.Fatalf("resolveDefaultGUIWorkspaces(projC) = %v, want %v", gotCWD, wantCWD)
+	}
+
+	// 3. Disabling RestoreLastWorkspace skips multi-window restore cleanly.
+	cfg.RestoreLastWorkspace = false
+	gotOff := resolveDefaultGUIWorkspaces("/", cfg, []string{projB, projA})
+	if len(gotOff) != 1 || gotOff[0] == filepath.Clean(projB) || gotOff[0] == filepath.Clean(projA) {
+		t.Fatalf("expected fallback workspace when RestoreLastWorkspace=false, got %v", gotOff)
+	}
+}
+
 func TestFindWorkspaceRootMultiLanguage(t *testing.T) {
 	markers := []string{
 		"go.work",

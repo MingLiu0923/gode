@@ -495,3 +495,20 @@ func TestGoplsBgHibernateSecPersistence(t *testing.T) {
 		t.Fatalf("expected 600s bg hibernate after Save/Load, got %d", loaded.EffectiveGoplsBgHibernateSec())
 	}
 }
+
+func TestOpenWindowsSessionSaveLoadAndSanitize(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	dirC := t.TempDir()
+	missing := filepath.Join(t.TempDir(), "deleted-repo")
+
+	sessPath := filepath.Join(t.TempDir(), "open_windows.json")
+	if err := SaveOpenWindowsTo(sessPath, []string{"/", dirB, dirA, dirB, missing, dirC}); err != nil {
+		t.Fatalf("SaveOpenWindowsTo: %v", err)
+	}
+	got := LoadOpenWindowsFrom(sessPath)
+	want := []string{filepath.Clean(dirB), filepath.Clean(dirA), filepath.Clean(dirC)}
+	if !slices.Equal(got, want) {
+		t.Fatalf("LoadOpenWindowsFrom = %v, want %v", got, want)
+	}
+}

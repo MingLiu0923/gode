@@ -956,6 +956,7 @@ type RunOptions struct {
 	InitialCol        int
 	DiffLeft          string
 	DiffRight         string
+	RestoreWorkspaces []string
 	OnWorkspaceSwitch func(*engine.Engine)
 	OnOpenNewWindow   func(dir string)
 	OnWindowClosed    func()
@@ -974,9 +975,40 @@ func Run(eng *engine.Engine, mcpLabel string, onSwitch ...func(*engine.Engine)) 
 
 // RunWithOptions launches the MyGo desktop application with full startup options.
 func RunWithOptions(eng *engine.Engine, mcpLabel string, opts RunOptions) error {
+	mygo.App.OnBeforeQuit(func(_ *mygo.QuitEvent) {
+		MarkAppQuitting()
+	})
+	mygo.App.OnWillQuit(func(_ *mygo.QuitEvent) {
+		MarkAppQuitting()
+	})
+	mygo.App.OnQuitCanceled(func() {
+		clearAppQuitting()
+	})
 	mygo.App.WhenReady(func() {
 		installAppMenuBar()
-		OpenWorkspaceWindow(eng, mcpLabel, opts)
+		hasExtras := len(opts.RestoreWorkspaces) > 0 && opts.OnOpenNewWindow != nil
+		if hasExtras {
+			restoringWindows.Store(true)
+		}
+		primaryWin := openWorkspaceWindow(eng, mcpLabel, opts)
+		if hasExtras {
+			primaryClean := filepath.Clean(eng.RootDir())
+			seen := map[string]bool{primaryClean: true}
+			for _, dir := range opts.RestoreWorkspaces {
+				clean := filepath.Clean(dir)
+				if clean == "" || seen[clean] {
+					continue
+				}
+				seen[clean] = true
+				opts.OnOpenNewWindow(clean)
+			}
+			restoringWindows.Store(false)
+			if primaryWin != nil {
+				markWindowFocused(primaryWin)
+				primaryWin.Focus()
+			}
+			persistOpenWindowsSnapshot()
+		}
 	})
 	return mygo.App.Run()
 }
