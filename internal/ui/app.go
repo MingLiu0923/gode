@@ -23,6 +23,7 @@ import (
 	"gode/internal/engine"
 	"gode/internal/git"
 	"gode/internal/keymap"
+	"gode/internal/lsp"
 	"gode/internal/theme"
 )
 
@@ -310,6 +311,9 @@ type App struct {
 	lspCustomArgs       string
 	lspCustomExts       string
 	lspCustomErr        string
+	lspInstallMu        sync.Mutex
+	lspInstalls         map[string]*lspInstallTask
+	lspInstallFunc      func(context.Context, string, func(lsp.InstallProgress)) (*lsp.InstallResult, error)
 	themeImportErr      string
 	themeImportNote     string
 	newThemeNameInput   string

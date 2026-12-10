@@ -12,6 +12,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -199,6 +201,20 @@ func Start(ctx context.Context, cfg ServerConfig, rootDir string, onDiag func(ur
 			env = ensureEnvPathDir(env, filepath.Dir(goBin))
 		}
 		env = applyGoplsMemoryEnv(env)
+	} else if strings.EqualFold(baseCmd, "jdtls") {
+		if javaBin, _ := ResolveJavaRuntime(17); javaBin != "" {
+			env = ensureEnvPathDir(env, filepath.Dir(javaBin))
+			if jh := javaHomeFromBinary(javaBin); jh != "" {
+				env = appendOrReplaceEnv(env, "JAVA_HOME", jh)
+			}
+		}
+	} else if strings.EqualFold(baseCmd, "vtsls") ||
+		strings.EqualFold(baseCmd, "typescript-language-server") ||
+		strings.EqualFold(baseCmd, "basedpyright-langserver") ||
+		strings.EqualFold(baseCmd, "pyright-langserver") {
+		if nodeBin := ResolveBinary("node"); nodeBin != "" {
+			env = ensureEnvPathDir(env, filepath.Dir(nodeBin))
+		}
 	}
 	if cfg.LanguageID == "go" {
 		goFlags := strings.TrimSpace(os.Getenv("GOFLAGS"))
@@ -415,32 +431,51 @@ func findToolFallback(name string) string {
 	if err != nil {
 		return ""
 	}
-	candidates := []string{
-		filepath.Join(home, ".g", "go", "bin", name),
-		filepath.Join(home, ".g", "bin", name),
-		filepath.Join(home, "go", "bin", name),
-		filepath.Join(home, "go_path", "bin", name),
-		filepath.Join(home, "gopath", "bin", name),
-		filepath.Join(home, "sdk", "go", "bin", name),
-		filepath.Join(home, ".asdf", "shims", name),
-		filepath.Join(home, ".mise", "shims", name),
-		filepath.Join(home, ".cargo", "bin", name),
-		filepath.Join(home, ".local", "bin", name),
-		filepath.Join(home, ".local", "share", "nvim", "mason", "bin", name),
-		filepath.Join(home, ".volta", "bin", name),
-		filepath.Join(home, ".bun", "bin", name),
-		filepath.Join(home, ".npm-global", "bin", name),
-		filepath.Join(home, "Library", "pnpm", name),
-		filepath.Join(home, ".local", "share", "pnpm", name),
-		filepath.Join(home, ".pyenv", "shims", name),
-		filepath.Join(home, ".sdkman", "candidates", "java", "current", "bin", name),
-		"/opt/homebrew/bin/" + name,
-		"/usr/local/bin/" + name,
-		"/usr/local/go/bin/" + name,
+	names := []string{name}
+	if runtime.GOOS == "windows" && filepath.Ext(name) == "" {
+		names = []string{name + ".exe", name + ".cmd", name + ".bat", name}
 	}
-	for _, p := range candidates {
-		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			return p
+	dirs := []string{
+		filepath.Join(home, ".g", "go", "bin"),
+		filepath.Join(home, ".g", "bin"),
+		filepath.Join(home, "go", "bin"),
+		filepath.Join(home, "go_path", "bin"),
+		filepath.Join(home, "gopath", "bin"),
+		filepath.Join(home, "sdk", "go", "bin"),
+		filepath.Join(home, ".asdf", "shims"),
+		filepath.Join(home, ".mise", "shims"),
+		filepath.Join(home, ".cargo", "bin"),
+		filepath.Join(home, ".local", "bin"),
+		filepath.Join(home, ".local", "share", "nvim", "mason", "bin"),
+		filepath.Join(home, ".volta", "bin"),
+		filepath.Join(home, ".bun", "bin"),
+		filepath.Join(home, ".npm-global", "bin"),
+		filepath.Join(home, "Library", "pnpm"),
+		filepath.Join(home, ".local", "share", "pnpm"),
+		filepath.Join(home, ".pyenv", "shims"),
+		filepath.Join(home, ".sdkman", "candidates", "java", "current", "bin"),
+		"/opt/homebrew/bin",
+		"/usr/local/bin",
+		"/usr/local/go/bin",
+	}
+	// Also probe version-managed Node.js installations (nvm / fnm) newest first
+	// so GUI-launched Gode can locate npm / node / vtsls seamlessly.
+	for _, pat := range []string{
+		filepath.Join(home, ".nvm", "versions", "node", "*", "bin"),
+		filepath.Join(home, ".local", "share", "fnm", "node-versions", "*", "installation", "bin"),
+		filepath.Join(home, "Library", "Application Support", "fnm", "node-versions", "*", "installation", "bin"),
+	} {
+		if matches, gerr := filepath.Glob(pat); gerr == nil && len(matches) > 0 {
+			sort.Sort(sort.Reverse(sort.StringSlice(matches)))
+			dirs = append(dirs, matches...)
+		}
+	}
+	for _, dir := range dirs {
+		for _, n := range names {
+			p := filepath.Join(dir, n)
+			if info, statErr := os.Stat(p); statErr == nil && !info.IsDir() {
+				return p
+			}
 		}
 	}
 	return ""

@@ -1035,6 +1035,12 @@ func (e *Engine) serverKeyForLang(langID string) string {
 	return e.lspLangToKey[strings.ToLower(strings.TrimSpace(langID))]
 }
 
+// LSPKeyForLanguage returns the canonical configured LSP routing key (e.g. "java",
+// "typescript", "python", "rust", "go") for a document LanguageID.
+func (e *Engine) LSPKeyForLanguage(langID string) string {
+	return e.serverKeyForLang(langID)
+}
+
 func (e *Engine) getLSPForLang(langID string) *lsp.Client {
 	return e.getLSPForLangInRoot(langID, e.rootDir)
 }

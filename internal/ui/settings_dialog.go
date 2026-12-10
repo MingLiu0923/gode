@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"path/filepath"
 	"sort"
@@ -1254,6 +1255,14 @@ func (a *App) settingsGoLSPPage(c *ui.Context, p theme.Palette) {
 
 	// Multi-language LSP live status & enable/disable dashboard
 	settingsCard(c, p, a.tr("多语言 LSP 路由（内置 Go / TS / Python / Rust / Java + 自定义）", "Multi-Language LSP Routing"), func() {
+		// Managed LSP directory hint banner
+		ui.Row(c.Key("lsp-managed-info")).Padding(7, 14).Gap(6).AlignItems(ui.Center).
+			Background(p.GroupBg.Alpha(0.55)).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+			theme.DrawIcon(c, theme.IconFolder, 11, p.TextDim)
+			ui.Textf(c, a.tr("托管目录：%s（一键安装隔离存放，不污染系统环境）", "Managed dir: %s (1-click installs are isolated here)"),
+				lsp.ManagedRootDir()).FontSize(10.5).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+		})
+
 		stateByKey := make(map[string]struct {
 			name      string
 			cmd       string
@@ -1272,14 +1281,22 @@ func (a *App) settingsGoLSPPage(c *ui.Context, p theme.Palette) {
 		}
 
 		type lspRowItem struct {
-			key      string
-			title    string
-			cmdLine  string
-			enabled  bool
-			isCustom bool
-			starting bool
-			status   string
-			dotCol   ui.Color
+			key        string
+			title      string
+			cmd        string
+			cmdLine    string
+			enabled    bool
+			installed  bool
+			managed    bool
+			canInstall bool
+			installTip string
+			installing bool
+			installMsg string
+			installErr string
+			isCustom   bool
+			starting   bool
+			status     string
+			dotCol     ui.Color
 		}
 		var rows []lspRowItem
 		builtinKeys := make(map[string]bool)
@@ -1300,13 +1317,27 @@ func (a *App) settingsGoLSPPage(c *ui.Context, p theme.Palette) {
 				installed = lsp.ResolveBinary(cmd) != ""
 				status = "idle"
 			}
+			// Re-check live binary resolution in case a managed install just finished.
+			if !installed && lsp.ResolveBinary(cmd) != "" {
+				installed = true
+			}
+			managed := lsp.IsManagedBinary(cmd)
+			instRun, instMsg, _, instErr := a.lspInstallSnapshot(pr.LanguageID)
 			cmdLine := strings.TrimSpace(cmd + " " + strings.Join(args, " "))
 			if enabled && !installed && status == "idle" {
 				status = a.tr("未检测到 ", "Missing ") + cmd
 			}
 			dotCol := p.TextDim
 			starting := false
-			if !enabled {
+			if instRun {
+				dotCol = p.Accent
+				starting = true
+				if instMsg != "" {
+					status = instMsg
+				} else {
+					status = a.tr("正在安装…", "Installing…")
+				}
+			} else if !enabled {
 				dotCol = p.TextDim
 			} else if strings.Contains(status, "ready") {
 				dotCol = p.Success
@@ -1316,14 +1347,24 @@ func (a *App) settingsGoLSPPage(c *ui.Context, p theme.Palette) {
 			} else if !installed || strings.Contains(status, "unavailable") || strings.Contains(status, "not installed") {
 				dotCol = p.Error
 			}
+			installTip := a.tr(pr.Install.SummaryZh, pr.Install.SummaryEn)
+			canInstall := pr.Install.Supported && (!hasOv || strings.TrimSpace(ov.Command) == "")
 			rows = append(rows, lspRowItem{
-				key:      pr.LanguageID,
-				title:    pr.DisplayName,
-				cmdLine:  cmdLine,
-				enabled:  enabled,
-				starting: starting,
-				status:   status,
-				dotCol:   dotCol,
+				key:        pr.LanguageID,
+				title:      pr.DisplayName,
+				cmd:        cmd,
+				cmdLine:    cmdLine,
+				enabled:    enabled,
+				installed:  installed,
+				managed:    managed,
+				canInstall: canInstall,
+				installTip: installTip,
+				installing: instRun,
+				installMsg: instMsg,
+				installErr: instErr,
+				starting:   starting,
+				status:     status,
+				dotCol:     dotCol,
 			})
 		}
 
@@ -1358,72 +1399,115 @@ func (a *App) settingsGoLSPPage(c *ui.Context, p theme.Palette) {
 				dotCol = p.Error
 			}
 			rows = append(rows, lspRowItem{
-				key:      k,
-				title:    strings.ToUpper(k) + a.tr(" (自定义)", " (Custom)"),
-				cmdLine:  strings.TrimSpace(cmd + " " + strings.Join(args, " ")),
-				enabled:  enabled,
-				isCustom: true,
-				starting: starting,
-				status:   status,
-				dotCol:   dotCol,
+				key:       k,
+				title:     strings.ToUpper(k) + a.tr(" (自定义)", " (Custom)"),
+				cmd:       cmd,
+				cmdLine:   strings.TrimSpace(cmd + " " + strings.Join(args, " ")),
+				enabled:   enabled,
+				installed: installed,
+				isCustom:  true,
+				starting:  starting,
+				status:    status,
+				dotCol:    dotCol,
 			})
 		}
 
 		for i, item := range rows {
 			it := item
-			row := ui.Row(c.Key("lsprow:"+it.key)).Padding(9, 14).Gap(8).AlignItems(ui.Center)
+			wrap := ui.Column(c.Key("lsprow:" + it.key)).FillWidth()
 			if i < len(rows)-1 {
-				row.BorderWidth(0, 0, 1, 0).BorderColor(p.Border)
+				wrap.BorderWidth(0, 0, 1, 0).BorderColor(p.Border)
 			}
-			row.Children(func() {
-				if it.starting {
-					wincSpinner(c, 10, p.Warning)
-				} else {
-					ui.Box(c).Width(7).Height(7).Radius(3.5).Background(it.dotCol)
-				}
-				ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-					ui.Text(c, it.title).FontSize(12).Bold().TextColor(p.Text)
-					ui.Text(c, it.cmdLine).FontSize(10.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
-				})
-				ui.Text(c, it.status).FontSize(10.5).TextColor(it.dotCol).MaxWidth(140).SingleLine().Ellipsis("…")
-				if it.enabled {
-					if wincPillBtn(c, p, "lsp-start:"+it.key, a.tr("启动", "Start"), false) {
-						key := it.key
-						go func() {
-							ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-							defer cancel()
-							err := a.eng.StartLSPByKey(ctx, key)
-							if a.win != nil {
-								a.win.Update(func() {
-									if err != nil {
-										a.statusMsg = fmt.Sprintf("启动 %s LSP 失败: %v", key, err)
-									} else {
-										a.statusMsg = fmt.Sprintf("已启动 %s LSP", key)
-									}
+			wrap.Children(func() {
+				ui.Row(c).Padding(9, 14).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
+					if it.starting {
+						spCol := p.Warning
+						if it.installing {
+							spCol = p.Accent
+						}
+						wincSpinner(c, 10, spCol)
+					} else {
+						ui.Box(c).Width(7).Height(7).Radius(3.5).Background(it.dotCol)
+					}
+					ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+							ui.Text(c, it.title).FontSize(12).Bold().TextColor(p.Text).SingleLine()
+							if it.managed {
+								ui.Row(c).Height(16).Padding(0, 5).Center().Radius(3).Background(p.Accent.Alpha(0.14)).Shrink(0).Children(func() {
+									ui.Text(c, a.tr("托管", "Managed")).FontSize(9.5).Bold().TextColor(p.Accent).SingleLine()
 								})
 							}
-						}()
+						})
+						ui.Text(c, it.cmdLine).FontSize(10.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
+					})
+					ui.Text(c, it.status).FontSize(10.5).TextColor(it.dotCol).MaxWidth(165).SingleLine().Ellipsis("…")
+
+					if it.installing {
+						if wincPillBtn(c, p, "lsp-cancel:"+it.key, a.tr("取消", "Cancel"), false) {
+							a.cancelManagedLSPInstall(it.key)
+						}
+					} else if !it.installed && it.canInstall {
+						installBtn := ui.Row(c.Key("lsp-install:"+it.key)).Height(24).Padding(0, 10).Center().
+							Radius(5).Background(p.Accent).Shrink(0).Cursor(ui.CursorPointer).Tooltip(it.installTip)
+						if installBtn.Hovered() {
+							installBtn.Background(p.Accent.Alpha(0.86))
+						}
+						installBtn.Children(func() {
+							ui.Text(c, a.tr("一键安装", "Install")).FontSize(11).Bold().TextColor(p.OnAccent).SingleLine()
+						})
+						if installBtn.Clicked() {
+							a.startManagedLSPInstall(it.key)
+						}
+					} else if it.enabled {
+						if wincPillBtn(c, p, "lsp-start:"+it.key, a.tr("启动", "Start"), false) {
+							key := it.key
+							go func() {
+								ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+								defer cancel()
+								err := a.eng.StartLSPByKey(ctx, key)
+								if a.win != nil {
+									a.win.Update(func() {
+										if err != nil {
+											a.statusMsg = fmt.Sprintf("启动 %s LSP 失败: %v", key, err)
+										} else {
+											a.statusMsg = fmt.Sprintf("已启动 %s LSP", key)
+										}
+									})
+								}
+							}()
+						}
+						if it.managed {
+							if wincIconBtn(c, p, "lsp-uninst:"+it.key, theme.IconClose, 20, false, false, a.tr("卸载 Gode 托管版本", "Uninstall Gode-Managed Server")) {
+								a.uninstallManagedLSP(it.key)
+							}
+						}
 					}
-				}
-				toggleLbl := a.tr("禁用", "Disable")
-				if !it.enabled {
-					toggleLbl = a.tr("启用", "Enable")
-				}
-				if wincPillBtn(c, p, "lsp-tog:"+it.key, toggleLbl, false) {
-					if a.cfg.LSPServers == nil {
-						a.cfg.LSPServers = map[string]config.LSPServerSetting{}
+					toggleLbl := a.tr("禁用", "Disable")
+					if !it.enabled {
+						toggleLbl = a.tr("启用", "Enable")
 					}
-					ov := a.cfg.LSPServers[it.key]
-					next := !it.enabled
-					ov.Enabled = &next
-					a.cfg.LSPServers[it.key] = ov
-					a.persistSettings()
-				}
-				if it.isCustom {
-					if wincIconBtn(c, p, "lsp-del:"+it.key, theme.IconClose, 20, false, false, a.tr("删除自定义 LSP", "Delete Custom LSP")) {
-						delete(a.cfg.LSPServers, it.key)
+					if wincPillBtn(c, p, "lsp-tog:"+it.key, toggleLbl, false) {
+						if a.cfg.LSPServers == nil {
+							a.cfg.LSPServers = map[string]config.LSPServerSetting{}
+						}
+						ov := a.cfg.LSPServers[it.key]
+						next := !it.enabled
+						ov.Enabled = &next
+						a.cfg.LSPServers[it.key] = ov
 						a.persistSettings()
 					}
+					if it.isCustom {
+						if wincIconBtn(c, p, "lsp-del:"+it.key, theme.IconClose, 20, false, false, a.tr("删除自定义 LSP", "Delete Custom LSP")) {
+							delete(a.cfg.LSPServers, it.key)
+							a.persistSettings()
+						}
+					}
+				})
+				if !it.installing && it.installErr != "" {
+					ui.Row(c.Key("lsperr:"+it.key)).Padding(0, 14, 8, 29).FillWidth().Children(func() {
+						ui.Textf(c, a.tr("安装失败：%s", "Install failed: %s"), it.installErr).
+							FontSize(10.5).TextColor(p.Error).Grow(1).Wrap()
+					})
 				}
 			})
 		}
@@ -1479,6 +1563,174 @@ func (a *App) settingsGoLSPPage(c *ui.Context, p theme.Palette) {
 			}
 		})
 	})
+}
+
+type lspInstallTask struct {
+	running bool
+	stage   string
+	message string
+	percent float32
+	err     string
+	cancel  context.CancelFunc
+}
+
+func (a *App) lspInstallSnapshot(langKey string) (running bool, msg string, pct float32, errStr string) {
+	a.lspInstallMu.Lock()
+	defer a.lspInstallMu.Unlock()
+	t := a.lspInstalls[langKey]
+	if t == nil {
+		return false, "", 0, ""
+	}
+	return t.running, t.message, t.percent, t.err
+}
+
+func (a *App) startManagedLSPInstall(langKey string) {
+	langKey = strings.ToLower(strings.TrimSpace(langKey))
+	if langKey == "" {
+		return
+	}
+	a.lspInstallMu.Lock()
+	if a.lspInstalls == nil {
+		a.lspInstalls = make(map[string]*lspInstallTask)
+	}
+	if cur := a.lspInstalls[langKey]; cur != nil && cur.running {
+		a.lspInstallMu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+	task := &lspInstallTask{
+		running: true,
+		stage:   "checking",
+		message: a.tr("准备安装…", "Preparing install…"),
+		percent: -1,
+		cancel:  cancel,
+	}
+	a.lspInstalls[langKey] = task
+	installFn := a.lspInstallFunc
+	if installFn == nil {
+		installFn = lsp.InstallServer
+	}
+	a.lspInstallMu.Unlock()
+
+	if a.eng != nil {
+		a.eng.Log("info", "LSP Installer", fmt.Sprintf("开始安装 %s 语言服务器到托管目录", langKey), lsp.ManagedRootDir())
+	}
+
+	go func() {
+		defer cancel()
+		res, err := installFn(ctx, langKey, func(prog lsp.InstallProgress) {
+			a.lspInstallMu.Lock()
+			if cur := a.lspInstalls[langKey]; cur == task {
+				cur.stage = prog.Stage
+				cur.message = prog.Message
+				cur.percent = prog.Percent
+			}
+			a.lspInstallMu.Unlock()
+			if a.win != nil {
+				a.win.Update(func() {})
+			}
+		})
+
+		finish := func() {
+			a.lspInstallMu.Lock()
+			if cur := a.lspInstalls[langKey]; cur == task {
+				cur.running = false
+				cur.cancel = nil
+				if err != nil {
+					if errors.Is(err, context.Canceled) {
+						cur.err = ""
+						cur.message = a.tr("已取消安装", "Install cancelled")
+					} else {
+						cur.err = err.Error()
+						cur.message = ""
+					}
+				} else {
+					cur.err = ""
+					cur.percent = 1
+					cur.message = a.tr("已安装", "Installed")
+				}
+			}
+			a.lspInstallMu.Unlock()
+
+			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					a.statusMsg = fmt.Sprintf(a.tr("已取消安装 %s 语言服务器", "Cancelled %s LSP install"), langKey)
+					return
+				}
+				if a.eng != nil {
+					a.eng.Log("error", "LSP Installer", fmt.Sprintf("安装 %s 语言服务器失败", langKey), err.Error())
+				}
+				a.statusMsg = fmt.Sprintf(a.tr("安装 %s LSP 失败: %v", "Failed to install %s LSP: %v"), langKey, err)
+				a.notifyToast(a.tr("LSP 安装失败", "LSP Install Failed"), err.Error(), "error")
+				return
+			}
+
+			// Reload LSP configs so Engine picks up the newly installed managed binary immediately.
+			if a.eng != nil {
+				a.eng.ConfigureLSPs(a.cfg.BuildLSPConfigs())
+				detail := res.BinaryPath
+				if res.RuntimeInfo != "" {
+					detail += " (" + res.RuntimeInfo + ")"
+				}
+				a.eng.Log("info", "LSP Installer", fmt.Sprintf("已安装 %s 语言服务器 (%s)", langKey, res.BinaryName), detail)
+			}
+			a.statusMsg = fmt.Sprintf(a.tr("已安装 %s (%s)，正在启动…", "Installed %s (%s), starting…"), langKey, res.BinaryName)
+			a.notifyToast(a.tr("语言服务器安装成功", "LSP Installed"), fmt.Sprintf("%s (%s)", langKey, res.BinaryName), "success")
+
+			// Auto-start the newly installed LSP in the background if enabled.
+			if a.eng != nil {
+				ov, hasOv := a.cfg.LSPServers[langKey]
+				if !hasOv || ov.Enabled == nil || *ov.Enabled {
+					go func() {
+						startCtx, startCancel := context.WithTimeout(context.Background(), 90*time.Second)
+						defer startCancel()
+						startErr := a.eng.StartLSPByKey(startCtx, langKey)
+						applyStart := func() {
+							if startErr != nil {
+								a.statusMsg = fmt.Sprintf(a.tr("启动 %s LSP 失败: %v", "Start %s LSP failed: %v"), langKey, startErr)
+							} else {
+								a.statusMsg = fmt.Sprintf(a.tr("已安装并启动 %s 语言服务器", "Installed & started %s LSP"), langKey)
+							}
+						}
+						if a.win != nil {
+							a.win.Update(applyStart)
+						} else {
+							applyStart()
+						}
+					}()
+				}
+			}
+		}
+
+		if a.win != nil {
+			a.win.Update(finish)
+		} else {
+			finish()
+		}
+	}()
+}
+
+func (a *App) cancelManagedLSPInstall(langKey string) {
+	a.lspInstallMu.Lock()
+	if cur := a.lspInstalls[langKey]; cur != nil && cur.cancel != nil {
+		cur.cancel()
+	}
+	a.lspInstallMu.Unlock()
+}
+
+func (a *App) uninstallManagedLSP(langKey string) {
+	if err := lsp.UninstallManagedServer(langKey); err != nil {
+		a.statusMsg = fmt.Sprintf(a.tr("卸载 %s 托管 LSP 失败: %v", "Uninstall managed %s LSP failed: %v"), langKey, err)
+		return
+	}
+	a.lspInstallMu.Lock()
+	delete(a.lspInstalls, langKey)
+	a.lspInstallMu.Unlock()
+	if a.eng != nil {
+		a.eng.ConfigureLSPs(a.cfg.BuildLSPConfigs())
+		a.eng.Log("info", "LSP Installer", fmt.Sprintf("已卸载 Gode 托管的 %s 语言服务器", langKey), "")
+	}
+	a.statusMsg = fmt.Sprintf(a.tr("已卸载托管版 %s 语言服务器", "Uninstalled managed %s LSP"), langKey)
 }
 
 func (a *App) settingsGitPage(c *ui.Context, p theme.Palette) {

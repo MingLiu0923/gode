@@ -13,6 +13,7 @@ import (
 
 	"gode/internal/git"
 	"gode/internal/keymap"
+	"gode/internal/lsp"
 	"gode/internal/theme"
 )
 
@@ -449,26 +450,38 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				lspName := ""
 				lspStat := ""
 				lspProgress := ""
+				lspLangKey := ""
 				if tab != nil && tab.doc != nil {
 					lspName, lspStat = a.eng.LSPStatusForDoc(tab.doc)
 					lspProgress = a.eng.LSPProgressForDoc(tab.doc)
+					lspLangKey = a.eng.LSPKeyForLanguage(tab.doc.LanguageID)
 				} else {
 					lspName, lspStat = a.eng.LSPStatusForLanguage("go")
 					lspProgress = a.eng.LSPProgressForLanguage("go")
+					lspLangKey = "go"
 				}
-				if lspName != "" && lspStat != "" && lspStat != "idle" {
-					lspBusy := strings.Contains(lspStat, "start") || strings.Contains(lspStat, "index") || lspProgress != ""
+				instRun, instMsg, _, _ := a.lspInstallSnapshot(lspLangKey)
+				_, canInstall := lsp.PresetInstallSpec(lspLangKey)
+				isMissing := strings.Contains(lspStat, "not installed")
+				if (lspName != "" && lspStat != "" && lspStat != "idle") || instRun {
+					lspBusy := instRun || strings.Contains(lspStat, "start") || strings.Contains(lspStat, "index") || lspProgress != ""
 					lspDot := p.TextDim
-					if strings.Contains(lspStat, "ready") || strings.Contains(lspStat, "connected") {
+					if instRun {
+						lspDot = p.Accent
+					} else if strings.Contains(lspStat, "ready") || strings.Contains(lspStat, "connected") {
 						lspDot = p.Success
 					} else if lspBusy {
 						lspDot = p.Warning
-					} else if strings.Contains(lspStat, "err") || strings.Contains(lspStat, "fail") || strings.Contains(lspStat, "unavailable") || strings.Contains(lspStat, "not installed") {
+					} else if strings.Contains(lspStat, "err") || strings.Contains(lspStat, "fail") || strings.Contains(lspStat, "unavailable") || isMissing {
 						lspDot = p.Error
 					}
 					lspTip := fmt.Sprintf("%s · %s", lspName, lspStat)
-					if lspProgress != "" {
+					if instRun {
+						lspTip = fmt.Sprintf(a.tr("正在安装 %s：%s", "Installing %s: %s"), lspName, instMsg)
+					} else if lspProgress != "" {
 						lspTip = fmt.Sprintf("%s · %s (%s)", lspName, lspStat, lspProgress)
+					} else if isMissing && canInstall {
+						lspTip = fmt.Sprintf(a.tr("%s 未安装 · 点击打开设置一键安装（或右键直接安装）", "%s not installed · Click to open settings or right-click to install"), lspName)
 					}
 					lspBtn := ui.Row(c.Key("sb-lsp")).Height(26).Padding(0, 7).Gap(6).AlignItems(ui.Center).
 						Shrink(0).Radius(5).Cursor(ui.CursorPointer).Transition(theme.HoverTransition()).
@@ -482,12 +495,24 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 						} else {
 							ui.Box(c).Width(7).Height(7).Radius(3.5).Shrink(0).Background(lspDot)
 						}
-						ui.Text(c, lspName).FontSize(12.5).TextColor(p.TextMuted).SingleLine()
+						label := lspName
+						if instRun {
+							label = a.tr("安装 ", "Installing ") + lspName + "…"
+						} else if isMissing && canInstall {
+							label = lspName + a.tr(" · 未安装", " · Missing")
+						}
+						ui.Text(c, label).FontSize(12.5).TextColor(p.TextMuted).SingleLine()
 					})
 					if lspBtn.Clicked() {
 						a.openSettings("lsp")
 					}
 					lspBtn.ContextMenu(func(m *ui.Menu) {
+						if isMissing && canInstall && !instRun {
+							if m.Item(fmt.Sprintf(a.tr("一键安装 %s 到 Gode 托管目录", "Install %s into Gode Managed Dir"), lspName)).Chosen() {
+								a.startManagedLSPInstall(lspLangKey)
+							}
+							m.Separator()
+						}
 						if m.Item(a.tr("查看 LSP 与跳转日志", "View LSP & Navigation Logs")).Chosen() {
 							a.openLogsPanel("lsp")
 						}
