@@ -60,21 +60,10 @@ import sys
 
 manifest_path, plist_path = sys.argv[1:]
 with open(manifest_path, encoding="utf-8") as manifest:
-    associations = json.load(manifest).get("fileAssociations", [])
+    types = json.load(manifest)["macos"]["infoPlist"]["CFBundleDocumentTypes"]
 with open(plist_path, "rb") as plist:
     info = plistlib.load(plist)
-docs = []
-for association in associations:
-    doc = {
-        "CFBundleTypeExtensions": association["ext"],
-        "CFBundleTypeName": association.get("name") or association["ext"][0].upper() + " file",
-        "CFBundleTypeRole": association.get("role") or "Editor",
-        "LSHandlerRank": "Default",
-    }
-    if association.get("mimeType"):
-        doc["CFBundleTypeMIMETypes"] = [association["mimeType"]]
-    docs.append(doc)
-info["CFBundleDocumentTypes"] = docs
+info["CFBundleDocumentTypes"] = types
 with open(plist_path, "wb") as plist:
     plistlib.dump(info, plist)
 PYPLIST

@@ -10,15 +10,25 @@ import (
 func OpenFileInExistingWindow(path string, looseFile bool) bool {
 	winRegMu.Lock()
 	apps := make([]*App, 0, len(windowOrder))
+	var focused *App
 	for _, w := range windowOrder {
-		apps = append(apps, windowApps[w])
+		app := liveWindowAppLocked(w)
+		if app == nil {
+			continue
+		}
+		apps = append(apps, app)
+		if w == lastFocusedWin {
+			focused = app
+		}
 	}
-	focused := windowApps[lastFocusedWin]
 	winRegMu.Unlock()
 
 	app, document := documentWindow(path, apps, focused)
-	if app == nil && looseFile {
+	if app == nil && looseFile && len(apps) > 0 {
 		app, document = focused, path
+		if app == nil {
+			app = apps[len(apps)-1]
+		}
 	}
 	if app == nil {
 		return false

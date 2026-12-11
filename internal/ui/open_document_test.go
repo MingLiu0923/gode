@@ -89,27 +89,32 @@ func TestDocumentWindowUsesMountedSpellingForFileAliases(t *testing.T) {
 	}
 }
 
+func useDocumentWindows(t *testing.T, order []*mygo.Window, apps map[*mygo.Window]*App, focus func(*mygo.Window)) {
+	t.Helper()
+	prevFocus, prevDisabled := focusWindowFunc, windowSessionDisabled.Swap(true)
+	focusWindowFunc = focus
+	winRegMu.Lock()
+	oldApps, oldOrder, oldFocused := windowApps, windowOrder, lastFocusedWin
+	windowApps, windowOrder, lastFocusedWin = apps, order, nil
+	winRegMu.Unlock()
+	t.Cleanup(func() {
+		winRegMu.Lock()
+		windowApps, windowOrder, lastFocusedWin = oldApps, oldOrder, oldFocused
+		winRegMu.Unlock()
+		focusWindowFunc = prevFocus
+		windowSessionDisabled.Store(prevDisabled)
+	})
+}
+
 func TestOpenFileInExistingWindowKeepsEditedTab(t *testing.T) {
 	app, root := newMediaTestApp(t, nil)
 	cleanupTestApp(t, app)
 	app.cfg.AutoSaveMode = "off"
 	win := &mygo.Window{}
 	app.win = win
-	lastFocus, prevDisabled := focusWindowFunc, windowSessionDisabled.Swap(true)
+	t.Cleanup(func() { app.win = nil })
 	var focused *mygo.Window
-	focusWindowFunc = func(w *mygo.Window) { focused = w }
-	winRegMu.Lock()
-	oldApps, oldOrder, oldFocused := windowApps, windowOrder, lastFocusedWin
-	windowApps, windowOrder, lastFocusedWin = map[*mygo.Window]*App{win: app}, []*mygo.Window{win}, nil
-	winRegMu.Unlock()
-	t.Cleanup(func() {
-		winRegMu.Lock()
-		windowApps, windowOrder, lastFocusedWin = oldApps, oldOrder, oldFocused
-		winRegMu.Unlock()
-		focusWindowFunc = lastFocus
-		windowSessionDisabled.Store(prevDisabled)
-		app.win = nil
-	})
+	useDocumentWindows(t, []*mygo.Window{win}, map[*mygo.Window]*App{win: app}, func(w *mygo.Window) { focused = w })
 
 	first, second := filepath.Join(root, "draft file.txt"), filepath.Join(root, "other.txt")
 	for _, path := range []string{first, second} {
@@ -176,5 +181,74 @@ func TestDocumentWindowRecognizesCaseAliasesOnInsensitiveVolumes(t *testing.T) {
 	owner, p := documentWindow(path, []*App{app}, nil)
 	if owner != app || p != filepath.Join(alias, "file.go") {
 		t.Fatalf("missed aliased root: %q", p)
+	}
+}
+
+func TestOpenFileInExistingWindowFallsBackToLastLiveWindow(t *testing.T) {
+	first, _ := newMediaTestApp(t, nil)
+	last, _ := newMediaTestApp(t, nil)
+	cleanupTestApp(t, first)
+	cleanupTestApp(t, last)
+	first.win, last.win = &mygo.Window{}, &mygo.Window{}
+	t.Cleanup(func() { first.win, last.win = nil, nil })
+	removed := documentTestWindow(t, t.TempDir()) // still registered while its window is being torn down
+	stale, empty, missing := &mygo.Window{}, &mygo.Window{}, &mygo.Window{}
+	var focused *mygo.Window
+	useDocumentWindows(t, []*mygo.Window{first.win, last.win, stale, missing, empty},
+		map[*mygo.Window]*App{first.win: first, last.win: last, stale: removed, empty: {win: empty}},
+		func(w *mygo.Window) { focused = w })
+	doc := filepath.Join(removed.eng.RootDir(), "notes.txt")
+	if err := os.WriteFile(doc, []byte("draft"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if FocusExistingWindow(removed.eng.RootDir()) {
+		t.Fatal("a closing window claimed a workspace directory")
+	}
+	if OpenFileInExistingWindow(doc, false) {
+		t.Fatal("a closing workspace claimed the document")
+	}
+	for _, focus := range []*mygo.Window{nil, stale, missing, empty} {
+		winRegMu.Lock()
+		lastFocusedWin = focus
+		winRegMu.Unlock()
+		focused = nil
+		if !OpenFileInExistingWindow(doc, true) || focused != last.win || last.activeAbs != doc {
+			t.Fatal("expected the most recently opened live window to show the loose file")
+		}
+	}
+	winRegMu.Lock()
+	lastFocusedWin = first.win
+	winRegMu.Unlock()
+	if !OpenFileInExistingWindow(doc, true) || focused != first.win || first.activeAbs != doc {
+		t.Fatal("a live focused window must retain priority")
+	}
+	first.win, last.win = nil, nil
+	if OpenFileInExistingWindow(doc, true) {
+		t.Fatal("loose file claimed with no live window")
+	}
+}
+
+type documentFocusRecorder struct {
+	minimized bool
+	actions   []string
+}
+
+func (w *documentFocusRecorder) IsMinimized() bool { return w.minimized }
+func (w *documentFocusRecorder) Restore() {
+	w.actions = append(w.actions, "restore")
+	w.minimized = false
+}
+func (w *documentFocusRecorder) Focus() { w.actions = append(w.actions, "focus") }
+
+func TestRestoreAndFocusOnlyRestoresMinimizedWindow(t *testing.T) {
+	w := &documentFocusRecorder{minimized: true}
+	restoreAndFocus(w)
+	if !slices.Equal(w.actions, []string{"restore", "focus"}) {
+		t.Fatalf("minimized window: %v", w.actions)
+	}
+	w.actions = nil
+	restoreAndFocus(w)
+	if !slices.Equal(w.actions, []string{"focus"}) {
+		t.Fatalf("visible window: %v", w.actions)
 	}
 }

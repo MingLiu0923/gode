@@ -843,22 +843,7 @@ func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []s
 		}
 	}
 	openDocument := func(path string) {
-		info, err := os.Stat(path)
-		if err != nil {
-			log.Printf("open document %q: %v", path, err)
-			return
-		}
-		if !info.Mode().IsRegular() {
-			return
-		}
-		root := nearestProjectRoot(filepath.Dir(path))
-		if godeui.OpenFileInExistingWindow(path, root == "") {
-			return
-		}
-		if root == "" {
-			root = resolveDefaultGUIWorkspace("/", config.Load(config.DefaultPath()))
-		}
-		openWindow(root, path)
+		openFinderItem(path, openExtraWindow, openWindow)
 	}
 
 	primaryRT, mcpLabel, err := initWindowRuntime(rootDir, mcpReg)
