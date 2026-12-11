@@ -46,7 +46,7 @@ func readScheduleJSON(path string, dst any) error {
 		return err
 	}
 	if !info.Mode().IsRegular() {
-		return fmt.Errorf("not a regular schedule file: %s", path)
+		return scheduleErrorf("not a regular schedule file: %s", "定时任务文件 %s 不是普通文件", path)
 	}
 	f, err := os.Open(path)
 	if err != nil {
@@ -57,6 +57,9 @@ func readScheduleJSON(path string, dst any) error {
 }
 
 func (s *ScheduleSources) claudePrompt(id, path string) string {
+	if s.claudeHome == "" {
+		return ""
+	}
 	base := filepath.Join(s.claudeHome, "scheduled-tasks")
 	if path == "" {
 		if filepath.Base(id) != id || !filepath.IsLocal(id) {
@@ -96,7 +99,7 @@ func (s *ScheduleSources) claudePrompt(id, path string) string {
 }
 
 func (s *ScheduleSources) claudeLiveSessions() map[string]bool {
-	files, _ := filepath.Glob(filepath.Join(s.claudeHome, "sessions", "*.json"))
+	files, _ := sourceMatches(s.claudeHome, "sessions/*.json")
 	live := make(map[string]bool)
 	for _, f := range files {
 		var session struct {
@@ -189,7 +192,7 @@ func (s *ScheduleSources) scanClaude(ctx context.Context) ([]ExternalSchedule, e
 	accounts := make(map[string]bool)
 	for _, name := range []string{"claude-code-sessions", "scheduled-task-grants"} {
 		base := filepath.Join(s.desktop, name)
-		dirs, _ := filepath.Glob(filepath.Join(base, "*", "*"))
+		dirs, _ := sourceMatches(s.desktop, name+"/*/*")
 		for _, dir := range dirs {
 			if info, err := os.Lstat(dir); err == nil && info.IsDir() {
 				account, _ := filepath.Rel(base, dir)
@@ -261,6 +264,9 @@ func (s *ScheduleSources) scanClaude(ctx context.Context) ([]ExternalSchedule, e
 	}
 	// Some installations retain only the dedicated scheduled skill after losing
 	// the desktop registry. Do not search the general-purpose skills directory.
+	if s.claudeHome == "" {
+		return items, errors.Join(errs...)
+	}
 	dir := filepath.Join(s.claudeHome, "scheduled-tasks")
 	entries, err := os.ReadDir(dir)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {

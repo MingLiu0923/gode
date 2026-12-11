@@ -202,7 +202,7 @@ func TestScheduledACPNativeEscalationAndPermanentGrantsAreDenied(t *testing.T) {
 
 func TestACPResumeKeepsWorkspaceAndScheduleTransport(t *testing.T) {
 	const token = "fixture-gateway-token"
-	for _, kind := range []string{"interactive", "legacy", "dedicated"} {
+	for _, kind := range []string{"interactive", "dedicated"} {
 		t.Run(kind, func(t *testing.T) {
 			root := t.TempDir()
 			trace := filepath.Join(t.TempDir(), "acp.jsonl")
@@ -213,9 +213,6 @@ func TestACPResumeKeepsWorkspaceAndScheduleTransport(t *testing.T) {
 			req := TurnRequest{SessionID: "resuming", CLISessionID: "previous-cli-session", PrimaryRoot: root}
 			want := "http"
 			switch kind {
-			case "legacy":
-				req.legacyScheduledMCP = true
-				want = "stdio"
 			case "dedicated":
 				req.requireMCPAttach = true
 				req.mcpAttachRoot = filepath.Join(t.TempDir(), "endpoint")
@@ -241,9 +238,9 @@ func TestACPResumeKeepsWorkspaceAndScheduleTransport(t *testing.T) {
 				t.Fatal("resume lost the task endpoint")
 			}
 			other := req
-			other.legacyScheduledMCP = !req.legacyScheduledMCP
+			other.requireMCPAttach = !req.requireMCPAttach
 			if proc.matchesWorkspace(other) {
-				t.Fatal("running session shared across interactive and legacy policies")
+				t.Fatal("running session shared across interactive and scheduled policies")
 			}
 		})
 	}

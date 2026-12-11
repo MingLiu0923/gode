@@ -126,10 +126,14 @@ func TestManagerFinalizesOnlyInteractiveScheduleProposals(t *testing.T) {
 			root := t.TempDir()
 			s := NewDraftSession(root, b.ID(), b.Kind(), "model-A", ModePlan, ApprovalReview)
 			var done chan error
+			var env *scheduledEnvironment
 			if tc.scheduled {
+				eng := testWorktreeEngine(t)
+				env = &scheduledEnvironment{service: newWorkspaceTaskService(eng, manager.broker, TurnRequest{schedulePermission: ScheduleReadOnly}), permission: ScheduleReadOnly}
+				defer env.close()
 				done = make(chan error, 1)
 			}
-			if err := manager.sendPrompt(context.Background(), s, b.ID(), "创建一条任务", nil, false, done, nil); err != nil {
+			if err := manager.sendPrompt(context.Background(), s, b.ID(), "创建一条任务", nil, false, done, env); err != nil {
 				t.Fatal(err)
 			}
 			if req := <-reqs; req.interactiveAt.IsZero() != tc.scheduled {

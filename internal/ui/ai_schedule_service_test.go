@@ -84,3 +84,15 @@ func TestImportedRunningIndicatorClearsAfterSourceRemovesRecord(t *testing.T) {
 		t.Fatalf("stale indicator or lost history: %+v", app.ai.schedules.runs)
 	}
 }
+
+func (a *App) readAISchedules() ([]ai.ScheduledTask, []ai.ScheduledRun, error) {
+	return a.workspaceScheduleStore().store.Snapshot()
+}
+
+func (s *workspaceSchedules) syncSources(inspect bool) ([]ai.ExternalSchedule, error) {
+	tasks, runs, err := s.store.Snapshot()
+	if err != nil {
+		return nil, err
+	}
+	return s.syncSourceItems(inspect, tasks, runs)
+}

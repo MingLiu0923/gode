@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"syscall"
 	"time"
 
 	"gode/internal/dap"
@@ -36,6 +37,38 @@ func SocketPath(rootDir string) string {
 	return filepath.Join(dir, fmt.Sprintf("gode-%s.sock", hex.EncodeToString(sum[:6])))
 }
 
+// RemoveStaleSocket removes only an abandoned Unix socket belonging to this
+// identity; retain live listeners and unrelated files at the same path.
+func RemoveStaleSocket(rootDir string) error {
+	path := SocketPath(rootDir)
+	info, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || info.Mode()&os.ModeSocket == 0 {
+		return err
+	}
+	conn, err := net.DialTimeout("unix", path, 200*time.Millisecond)
+	if err == nil {
+		_ = conn.Close()
+		return nil
+	}
+	if !errors.Is(err, syscall.ECONNREFUSED) {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	latest, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil || !os.SameFile(info, latest) {
+		return err
+	}
+	return os.Remove(path)
+}
+
 type rpcRequest struct {
 	Method string          `json:"method"`
 	Params json.RawMessage `json:"params,omitempty"`
@@ -49,6 +82,7 @@ type rpcResponse struct {
 // Server exposes an engine.Service over a local Unix domain socket so external
 // `gode --mcp` processes can attach directly to a running GUI instance.
 type Server struct {
+	cancel   context.CancelFunc
 	sockPath string
 	listener net.Listener
 	httpSrv  *http.Server
@@ -58,13 +92,8 @@ type Server struct {
 // Listen starts an IPC server bound to the workspace's Unix socket.
 func Listen(rootDir string, svc engine.Service) (*Server, error) {
 	sock := SocketPath(rootDir)
-	// Remove stale socket if no live server answers.
-	if _, err := os.Stat(sock); err == nil {
-		if c, dialErr := Dial(rootDir); dialErr == nil {
-			_ = c.Close()
-			return nil, fmt.Errorf("another gode GUI instance is already serving %s", rootDir)
-		}
-		_ = os.Remove(sock)
+	if err := RemoveStaleSocket(rootDir); err != nil {
+		return nil, fmt.Errorf("check Unix socket %s: %w", sock, err)
 	}
 
 	ln, err := net.Listen("unix", sock)
@@ -86,7 +115,9 @@ func Listen(rootDir string, svc engine.Service) (*Server, error) {
 	})
 	mux.HandleFunc("/rpc", s.handleRPC)
 
-	s.httpSrv = &http.Server{Handler: mux}
+	life, cancel := context.WithCancel(context.Background())
+	s.cancel = cancel
+	s.httpSrv = &http.Server{Handler: mux, BaseContext: func(net.Listener) context.Context { return life }}
 	go func() {
 		_ = s.httpSrv.Serve(ln)
 	}()
@@ -96,13 +127,20 @@ func Listen(rootDir string, svc engine.Service) (*Server, error) {
 // SocketPath returns the active socket path.
 func (s *Server) SocketPath() string { return s.sockPath }
 
+// StopAccepting releases the public workspace address immediately, while
+// existing RPCs can still drain. A reopened window can then bind the same key.
+func (s *Server) StopAccepting() { _ = s.listener.Close() }
+
 // Close shuts down the IPC server and removes the socket file.
 func (s *Server) Close() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
+	s.cancel()
 	err := s.httpSrv.Shutdown(ctx)
-	_ = os.Remove(s.sockPath)
-	return err
+	if err != nil && !errors.Is(err, net.ErrClosed) {
+		return errors.Join(err, s.httpSrv.Close())
+	}
+	return nil // net.UnixListener removes its own socket on Close.
 }
 
 func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
@@ -439,6 +477,16 @@ type Client struct {
 
 // Dial attempts to connect to a running GUI instance for rootDir.
 func Dial(rootDir string) (*Client, error) {
+	return dial(context.Background(), rootDir, 150*time.Second)
+}
+
+// DialAttached keeps the initial health check bounded. Individual calls use
+// their MCP request context, including while a human is reviewing an approval.
+func DialAttached(ctx context.Context, rootDir string) (*Client, error) {
+	return dial(ctx, rootDir, 0)
+}
+
+func dial(ctx context.Context, rootDir string, timeout time.Duration) (*Client, error) {
 	sock := SocketPath(rootDir)
 	tr := &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
@@ -448,9 +496,9 @@ func Dial(rootDir string) (*Client, error) {
 	}
 	cli := &Client{
 		sockPath: sock,
-		httpCli:  &http.Client{Transport: tr, Timeout: 150 * time.Second},
+		httpCli:  &http.Client{Transport: tr, Timeout: timeout},
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	ctx, cancel := context.WithTimeout(ctx, 500*time.Millisecond)
 	defer cancel()
 	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix/health", nil)
 	resp, err := cli.httpCli.Do(req)

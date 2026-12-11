@@ -217,6 +217,49 @@ func TestScheduledStoreLocalCalendarAcrossDST(t *testing.T) {
 	}
 }
 
+func TestRecurringSlotsMidnightDSTAndDifferentAnchorZone(t *testing.T) {
+	havana, err := time.LoadLocation("America/Havana")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The clocks jumped directly from March 7 23:59 to March 8 01:00.
+	date := func(day, hour, minute int) time.Time {
+		return time.Date(2026, time.March, day, hour, minute, 0, 0, havana)
+	}
+	task := ScheduledTask{FirstAt: date(5, 0, 30), Frequency: ScheduleDaily}
+	for _, tc := range []struct{ now, prev, next time.Time }{
+		{date(7, 23, 45), date(7, 0, 30), date(8, 1, 30)},
+		{date(8, 1, 15), date(7, 0, 30), date(8, 1, 30)},
+		{date(8, 1, 30), date(8, 1, 30), date(9, 0, 30)},
+	} {
+		previous, next := recurringSlots(task, tc.now, havana)
+		if !previous.Equal(tc.prev) || !next.Equal(tc.next) || !next.After(tc.now) {
+			t.Errorf("at %v: slots %v / %v, want %v / %v", tc.now, previous, next, tc.prev, tc.next)
+		}
+	}
+	task.Frequency = ScheduleWeekly
+	task.FirstAt = date(1, 23, 30).UTC() // Monday in UTC, Sunday in Havana.
+	prev, next := recurringSlots(task, date(8, 23, 45), havana)
+	if !prev.Equal(date(8, 23, 30)) || !next.Equal(date(15, 23, 30)) {
+		t.Fatalf("weekly anchor was not converted into the schedule location: %v / %v", prev, next)
+	}
+}
+
+func TestIdleScheduledStoreDoesNotWriteTaskFile(t *testing.T) {
+	s := NewScheduledStore(t.TempDir(), t.TempDir())
+	now := time.Now()
+	if ok, err := s.AcquireRunner(now); !ok || err != nil {
+		t.Fatalf("acquire: %v %v", ok, err)
+	}
+	defer s.ReleaseRunner()
+	if _, run, err := s.ClaimDue(now); err != nil || run != nil {
+		t.Fatalf("claim: %v %v", run, err)
+	}
+	if _, err := os.Stat(filepath.Join(s.dir, "tasks.json")); !os.IsNotExist(err) {
+		t.Fatalf("idle workspace should not materialize tasks.json: %v", err)
+	}
+}
+
 func TestScheduledStoreExternalRefreshAfterDeleteAndLostLiveSignal(t *testing.T) {
 	store := NewScheduledStore(t.TempDir(), "root")
 	task := ScheduledTask{Source: "claude", ExternalID: "external", Name: "triage"}

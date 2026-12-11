@@ -11,33 +11,43 @@ import (
 	"gode/internal/theme"
 )
 
+func scheduleErrorText(err error) string {
+	return ai.ScheduleErrorText(err, UILocale() == "en")
+}
+
 const scheduleTimeLayout = "2006-01-02 15:04"
 
 type aiScheduleView struct {
-	page           string // default is the task list
-	dirty          bool
-	tasks          []ai.ScheduledTask
-	runs           []ai.ScheduledRun
-	running        []ai.ScheduledRun
-	form           ai.ScheduledTask
-	firstAt        string
-	settingsOpen   bool
-	settingsPicker string
-	settingsScroll ui.ScrollState
-	historyID      string // empty includes all tasks, including deleted tasks
-	historyLimit   int
-	transcriptID   string
-	loadingRun     string
-	requestSeq     uint64
-	confirmID      string
-	message        string
-	readError      string
-	scroll         ui.ScrollState
+	answer            string
+	retentionEdit     bool
+	retentionDraft    int
+	page              string // default is the task list
+	retentionDays     int
+	foreignTranscript bool
+	transcriptScroll  aiStreamScroll
+	tasks             []ai.ScheduledTask
+	runs              []ai.ScheduledRun
+	running           []ai.ScheduledRun
+	form              ai.ScheduledTask
+	firstAt           string
+	settingsOpen      bool
+	settingsPicker    string
+	settingsScroll    ui.ScrollState
+	historyID         string // empty includes all tasks, including deleted tasks
+	historyLimit      int
+	transcriptID      string
+	loadingRun        string
+	requestSeq        uint64
+	confirmID         string
+	message           string
+	readError         string
+	scroll            ui.ScrollState
 }
 
 func (a *App) showSchedulePage(page string) {
 	s := &a.ai.schedules
 	s.page = page
+	s.retentionEdit = false
 	s.message = ""
 	s.confirmID = ""
 	s.loadingRun = ""
@@ -57,24 +67,47 @@ func (a *App) leaveSchedulePage() {
 	}
 }
 
-func (a *App) refreshAIScheduleView() {
-	s := &a.ai.schedules
-	if s.dirty {
-		tasks, runs, err := a.readAISchedules()
-		s.readError = ""
-		if err == nil {
-			s.tasks, s.runs = tasks, runs
-			s.running = nil
-			for _, run := range runs {
-				if run.Status == ai.RunRunning {
-					s.running = append(s.running, run)
-				}
+func (a *App) pendingScheduleApproval() (ai.ScheduledRun, *ai.PendingApproval) {
+	for _, run := range a.ai.schedules.running {
+		if run.SessionID != "" {
+			if approval := a.ai.mgr.PendingApproval(run.SessionID); approval != nil {
+				return run, approval
 			}
-		} else {
-			s.readError = err.Error()
 		}
-		s.dirty = false
 	}
+	return ai.ScheduledRun{}, nil
+}
+
+func (a *App) notifyScheduleApproval() {
+	s := a.schedules
+	if s == nil || a.ai.mgr == nil {
+		return
+	}
+	run, pending := a.pendingScheduleApproval()
+	if pending == nil {
+		s.approvalID = ""
+		return
+	}
+	if s.approvalID == pending.ID {
+		return
+	}
+	s.approvalID = pending.ID
+	a.pendingToasts = append(a.pendingToasts, ui.Toast{
+		Title: a.tr("定时任务等待审批", "Scheduled task needs approval"), Description: run.TaskName, Type: "warning",
+		Action: a.tr("查看请求", "Review request"), OnAction: func() {
+			if a.schedules == s && s.ctx.Err() == nil {
+				a.openPendingSchedule(run)
+			}
+		},
+	})
+}
+
+func (a *App) openPendingSchedule(run ai.ScheduledRun) {
+	a.ai.show = true
+	a.ai.popover = "schedules"
+	a.ai.schedules.historyID = run.TaskID
+	a.showSchedulePage("history")
+	a.viewScheduleRun(run)
 }
 
 func (a *App) aiScheduleRunningBar(c *ui.Context, p theme.Palette) {
@@ -82,15 +115,25 @@ func (a *App) aiScheduleRunningBar(c *ui.Context, p theme.Palette) {
 	if len(s.running) == 0 {
 		return
 	}
+	pendingRun, pending := a.pendingScheduleApproval()
 	bar := ui.Row(c.Key("ai-sched-running")).FillWidth().Padding(6, 10).Gap(5).AlignItems(ui.Center).
 		Background(p.AIViolet.Alpha(0.10)).Cursor(ui.CursorPointer)
 	bar.Children(func() {
 		theme.DrawIcon(c, theme.IconHistory, 12, p.AIViolet)
-		ui.Textf(c, a.tr("%d 个定时任务运行中 · %s", "Running tasks (%d) · %s"), len(s.running), s.running[0].TaskName).
-			Grow(1).MinWidth(0).SingleLine().Ellipsis("…").FontSize(11).TextColor(p.AIViolet)
+		label := fmt.Sprintf(a.tr("%d 个定时任务运行中 · %s", "Running tasks (%d) · %s"), len(s.running), s.running[0].TaskName)
+		color := p.AIViolet
+		if pending != nil {
+			label = fmt.Sprintf(a.tr("等待审批 · %s", "Approval needed · %s"), pendingRun.TaskName)
+			color = p.Warning
+		}
+		ui.Text(c, label).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").FontSize(11).TextColor(color)
 		theme.DrawIcon(c, theme.IconChevD, 9, p.TextDim)
 	})
 	if bar.Clicked() {
+		if pending != nil {
+			a.openPendingSchedule(pendingRun)
+			return
+		}
 		s.historyID = ""
 		a.ai.popover = "schedules"
 		a.showSchedulePage("history")
@@ -104,6 +147,11 @@ func (a *App) aiSchedulePanel(c *ui.Context, p theme.Palette) {
 			a.ai.mgr.ResolveApproval(s.transcriptID, ai.DecisionAllowOnce)
 		} else if c.Shortcut(0, ui.KeyEscape) {
 			a.ai.mgr.ResolveApproval(s.transcriptID, ai.DecisionDeny)
+		}
+	} else if s.page == "transcript" && a.ai.mgr.PendingQuestion(s.transcriptID) != nil {
+		if c.Shortcut(0, ui.KeyEscape) {
+			s.answer = ""
+			a.ai.mgr.ResolveQuestion(s.transcriptID, "")
 		}
 	} else if c.Shortcut(0, ui.KeyEscape) {
 		a.leaveSchedulePage()
@@ -138,7 +186,7 @@ func (a *App) aiSchedulePanel(c *ui.Context, p theme.Palette) {
 			ui.Row(c).FillWidth().Padding(8).Gap(6).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, s.readError).Grow(1).MinWidth(0).Wrap().FontSize(11).TextColor(p.Error)
 				if wincPillBtn(c, p, "ai-sched-reload", a.tr("重试", "Retry"), false) {
-					s.dirty = true
+					a.scheduleStatusChanged(a.workspaceScheduleStore())
 				}
 			})
 		}
@@ -156,7 +204,11 @@ func (a *App) aiSchedulePanel(c *ui.Context, p theme.Palette) {
 			ui.Column(c).FillWidth().Padding(10).Gap(8).Children(func() {
 				switch s.page {
 				case "form":
-					a.aiScheduleForm(c, p)
+					saving := a.schedules != nil && a.schedules.writing
+					if saving {
+						ui.Text(c, a.tr("正在保存任务…", "Saving task…")).FontSize(11).TextColor(p.TextMuted)
+					}
+					ui.Column(c).FillWidth().Gap(8).Disabled(saving).Children(func() { a.aiScheduleForm(c, p) })
 				case "history":
 					a.aiScheduleHistory(c, p)
 				default:
@@ -225,12 +277,20 @@ func (a *App) saveScheduleForm(now time.Time) {
 			task.FirstAt = first
 		}
 	}
-	if err := a.saveAISchedule(task); err != nil {
-		s.message = err.Error()
-		return
-	}
-	s.dirty = true
-	a.showSchedulePage("")
+	seq := s.requestSeq
+	a.saveAISchedule(task, func(err error) {
+		if s.requestSeq != seq {
+			if err != nil {
+				a.notifyToast(a.tr("保存任务失败", "Could not save task"), scheduleErrorText(err), "error")
+			}
+			return
+		}
+		if err != nil {
+			s.message = scheduleErrorText(err)
+			return
+		}
+		a.showSchedulePage("")
+	})
 }
 
 func scheduleFrequencyLabel(f ai.ScheduleFrequency) string {
@@ -339,7 +399,7 @@ func (a *App) aiScheduleList(c *ui.Context, p theme.Palette) {
 			ui.Row(c).FillWidth().Wrap().Gap(4).Children(func() {
 				if s.confirmID == task.ID {
 					if wincPillBtn(c, p, "ai-sched-confirm-"+task.ID, a.tr("确认删除任务", "Confirm deletion"), false) {
-						a.scheduleActionResult(a.deleteAISchedule(task.ID))
+						a.changeSchedule(func(store *ai.ScheduledStore) error { return store.DeleteTask(task.ID) }, a.scheduleActionResult)
 					}
 					if wincPillBtn(c, p, "ai-sched-cancel-"+task.ID, a.tr("取消", "Cancel"), false) {
 						s.confirmID = ""
@@ -358,7 +418,7 @@ func (a *App) aiScheduleList(c *ui.Context, p theme.Palette) {
 						action = a.tr("暂停", "Pause")
 					}
 					if wincPillBtn(c, p, "ai-sched-toggle-"+task.ID, action, false) {
-						a.scheduleActionResult(a.setAIScheduleEnabled(task.ID, !task.Enabled))
+						a.setAIScheduleEnabled(task.ID, !task.Enabled, a.scheduleActionResult)
 					}
 				}
 				if wincPillBtn(c, p, "ai-sched-history-"+task.ID, a.tr("历史", "History"), false) {
@@ -376,10 +436,10 @@ func (a *App) aiScheduleList(c *ui.Context, p theme.Palette) {
 func (a *App) scheduleActionResult(err error) {
 	s := &a.ai.schedules
 	if err != nil {
-		s.message = err.Error()
+		s.message = scheduleErrorText(err)
 		return
 	}
-	s.confirmID, s.message, s.dirty = "", "", true
+	s.confirmID, s.message = "", ""
 }
 
 func scheduleStatusLabel(st ai.RunStatus) string {
@@ -402,6 +462,9 @@ func scheduleStatusLabel(st ai.RunStatus) string {
 
 func (a *App) aiScheduleHistory(c *ui.Context, p theme.Palette) {
 	s := &a.ai.schedules
+	if s.historyID == "" {
+		a.scheduleHistoryRetentionView(c, p)
+	}
 	taskSources := make(map[string]string, len(s.tasks))
 	for _, task := range s.tasks {
 		taskSources[task.ID] = task.Source
@@ -453,12 +516,13 @@ func (a *App) aiScheduleHistory(c *ui.Context, p theme.Palette) {
 					ui.Text(c, a.tr("执行工作树", "Run worktree")).FontSize(11).Bold().TextColor(p.TextMuted)
 					if wincPillBtn(c, p, "ai-sched-copy-root-"+run.ID, a.tr("复制路径", "Copy path"), false) {
 						c.WriteClipboard(run.ExecutionRoot)
+						a.statusMsg = a.tr("已复制工作树路径", "Worktree path copied")
 					}
 				})
 				ui.Text(c, run.ExecutionRoot).FillWidth().Wrap().FontSize(11).TextColor(p.Text)
 			}
 			if run.Error != "" {
-				ui.Text(c, run.Error).FillWidth().Wrap().FontSize(11).TextColor(p.Error)
+				ui.Text(c, run.ErrorText(UILocale() == "en")).FillWidth().Wrap().FontSize(11).TextColor(p.Error)
 			}
 			if run.Summary != "" {
 				ui.Text(c, run.Summary).FillWidth().Wrap().FontSize(11).TextColor(p.Text)
@@ -482,41 +546,45 @@ func (a *App) aiScheduleHistory(c *ui.Context, p theme.Palette) {
 }
 
 func (a *App) viewScheduleRun(run ai.ScheduledRun) {
-	if run.SessionID != "" {
-		root := a.eng.RootDir()
-		if run.ExecutionRoot != "" {
-			root = run.ExecutionRoot
-		}
-		if run.Status != ai.RunRunning {
-			a.ai.mgr.RefreshScheduledTranscript(root, run.SessionID)
-		}
-		a.openScheduleTranscript(root, run.SessionID)
-		return
-	}
 	s := &a.ai.schedules
 	s.requestSeq++
 	s.loadingRun, s.message = run.ID, ""
 	seq, mgr := s.requestSeq, a.ai.mgr
-	a.openExternalRun(run, func(id string, err error) {
+	done := func(id string, err error) {
 		if a.ai.mgr != mgr || a.ai.popover != "schedules" || s.page != "history" || s.requestSeq != seq {
 			return
 		}
 		s.loadingRun = ""
 		if err != nil {
-			s.message = err.Error()
+			s.message = scheduleErrorText(err)
 			return
 		}
-		a.openScheduleTranscript(a.eng.RootDir(), id)
-	})
-}
-
-func (a *App) openScheduleTranscript(root, id string) {
-	if a.ai.mgr.GetRuntime(root, id) == nil {
-		a.ai.schedules.message = a.tr("找不到此次执行的对话，可能尚未保存或已删除。", "This run's conversation could not be found. It may be unsaved or deleted.")
+		s.transcriptID = id
+		s.answer = ""
+		s.foreignTranscript = run.Source != "" || run.ExecutionRoot != ""
+		a.showSchedulePage("transcript")
+	}
+	if run.SessionID == "" {
+		a.openExternalRun(run, done)
 		return
 	}
-	a.ai.schedules.transcriptID = id
-	a.showSchedulePage("transcript")
+	root := a.eng.RootDir()
+	if run.ExecutionRoot != "" {
+		root = run.ExecutionRoot
+	}
+	var err error
+	a.scheduleIO(a.workspaceScheduleStore(), func() {
+		if run.Status != ai.RunRunning {
+			mgr.RefreshScheduledTranscript(root, run.SessionID)
+		}
+		if mgr.GetRuntime(root, run.SessionID) == nil {
+			err = fmt.Errorf("%s", tr("找不到此次执行的对话，可能尚未保存或已删除。", "This run's conversation could not be found. It may be unsaved or deleted."))
+		}
+	}, func() { done(run.SessionID, err) })
+}
+
+func (a *App) foreignSchedulePreview() bool {
+	return a.ai.popover == "schedules" && a.ai.schedules.page == "transcript" && a.ai.schedules.foreignTranscript
 }
 
 func (a *App) aiScheduleTranscript(c *ui.Context, p theme.Palette) {

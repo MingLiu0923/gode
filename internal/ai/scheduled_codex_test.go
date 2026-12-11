@@ -7,15 +7,30 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
 
 func TestCodexReadOnlyDBURI(t *testing.T) {
 	for _, path := range []string{"C:/Users/Name #1/database.db", "/home/name #1/db", "//host/path/database.db"} {
 		u, err := url.Parse(codexDBURI(path))
-		if err != nil || u.Scheme != "file" || u.Host != "" || u.Query().Get("mode") != "ro" || u.Query().Get("_pragma") != "query_only(1)" {
+		if err != nil || u.Scheme != "file" || u.Host != "" || u.Query().Get("mode") != "ro" || !slices.Contains(u.Query()["_pragma"], "query_only(1)") || !slices.Contains(u.Query()["_pragma"], "busy_timeout(2000)") {
 			t.Fatalf("incorrect read-only URI for %q: %+v, %v", path, u, err)
 		}
+	}
+	path := filepath.Join(t.TempDir(), "test.db")
+	writeCodexDBFixture(t, path, "CREATE TABLE sample(id TEXT)")
+	db, err := sql.Open("sqlite", codexDBURI(filepath.ToSlash(path)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var ms, readOnly int
+	if err := db.QueryRow("PRAGMA busy_timeout").Scan(&ms); err != nil || ms != 2000 {
+		t.Fatalf("SQLite busy timeout is %d: %v", ms, err)
+	}
+	if err := db.QueryRow("PRAGMA query_only").Scan(&readOnly); err != nil || readOnly != 1 {
+		t.Fatalf("SQLite read-only mode is %d: %v", readOnly, err)
 	}
 }
 
@@ -154,5 +169,67 @@ func TestCodexScheduleMissingAndCancelledSources(t *testing.T) {
 	cancel()
 	if _, err := scanCodexSchedules(ctx, home); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected cancellation: %v", err)
+	}
+}
+
+func TestCodexCanonicalSourceWinsTiesAndClearsStaleActiveTurns(t *testing.T) {
+	home := filepath.Join(t.TempDir(), "[literal")
+	const schema = "CREATE TABLE automations(id TEXT, name TEXT, legacy_automation_id TEXT); CREATE TABLE active_chat_turns(thread_id TEXT, launch_id TEXT); CREATE TABLE automation_runs(thread_id TEXT, automation_id TEXT, status TEXT);"
+	writeCodexDBFixture(t, filepath.Join(home, "sqlite", "codex-dev.db"), schema+"INSERT INTO automations VALUES ('canonical','Development','old-name');INSERT INTO active_chat_turns VALUES ('thread','stale');")
+	writeCodexDBFixture(t, filepath.Join(home, "sqlite", "codex.db"), schema+"INSERT INTO automations VALUES ('canonical','Primary','old-name');INSERT INTO automation_runs VALUES ('thread','canonical','IN_PROGRESS');")
+	writeCodexFixture(t, filepath.Join(home, "automations", "old-name", "automation.toml"), "name='Alias'\n")
+	writeCodexFixture(t, filepath.Join(home, "automations", "canonical", "automation.toml"), "name='File'\n")
+	writeCodexFixture(t, filepath.Join(home, "automations", "other", "automation.toml"), "name='From file'\n")
+	items, err := scanCodexSchedules(context.Background(), home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]ExternalSchedule{}
+	for _, item := range items {
+		byID[item.Task.ExternalID] = item
+	}
+	task := byID["canonical"]
+	if len(byID) != 2 || byID["other"].Task.Name != "From file" || task.Task.Name != "Primary" || len(task.Runs) != 1 || task.Runs[0].Status != RunUnknown {
+		t.Fatalf("source merge with tied timestamps: %+v", items)
+	}
+}
+
+func TestScheduleScanAlreadyCancelled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if items, err := new(ScheduleSources).Scan(ctx, true, true); items != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled scan: %v %v", items, err)
+	}
+}
+
+func TestScheduleMissingHomeDoesNotScanWorkingDirectory(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, env := range []string{"HOME", "USERPROFILE", "AppData", "XDG_CONFIG_HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR"} {
+		t.Setenv(env, "")
+	}
+	writeCodexFixture(t, filepath.Join(".codex", "automations", "local", "automation.toml"), "name='Unrelated'\n")
+	writeClaudeFixture(t, filepath.Join("scheduled-tasks", "local", "SKILL.md"), "unrelated")
+	s := LocalScheduleSources()
+	if s.claudeHome != "" || s.desktop != "" || s.codexHome != "" {
+		t.Fatalf("missing provider homes yielded paths: %+v", s)
+	}
+	items, err := s.Scan(context.Background(), true, true)
+	if err != nil || len(items) != 0 {
+		t.Fatalf("scanned working directory: %+v %v", items, err)
+	}
+}
+
+func TestHeartbeatUnrelatedEventDoesNotFinishTurn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	writeCodexFixture(t, path, `{"type":"event_msg","payload":{"type":"task_started","turn_id":"example","turn_attribution":{"turn_trigger":"automation_heartbeat_scheduled"}}}
+{"type":"event_msg","payload":{"type":"task_complete","turn_id":"example"}}
+{"timestamp":"2026-01-04T00:00:00Z","type":"event_msg","payload":{"type":"token_count","turn_id":"example"}}
+`)
+	got, err := readCodexHeartbeat(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r := got.turns["example"].run; r.Status != RunSucceeded || !r.FinishedAt.IsZero() {
+		t.Fatalf("unrelated event supplied completion time: %+v", r)
 	}
 }

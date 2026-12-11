@@ -30,6 +30,7 @@ type PendingApproval struct {
 	Verb        string    `json:"verb"`
 	Target      string    `json:"target"`
 	Reason      string    `json:"reason"`
+	ReasonEN    string    `json:"reason_en,omitempty"` // optional translation for Gode's scheduled task requests
 	InputJSON   string    `json:"input_json,omitempty"`
 	Preview     string    `json:"preview,omitempty"` // optional compact diff/command preview
 	RequestedAt time.Time `json:"requested_at"`
@@ -150,9 +151,15 @@ func (b *ApprovalBroker) RequestDecision(ctx context.Context, req PendingApprova
 			b.mu.Unlock()
 			return DecisionAllowSession, nil
 		default:
+			if req.ReasonEN != "" {
+				return DecisionDeny, scheduleErrorf("user denied %s (%s)", "用户拒绝执行 %s（%s）", req.ToolName, req.Target)
+			}
 			return DecisionDeny, fmt.Errorf("用户拒绝执行 %s (%s)", req.Verb, req.Target)
 		}
 	case <-ctx.Done():
+		if req.ReasonEN != "" {
+			return DecisionDeny, ctx.Err()
+		}
 		return DecisionDeny, errors.New("操作已取消")
 	}
 }

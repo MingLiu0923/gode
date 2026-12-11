@@ -94,7 +94,8 @@ func TestAIScheduleRunIndicatorAndTranscript(t *testing.T) {
 	if app.ai.input != "draft for the original chat" || app.ai.activeID != originalID {
 		t.Error("reading a transcript changed the foreground chat")
 	}
-	app.openScheduleTranscript(eng.RootDir(), "deleted-session")
+	app.showSchedulePage("history")
+	app.viewScheduleRun(ai.ScheduledRun{ID: "deleted", SessionID: "deleted-session"})
 	if app.ai.schedules.message == "" {
 		t.Error("opening a missing conversation should show why it cannot be opened")
 	}

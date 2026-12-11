@@ -131,10 +131,12 @@ func (r *ScheduledRunner) execute(ctx context.Context, task ScheduledTask, run S
 		}
 		environment, err = r.prepareEnvironment(ctx, task, run)
 		if err == nil && environment != nil && environment.isolated {
-			session.WorkspaceRoot = run.ExecutionRoot
+			session.WorkspaceRoot = environment.service.RootDir()
 			session.ScopeRoot = ""
 		}
 	}
+
+	submitted := false
 	for err == nil {
 		if err = ctx.Err(); err != nil {
 			break
@@ -142,6 +144,7 @@ func (r *ScheduledRunner) execute(ctx context.Context, task ScheduledTask, run S
 		err = r.manager.sendPrompt(ctx, session, task.BackendID, task.Prompt, nil, false, finished, environment)
 		if !errors.Is(err, errScheduledBusy) {
 			if err == nil {
+				submitted = true
 				err = <-finished
 			}
 			break
@@ -152,16 +155,35 @@ func (r *ScheduledRunner) execute(ctx context.Context, task ScheduledTask, run S
 	}
 	if environment != nil {
 		environment.close()
+		if !submitted && environment.discardUnstarted != nil {
+			err = errors.Join(err, environment.discardUnstarted())
+		}
 	}
-	status, detail := RunSucceeded, ""
+	if err != nil && !submitted {
+		// The run already has a session ID. Preserve what it attempted and why
+		// it failed even when backend/checkout initialization never completed.
+		if run.ExecutionRoot != "" {
+			session.WorkspaceRoot = run.ExecutionRoot
+		}
+		session.Messages = []Message{
+			{Role: "user", Text: task.Prompt, Done: true, CreatedAt: run.StartedAt},
+			{Role: "assistant", Error: err.Error(), Done: true, CreatedAt: time.Now()},
+		}
+		err = errors.Join(err, r.manager.store.Save(session))
+	}
+	status := RunSucceeded
 	if errors.Is(err, context.Canceled) {
-		status, detail = RunInterrupted, err.Error()
+		status = RunInterrupted
 	} else if err != nil {
-		status, detail = RunFailed, err.Error()
+		status = RunFailed
+	}
+	detail, detailZh := ScheduleErrorText(err, true), ScheduleErrorText(err, false)
+	if detailZh == detail {
+		detailZh = ""
 	}
 	finishedAt := time.Now()
 	for {
-		err = r.store.FinishRun(run.ID, status, detail, finishedAt)
+		err = r.store.finishRun(run.ID, status, detail, detailZh, finishedAt)
 		r.setError(err)
 		if err == nil || ctx.Err() != nil {
 			break

@@ -2,12 +2,15 @@
 
 package ai
 
-import "syscall"
+import (
+	"math"
+	"syscall"
+)
 
 func schedulePIDAlive(pid int) bool {
-	if pid <= 0 {
+	if pid <= 0 || pid > math.MaxInt32 {
 		return false
 	}
-	err := syscall.Kill(pid, 0)
-	return err == nil || err == syscall.EPERM
+	// EPERM cannot corroborate that the process belongs to this user's CLI.
+	return syscall.Kill(pid, 0) == nil
 }

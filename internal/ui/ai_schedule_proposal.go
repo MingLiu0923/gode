@@ -130,12 +130,14 @@ func (a *App) aiScheduleProposalCard(c *ui.Context, p theme.Palette, sess ai.Ses
 					a.ai.popover = "schedules"
 					a.editSchedule(task)
 					a.ai.schedules.message = a.tr("首次执行时间已过，请选一个未来时间。", "The first run is in the past. Choose a future time.")
-				} else if err := a.saveAISchedule(task); err != nil {
-					a.ai.popover = "schedules"
-					a.editSchedule(task)
-					a.ai.schedules.message = err.Error()
 				} else {
-					a.notifyToast(a.tr("已创建定时任务", "Scheduled task created"), task.Name, "success")
+					a.saveAISchedule(task, func(err error) {
+						if err != nil {
+							a.notifyToast(a.tr("保存任务失败", "Could not save task"), scheduleErrorText(err), "error")
+							return
+						}
+						a.notifyToast(a.tr("已创建定时任务", "Scheduled task created"), task.Name, "success")
+					})
 				}
 			}
 			if wincPillBtn(c, p, "chat-task-edit-"+msg.ID, a.tr("调整设置", "Edit settings"), false) {

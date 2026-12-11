@@ -435,7 +435,7 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 		a.win = nil
 		a.winMu.Unlock()
 		a.cleanupPerAppCaches()
-		if len(terms) > 0 || aiMgr != nil {
+		if len(terms) > 0 || aiMgr != nil || schedules != nil {
 			go func() {
 				schedules.close()
 				closeTerminalSessions(terms)

@@ -50,46 +50,46 @@ func (a *App) fillScheduleSettings(task *ai.ScheduledTask) {
 	if task.Approval == "" {
 		task.Approval = ai.ApprovalReview
 	}
+	permission := task.EffectivePermission()
 	if task.Mode == ai.ModeAsk || task.Mode == ai.ModePlan {
-		if task.ID == "" || task.Permission != "" {
-			task.SetPermission(ai.ScheduleReadOnly)
-		} else {
-			task.Approval = ai.ApprovalReadOnly
-		}
-	} else if task.ID == "" {
-		task.SetPermission(task.EffectivePermission())
+		permission = ai.ScheduleReadOnly
 	}
+	task.SetPermission(permission)
 	if task.ExecutionTarget == "" {
 		task.ExecutionTarget = ai.ScheduleWorkspace
 	}
 }
 
 func (a *App) validateScheduleSettings(task ai.ScheduledTask) error {
+	return validateScheduleSettingsFor(a.ai.mgr, task)
+}
+
+func validateScheduleSettingsFor(mgr *ai.Manager, task ai.ScheduledTask) error {
 	switch task.Mode {
 	case ai.ModeAsk, ai.ModePlan, ai.ModeAgent:
 	default:
-		return errors.New(a.tr("请选择任务的执行方式。", "Choose an execution mode for this task."))
+		return errors.New(tr("请选择任务的执行方式。", "Choose an execution mode for this task."))
 	}
 	switch task.Approval {
 	case ai.ApprovalReadOnly, ai.ApprovalReview, ai.ApprovalAuto, ai.ApprovalBypass:
 	default:
-		return errors.New(a.tr("请选择有效的审批策略。", "Choose a valid approval policy."))
+		return errors.New(tr("请选择有效的审批策略。", "Choose a valid approval policy."))
 	}
 	if (task.Mode == ai.ModeAsk || task.Mode == ai.ModePlan) &&
 		(task.Approval == ai.ApprovalAuto || task.Approval == ai.ApprovalBypass) {
-		return errors.New(a.tr("问答和规划任务使用只读权限。", "Ask and Plan tasks use read-only permissions."))
+		return errors.New(tr("问答和规划任务使用只读权限。", "Ask and Plan tasks use read-only permissions."))
 	}
 	switch task.ExecutionTarget {
 	case "", ai.ScheduleWorkspace, ai.ScheduleWorktree:
 	default:
-		return errors.New(a.tr("请选择有效的执行目录。", "Choose a valid execution directory."))
+		return errors.New(tr("请选择有效的执行目录。", "Choose a valid execution directory."))
 	}
 	if task.Enabled {
-		if a.ai.mgr == nil || a.ai.mgr.Backend(task.BackendID) == nil {
-			return errors.New(a.tr("所选 AI 后端当前不可用，请选择已启用的后端。", "The selected AI backend is unavailable. Choose an enabled backend."))
+		if mgr == nil || mgr.Backend(task.BackendID) == nil {
+			return errors.New(tr("所选 AI 后端当前不可用，请选择已启用的后端。", "The selected AI backend is unavailable. Choose an enabled backend."))
 		}
-		if b, ok := a.ai.mgr.Backend(task.BackendID).(*ai.OpenAICompatBackend); ok && strings.TrimSpace(task.Model) == "" && strings.TrimSpace(b.Preset.Model) == "" {
-			return errors.New(a.tr("该后端没有默认模型，请输入模型 ID。", "Enter a model ID for this backend, which has no default model."))
+		if b, ok := mgr.Backend(task.BackendID).(*ai.OpenAICompatBackend); ok && strings.TrimSpace(task.Model) == "" && strings.TrimSpace(b.Preset.Model) == "" {
+			return errors.New(tr("该后端没有默认模型，请输入模型 ID。", "Enter a model ID for this backend, which has no default model."))
 		}
 	}
 	return nil
@@ -110,16 +110,7 @@ func schedulePermissionLabel(task ai.ScheduledTask) string {
 	if task.Mode == ai.ModeAsk || task.Mode == ai.ModePlan {
 		return schedulePermissionName(ai.ScheduleReadOnly)
 	}
-	if legacySchedulePolicy(task) {
-		label := permissionShortLabel(task.Approval, UILocale() == "en")
-		return label + tr("（旧策略）", " (legacy)")
-	}
 	return schedulePermissionName(task.EffectivePermission())
-}
-
-func legacySchedulePolicy(task ai.ScheduledTask) bool {
-	return task.Permission == "" && task.ID != "" && task.Mode == ai.ModeAgent &&
-		(task.Approval == ai.ApprovalReadOnly || task.Approval == ai.ApprovalReview || task.Approval == ai.ApprovalBypass)
 }
 
 func schedulePermissionName(permission ai.SchedulePermission) string {
@@ -202,32 +193,12 @@ func scheduleSettingRow(c *ui.Context, p theme.Palette, key, title, value string
 	return row.Clicked()
 }
 
-func (a *App) schedulePermissionNote(task *ai.ScheduledTask, backend ai.Backend) string {
+func (a *App) schedulePermissionNote(task *ai.ScheduledTask) string {
 	switch task.Mode {
 	case ai.ModeAsk:
 		return a.tr("问答仅读取项目信息。", "Ask only reads project information.")
 	case ai.ModePlan:
 		return a.tr("规划仅读取项目信息并制定方案。", "Plan only reads project information to prepare a plan.")
-	}
-	if legacySchedulePolicy(*task) {
-		// Existing tasks keep their stored policy until the user picks a tier.
-		switch task.Approval {
-		case ai.ApprovalReadOnly:
-			if task.ExecutionTarget == ai.ScheduleWorktree {
-				return a.tr("旧任务沿用「不询问」。Gode 工作树工具只允许读取，原生工具遵循后端策略。", "Legacy Don't Ask policy. Gode worktree tools are read-only. Native tools follow the backend policy.")
-			}
-			if backend != nil && backend.Kind() == ai.BackendACP {
-				return a.tr("旧任务沿用「不询问」。Gode 拒绝 ACP 代理提出的非只读权限请求，原生工具遵循代理策略。", "Legacy Don't Ask policy. Gode denies ACP requests for non-read-only operations. Native tools follow the agent policy.")
-			}
-			if backend != nil && (backend.Kind() == ai.BackendOpenAICompat || backend.Kind() == ai.BackendClaudeCLI) {
-				return a.tr("旧任务沿用「不询问」，允许部分缓冲区编辑。选择「只读」可限制为只读操作。", "Legacy Don't Ask allows some buffer edits. Choose Read-only to restrict this task to read operations.")
-			}
-			return a.tr("旧任务沿用「不询问」，可执行的操作由后端决定。选择上方权限可更新策略。", "Legacy Don't Ask follows the backend's tool policy. Choose a permission above to update it.")
-		case ai.ApprovalBypass:
-			return a.tr("旧任务沿用「跳过确认」。选择上方权限可更新策略。", "This task uses the legacy Bypass policy. Choose a permission above to update it.")
-		case ai.ApprovalReview:
-			return a.tr("旧任务沿用「缓冲审阅」。选择「需审批」可在 Gode 写入或执行命令前确认。", "This task uses the legacy Review policy. Choose Require approval to review Gode writes and commands before they run.")
-		}
 	}
 	switch task.EffectivePermission() {
 	case ai.ScheduleReadOnly:
@@ -239,7 +210,7 @@ func (a *App) schedulePermissionNote(task *ai.ScheduledTask, backend ai.Backend)
 	}
 }
 
-func (a *App) aiSchedulePermissions(c *ui.Context, p theme.Palette, task *ai.ScheduledTask, backend ai.Backend) {
+func (a *App) aiSchedulePermissions(c *ui.Context, p theme.Palette, task *ai.ScheduledTask) {
 	ui.Text(c, a.tr("执行方式", "Execution mode")).Bold().FontSize(11).TextColor(p.TextMuted)
 	ui.Row(c).FillWidth().Wrap().Gap(4).Children(func() {
 		for _, mode := range []ai.AgentMode{ai.ModeAsk, ai.ModePlan, ai.ModeAgent} {
@@ -259,12 +230,12 @@ func (a *App) aiSchedulePermissions(c *ui.Context, p theme.Palette, task *ai.Sch
 				})
 				continue
 			}
-			if wincPillBtn(c, p, key, name, !legacySchedulePolicy(*task) && task.EffectivePermission() == perm) {
+			if wincPillBtn(c, p, key, name, task.EffectivePermission() == perm) {
 				task.SetPermission(perm)
 			}
 		}
 	})
-	ui.Text(c, a.schedulePermissionNote(task, backend)).FillWidth().Wrap().FontSize(11).TextColor(p.TextMuted)
+	ui.Text(c, a.schedulePermissionNote(task)).FillWidth().Wrap().FontSize(11).TextColor(p.TextMuted)
 }
 
 func (a *App) aiScheduleSettings(c *ui.Context, p theme.Palette) {
@@ -278,7 +249,7 @@ func (a *App) aiScheduleSettings(c *ui.Context, p theme.Palette) {
 	if backend != nil {
 		backendName = backend.Name()
 	}
-	a.aiSchedulePermissions(c, p, task, backend)
+	a.aiSchedulePermissions(c, p, task)
 	toggle := func(picker string) {
 		if s.settingsPicker == picker {
 			s.settingsPicker = ""
@@ -314,11 +285,11 @@ func (a *App) aiScheduleSettings(c *ui.Context, p theme.Palette) {
 		}
 		if s.settingsPicker == "root" {
 			if task.ExecutionTarget != ai.ScheduleWorktree &&
-				scheduleSettingRow(c, p, "schedule-root-all", a.tr("整个工作区", "Whole workspace"), "", task.ScopeRoot == "") {
+				scheduleSettingRow(c, p, "schedule-root-special-all", a.tr("整个工作区", "Whole workspace"), "", task.ScopeRoot == "") {
 				task.ScopeRoot, s.settingsPicker = "", ""
 			}
 			for _, root := range roots {
-				if scheduleSettingRow(c, p, "schedule-root-"+root.Name, root.Name, "", root.Name == name) {
+				if scheduleSettingRow(c, p, "schedule-root-option-"+root.Name, root.Name, "", root.Name == name) {
 					task.ScopeRoot, s.settingsPicker = root.Name, ""
 				}
 			}
@@ -376,13 +347,13 @@ func (a *App) aiScheduleSettings(c *ui.Context, p theme.Palette) {
 		}
 		ui.Scroll(c.Key("schedule-model-choices")).FillWidth().MaxHeight(160).TrackScroll(&s.settingsScroll).Children(func() {
 			ui.Column(c).FillWidth().Gap(2).Children(func() {
-				if scheduleSettingRow(c, p, "schedule-model-default", a.tr("默认模型", "Default model"), "", task.Model == "") {
+				if scheduleSettingRow(c, p, "schedule-model-special-default", a.tr("默认模型", "Default model"), "", task.Model == "") {
 					task.Model = ""
 					a.reconcileScheduleModel(task, backend, models)
 					s.settingsPicker = ""
 				}
 				for _, m := range models {
-					if m.ID != "" && scheduleSettingRow(c, p, "schedule-model-"+m.ID, m.Label, "", m.ID == task.Model) {
+					if m.ID != "" && scheduleSettingRow(c, p, "schedule-model-option-"+m.ID, m.Label, "", m.ID == task.Model) {
 						task.Model = m.ID
 						a.reconcileScheduleModel(task, backend, models)
 						s.settingsPicker = ""
@@ -400,11 +371,11 @@ func (a *App) aiScheduleSettings(c *ui.Context, p theme.Palette) {
 	if len(efforts) > 0 {
 		label(a.tr("推理强度", "Reasoning effort"))
 		ui.Row(c).FillWidth().Wrap().Gap(4).Children(func() {
-			if wincPillBtn(c, p, "sched-effort-default", a.tr("默认强度", "Default effort"), task.Effort == "") {
+			if wincPillBtn(c, p, "sched-effort-special-default", a.tr("默认强度", "Default effort"), task.Effort == "") {
 				task.Effort = ""
 			}
 			for _, effort := range efforts {
-				if wincPillBtn(c, p, "sched-effort-"+effort, effort, task.Effort == effort) {
+				if wincPillBtn(c, p, "sched-effort-option-"+effort, effort, task.Effort == effort) {
 					task.Effort = effort
 				}
 			}

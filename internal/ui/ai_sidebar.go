@@ -33,21 +33,25 @@ const (
 	aiSmallScreenW    float32 = 1360
 )
 
-type aiUIState struct {
-	show            bool
-	width           float32
-	dragging        bool
-	mgr             *ai.Manager
-	activeID        string
-	forkNext        bool
-	input           string
-	composer        ui.Handle
-	attachments     []ai.ContextAttachment
+type aiStreamScroll struct {
 	scroll          ui.ScrollState
 	lastStreamSig   string
 	lastScrollSess  string
 	stickyBottom    bool
 	lastScrollYSeen float32
+}
+
+type aiUIState struct {
+	show        bool
+	width       float32
+	dragging    bool
+	mgr         *ai.Manager
+	activeID    string
+	forkNext    bool
+	input       string
+	composer    ui.Handle
+	attachments []ai.ContextAttachment
+	aiStreamScroll
 
 	// Interactive UI toggles
 	popover              string // "", "sessions", "backend", "settings", "slash", "at", "scope"
@@ -144,7 +148,6 @@ func (a *App) initAI() {
 	a.ai.acpProbing = make(map[string]bool)
 	a.ai.editingPresetIdx = -1
 	a.ai.sessionsDirty = true
-	a.ai.schedules.dirty = true
 	a.ai.slashDirty = true
 
 	storeDir := ""
@@ -170,6 +173,7 @@ func (a *App) initAI() {
 			notifyPending.Store(false)
 			a.postUI(func() {
 				a.ai.sessionsDirty = true
+				a.notifyScheduleApproval()
 			})
 		})
 	})
@@ -1655,6 +1659,9 @@ func (a *App) applyMarkdownCodeToActiveEditor(code string) {
 var aiCodeLinkRe = regexp.MustCompile(`^([A-Za-z0-9_./@-]+\.[A-Za-z0-9]+)(?::(\d+)(?::(\d+))?)?$`)
 
 func (a *App) resolveAICodeLink(code string) (string, bool) {
+	if a.foreignSchedulePreview() {
+		return "", false
+	}
 	code = strings.TrimSpace(code)
 	if code == "" || strings.ContainsAny(code, " \t\n\r") || len(code) > 220 {
 		return "", false
@@ -1697,6 +1704,9 @@ func (a *App) resolveAICodeLink(code string) (string, bool) {
 }
 
 func (a *App) openAIFileLink(raw string) {
+	if a.foreignSchedulePreview() {
+		return
+	}
 	if strings.HasPrefix(raw, "gode-file://") {
 		raw = strings.TrimPrefix(raw, "gode-file://")
 	}
@@ -1814,7 +1824,6 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 	if a.ai.mgr == nil {
 		a.initAI()
 	}
-	a.refreshAIScheduleView()
 	if a.ai.popover == "schedule-import" {
 		a.scheduleImportView(c, p)
 		return
@@ -2022,7 +2031,7 @@ func (a *App) aiHeaderBar(c *ui.Context, p theme.Palette, sess ai.Session, backe
 
 		if wincPillBtn(c, p, "ai-schedules-trigger", a.tr("定时任务", "Tasks"), false) {
 			a.showSchedulePage("")
-			a.ai.schedules.dirty = true
+			a.scheduleStatusChanged(a.workspaceScheduleStore())
 			a.ai.popover = "schedules"
 		}
 		// Right action cluster: New (+), Settings (⚙), Close (×)
@@ -2101,23 +2110,27 @@ func shortModelDisplay(models []ai.ModelOption, modelID string) string {
 
 func (a *App) aiConversationStream(c *ui.Context, p theme.Palette, sess ai.Session, running bool) {
 	mdOpts := a.ensureAIMarkdownOptions(c, p)
+	state, key := &a.ai.aiStreamScroll, "ai-chat-scroll"
+	if a.ai.popover == "schedules" && a.ai.schedules.page == "transcript" {
+		state, key = &a.ai.schedules.transcriptScroll, "ai-scheduled-chat-scroll"
+	}
 
 	// Track sticky-bottom auto-scroll across streaming text, thinking, tool, and error blocks.
-	if a.ai.lastScrollSess != sess.ID {
-		a.ai.lastScrollSess = sess.ID
-		a.ai.stickyBottom = true
-		a.ai.lastStreamSig = ""
-		a.ai.lastScrollYSeen = 0
-		a.ai.scroll.ScrollTo(0, a.ai.scroll.MaxY, ui.Animation{})
-	} else if a.ai.scroll.MaxY > 0 {
-		distFromBottom := a.ai.scroll.MaxY - a.ai.scroll.Y
-		if a.ai.scroll.Y < a.ai.lastScrollYSeen-6 && distFromBottom > 24 {
+	if state.lastScrollSess != sess.ID {
+		state.lastScrollSess = sess.ID
+		state.stickyBottom = true
+		state.lastStreamSig = ""
+		state.lastScrollYSeen = 0
+		state.scroll.ScrollTo(0, state.scroll.MaxY, ui.Animation{})
+	} else if state.scroll.MaxY > 0 {
+		distFromBottom := state.scroll.MaxY - state.scroll.Y
+		if state.scroll.Y < state.lastScrollYSeen-6 && distFromBottom > 24 {
 			// User explicitly scrolled upward: pause auto-scroll until they return near bottom.
-			a.ai.stickyBottom = false
+			state.stickyBottom = false
 		} else if distFromBottom <= 36 {
-			a.ai.stickyBottom = true
+			state.stickyBottom = true
 		}
-		a.ai.lastScrollYSeen = a.ai.scroll.Y
+		state.lastScrollYSeen = state.scroll.Y
 	}
 	var contentLen int
 	if n := len(sess.Messages); n > 0 {
@@ -2130,14 +2143,14 @@ func (a *App) aiConversationStream(c *ui.Context, p theme.Palette, sess ai.Sessi
 		}
 	}
 	streamSig := fmt.Sprintf("%s:%d:%d:%v", sess.ID, len(sess.Messages), contentLen, running)
-	if streamSig != a.ai.lastStreamSig {
-		a.ai.lastStreamSig = streamSig
-		if a.ai.stickyBottom {
-			a.ai.scroll.ScrollTo(0, a.ai.scroll.MaxY+1000, ui.Animation{})
+	if streamSig != state.lastStreamSig {
+		state.lastStreamSig = streamSig
+		if state.stickyBottom {
+			state.scroll.ScrollTo(0, state.scroll.MaxY+1000, ui.Animation{})
 		}
 	}
 
-	ui.Scroll(c.Key("ai-chat-scroll")).Grow(1).FillWidth().MinHeight(0).TrackScroll(&a.ai.scroll).Children(func() {
+	ui.Scroll(c.Key(key)).Grow(1).FillWidth().MinHeight(0).TrackScroll(&state.scroll).Children(func() {
 		ui.Column(c).FillWidth().Padding(10, 10, 14, 10).Gap(10).Children(func() {
 			if len(sess.Messages) == 0 {
 				a.aiEmptyLaunchpad(c, p, sess)
@@ -2432,7 +2445,7 @@ func (a *App) aiReadOnlyToolGroup(c *ui.Context, p theme.Palette, key string, to
 				for ti, t := range tools {
 					item := ui.Row(c.Key(fmt.Sprintf("rg-it-%s-%d", key, ti))).FillWidth().Height(20).Padding(0, 5).Gap(6).
 						AlignItems(ui.Center).Radius(4)
-					if t.FilePath != "" {
+					if !a.foreignSchedulePreview() && t.FilePath != "" {
 						item.Cursor(ui.CursorPointer)
 						if item.Hovered() {
 							item.Background(p.Hover)
@@ -2449,7 +2462,7 @@ func (a *App) aiReadOnlyToolGroup(c *ui.Context, p theme.Palette, key string, to
 						ui.Text(c, t.DisplayVerb).FontSize(10.5).TextColor(p.TextMuted).Shrink(0)
 						ui.Text(c, t.Target).FontSize(10.5).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 					})
-					if t.FilePath != "" && item.Clicked() {
+					if !a.foreignSchedulePreview() && t.FilePath != "" && item.Clicked() {
 						a.openAIFileLink(t.FilePath)
 					}
 				}
@@ -2489,7 +2502,7 @@ func (a *App) aiSideEffectToolCard(c *ui.Context, p theme.Palette, key string, t
 			if t.DeletedLines > 0 {
 				ui.Textf(c, "-%d", t.DeletedLines).FontSize(10.5).Bold().TextColor(p.GitDel).Shrink(0)
 			}
-			if t.FilePath != "" && !t.Running {
+			if !a.foreignSchedulePreview() && t.FilePath != "" && !t.Running {
 				jump := ui.Row(c.Key("tl-jump-"+key)).Height(18).Padding(0, 5).AlignItems(ui.Center).
 					Radius(4).Background(p.AIViolet.Alpha(0.14)).Cursor(ui.CursorPointer)
 				if jump.Hovered() {
@@ -2526,14 +2539,20 @@ func (a *App) aiSideEffectToolCard(c *ui.Context, p theme.Palette, key string, t
 // aiStickyApprovalCard pins high-impact tool confirmations directly above the
 // Review Tray & Composer (NEVER scrolls out of view; supports ⌘↵ / Esc).
 func (a *App) aiStickyApprovalCard(c *ui.Context, p theme.Palette, req *ai.PendingApproval) {
+	verb, reason := req.Verb, req.Reason
+	if UILocale() == "en" && req.ReasonEN != "" {
+		verb, reason = req.ToolName, req.ReasonEN
+	}
 	ui.Column(c.Key("ai-sticky-approval")).FillWidth().Padding(9, 10).Gap(6).
 		Background(p.Warning.Alpha(0.11)).BorderWidth(1.5, 0, 0, 0).BorderColor(p.Warning).Children(func() {
-		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
 			theme.DrawIcon(c, theme.IconAlert, 13, p.Warning)
-			ui.Textf(c, a.tr("等待确认 · %s", "Approval Required · %s"), req.Verb).
-				FontSize(11.5).Bold().TextColor(p.Text).Grow(1).SingleLine()
-			ui.Text(c, req.Reason).FontSize(10).TextColor(p.Warning).SingleLine()
+			ui.Textf(c, a.tr("等待确认 · %s", "Approval Required · %s"), verb).
+				FontSize(11.5).Bold().TextColor(p.Text).Grow(1).MinWidth(0).Wrap()
 		})
+		if reason != "" {
+			ui.Text(c, reason).FillWidth().Wrap().FontSize(10.5).TextColor(p.Warning)
+		}
 		if req.Target != "" {
 			ui.Box(c).FillWidth().Padding(4, 7).Radius(4).Background(p.CardBg.Alpha(0.85)).
 				BorderWidth(1).BorderColor(p.Border).Children(func() {
@@ -2547,7 +2566,7 @@ func (a *App) aiStickyApprovalCard(c *ui.Context, p theme.Palette, req *ai.Pendi
 				ui.Text(c, preview).FontSize(10.5).TextColor(p.Text).Wrap()
 			})
 		}
-		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
 			denyBtn := ui.Row(c.Key("ai-appr-deny")).Height(24).Padding(0, 9).Center().
 				Radius(theme.RadiusRow).Background(p.CardBg).BorderWidth(1).BorderColor(p.Border).Cursor(ui.CursorPointer)
 			if denyBtn.Hovered() {
@@ -2724,6 +2743,11 @@ func (a *App) revertAllAIEdits(reviews []engine.AgentFileReview) {
 }
 
 func (a *App) aiPendingQuestionCard(c *ui.Context, p theme.Palette, q *ai.PendingQuestion) {
+	answer := &a.ai.questionCustomInput
+	if a.ai.popover == "schedules" && a.ai.schedules.page == "transcript" {
+		answer = &a.ai.schedules.answer
+	}
+
 	ui.Column(c.Key("ai-question-card")).FillWidth().Padding(9, 10).Gap(6).
 		Background(p.Accent.Alpha(0.10)).BorderWidth(1.5, 0, 0, 0).BorderColor(p.Accent).Children(func() {
 		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
@@ -2741,7 +2765,7 @@ func (a *App) aiPendingQuestionCard(c *ui.Context, p theme.Palette, q *ai.Pendin
 				ui.Text(c, a.tr("跳过 (Esc)", "Skip")).FontSize(10).TextColor(p.TextDim).SingleLine()
 			})
 			if skipBtn.Clicked() {
-				a.ai.questionCustomInput = ""
+				*answer = ""
 				a.ai.mgr.ResolveQuestion(q.SessionID, "")
 			}
 		})
@@ -2764,7 +2788,7 @@ func (a *App) aiPendingQuestionCard(c *ui.Context, p theme.Palette, q *ai.Pendin
 						ui.Text(c, o.Label).FontSize(11).Bold().TextColor(p.Accent).SingleLine()
 					})
 					if btn.Clicked() {
-						a.ai.questionCustomInput = ""
+						*answer = ""
 						a.ai.mgr.ResolveQuestion(q.SessionID, o.Label)
 					}
 				}
@@ -2772,14 +2796,14 @@ func (a *App) aiPendingQuestionCard(c *ui.Context, p theme.Palette, q *ai.Pendin
 		}
 
 		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-			inp := ui.TextInput(c.Key("ai-q-custom"), &a.ai.questionCustomInput).Grow(1).
+			inp := ui.TextInput(c.Key("ai-q-custom"), answer).Grow(1).
 				Placeholder(a.tr("或输入自定义回答…", "Or type a custom answer…"))
 			sendAnswer := func() {
-				ans := strings.TrimSpace(a.ai.questionCustomInput)
+				ans := strings.TrimSpace(*answer)
 				if ans == "" {
 					return
 				}
-				a.ai.questionCustomInput = ""
+				*answer = ""
 				a.ai.mgr.ResolveQuestion(q.SessionID, ans)
 			}
 			if inp.Focused() && c.Shortcut(0, ui.KeyEnter) {

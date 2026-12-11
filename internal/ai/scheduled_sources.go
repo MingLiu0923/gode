@@ -30,16 +30,39 @@ func LocalScheduleSources() *ScheduleSources {
 		if d := os.Getenv(env); d != "" {
 			return d
 		}
-		return filepath.Join(home, fallback)
+		if home != "" {
+			return filepath.Join(home, fallback)
+		}
+		return ""
+	}
+	desktop := ""
+	if configDir != "" {
+		desktop = filepath.Join(configDir, "Claude")
 	}
 	return &ScheduleSources{
-		claudeHome: dir("CLAUDE_CONFIG_DIR", ".claude"), desktop: filepath.Join(configDir, "Claude"),
+		claudeHome: dir("CLAUDE_CONFIG_DIR", ".claude"), desktop: desktop,
 		codexHome: dir("CODEX_HOME", ".codex"),
 	}
 }
 
+// Only the relative provider pattern is a glob. The user's home is a literal
+// directory, including when its name contains brackets or other metacharacters.
+func sourceMatches(base, pattern string) ([]string, error) {
+	if base == "" {
+		return nil, nil
+	}
+	paths, err := fs.Glob(os.DirFS(base), pattern)
+	for i, p := range paths {
+		paths[i] = filepath.Join(base, filepath.FromSlash(p))
+	}
+	return paths, err
+}
+
 // Scan runs on one background worker per window. Disabled sources are never opened.
 func (s *ScheduleSources) Scan(ctx context.Context, claude, codex bool) ([]ExternalSchedule, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var items []ExternalSchedule
 	var errs []error
 	if claude && ctx.Err() == nil {
@@ -69,23 +92,32 @@ func (s *ScheduleSources) Scan(ctx context.Context, claude, codex bool) ([]Exter
 		}
 		return a.ExternalID < b.ExternalID
 	})
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return items, errors.Join(errs...)
 }
 
 // Transcript locates a provider transcript by exact session ID, including archived Codex sessions.
 func (s *ScheduleSources) Transcript(ctx context.Context, run ScheduledRun) (ExternalSession, error) {
+	if err := ctx.Err(); err != nil {
+		return ExternalSession{}, err
+	}
 	id := run.TranscriptID
 	if id == "" || filepath.Base(id) != id || strings.ContainsAny(id, "/\\*?[]") {
-		return ExternalSession{}, errors.New("no local transcript for this run")
+		return ExternalSession{}, scheduleErrorf("no local transcript for this run", "这次执行没有本地对话记录")
 	}
 	var path string
 	switch run.Source {
 	case ExternalSourceClaude:
-		matches, _ := filepath.Glob(filepath.Join(s.claudeHome, "projects", "*", id+".jsonl"))
+		matches, _ := sourceMatches(s.claudeHome, "projects/*/"+id+".jsonl")
 		if len(matches) > 0 {
 			path = matches[0]
 		}
 	case ExternalSourceCodex:
+		if s.codexHome == "" {
+			break
+		}
 		for _, dir := range []string{"sessions", "archived_sessions"} {
 			err := filepath.WalkDir(filepath.Join(s.codexHome, dir), func(p string, d fs.DirEntry, err error) error {
 				if ctx.Err() != nil {
@@ -106,7 +138,7 @@ func (s *ScheduleSources) Transcript(ctx context.Context, run ScheduledRun) (Ext
 		}
 	}
 	if path == "" {
-		return ExternalSession{}, errors.New("the provider has no local transcript for this run")
+		return ExternalSession{}, scheduleErrorf("the provider has no local transcript for this run", "来源应用未提供这次执行的本地对话记录")
 	}
 	return ExternalSession{Source: run.Source, ExternalID: id, FilePath: path, Title: run.TaskName, CreatedAt: run.StartedAt, UpdatedAt: run.FinishedAt}, nil
 }

@@ -551,6 +551,9 @@ func (m *Manager) SendPrompt(session *Session, backendID, prompt string, attachm
 // A scheduled turn receives its terminal result after its transcript has been saved.
 // Interactive calls keep their existing queue and notification behavior.
 func (m *Manager) sendPrompt(parent context.Context, session *Session, backendID, prompt string, attachments []ContextAttachment, forkCLI bool, finished chan<- error, env *scheduledEnvironment) error {
+	if finished != nil && (env == nil || env.service == nil || env.permission == "") {
+		return errors.New("scheduled turn requires a guarded task environment")
+	}
 	prompt = strings.TrimSpace(prompt)
 	if session == nil || prompt == "" {
 		return fmt.Errorf("prompt cannot be empty")
@@ -565,10 +568,17 @@ func (m *Manager) sendPrompt(parent context.Context, session *Session, backendID
 	turnEngine := m.eng
 	if env != nil {
 		turnEngine = env.service.Engine
-		if direct, ok := backend.(*OpenAICompatBackend); ok {
-			scoped := *direct
-			scoped.Service = env.service
-			backend = &scoped
+		switch b := backend.(type) {
+		case scheduledDirectBackend:
+			backend = b.withScheduledTools(env.service)
+		case *ClaudeCLIBackend, *ACPBackend:
+			if env.server == nil {
+				m.mu.Unlock()
+				return errors.New("scheduled backend changed before its tool endpoint was ready")
+			}
+		default:
+			m.mu.Unlock()
+			return fmt.Errorf("AI backend %q cannot execute this guarded task", backendID)
 		}
 	}
 	if backend == nil && finished == nil {
@@ -656,8 +666,6 @@ func (m *Manager) sendPrompt(parent context.Context, session *Session, backendID
 	}
 	if finished == nil {
 		req.interactiveAt = now
-	} else if env == nil {
-		req.legacyScheduledMCP = true
 	}
 	if env != nil {
 		req.schedulePermission = env.permission
@@ -680,7 +688,7 @@ func (m *Manager) sendPrompt(parent context.Context, session *Session, backendID
 	if finished != nil && req.ScopeRoot != "" && !slices.ContainsFunc(req.WorkspaceRoots, func(root engine.WorkspaceRoot) bool {
 		return root.Name == req.ScopeRoot
 	}) {
-		scopeErr = fmt.Errorf("scheduled workspace root %q is no longer attached", req.ScopeRoot)
+		scopeErr = scheduleErrorf("scheduled workspace root %q is no longer attached", "定时任务使用的目录 %q 已从工作区移除", req.ScopeRoot)
 	}
 	initialSnap := cloneSession(session)
 	m.mu.Unlock()
@@ -732,7 +740,7 @@ func (m *Manager) sendPrompt(parent context.Context, session *Session, backendID
 
 			if stillPresent {
 				if err := m.store.Save(&finalSnap); err != nil && finished != nil {
-					turnErr = errors.Join(turnErr, fmt.Errorf("saving conversation: %w", err))
+					turnErr = errors.Join(turnErr, scheduleErrorf("saving conversation: %w", "保存执行对话失败：%w", err))
 				}
 			}
 			if finished != nil {
@@ -749,11 +757,11 @@ func (m *Manager) sendPrompt(parent context.Context, session *Session, backendID
 		case ctx.Err() != nil:
 			turnErr = ctx.Err()
 		case initialSaveErr != nil && finished != nil:
-			turnErr = fmt.Errorf("saving conversation: %w", initialSaveErr)
+			turnErr = scheduleErrorf("saving conversation: %w", "保存执行对话失败：%w", initialSaveErr)
 		case scopeErr != nil:
 			turnErr = scopeErr
 		case backend == nil:
-			turnErr = fmt.Errorf("未找到 AI 后端 %q", backendID)
+			turnErr = scheduleErrorf("AI backend %q was not found", "未找到 AI 后端 %q", backendID)
 		default:
 			turnErr = backend.RunTurn(ctx, req, func(ev Event) {
 				m.applyEvent(rt, asstIdx, ev, turnEngine)

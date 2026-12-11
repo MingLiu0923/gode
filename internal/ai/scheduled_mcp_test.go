@@ -11,11 +11,13 @@ import (
 )
 
 func TestScheduledMCPArgsForCLIBackends(t *testing.T) {
-	const gateway, token = "http://127.0.0.1:12345/mcp", "test-internal-token"
+	const testGateway, token = "http://127.0.0.1:12345/mcp", "test-internal-token"
 	for _, strict := range []bool{false, true} {
-		req := TurnRequest{PrimaryRoot: "/test/worktree", legacyScheduledMCP: !strict, requireMCPAttach: strict}
+		req := TurnRequest{PrimaryRoot: "/test/worktree", requireMCPAttach: strict}
+		gateway := ""
 		want := []string{"--mcp", "/test/worktree"}
 		if strict {
+			gateway = testGateway
 			req.mcpAttachRoot = "/test/dedicated-endpoint"
 			want = []string{"--mcp", "--require-attach", req.mcpAttachRoot}
 		}

@@ -647,15 +647,8 @@ func godeMCPArgs(primaryRoot string, requireAttach bool) []string {
 	return []string{"--mcp", primaryRoot}
 }
 
-// The gateway token identifies interactive, built-in callers. A dedicated
-// schedule must use its guarded endpoint; legacy schedules retain stdio's
-// existing workspace approval policy.
-func (req TurnRequest) useBuiltinMCPGateway() bool {
-	return !req.requireMCPAttach && !req.legacyScheduledMCP
-}
-
 // Explicit scheduled permissions depend on the task-owned tool endpoint.
-// Older tasks and ordinary chats retain their existing backend configuration.
+// Ordinary chats do not install a task-owned endpoint.
 func (req TurnRequest) checkScheduledNativeMCP() error {
 	switch req.schedulePermission {
 	case "":
@@ -696,7 +689,7 @@ func writeTempMCPConfig(godeBin string, req TurnRequest, gatewayURL, internalTok
 		primaryRoot = "."
 	}
 	var godeEntry map[string]any
-	if req.useBuiltinMCPGateway() && strings.TrimSpace(gatewayURL) != "" && strings.TrimSpace(internalToken) != "" {
+	if !req.requireMCPAttach && strings.TrimSpace(gatewayURL) != "" && strings.TrimSpace(internalToken) != "" {
 		godeEntry = map[string]any{
 			"type": "http",
 			"url":  buildGatewayWorkspaceURL(gatewayURL, primaryRoot),

@@ -2,6 +2,7 @@ package ai
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,6 +46,9 @@ var _ engine.CodeActionApplier = (*scheduledToolService)(nil)
 
 // Both native MCP clients and direct model tools belong to the run that owns this service.
 func (s *scheduledToolService) RecordMCPCall(ctx context.Context, rec engine.MCPCallRecord) error {
+	if err := s.life.Err(); err != nil {
+		return err
+	}
 	rec.Source = "builtin-scheduled"
 	return s.Engine.RecordMCPCall(ctx, rec)
 }
@@ -59,7 +63,7 @@ func (s *scheduledToolService) RequestMCPPermission(ctx context.Context, tool, r
 		return err
 	}
 	if risk != "" && (s.req.schedulePermission == ScheduleReadOnly || s.req.Mode == ModePlan || s.req.Mode == ModeAsk || s.req.Approval == ApprovalReadOnly) {
-		return fmt.Errorf("scheduled task is read-only, denied %s", tool)
+		return scheduleErrorf("scheduled task is read-only, denied %s", "定时任务使用只读权限，已拒绝 %s", tool)
 	}
 	return nil
 }
@@ -70,17 +74,15 @@ func (s *scheduledToolService) authorize(ctx context.Context, name string, args 
 	}
 	permission := (ScheduledTask{Permission: s.req.schedulePermission, Mode: s.req.Mode, Approval: s.req.Approval}).EffectivePermission()
 	if permission != ScheduleRequireApproval && permission != ScheduleAutomatic {
-		return fmt.Errorf("scheduled task permission %q does not permit %s", permission, name)
+		return scheduleErrorf("scheduled task permission %q does not permit %s", "定时任务权限 %q 不允许执行 %s", permission, name)
 	}
-	// Existing isolated tasks without an explicit policy keep their original
-	// approval behavior; the new policy bounds automatic access to its roots.
-	inScope := s.req.schedulePermission == "" || s.targetsInScope(paths)
+	inScope := s.targetsInScope(paths)
 	hostAuto := s.host != nil && (strings.EqualFold(s.host.MCPMode(), "Auto") || s.host.MCPSessionAllowed())
 	if hostAuto && inScope && permission == ScheduleAutomatic {
 		return nil
 	}
 	if s.broker == nil || s.req.SessionID == "" {
-		return fmt.Errorf("no approval session available for scheduled tool %s", name)
+		return scheduleErrorf("no approval session available for scheduled tool %s", "没有可以审批定时任务工具 %s 的对话", name)
 	}
 	raw, err := json.Marshal(args)
 	if err != nil {
@@ -88,14 +90,20 @@ func (s *scheduledToolService) authorize(ctx context.Context, name string, args 
 	}
 	meta := ClassifyTool(name, string(raw))
 	reason := fmt.Sprintf("定时任务正在 %s 中执行", s.RootDir())
+	reasonEN := fmt.Sprintf("This task is running in %s.", s.RootDir())
 	if !inScope {
 		reason = "目标超出或无法确定在任务工作区内，需要确认"
+		reasonEN = "Approval is required because the target could not be verified within the task workspace."
 		if s.req.ScopeRoot != "" {
 			reason = fmt.Sprintf("目标超出或无法确定在任务目录 %s 内，需要确认", s.req.ScopeRoot)
+			reasonEN = fmt.Sprintf("Approval is required because the target could not be verified within %s.", s.req.ScopeRoot)
 		}
 		// An in-scope session grant must never silently authorize a different
 		// root. Keep grants for such requests bound to the operation and target.
 		meta.Category += ":scope:" + name + ":" + strings.Join(paths, "\n")
+		if slices.Contains(paths, "") {
+			meta.Category += fmt.Sprintf(":%x", sha256.Sum256(raw))
+		}
 	}
 	// HTTP clients can outlive the scheduled conversation. Releasing the
 	// checkout must also cancel requests waiting for their approval card.
@@ -110,7 +118,7 @@ func (s *scheduledToolService) authorize(ctx context.Context, name string, args 
 	}
 	err = s.broker.Request(ctx, PendingApproval{
 		SessionID: s.req.SessionID, ToolName: name, Category: meta.Category, Verb: meta.Verb, Target: meta.Target,
-		Reason: reason, InputJSON: string(raw), Preview: formatApprovalPreview(meta, string(raw)),
+		Reason: reason, ReasonEN: reasonEN, InputJSON: string(raw), Preview: formatApprovalPreview(meta, string(raw)),
 	})
 	if err != nil {
 		return err
@@ -245,7 +253,8 @@ func (s *scheduledToolService) ApplyCodeAction(ctx context.Context, action engin
 			paths = append(paths, lsp.URIToPath(uri))
 		}
 	}
-	if action.Command != nil && s.req.ScopeRoot != "" {
+	slices.Sort(paths)
+	if action.Command != nil || len(paths) == 0 {
 		paths = append(paths, "")
 	}
 	if err := s.authorize(ctx, "lsp_apply_code_action", action, paths...); err != nil {

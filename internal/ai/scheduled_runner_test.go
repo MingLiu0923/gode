@@ -14,10 +14,11 @@ type scheduledBackend struct {
 	run func(context.Context, TurnRequest, func(Event)) error
 }
 
-func (b *scheduledBackend) ID() string                        { return "test-scheduled" }
-func (b *scheduledBackend) Kind() BackendKind                 { return BackendOpenAICompat }
-func (b *scheduledBackend) Name() string                      { return "Scheduled test backend" }
-func (b *scheduledBackend) Capabilities() BackendCapabilities { return BackendCapabilities{} }
+func (b *scheduledBackend) ID() string                                       { return "test-scheduled" }
+func (b *scheduledBackend) Kind() BackendKind                                { return BackendOpenAICompat }
+func (b *scheduledBackend) Name() string                                     { return "Scheduled test backend" }
+func (b *scheduledBackend) Capabilities() BackendCapabilities                { return BackendCapabilities{} }
+func (b *scheduledBackend) withScheduledTools(*scheduledToolService) Backend { return b }
 func (b *scheduledBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Event)) error {
 	return b.run(ctx, req, emit)
 }
@@ -109,6 +110,12 @@ func TestScheduledRunnerPersistsActualOutcome(t *testing.T) {
 			if run.FinishedAt.Before(run.StartedAt) || run.TaskID != task.ID || !strings.Contains(run.Error, tc.errorText) {
 				t.Fatalf("incorrect history entry: %+v", run)
 			}
+			if !tc.register && (run.ErrorText(false) == run.ErrorText(true) || !strings.Contains(run.ErrorText(false), backendID)) {
+				t.Fatalf("missing localized history for scheduler error: %+v", run)
+			}
+			if tc.register && run.ErrorZh != "" {
+				t.Fatalf("scheduler translated model output: %+v", run)
+			}
 			session, err := manager.Store().Load(root, run.SessionID)
 			if err != nil || len(session.Messages) != 2 || session.Messages[0].Text != task.Prompt || !session.Messages[1].Done {
 				t.Fatalf("missing final transcript: %+v, %v", session, err)
@@ -178,7 +185,12 @@ func TestScheduledTranscriptRefreshFromOwnerWindow(t *testing.T) {
 
 func TestScheduledRunnerWaitsForInteractiveChatAndInterruptsOnClose(t *testing.T) {
 	root := t.TempDir()
-	manager := NewManager(nil, NewSessionStore(t.TempDir()), nil)
+	eng, err := engine.New(root, "gui")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+	manager := NewManager(eng, NewSessionStore(t.TempDir()), nil)
 	started := make(chan TurnRequest, 2)
 	releaseInteractive := make(chan struct{})
 	backend := &scheduledBackend{run: func(ctx context.Context, req TurnRequest, _ func(Event)) error {
@@ -272,7 +284,10 @@ func TestScheduledCheckpointDoesNotCaptureInteractiveEdits(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			done := make(chan error, 1)
-			if err := manager.sendPrompt(ctx, scheduled, backend.ID(), "scheduled", nil, false, done, nil); err != nil {
+			permission := (ScheduledTask{Mode: mode, Approval: ApprovalReview}).EffectivePermission()
+			env := &scheduledEnvironment{service: newWorkspaceTaskService(eng, manager.broker, TurnRequest{schedulePermission: permission}), permission: permission}
+			defer env.close()
+			if err := manager.sendPrompt(ctx, scheduled, backend.ID(), "scheduled", nil, false, done, env); err != nil {
 				t.Fatal(err)
 			}
 			<-started

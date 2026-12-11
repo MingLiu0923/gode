@@ -179,3 +179,76 @@ func TestScheduledWorktreeStopClearsPendingApproval(t *testing.T) {
 		t.Fatal("accepted a new write after closing")
 	}
 }
+
+func TestBackgroundOpenAndReadLifetime(t *testing.T) {
+	e := testWorktreeEngine(t)
+	if err := os.WriteFile(filepath.Join(e.RootDir(), "background.txt"), []byte("background"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	e.SetActiveCursor(filepath.Join(e.RootDir(), "foreground.txt"), 7, 3)
+	navigated := false
+	e.SetHooks(nil, func(string, int, int) { navigated = true })
+	s := newWorkspaceTaskService(e, nil, TurnRequest{schedulePermission: ScheduleReadOnly})
+	ctx := context.Background()
+	doc, err := s.OpenFile(ctx, "background.txt", 3, 2)
+	if err != nil || doc.Content != "background" || navigated {
+		t.Fatalf("background open navigated: %+v %v", doc, err)
+	}
+	ac, err := e.ActiveContext(ctx)
+	if err != nil || ac.ActiveFile != "foreground.txt" || ac.CursorLine != 7 || ac.CursorCol != 3 {
+		t.Fatalf("foreground context changed: %+v %v", ac, err)
+	}
+	s.stop()
+	for _, op := range []func() error{
+		func() error { _, err := s.ReadFile(ctx, "background.txt", 0, 0); return err },
+		func() error { _, err := s.ListWorkspaceRoots(ctx); return err },
+		func() error { _, err := s.GitStatusAll(ctx); return err },
+		func() error { _, err := s.Diagnostics(ctx, "background.txt"); return err },
+		func() error { _, err := s.DebugState(ctx); return err },
+		func() error { _, err := s.WorkspaceSearch(ctx, engine.SearchRequest{}); return err },
+	} {
+		if err := op(); err != context.Canceled {
+			t.Fatalf("expired service returned %v", err)
+		}
+	}
+}
+
+func TestScheduledOpaqueCodeActionRequiresApproval(t *testing.T) {
+	e := testWorktreeEngine(t)
+	e.SetMCPPolicy("Auto", true)
+	broker := NewApprovalBroker(nil)
+	s := newWorkspaceTaskService(e, broker, TurnRequest{schedulePermission: ScheduleAutomatic, SessionID: "action", Mode: ModeAgent, Approval: ApprovalAuto})
+	defer s.stop()
+	var previous string
+	for _, cmd := range []string{"test.command.1", "test.command.2", "test.command.with-edits"} {
+		action := engine.CodeActionInfo{Command: &lsp.Command{Command: cmd}}
+		first, last := filepath.Join(e.RootDir(), "a"), filepath.Join(e.RootDir(), "z")
+		if cmd == "test.command.with-edits" {
+			action.Edit = &lsp.WorkspaceEdit{Changes: map[string][]lsp.TextEdit{
+				lsp.PathToURI(last):  {{NewText: "z"}},
+				lsp.PathToURI(first): {{NewText: "a"}},
+			}}
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := s.ApplyCodeAction(context.Background(), action)
+			done <- err
+		}()
+		deadline := time.Now().Add(2 * time.Second)
+		for broker.Pending("action") == nil && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+		pending := broker.Pending("action")
+		if pending == nil || !strings.Contains(pending.Category, ":scope:") || pending.Category == previous {
+			t.Fatalf("unknown command target was automatically authorized: %+v", pending)
+		}
+		if action.Edit != nil && !strings.Contains(pending.Category, first+"\n"+last) {
+			t.Fatalf("approval targets were not sorted: %s", pending.Category)
+		}
+		previous = pending.Category
+		broker.Resolve("action", DecisionDeny)
+		if err := <-done; err == nil {
+			t.Fatal("denied opaque command executed")
+		}
+	}
+}

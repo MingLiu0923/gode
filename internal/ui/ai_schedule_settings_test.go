@@ -54,7 +54,7 @@ func TestScheduleSettingsNarrowFormPersistsWithoutChangingChat(t *testing.T) {
 		t.Fatalf("permissions should be visible with model settings closed: %v", tt.Texts())
 	}
 	click("需审批")
-	if !tt.HasText(app.schedulePermissionNote(&app.ai.schedules.form, app.ai.mgr.Backend("claude_cli"))) {
+	if !tt.HasText(app.schedulePermissionNote(&app.ai.schedules.form)) {
 		t.Fatal("the selected task permission was not explained")
 	}
 	click("问答")
@@ -186,8 +186,8 @@ func TestSchedulePermissionsLegacyEditAndThreeTierRoundTrip(t *testing.T) {
 		ui.Column(c).Fill().Gap(4).Children(func() { app.aiScheduleForm(c, app.activePalette(c)) })
 	}, 300, 850)
 	tt.Frame()
-	if !tt.HasText("旧任务沿用「不询问」，允许部分缓冲区编辑。选择「只读」可限制为只读操作。") || schedulePermissionLabel(old) != "不询问（旧策略）" {
-		t.Fatalf("legacy Don't Ask presented as strict read-only: %v", tt.Texts())
+	if !tt.HasText("仅允许读取项目信息。") || schedulePermissionLabel(old) != "只读" {
+		t.Fatalf("old policy should show its migrated read-only behavior: %v", tt.Texts())
 	}
 	_, bypassChoice := tt.Find("跳过确认")
 	_, dontAskChoice := tt.Find("不询问")
@@ -205,8 +205,8 @@ func TestSchedulePermissionsLegacyEditAndThreeTierRoundTrip(t *testing.T) {
 		tt.Frame()
 		return tasks[0]
 	}
-	if got := saveAndReopen(); got.Permission != "" || got.Approval != ai.ApprovalReadOnly {
-		t.Fatalf("saving unchanged legacy task adopted a tier: %+v", got)
+	if got := saveAndReopen(); got.Permission != ai.ScheduleReadOnly || got.Approval != ai.ApprovalReadOnly {
+		t.Fatalf("legacy task did not keep the migrated read-only permission: %+v", got)
 	}
 	for _, tc := range []struct {
 		label      string

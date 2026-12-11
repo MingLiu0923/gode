@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -23,17 +24,18 @@ import (
 )
 
 type codexScheduleDef struct {
-	ID      string   `toml:"id"`
-	Name    string   `toml:"name"`
-	Prompt  string   `toml:"prompt"`
-	Rule    string   `toml:"rrule"`
-	CWDs    []string `toml:"cwds"`
-	Model   string   `toml:"model"`
-	Effort  string   `toml:"reasoning_effort"`
-	Kind    string   `toml:"kind"`
-	Thread  string   `toml:"target_thread_id"`
-	Created int64    `toml:"created_at"`
-	Updated int64    `toml:"updated_at"`
+	ID       string   `toml:"id"`
+	Name     string   `toml:"name"`
+	Prompt   string   `toml:"prompt"`
+	Rule     string   `toml:"rrule"`
+	CWDs     []string `toml:"cwds"`
+	Model    string   `toml:"model"`
+	Effort   string   `toml:"reasoning_effort"`
+	Kind     string   `toml:"kind"`
+	Thread   string   `toml:"target_thread_id"`
+	Created  int64    `toml:"created_at"`
+	Updated  int64    `toml:"updated_at"`
+	priority int      // On timestamp ties: primary DB, development DB, then TOML.
 }
 
 type codexRunRow struct {
@@ -58,8 +60,11 @@ func (x *codexScheduleIndex) addDef(d codexScheduleDef) {
 		return
 	}
 	old, ok := x.defs[d.ID]
-	if ok && old.Updated > d.Updated {
-		return
+	if ok {
+		age := codexTimestamp(old.Updated).Compare(codexTimestamp(d.Updated))
+		if age > 0 || (age == 0 && old.priority >= d.priority) {
+			return
+		}
 	}
 	x.defs[d.ID] = d
 }
@@ -75,6 +80,9 @@ func codexTimestamp(v int64) time.Time {
 }
 
 func scanCodexSchedules(ctx context.Context, home string, caches ...map[string]codexHeartbeatFile) ([]ExternalSchedule, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if home == "" {
 		return nil, nil
 	}
@@ -84,12 +92,12 @@ func scanCodexSchedules(ctx context.Context, home string, caches ...map[string]c
 	}
 	var errs []error
 	// Read older development data first. The main database wins ties.
-	for _, name := range []string{"codex-dev.db", "codex.db"} {
-		if err := x.readDB(ctx, filepath.Join(home, "sqlite", name)); err != nil {
+	for i, name := range []string{"codex-dev.db", "codex.db"} {
+		if err := x.readDB(ctx, filepath.Join(home, "sqlite", name), i+1); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", name, err))
 		}
 	}
-	files, err := filepath.Glob(filepath.Join(home, "automations", "*", "automation.toml"))
+	files, err := sourceMatches(home, "automations/*/automation.toml")
 	if err != nil {
 		return nil, err
 	}
@@ -109,7 +117,7 @@ func scanCodexSchedules(ctx context.Context, home string, caches ...map[string]c
 				return err
 			}
 			if info.Size() > maxHistoryLineBytes {
-				return fmt.Errorf("automation definition exceeds %d bytes", maxHistoryLineBytes)
+				return scheduleErrorf("automation definition exceeds %d bytes", "任务定义超过 %d 字节", maxHistoryLineBytes)
 			}
 			return toml.NewDecoder(f).Decode(&d)
 		}()
@@ -123,7 +131,8 @@ func scanCodexSchedules(ctx context.Context, home string, caches ...map[string]c
 		x.addDef(d)
 	}
 
-	for alias, id := range x.aliases {
+	for _, alias := range slices.Sorted(maps.Keys(x.aliases)) {
+		id := x.aliases[alias]
 		if d, exists := x.defs[alias]; exists && alias != id {
 			delete(x.defs, alias)
 			d.ID = id
@@ -242,12 +251,15 @@ func codexRows(ctx context.Context, tx *sql.Tx, table string, fields []string, v
 	return rows.Err()
 }
 
-func (x *codexScheduleIndex) readDB(ctx context.Context, path string) error {
+func (x *codexScheduleIndex) readDB(ctx context.Context, path string, priority int) error {
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
 		return nil
 	} else if err != nil {
 		return err
 	}
+	// Activity is a snapshot, not additive history. A present primary DB
+	// supersedes all development DB activity, including when it is empty.
+	clear(x.active)
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return err
@@ -264,7 +276,7 @@ func (x *codexScheduleIndex) readDB(ctx context.Context, path string) error {
 	defer tx.Rollback()
 	num := func(s string) int64 { v, _ := strconv.ParseInt(s, 10, 64); return v }
 	err = codexRows(ctx, tx, "automations", strings.Fields("id legacy_automation_id name prompt rrule cwds model reasoning_effort kind target_thread_id created_at updated_at"), func(r map[string]string) {
-		d := codexScheduleDef{ID: r["id"], Name: r["name"], Prompt: r["prompt"], Rule: r["rrule"], Model: r["model"], Effort: r["reasoning_effort"], Kind: r["kind"], Thread: r["target_thread_id"], Created: num(r["created_at"]), Updated: num(r["updated_at"])}
+		d := codexScheduleDef{ID: r["id"], Name: r["name"], Prompt: r["prompt"], Rule: r["rrule"], Model: r["model"], Effort: r["reasoning_effort"], Kind: r["kind"], Thread: r["target_thread_id"], Created: num(r["created_at"]), Updated: num(r["updated_at"]), priority: priority}
 		_ = json.Unmarshal([]byte(r["cwds"]), &d.CWDs)
 		x.addDef(d)
 		if alias := r["legacy_automation_id"]; alias != "" && d.ID != "" && alias != d.ID {
@@ -307,7 +319,8 @@ func codexDBURI(absoluteSlashPath string) string {
 	if len(absoluteSlashPath) > 2 && absoluteSlashPath[1:3] == ":/" {
 		absoluteSlashPath = "/" + absoluteSlashPath
 	}
-	u := url.URL{Scheme: "file", Path: absoluteSlashPath, RawQuery: "mode=ro&_pragma=query_only%281%29"}
+	q := url.Values{"mode": {"ro"}, "_pragma": {"query_only(1)", "busy_timeout(2000)"}}
+	u := url.URL{Scheme: "file", Path: absoluteSlashPath, RawQuery: q.Encode()}
 	return u.String()
 }
 
@@ -459,6 +472,7 @@ func readCodexHeartbeat(ctx context.Context, path string) (codexHeartbeatFile, e
 		}
 		if len(line) > 0 && json.Unmarshal(line, &record) == nil {
 			p := record.Payload
+		recordType:
 			switch record.Type {
 			case "session_meta":
 				meta.thread, meta.cwd = p.ID, p.Cwd
@@ -492,7 +506,7 @@ func readCodexHeartbeat(ctx context.Context, path string) (codexHeartbeatFile, e
 					case "turn_failed", "task_failed":
 						t.run.Status, t.run.Error = RunFailed, p.Reason
 					default:
-						break
+						break recordType
 					}
 					if t.run.FinishedAt.IsZero() && t.run.Status != RunUnknown {
 						t.run.FinishedAt = codexTimestamp(p.Completed)

@@ -422,11 +422,10 @@ func (b *ACPBackend) dropSessionProc(sessionID string, proc *acpSessionProc) {
 
 func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*acpSessionProc, error) {
 	proc := &acpSessionProc{
-		backend:            b,
-		primaryRoot:        req.PrimaryRoot,
-		requireMCPAttach:   req.requireMCPAttach,
-		legacyScheduledMCP: req.legacyScheduledMCP,
-		mcpRoot:            req.mcpToolRoot(),
+		backend:          b,
+		primaryRoot:      req.PrimaryRoot,
+		requireMCPAttach: req.requireMCPAttach,
+		mcpRoot:          req.mcpToolRoot(),
 	}
 
 	client, err := startACPStdioClient(b.Info.Path, b.Info.Args, b.Info.Env, req.PrimaryRoot, proc.handleNotify, proc.handleRequest)
@@ -964,7 +963,7 @@ func buildACPMCPServers(godeBin, primaryRoot string, requireAttach bool) []map[s
 func buildACPMCPServerCandidates(godeBin string, req TurnRequest, gatewayURL, internalToken string) (primary []map[string]any, primaryKind string, stdio []map[string]any) {
 	primaryRoot := req.mcpToolRoot()
 	stdio = buildACPMCPServers(godeBin, primaryRoot, req.requireMCPAttach)
-	if req.useBuiltinMCPGateway() && strings.TrimSpace(gatewayURL) != "" && strings.TrimSpace(internalToken) != "" {
+	if !req.requireMCPAttach && strings.TrimSpace(gatewayURL) != "" && strings.TrimSpace(internalToken) != "" {
 		httpEntry := []map[string]any{
 			{
 				"type": "http",
@@ -987,26 +986,25 @@ func buildACPMCPServerCandidates(godeBin string, req TurnRequest, gatewayURL, in
 // --- Active Session & Turn State ---
 
 type acpSessionProc struct {
-	requireMCPAttach   bool
-	legacyScheduledMCP bool
-	mcpRoot            string
-	supportsReadOnly   bool
-	readOnlyOptionID   string
-	backend            *ACPBackend
-	client             *acpStdioClient
-	primaryRoot        string
-	acpSessionID       string
-	currentModel       string
-	agentName          string
-	agentVersion       string
-	canLoadSession     bool
-	resumedViaLoad     bool
-	mcpTransport       string // actual transport attached to this session
-	lastMode           string
-	lastCollabMode     string
-	lastModel          string
-	lastEffort         string
-	lastFastTier       string
+	requireMCPAttach bool
+	mcpRoot          string
+	supportsReadOnly bool
+	readOnlyOptionID string
+	backend          *ACPBackend
+	client           *acpStdioClient
+	primaryRoot      string
+	acpSessionID     string
+	currentModel     string
+	agentName        string
+	agentVersion     string
+	canLoadSession   bool
+	resumedViaLoad   bool
+	mcpTransport     string // actual transport attached to this session
+	lastMode         string
+	lastCollabMode   string
+	lastModel        string
+	lastEffort       string
+	lastFastTier     string
 
 	mu              sync.Mutex
 	activeTurn      *acpTurnState
@@ -1014,7 +1012,7 @@ type acpSessionProc struct {
 }
 
 func (p *acpSessionProc) matchesWorkspace(req TurnRequest) bool {
-	return p.primaryRoot == req.PrimaryRoot && p.requireMCPAttach == req.requireMCPAttach && p.legacyScheduledMCP == req.legacyScheduledMCP &&
+	return p.primaryRoot == req.PrimaryRoot && p.requireMCPAttach == req.requireMCPAttach &&
 		(!req.requireMCPAttach || p.mcpRoot == req.mcpToolRoot())
 }
 

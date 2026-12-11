@@ -1,7 +1,5 @@
 package ai
 
-import "fmt"
-
 // SchedulePermission bounds the tools that an unattended turn can use.
 // Empty is reserved for schedules written before execution permissions existed.
 type SchedulePermission string
@@ -44,16 +42,17 @@ func (t *ScheduledTask) SetPermission(permission SchedulePermission) {
 // Both the storage boundary and dispatcher validate the policy. Unsupported
 // values must not silently become the native agent's default approval mode.
 func (t *ScheduledTask) applySchedulePermission() error {
+	if t.Permission == "" {
+		t.Permission = t.EffectivePermission()
+	}
 	switch t.Permission {
-	case "":
-		return nil
 	case ScheduleAutomatic, ScheduleRequireApproval:
 		if t.Mode == ModeAsk || t.Mode == ModePlan {
-			return fmt.Errorf("mode %s requires read-only task permissions", t.Mode)
+			return scheduleErrorf("mode %s requires read-only task permissions", "%s 模式仅支持只读执行权限", t.Mode)
 		}
 	case ScheduleReadOnly:
 	default:
-		return fmt.Errorf("unknown scheduled task permission %q", t.Permission)
+		return scheduleErrorf("unknown scheduled task permission %q", "未知的定时任务执行权限 %q", t.Permission)
 	}
 	t.SetPermission(t.Permission)
 	return nil

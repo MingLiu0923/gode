@@ -154,8 +154,6 @@ type Event struct {
 
 // TurnRequest holds all inputs for executing one conversational Agent turn.
 type TurnRequest struct {
-	legacyScheduledMCP bool // Older workspace schedules retain the stdio MCP permission path.
-
 	schedulePermission SchedulePermission
 	mcpAttachRoot      string                 // per-run IPC identity; independent of provider working directory
 	requireMCPAttach   bool                   // route Gode MCP tools only to the engine that owns this worktree

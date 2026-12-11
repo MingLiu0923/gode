@@ -147,7 +147,7 @@ func TestV2RunnerCompletesBeforePermissionUpgrade(t *testing.T) {
 	}
 	defer store.ReleaseRunner()
 	got, err := store.read()
-	if err != nil || got.Version != 3 || got.Runs[0].Status != RunSucceeded {
+	if err != nil || got.Version != scheduleStoreVersion || got.Runs[0].Status != RunSucceeded {
 		t.Fatalf("previous run lost: %+v, %v", got, err)
 	}
 }

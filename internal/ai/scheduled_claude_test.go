@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -21,7 +22,7 @@ func writeClaudeFixture(t *testing.T, path, body string) {
 }
 
 func TestClaudeScheduledTaskRegistryAndRuns(t *testing.T) {
-	root := t.TempDir()
+	root := filepath.Join(t.TempDir(), "home[brackets]")
 	s := &ScheduleSources{claudeHome: filepath.Join(root, "claude"), desktop: filepath.Join(root, "desktop")}
 	account := filepath.Join("org", "account")
 	sessions := filepath.Join(s.desktop, "claude-code-sessions", account)
@@ -42,6 +43,12 @@ func TestClaudeScheduledTaskRegistryAndRuns(t *testing.T) {
 	items, err := s.scanClaude(context.Background())
 	if err != nil || len(items) != 2 {
 		t.Fatalf("two tasks across two catalogs: %+v %v", items, err)
+	}
+	transcript := filepath.Join(s.claudeHome, "projects", "repo[1]", "transcript.jsonl")
+	writeClaudeFixture(t, transcript, "")
+	found, err := s.Transcript(context.Background(), ScheduledRun{Source: ExternalSourceClaude, TranscriptID: "transcript"})
+	if err != nil || found.FilePath != transcript {
+		t.Fatalf("locate Claude transcript in literal project path: %q %v", found.FilePath, err)
 	}
 	if task := items[0].Task; task.ExternalID != "org/account/review" || task.Prompt != "Review tests." || task.SourceWorkspace != "/work" || task.SourceSchedule != "0 9 * * 1-5" {
 		t.Fatalf("task: %+v", task)
@@ -72,6 +79,15 @@ func TestClaudeScheduledTaskRegistryAndRuns(t *testing.T) {
 	for _, run := range items[0].Runs {
 		if run.ExternalID == "working" && run.Status != RunUnknown {
 			t.Fatalf("cached metadata retained stale PID state: %+v", run)
+		}
+	}
+}
+
+func TestScheduledPIDDoesNotTruncateToLiveProcess(t *testing.T) {
+	if strconv.IntSize == 64 {
+		pid := int64(os.Getpid()) + 1<<32
+		if schedulePIDAlive(int(pid)) {
+			t.Fatal("out-of-range PID matched an unrelated live process")
 		}
 	}
 }

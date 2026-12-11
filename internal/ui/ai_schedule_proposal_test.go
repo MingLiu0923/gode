@@ -93,9 +93,11 @@ func TestConversationalScheduleReviewAndCreate(t *testing.T) {
 	}
 	// Another window confirming the same reply retains the original task and edits.
 	form.Name = "stale window title"
-	if err := app.saveAISchedule(form); err != nil {
-		t.Fatal(err)
-	}
+	app.saveAISchedule(form, func(err error) {
+		if err != nil {
+			t.Fatal(err)
+		}
+	})
 	tasks, _, _ = app.readAISchedules()
 	if len(tasks) != 1 || tasks[0].Name != proposal.Name {
 		t.Fatalf("duplicate confirmation overwrote the schedule: %+v", tasks)
