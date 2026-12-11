@@ -59,6 +59,11 @@ func (e *Engine) notifyWorkspaceChange(ch WorkspaceChange) {
 // notifies active LSP servers via workspace/didChangeWatchedFiles, and refreshes
 // the GUI tree & Git status (including linked git worktrees).
 func (e *Engine) StartWatcher(interval time.Duration) {
+	e.servicesMu.Lock()
+	defer e.servicesMu.Unlock()
+	if e.shuttingDown {
+		return
+	}
 	pollInterval := interval
 	if pollInterval <= 0 {
 		pollInterval = defaultPollInterval

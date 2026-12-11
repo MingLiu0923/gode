@@ -416,7 +416,7 @@ echo '{"type":"control_response","response":{"subtype":"success","request_id":"g
 
 func TestInternalMCPGatewayConfigAndDirectToolAudit(t *testing.T) {
 	// 1. Claude CLI temp MCP config uses Streamable HTTP + internal token when gateway is live.
-	cfgPath, err := writeTempMCPConfig("/bin/gode", "/ws/my repo", "http://127.0.0.1:64345/mcp", "secret-tok-123")
+	cfgPath, err := writeTempMCPConfig("/bin/gode", TurnRequest{PrimaryRoot: "/ws/my repo"}, "http://127.0.0.1:64345/mcp", "secret-tok-123")
 	if err != nil {
 		t.Fatalf("writeTempMCPConfig(http): %v", err)
 	}
@@ -443,7 +443,7 @@ func TestInternalMCPGatewayConfigAndDirectToolAudit(t *testing.T) {
 	}
 
 	// 2. Fallback to stdio when gatewayURL is empty.
-	stdioPath, err := writeTempMCPConfig("/bin/gode", "/ws/alpha", "", "")
+	stdioPath, err := writeTempMCPConfig("/bin/gode", TurnRequest{PrimaryRoot: "/ws/alpha"}, "", "")
 	if err != nil {
 		t.Fatalf("writeTempMCPConfig(stdio): %v", err)
 	}
@@ -454,7 +454,7 @@ func TestInternalMCPGatewayConfigAndDirectToolAudit(t *testing.T) {
 	}
 
 	// 3. ACP candidates prefer HTTP gateway with internal headers + keep stdio fallback.
-	primary, kind, stdio := buildACPMCPServerCandidates("/bin/gode", "/ws/alpha", "http://127.0.0.1:64345/mcp", "tok-acp")
+	primary, kind, stdio := buildACPMCPServerCandidates("/bin/gode", TurnRequest{PrimaryRoot: "/ws/alpha"}, "http://127.0.0.1:64345/mcp", "tok-acp")
 	if kind != "http" || len(primary) != 1 || primary[0]["type"] != "http" || len(stdio) != 1 || stdio[0]["command"] != "/bin/gode" {
 		t.Fatalf("unexpected ACP MCP candidates: kind=%q primary=%+v stdio=%+v", kind, primary, stdio)
 	}

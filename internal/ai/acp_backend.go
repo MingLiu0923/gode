@@ -218,6 +218,9 @@ func (b *ACPBackend) Close() {
 // RunTurn executes one streaming ACP turn over JSON-RPC 2.0 stdio, attaching
 // Gode's MCP server and routing `session/request_permission` through ApprovalBroker.
 func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Event)) error {
+	if err := req.checkScheduledNativeMCP(); err != nil {
+		return err
+	}
 	if strings.TrimSpace(b.Info.Path) == "" {
 		return fmt.Errorf("%s 可执行路径为空", b.Info.Name)
 	}
@@ -240,8 +243,9 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 		SlashCommands: cmds,
 	})
 
-	// Apply mode / model / effort / fast-mode updates (best-effort; some ACP servers omit optional methods).
-	b.applyTurnConfig(ctx, proc, req)
+	if err := b.applyTurnConfig(ctx, proc, req); err != nil {
+		return err
+	}
 
 	// Build prompt text. If this is a fresh ACP session (no native session/load
 	// and not an already-live multi-turn session), clear CLISessionID on promptReq
@@ -270,10 +274,15 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 		}
 	}
 	promptText := buildPromptWithAttachments(textReq)
+	var instructions string
 	if !reusedSession {
-		if sys := buildGodeSystemPrompt(req); sys != "" {
-			promptText = "<ide_instructions>\n" + sys + "\n</ide_instructions>\n\n" + promptText
-		}
+		instructions = buildGodeSystemPrompt(req)
+	} else {
+		// A persistent session may span midnight or a timezone change.
+		instructions = req.scheduleInstructions()
+	}
+	if instructions != "" {
+		promptText = "<ide_instructions>\n" + instructions + "\n</ide_instructions>\n\n" + promptText
 	}
 	promptBlocks := make([]map[string]any, 0, 1+len(imageBlocks))
 	promptBlocks = append(promptBlocks, map[string]any{
@@ -283,13 +292,14 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 	promptBlocks = append(promptBlocks, imageBlocks...)
 
 	turn := &acpTurnState{
-		ctx:       ctx,
-		sessionID: req.SessionID,
-		mode:      req.Mode,
-		approval:  req.Approval,
-		emit:      emit,
-		broker:    b.Broker,
-		tools:     make(map[string]*acpToolTracker),
+		ctx:                ctx,
+		sessionID:          req.SessionID,
+		mode:               req.Mode,
+		approval:           req.Approval,
+		schedulePermission: req.schedulePermission,
+		emit:               emit,
+		broker:             b.Broker,
+		tools:              make(map[string]*acpToolTracker),
 	}
 	proc.setActiveTurn(turn)
 	defer proc.clearActiveTurn(turn)
@@ -354,7 +364,7 @@ func (b *ACPBackend) ensureSessionProc(ctx context.Context, req TurnRequest) (*a
 	var warm *acpSessionProc
 	// Claim the pre-warmed proc if we don't have a live session proc and aren't resuming a specific external CLISessionID.
 	if existing == nil && strings.TrimSpace(req.CLISessionID) == "" && b.warmProc != nil &&
-		!b.warmProc.client.isClosed() && b.warmProc.primaryRoot == req.PrimaryRoot {
+		!b.warmProc.client.isClosed() && b.warmProc.matchesWorkspace(req) {
 		warm = b.warmProc
 		b.warmProc = nil
 		b.procs[req.SessionID] = warm
@@ -365,7 +375,7 @@ func (b *ACPBackend) ensureSessionProc(ctx context.Context, req TurnRequest) (*a
 		return warm, false, nil
 	}
 
-	if existing != nil && !existing.client.isClosed() && existing.primaryRoot == req.PrimaryRoot && !req.ForkCLISession {
+	if existing != nil && !existing.client.isClosed() && existing.matchesWorkspace(req) && !req.ForkCLISession {
 		if req.CLISessionID == "" || req.CLISessionID == existing.acpSessionID {
 			return existing, true, nil
 		}
@@ -412,8 +422,10 @@ func (b *ACPBackend) dropSessionProc(sessionID string, proc *acpSessionProc) {
 
 func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*acpSessionProc, error) {
 	proc := &acpSessionProc{
-		backend:     b,
-		primaryRoot: req.PrimaryRoot,
+		backend:          b,
+		primaryRoot:      req.PrimaryRoot,
+		requireMCPAttach: req.requireMCPAttach,
+		mcpRoot:          req.mcpToolRoot(),
 	}
 
 	client, err := startACPStdioClient(b.Info.Path, b.Info.Args, b.Info.Env, req.PrimaryRoot, proc.handleNotify, proc.handleRequest)
@@ -455,7 +467,11 @@ func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*ac
 	proc.agentVersion = initRes.AgentInfo.Version
 
 	gwURL, gwTok := b.gatewayConfig()
-	primaryMCP, primaryKind, stdioMCP := buildACPMCPServerCandidates(b.GodeBinaryPath, req.PrimaryRoot, gwURL, gwTok)
+	primaryMCP, primaryKind, stdioMCP := buildACPMCPServerCandidates(b.GodeBinaryPath, req, gwURL, gwTok)
+	if req.requireMCPAttach && len(primaryMCP) == 0 {
+		client.close()
+		return nil, fmt.Errorf("%s requires an attached workspace MCP server", b.Info.Name)
+	}
 
 	callWithMCPFallback := func(method string, baseParams map[string]any, out *acpSessionCreateResult) (string, error) {
 		tryWith := func(servers []map[string]any) error {
@@ -471,8 +487,8 @@ func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*ac
 			return client.call(initCtx, method, params, out)
 		}
 		if len(primaryMCP) > 0 {
-			if err := tryWith(primaryMCP); err == nil {
-				return primaryKind, nil
+			if err := tryWith(primaryMCP); err == nil || req.requireMCPAttach {
+				return primaryKind, err
 			}
 		}
 		if len(stdioMCP) > 0 && primaryKind != "stdio" {
@@ -503,7 +519,7 @@ func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*ac
 		}
 	}
 
-	// Create a new ACP session (HTTP gateway -> stdio fallback -> empty mcpServers).
+	// The same transport policy applies to both a resumed session and a new one.
 	var newRes acpSessionCreateResult
 	transport, newErr := callWithMCPFallback("session/new", map[string]any{
 		"cwd": acpEffectiveCwd(req.PrimaryRoot),
@@ -522,7 +538,7 @@ func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*ac
 	return proc, nil
 }
 
-func (b *ACPBackend) applyTurnConfig(ctx context.Context, proc *acpSessionProc, req TurnRequest) {
+func (b *ACPBackend) applyTurnConfig(ctx context.Context, proc *acpSessionProc, req TurnRequest) error {
 	cfgCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
@@ -537,7 +553,13 @@ func (b *ACPBackend) applyTurnConfig(ctx context.Context, proc *acpSessionProc, 
 
 	// 1. Mode / permission policy (adapted to the exact mode IDs advertised by this ACP server!).
 	desiredMode := acpModeForRequest(req.Mode, req.Approval, availModes)
-	if desiredMode != "" && desiredMode != proc.lastMode {
+	if req.schedulePermission != "" {
+		// ACP mode IDs are provider-specific. "plan" and "accept-edits" do
+		// not guarantee that native tools ask before modifying the workspace.
+		if !proc.supportsReadOnly && proc.readOnlyOptionID == "" {
+			return fmt.Errorf("%s does not advertise a read-only native mode for scheduled tasks", b.Info.Name)
+		}
+	} else if desiredMode != "" && desiredMode != proc.lastMode {
 		if err := proc.client.call(cfgCtx, "session/set_mode", map[string]any{
 			"sessionId": proc.acpSessionID,
 			"modeId":    desiredMode,
@@ -620,6 +642,23 @@ func (b *ACPBackend) applyTurnConfig(ctx context.Context, proc *acpSessionProc, 
 			}
 		}
 	}
+	if req.schedulePermission != "" {
+		// Apply this last, after model/collaboration settings that can alter
+		// agent defaults. Never send a scheduled prompt without a positive ACK.
+		method := "session/set_mode"
+		params := map[string]any{"sessionId": proc.acpSessionID, "modeId": "read-only"}
+		if !proc.supportsReadOnly {
+			// Some ACP agents expose the sandbox only through the newer config
+			// option API. The exact option and value must have been advertised.
+			method = "session/set_config_option"
+			params = map[string]any{"sessionId": proc.acpSessionID, "configId": proc.readOnlyOptionID, "value": "read-only"}
+		}
+		if err := proc.client.call(cfgCtx, method, params, nil); err != nil {
+			return fmt.Errorf("%s did not accept the scheduled task's read-only native mode: %w", b.Info.Name, err)
+		}
+		proc.lastMode = "read-only"
+	}
+	return nil
 }
 
 type acpSessionCreateResult struct {
@@ -702,6 +741,7 @@ func (b *ACPBackend) ingestSessionMetadata(proc *acpSessionProc, res acpSessionC
 			}
 		}
 	}
+	proc.supportsReadOnly = availModes["read-only"]
 
 	// Prefer clean configOptions (avoids Cartesian-product effort-expanded legacy
 	// models.availableModels on Antigravity & Codex ACP!).
@@ -738,6 +778,9 @@ func (b *ACPBackend) ingestSessionMetadata(proc *acpSessionProc, res acpSessionC
 			for _, c := range choices {
 				if v := strings.TrimSpace(c.Value); v != "" {
 					availModes[v] = true
+					if v == "read-only" {
+						proc.readOnlyOptionID = opt.ID
+					}
 				}
 			}
 		case catLow == "model" || idLow == "model":
@@ -894,7 +937,7 @@ func acpEffectiveCwd(primaryRoot string) string {
 	return "."
 }
 
-func buildACPMCPServers(godeBin, primaryRoot string) []map[string]any {
+func buildACPMCPServers(godeBin, primaryRoot string, requireAttach bool) []map[string]any {
 	if strings.TrimSpace(primaryRoot) == "" {
 		return []map[string]any{}
 	}
@@ -911,15 +954,16 @@ func buildACPMCPServers(godeBin, primaryRoot string) []map[string]any {
 		{
 			"name":    "gode",
 			"command": bin,
-			"args":    []string{"--mcp", primaryRoot},
+			"args":    godeMCPArgs(primaryRoot, requireAttach),
 			"env":     []any{},
 		},
 	}
 }
 
-func buildACPMCPServerCandidates(godeBin, primaryRoot, gatewayURL, internalToken string) (primary []map[string]any, primaryKind string, stdio []map[string]any) {
-	stdio = buildACPMCPServers(godeBin, primaryRoot)
-	if strings.TrimSpace(gatewayURL) != "" && strings.TrimSpace(internalToken) != "" {
+func buildACPMCPServerCandidates(godeBin string, req TurnRequest, gatewayURL, internalToken string) (primary []map[string]any, primaryKind string, stdio []map[string]any) {
+	primaryRoot := req.mcpToolRoot()
+	stdio = buildACPMCPServers(godeBin, primaryRoot, req.requireMCPAttach)
+	if !req.requireMCPAttach && strings.TrimSpace(gatewayURL) != "" && strings.TrimSpace(internalToken) != "" {
 		httpEntry := []map[string]any{
 			{
 				"type": "http",
@@ -942,25 +986,34 @@ func buildACPMCPServerCandidates(godeBin, primaryRoot, gatewayURL, internalToken
 // --- Active Session & Turn State ---
 
 type acpSessionProc struct {
-	backend        *ACPBackend
-	client         *acpStdioClient
-	primaryRoot    string
-	acpSessionID   string
-	currentModel   string
-	agentName      string
-	agentVersion   string
-	canLoadSession bool
-	resumedViaLoad bool
-	mcpTransport   string // "http", "stdio", or "" if degraded
-	lastMode       string
-	lastCollabMode string
-	lastModel      string
-	lastEffort     string
-	lastFastTier   string
+	requireMCPAttach bool
+	mcpRoot          string
+	supportsReadOnly bool
+	readOnlyOptionID string
+	backend          *ACPBackend
+	client           *acpStdioClient
+	primaryRoot      string
+	acpSessionID     string
+	currentModel     string
+	agentName        string
+	agentVersion     string
+	canLoadSession   bool
+	resumedViaLoad   bool
+	mcpTransport     string // actual transport attached to this session
+	lastMode         string
+	lastCollabMode   string
+	lastModel        string
+	lastEffort       string
+	lastFastTier     string
 
 	mu              sync.Mutex
 	activeTurn      *acpTurnState
 	pendingCommands []string
+}
+
+func (p *acpSessionProc) matchesWorkspace(req TurnRequest) bool {
+	return p.primaryRoot == req.PrimaryRoot && p.requireMCPAttach == req.requireMCPAttach &&
+		(!req.requireMCPAttach || p.mcpRoot == req.mcpToolRoot())
 }
 
 func (p *acpSessionProc) close() {
@@ -1079,12 +1132,13 @@ type acpToolTracker struct {
 }
 
 type acpTurnState struct {
-	ctx       context.Context
-	sessionID string
-	mode      AgentMode
-	approval  ApprovalPolicy
-	emit      func(Event)
-	broker    *ApprovalBroker
+	schedulePermission SchedulePermission
+	ctx                context.Context
+	sessionID          string
+	mode               AgentMode
+	approval           ApprovalPolicy
+	emit               func(Event)
+	broker             *ApprovalBroker
 
 	mu    sync.Mutex
 	tools map[string]*acpToolTracker
@@ -1287,6 +1341,24 @@ func (t *acpTurnState) handlePermissionRequest(reqCtx context.Context, raw json.
 		Options []acpPermissionOption `json:"options"`
 	}
 	if json.Unmarshal(raw, &p) != nil {
+		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
+	}
+	if t.schedulePermission != "" {
+		// Only the bound Gode server can ask the user and enforce the policy
+		// at the operation itself. A native elevation or an allow-always grant
+		// would escape that boundary. Display titles/kinds aren't tool IDs.
+		name := p.ToolCall.Name
+		if strings.HasPrefix(name, "mcp__gode__") &&
+			(t.schedulePermission != ScheduleReadOnly && t.mode != ModeAsk && t.mode != ModePlan || ClassifyTool(name, "").ReadOnly) {
+			for _, opt := range p.Options {
+				if opt.Kind == "allow_once" && opt.OptionID != "" {
+					return acpSelectedOutcome(opt.OptionID)
+				}
+			}
+		}
+		if id := pickACPOption(p.Options, false, false); id != "" {
+			return acpSelectedOutcome(id)
+		}
 		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
 	}
 

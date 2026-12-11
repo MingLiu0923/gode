@@ -178,6 +178,10 @@ func TestHelperACPServer(t *testing.T) {
 			}
 			_ = json.Unmarshal(msg.Params, &p)
 			mcpCount = len(p.MCPServers)
+			if mcpCount > 0 && os.Getenv("GODE_TEST_ACP_REJECT_MCP") == "1" {
+				writeMsg(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "error": map[string]any{"code": -32602, "message": "MCP unsupported"}})
+				continue
+			}
 			writeMsg(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      msg.ID,

@@ -288,6 +288,8 @@ func mcpSourceLabel(src string) string {
 		return "内置·ACP"
 	case "builtin-direct":
 		return "内置·API"
+	case "builtin-scheduled":
+		return tr("定时任务", "Scheduled task")
 	case "builtin":
 		return "内置 AI"
 	default:

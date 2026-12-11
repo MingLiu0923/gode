@@ -311,6 +311,11 @@ func (st *SessionStore) Save(s *Session) error {
 func (st *SessionStore) Load(workspaceRoot, sessionID string) (*Session, error) {
 	p := st.sessionFilePath(workspaceRoot, sessionID)
 	data, err := os.ReadFile(p)
+	if errors.Is(err, os.ErrNotExist) {
+		if alternate, _ := st.aliasSession(workspaceRoot, sessionID, p); alternate != nil {
+			return alternate, nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -321,11 +326,39 @@ func (st *SessionStore) Load(workspaceRoot, sessionID string) (*Session, error) 
 	return &s, nil
 }
 
+// Historical sessions were keyed by the user's spelling of the workspace. Look
+// up the exact session ID and physical workspace when an old path no longer matches.
+func (st *SessionStore) aliasSession(workspaceRoot, sessionID, preferredPath string) (*Session, string) {
+	root := canonicalSchedulePath(workspaceRoot)
+	dirs, _ := os.ReadDir(st.baseDir)
+	for _, dir := range dirs {
+		if !dir.IsDir() {
+			continue
+		}
+		path := filepath.Join(st.baseDir, dir.Name(), filepath.Base(preferredPath))
+		if path == preferredPath {
+			continue
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		var s Session
+		if json.Unmarshal(raw, &s) == nil && s.ID == sessionID && canonicalSchedulePath(s.WorkspaceRoot) == root {
+			return &s, path
+		}
+	}
+	return nil, ""
+}
+
 // Delete removes a persisted session file from disk.
 func (st *SessionStore) Delete(workspaceRoot, sessionID string) error {
 	p := st.sessionFilePath(workspaceRoot, sessionID)
 	err := os.Remove(p)
 	if errors.Is(err, os.ErrNotExist) {
+		if _, alias := st.aliasSession(workspaceRoot, sessionID, p); alias != "" {
+			return os.Remove(alias)
+		}
 		return nil
 	}
 	return err

@@ -175,10 +175,16 @@ type lspEntry struct {
 // GUI process (serving both GUI and bridged MCP clients) or standalone in
 // headless `--mcp` mode.
 type Engine struct {
-	rootDir string
-	rootsMu sync.RWMutex
-	roots   []WorkspaceRoot
-	mode    string // "gui" or "headless"
+	servicesMu   sync.Mutex
+	shuttingDown bool
+	stopServices []func()
+	drainOnce    sync.Once
+	closeOnce    sync.Once
+	closeErr     error
+	rootDir      string
+	rootsMu      sync.RWMutex
+	roots        []WorkspaceRoot
+	mode         string // "gui" or "headless"
 
 	mu            sync.RWMutex
 	docs          map[string]*Document            // keyed by clean abs path
@@ -843,6 +849,39 @@ func (e *Engine) ensureLSPForLangInRootWithTags(langID, rootDir, buildTags strin
 
 // Close shuts down all background language servers, file watcher, and debuggers.
 func (e *Engine) Close() error {
+	e.DrainBackgroundServices()
+	e.closeOnce.Do(func() { e.closeErr = e.closeResources() })
+	return e.closeErr
+}
+
+// DrainBackgroundServices lets graceful shutdown finish task cancellation and
+// history persistence before its bounded wait for language-server teardown.
+func (e *Engine) DrainBackgroundServices() {
+	e.drainOnce.Do(func() {
+		e.servicesMu.Lock()
+		e.shuttingDown = true
+		stop := e.stopServices
+		e.stopServices = nil
+		e.servicesMu.Unlock()
+		for _, f := range stop {
+			f()
+		}
+	})
+}
+
+// StartBackgroundService registers a service and its blocking stop function
+// together, so even SIGTERM during startup drains it before the engine closes.
+func (e *Engine) StartBackgroundService(start func() func()) bool {
+	e.servicesMu.Lock()
+	defer e.servicesMu.Unlock()
+	if e.shuttingDown {
+		return false
+	}
+	e.stopServices = append(e.stopServices, start())
+	return true
+}
+
+func (e *Engine) closeResources() error {
 	e.StopWatcher()
 	e.dapMu.Lock()
 	dc := e.dapClient
