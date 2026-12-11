@@ -568,6 +568,13 @@ func FindWorkspaceRoot(dir string) string {
 }
 
 func findWorkspaceRoot(dir string) string {
+	if root := nearestProjectRoot(dir); root != "" {
+		return root
+	}
+	return dir
+}
+
+func nearestProjectRoot(dir string) string {
 	cur := filepath.Clean(dir)
 	for {
 		for _, marker := range workspaceRootMarkers {
@@ -577,7 +584,7 @@ func findWorkspaceRoot(dir string) string {
 		}
 		parent := filepath.Dir(cur)
 		if parent == cur {
-			return dir
+			return ""
 		}
 		cur = parent
 	}
@@ -678,6 +685,12 @@ func initWindowRuntime(rootDir string, mcpReg *mcpserver.WindowRegistry) (*windo
 const shutdownCleanupTimeout = 2500 * time.Millisecond
 
 func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []string, skipWindowSessionPersist bool) {
+	// Finder delivers documents through AppKit. Gode already handled the CLI
+	// arguments above; otherwise MyGo replays them as file events on startup,
+	// including both operands of --diff.
+	if runtime.GOOS == "darwin" {
+		os.Args = os.Args[:1]
+	}
 	var rtMu sync.Mutex
 	var cleanupWG sync.WaitGroup
 	runtimes := map[*windowRuntime]bool{}
@@ -763,10 +776,7 @@ func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []s
 	}()
 
 	var openExtraWindow func(dir string)
-	openExtraWindow = func(dir string) {
-		if godeui.FocusExistingWindow(dir) {
-			return
-		}
+	openWindow := func(dir, initialFile string) {
 		rt, mcpLabel, err := initWindowRuntime(dir, mcpReg)
 		if err != nil {
 			log.Printf("open new window %q failed: %v", dir, err)
@@ -774,12 +784,36 @@ func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []s
 		}
 		registerRT(rt)
 		godeui.OpenWorkspaceWindow(rt.eng, mcpLabel, godeui.RunOptions{
+			InitialFile:       initialFile,
 			MCPGateway:        mcpGW,
 			OnWorkspaceSwitch: rt.rebindWorkspace,
 			OnOpenNewWindow:   openExtraWindow,
 			OnWindowClosed:    func() { cleanupRT(rt) },
 			OnInstallCLI:      InstallCLI,
 		})
+	}
+	openExtraWindow = func(dir string) {
+		if !godeui.FocusExistingWindow(dir) {
+			openWindow(dir, "")
+		}
+	}
+	openDocument := func(path string) {
+		info, err := os.Stat(path)
+		if err != nil {
+			log.Printf("open document %q: %v", path, err)
+			return
+		}
+		if !info.Mode().IsRegular() {
+			return
+		}
+		root := nearestProjectRoot(filepath.Dir(path))
+		if godeui.OpenFileInExistingWindow(path, root == "") {
+			return
+		}
+		if root == "" {
+			root = resolveDefaultGUIWorkspace("/", config.Load(config.DefaultPath()))
+		}
+		openWindow(root, path)
 	}
 
 	primaryRT, mcpLabel, err := initWindowRuntime(rootDir, mcpReg)
@@ -793,6 +827,7 @@ func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []s
 
 	diffL, diffR := PendingDiffFiles()
 	opts := godeui.RunOptions{
+		OnOpenDocument:           openDocument,
 		InitialFile:              initFile,
 		InitialLine:              initLine,
 		InitialCol:               initCol,
