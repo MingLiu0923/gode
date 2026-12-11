@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"gode/internal/ipc"
 )
 
 const (
@@ -433,6 +435,9 @@ func BuildClaudeArgs(req TurnRequest, mcpConfigPath, defaultModel string) []stri
 
 	if mcpConfigPath != "" {
 		args = append(args, "--mcp-config", mcpConfigPath)
+		if req.requireMCPAttach || req.schedulePermission != "" {
+			args = append(args, "--strict-mcp-config")
+		}
 	}
 
 	// Pass all attached secondary multi-root folders so even read-only native
@@ -448,8 +453,18 @@ func BuildClaudeArgs(req TurnRequest, mcpConfigPath, defaultModel string) []stri
 	if mode == "" {
 		mode = ModeAgent
 	}
-	switch mode {
-	case ModePlan, ModeAsk:
+	switch {
+	case req.schedulePermission != "":
+		// Native tools cannot delegate every mutation to the task's approval
+		// broker. Expose only Gode's per-run MCP server; it enforces the policy
+		// when performing the operation, including noninteractive executions.
+		allowed := "mcp__gode__*"
+		if req.schedulePermission == ScheduleReadOnly || mode == ModeAsk || mode == ModePlan {
+			allowed = claudeReadOnlyAllowedTools
+		}
+		args = append(args, "--restricted", "--tools", "", "--disable-slash-commands",
+			"--permission-mode", "dontAsk", "--allowedTools", allowed)
+	case mode == ModePlan || mode == ModeAsk:
 		args = append(args,
 			"--permission-mode", "plan",
 			"--allowedTools", claudeReadOnlyAllowedTools,
@@ -509,6 +524,10 @@ func BuildClaudeArgs(req TurnRequest, mcpConfigPath, defaultModel string) []stri
 func buildGodeSystemPrompt(req TurnRequest) string {
 	var sb strings.Builder
 	sb.WriteString("You are running embedded inside the Gode native IDE sidebar.\n")
+	sb.WriteString(req.scheduleInstructions())
+	if req.schedulePermission != "" {
+		sb.WriteString("This is a scheduled task. Use the attached Gode MCP tools for workspace operations. Only those tools can apply the task's execution permission or request approval.\n")
+	}
 	if len(req.WorkspaceRoots) > 1 {
 		sb.WriteString("This is a MULTI-ROOT workspace with the following mounted roots:\n")
 		for i, r := range req.WorkspaceRoots {
@@ -609,12 +628,9 @@ func buildPromptWithAttachments(req TurnRequest) string {
 			start = len(req.History) - 8
 		}
 		for _, m := range req.History[start:] {
-			txt := strings.TrimSpace(m.PlainText())
+			txt := m.modelHistoryText(1200)
 			if txt == "" {
 				continue
-			}
-			if len(txt) > 1200 {
-				txt = txt[:1200] + "…"
 			}
 			fmt.Fprintf(&sb, "%s: %s\n", strings.ToUpper(m.Role), txt)
 		}
@@ -622,6 +638,30 @@ func buildPromptWithAttachments(req TurnRequest) string {
 	}
 	sb.WriteString(strings.TrimSpace(req.Prompt))
 	return sb.String()
+}
+
+func godeMCPArgs(primaryRoot string, requireAttach bool) []string {
+	if requireAttach {
+		return []string{"--mcp", "--require-attach", primaryRoot}
+	}
+	return []string{"--mcp", primaryRoot}
+}
+
+// Explicit scheduled permissions depend on the task-owned tool endpoint.
+// Ordinary chats do not install a task-owned endpoint.
+func (req TurnRequest) checkScheduledNativeMCP() error {
+	switch req.schedulePermission {
+	case "":
+		return nil
+	case ScheduleReadOnly, ScheduleRequireApproval, ScheduleAutomatic:
+	default:
+		return fmt.Errorf("unsupported scheduled task permission %q", req.schedulePermission)
+	}
+	if !req.requireMCPAttach || strings.TrimSpace(req.mcpAttachRoot) == "" || strings.TrimSpace(req.PrimaryRoot) == "" ||
+		ipc.SocketPath(req.mcpAttachRoot) == ipc.SocketPath(req.PrimaryRoot) {
+		return errors.New("scheduled task requires its dedicated workspace tool endpoint")
+	}
+	return nil
 }
 
 func buildGatewayWorkspaceURL(gatewayURL, primaryRoot string) string {
@@ -640,12 +680,16 @@ func buildGatewayWorkspaceURL(gatewayURL, primaryRoot string) string {
 	return base + sep + "workspace=" + url.QueryEscape(root)
 }
 
-func writeTempMCPConfig(godeBin, primaryRoot, gatewayURL, internalToken string) (string, error) {
+func writeTempMCPConfig(godeBin string, req TurnRequest, gatewayURL, internalToken string) (string, error) {
+	primaryRoot := req.mcpToolRoot()
 	if strings.TrimSpace(primaryRoot) == "" {
+		if req.requireMCPAttach {
+			return "", errors.New("a workspace is required for an attached MCP session")
+		}
 		primaryRoot = "."
 	}
 	var godeEntry map[string]any
-	if strings.TrimSpace(gatewayURL) != "" && strings.TrimSpace(internalToken) != "" {
+	if !req.requireMCPAttach && strings.TrimSpace(gatewayURL) != "" && strings.TrimSpace(internalToken) != "" {
 		godeEntry = map[string]any{
 			"type": "http",
 			"url":  buildGatewayWorkspaceURL(gatewayURL, primaryRoot),
@@ -664,7 +708,7 @@ func writeTempMCPConfig(godeBin, primaryRoot, gatewayURL, internalToken string) 
 		}
 		godeEntry = map[string]any{
 			"command": godeBin,
-			"args":    []string{"--mcp", primaryRoot},
+			"args":    godeMCPArgs(primaryRoot, req.requireMCPAttach),
 		}
 	}
 	payload := map[string]any{
@@ -701,6 +745,9 @@ func writeTempMCPConfig(godeBin, primaryRoot, gatewayURL, internalToken string) 
 // RunTurn spawns the local `claude` CLI in stream-json mode and streams normalized
 // Events into emit until completion or ctx cancellation.
 func (b *ClaudeCLIBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Event)) error {
+	if err := req.checkScheduledNativeMCP(); err != nil {
+		return err
+	}
 	bin := resolveClaudeBinary(b.BinaryPath)
 	if bin == "" {
 		err := errors.New("未检测到本机 claude CLI，请先安装 Claude Code 或在设置中指定路径")
@@ -712,8 +759,9 @@ func (b *ClaudeCLIBackend) RunTurn(ctx context.Context, req TurnRequest, emit fu
 	if primaryRoot == "" && len(req.WorkspaceRoots) > 0 {
 		primaryRoot = req.WorkspaceRoots[0].Dir
 	}
+	req.PrimaryRoot = primaryRoot
 	gwURL, gwTok := b.gatewayConfig()
-	mcpCfgPath, err := writeTempMCPConfig(b.GodeBinaryPath, primaryRoot, gwURL, gwTok)
+	mcpCfgPath, err := writeTempMCPConfig(b.GodeBinaryPath, req, gwURL, gwTok)
 	if err != nil {
 		emit(Event{Kind: EventError, Err: err.Error()})
 		return err

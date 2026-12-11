@@ -675,6 +675,8 @@ func (a *App) switchWorkspace(dir string) {
 	a.stopAllTimers()
 	a.saveSession()
 	oldEng := a.eng
+	oldMgr := a.ai.mgr
+	oldSchedules := a.detachWorkspaceSchedules()
 	a.closeAllTerminals()
 
 	a.eng = newEng
@@ -736,6 +738,9 @@ func (a *App) switchWorkspace(dir string) {
 	a.activeGitRoot = a.gitRepo.Root()
 	a.resetGitStateForRepoSwitch(a.activeGitRoot, false)
 	a.resetAIForWorkspaceSwitch()
+	if a.win != nil {
+		a.startWorkspaceSchedules()
+	}
 
 	config.RecordRecentWorkspace(&a.cfg, dir)
 	a.persistSettings()
@@ -796,6 +801,10 @@ func (a *App) switchWorkspace(dir string) {
 		}()
 	}
 	go func() {
+		oldSchedules.close()
+		if oldMgr != nil {
+			oldMgr.Close()
+		}
 		if oldEng != nil {
 			_ = oldEng.Close()
 			debug.FreeOSMemory()

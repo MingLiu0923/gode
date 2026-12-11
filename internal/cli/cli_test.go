@@ -1,14 +1,79 @@
 package cli
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"strings"
 	"testing"
+	"time"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"gode/internal/config"
+	"gode/internal/engine"
+	"gode/internal/ipc"
 )
+
+func TestRequireAttachedMCP(t *testing.T) {
+	root := t.TempDir()
+	args, err := ParseCLIArgs([]string{"--mcp", "--require-attach", root})
+	if err != nil || !args.MCP || !args.RequireAttach || args.Target != root {
+		t.Fatalf("unexpected parsed MCP args: %+v, %v", args, err)
+	}
+	for _, flags := range [][]string{{"--require-attach"}, {"--mcp", "--require-attach", "--headless"}, {"--mcp", "--require-attach", "--diff", root, root}} {
+		if _, err := ParseCLIArgs(flags); err == nil {
+			t.Fatalf("conflicting flags accepted: %v", flags)
+		}
+	}
+	if err := runMCP(root, false, true); err == nil || !strings.Contains(err.Error(), "workspace engine") {
+		t.Fatalf("missing workspace owner should fail before starting MCP: %v", err)
+	}
+}
+
+func TestAttachedMCPNeverFallsBackOnDisconnect(t *testing.T) {
+	root := t.TempDir()
+	e, err := engine.New(root, "gui")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	listener, err := ipc.Listen(root, e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	serverTransport, clientTransport := mcp.NewInMemoryTransports()
+	stopped := make(chan error, 1)
+	go func() { stopped <- runAttachedMCP(ctx, root, serverTransport) }()
+	client := mcp.NewClient(&mcp.Implementation{Name: "attached-mcp-test", Version: "1"}, nil)
+	session, err := client.Connect(ctx, clientTransport, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer session.Close()
+	call := &mcp.CallToolParams{Name: "editor_context", Arguments: map[string]any{}}
+	result, err := session.CallTool(ctx, call)
+	if err != nil || result.IsError {
+		t.Fatalf("workspace engine should be reachable: %v, %v", result, err)
+	}
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	result, err = session.CallTool(ctx, call)
+	if err == nil && !result.IsError {
+		t.Fatalf("attached-only MCP continued serving after engine teardown: %+v", result)
+	}
+	_ = session.Close()
+	select {
+	case <-stopped:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+}
 
 func TestFilterLaunchArgsDropsMacOSPSN(t *testing.T) {
 	got := filterLaunchArgs([]string{"-psn_0_123456", "--version", "/tmp/demo"})

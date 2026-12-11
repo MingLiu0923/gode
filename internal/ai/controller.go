@@ -2,7 +2,10 @@ package ai
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -31,17 +34,18 @@ type Manager struct {
 	broker   *ApprovalBroker
 	onChange func()
 
-	mu               sync.RWMutex
-	sessions         map[string]*SessionRuntime
-	backends         map[string]Backend
-	backendOrder     []string
-	cliSlashCommands []string
-	discoveredACP    []DiscoveredACP
-	lastCfg          config.AIAgentSettings
-	lastGodeBin      string
-	mcpGatewayURL    string
-	mcpInternalToken string
-	hasCfg           bool
+	mu                  sync.RWMutex
+	sessions            map[string]*SessionRuntime
+	backends            map[string]Backend
+	backendOrder        []string
+	cliSlashCommands    []string
+	discoveredACP       []DiscoveredACP
+	lastCfg             config.AIAgentSettings
+	lastGodeBin         string
+	mcpGatewayURL       string
+	mcpInternalToken    string
+	hasCfg              bool
+	scheduledCheckpoint string // held exclusively by an editing scheduled turn
 }
 
 // NewManager creates an AI session Manager wired to eng and store.
@@ -153,6 +157,18 @@ func (m *Manager) SetMCPGateway(gatewayURL, internalToken string) {
 // SyncBackends refreshes the registered backends from persisted AI settings:
 // auto-discovered local CLIs (Claude Code + ACP CLIs) + OpenAI-compatible presets.
 func (m *Manager) SyncBackends(cfg config.AIAgentSettings, godeBinPath string) {
+	// Scheduled turns may discover providers while settings are edited in the UI.
+	cfg.DisabledCLIs = maps.Clone(cfg.DisabledCLIs)
+	cfg.BackendModels = maps.Clone(cfg.BackendModels)
+	cfg.Presets = slices.Clone(cfg.Presets)
+	for i := range cfg.Presets {
+		cfg.Presets[i].Headers = maps.Clone(cfg.Presets[i].Headers)
+	}
+	cfg.CustomACPs = slices.Clone(cfg.CustomACPs)
+	for i := range cfg.CustomACPs {
+		cfg.CustomACPs[i].Args = slices.Clone(cfg.CustomACPs[i].Args)
+		cfg.CustomACPs[i].Env = maps.Clone(cfg.CustomACPs[i].Env)
+	}
 	m.mu.Lock()
 	m.lastCfg = cfg
 	m.lastGodeBin = godeBinPath
@@ -476,6 +492,10 @@ func (m *Manager) IsRunning(sessionID string) bool {
 func (m *Manager) AnyRunning() bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	return m.anyRunningLocked()
+}
+
+func (m *Manager) anyRunningLocked() bool {
 	for _, rt := range m.sessions {
 		if rt.Running {
 			return true
@@ -495,12 +515,12 @@ func (m *Manager) Cancel(sessionID string) {
 		cancel = rt.cancel
 	}
 	m.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	if m.broker != nil {
 		m.broker.Resolve(sessionID, DecisionDeny)
 		m.broker.ResolveQuestion(sessionID, "")
-	}
-	if cancel != nil {
-		cancel()
 	}
 }
 
@@ -525,13 +545,43 @@ func (m *Manager) QueueFollowUp(sessionID, prompt string) bool {
 // SendPrompt appends the user turn + streaming assistant placeholder to session,
 // begins an Engine Pre-Turn Checkpoint, and executes backend.RunTurn asynchronously.
 func (m *Manager) SendPrompt(session *Session, backendID, prompt string, attachments []ContextAttachment, forkCLI bool) error {
+	return m.sendPrompt(context.Background(), session, backendID, prompt, attachments, forkCLI, nil, nil)
+}
+
+// A scheduled turn receives its terminal result after its transcript has been saved.
+// Interactive calls keep their existing queue and notification behavior.
+func (m *Manager) sendPrompt(parent context.Context, session *Session, backendID, prompt string, attachments []ContextAttachment, forkCLI bool, finished chan<- error, env *scheduledEnvironment) error {
+	if finished != nil && (env == nil || env.service == nil || env.permission == "") {
+		return errors.New("scheduled turn requires a guarded task environment")
+	}
 	prompt = strings.TrimSpace(prompt)
 	if session == nil || prompt == "" {
 		return fmt.Errorf("prompt cannot be empty")
 	}
 	m.mu.Lock()
+	isolated := env != nil && env.isolated
+	if finished != nil && !isolated && m.anyRunningLocked() {
+		m.mu.Unlock()
+		return errScheduledBusy
+	}
 	backend := m.backends[backendID]
-	if backend == nil {
+	turnEngine := m.eng
+	if env != nil {
+		turnEngine = env.service.Engine
+		switch b := backend.(type) {
+		case scheduledDirectBackend:
+			backend = b.withScheduledTools(env.service)
+		case *ClaudeCLIBackend, *ACPBackend:
+			if env.server == nil {
+				m.mu.Unlock()
+				return errors.New("scheduled backend changed before its tool endpoint was ready")
+			}
+		default:
+			m.mu.Unlock()
+			return fmt.Errorf("AI backend %q cannot execute this guarded task", backendID)
+		}
+	}
+	if backend == nil && finished == nil {
 		m.mu.Unlock()
 		return fmt.Errorf("未找到 AI 后端 %q", backendID)
 	}
@@ -546,13 +596,19 @@ func (m *Manager) SendPrompt(session *Session, backendID, prompt string, attachm
 		m.notify()
 		return nil
 	}
+	if finished == nil && m.scheduledCheckpoint != "" {
+		m.mu.Unlock()
+		return errors.New("定时任务正在使用编辑检查点，请等待任务完成，或在执行历史中停止任务后重试")
+	}
 
 	now := time.Now()
 	if len(session.Messages) == 0 && (session.Title == "" || session.Title == "新对话") {
 		session.Title = DeriveTitleFromPrompt(prompt)
 	}
-	session.BackendID = backend.ID()
-	session.BackendKind = backend.Kind()
+	if backend != nil {
+		session.BackendID = backend.ID()
+		session.BackendKind = backend.Kind()
+	}
 	session.UpdatedAt = now
 
 	// Snapshot prior history BEFORE appending this turn (for API backends or CLI handoff).
@@ -561,8 +617,12 @@ func (m *Manager) SendPrompt(session *Session, backendID, prompt string, attachm
 
 	turnID := fmt.Sprintf("turn-%d", now.UnixNano())
 	checkpointID := ""
-	if m.eng != nil {
-		checkpointID = m.eng.BeginCheckpointTurn(session.ID, turnID, DeriveTitleFromPrompt(prompt))
+	writeCapable := session.Mode != ModeAsk && session.Mode != ModePlan
+	if !isolated && turnEngine != nil && backend != nil && (finished == nil || writeCapable) {
+		checkpointID = turnEngine.BeginCheckpointTurn(session.ID, turnID, DeriveTitleFromPrompt(prompt))
+		if finished != nil {
+			m.scheduledCheckpoint = checkpointID
+		}
 	}
 
 	userMsg := Message{
@@ -582,7 +642,7 @@ func (m *Manager) SendPrompt(session *Session, backendID, prompt string, attachm
 	session.Messages = append(session.Messages, userMsg, asstMsg)
 	asstIdx := len(session.Messages) - 1
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(parent)
 	rt.Running = true
 	rt.SuggestedPrompt = ""
 	rt.cancel = cancel
@@ -604,27 +664,58 @@ func (m *Manager) SendPrompt(session *Session, backendID, prompt string, attachm
 		Attachments:    attachments,
 		History:        historyCopy,
 	}
-	if m.eng != nil {
-		req.WorkspaceRoots = m.eng.WorkspaceRoots()
-		if ac, err := m.eng.ActiveContext(context.Background()); err == nil && ac != nil {
-			req.ActiveFile = ac.ActiveFile
+	if finished == nil {
+		req.interactiveAt = now
+	}
+	if env != nil {
+		req.schedulePermission = env.permission
+		req.mcpAttachRoot = env.attachRoot
+		req.requireMCPAttach = true
+		if isolated {
+			req.PrimaryRoot = turnEngine.RootDir()
+			req.ScopeRoot = ""
 		}
+	}
+	if turnEngine != nil {
+		req.WorkspaceRoots = turnEngine.WorkspaceRoots()
+		if finished == nil {
+			if ac, err := turnEngine.ActiveContext(ctx); err == nil && ac != nil {
+				req.ActiveFile = ac.ActiveFile
+			}
+		}
+	}
+	var scopeErr error
+	if finished != nil && req.ScopeRoot != "" && !slices.ContainsFunc(req.WorkspaceRoots, func(root engine.WorkspaceRoot) bool {
+		return root.Name == req.ScopeRoot
+	}) {
+		scopeErr = scheduleErrorf("scheduled workspace root %q is no longer attached", "定时任务使用的目录 %q 已从工作区移除", req.ScopeRoot)
 	}
 	initialSnap := cloneSession(session)
 	m.mu.Unlock()
 
-	_ = m.store.Save(&initialSnap)
+	initialSaveErr := m.store.Save(&initialSnap)
 	m.notify()
 
 	go func() {
+		var turnErr error
+		defer cancel()
 		defer func() {
-			if m.eng != nil && checkpointID != "" {
-				m.eng.EndCheckpointTurn(checkpointID)
+			if ab, ok := backend.(*ACPBackend); ok && finished != nil {
+				ab.CloseSession(session.ID)
+			}
+			if turnEngine != nil && checkpointID != "" {
+				turnEngine.EndCheckpointTurn(checkpointID)
 			}
 			var nextQueued string
 			m.mu.Lock()
+			if checkpointID != "" && m.scheduledCheckpoint == checkpointID {
+				m.scheduledCheckpoint = ""
+			}
 			if asstIdx < len(session.Messages) {
 				session.Messages[asstIdx].Done = true
+				if finished == nil && turnErr == nil && ctx.Err() == nil && session.Messages[asstIdx].Error == "" {
+					session.Messages[asstIdx].captureScheduleProposal(req, backendID)
+				}
 				for bi := range session.Messages[asstIdx].Blocks {
 					if tb := session.Messages[asstIdx].Blocks[bi].Tool; tb != nil {
 						tb.Running = false
@@ -640,10 +731,20 @@ func (m *Manager) SendPrompt(session *Session, backendID, prompt string, attachm
 				rt.QueuedPrompts = rt.QueuedPrompts[1:]
 			}
 			finalSnap := cloneSession(session)
+			if ctx.Err() != nil {
+				turnErr = ctx.Err()
+			} else if finished != nil && turnErr == nil && asstIdx < len(finalSnap.Messages) && finalSnap.Messages[asstIdx].Error != "" {
+				turnErr = errors.New(finalSnap.Messages[asstIdx].Error)
+			}
 			m.mu.Unlock()
 
 			if stillPresent {
-				_ = m.store.Save(&finalSnap)
+				if err := m.store.Save(&finalSnap); err != nil && finished != nil {
+					turnErr = errors.Join(turnErr, scheduleErrorf("saving conversation: %w", "保存执行对话失败：%w", err))
+				}
+			}
+			if finished != nil {
+				finished <- turnErr
 			}
 			m.notify()
 
@@ -652,13 +753,27 @@ func (m *Manager) SendPrompt(session *Session, backendID, prompt string, attachm
 			}
 		}()
 
-		err := backend.RunTurn(ctx, req, func(ev Event) {
-			m.applyEvent(rt, asstIdx, ev)
-		})
-		if err != nil && ctx.Err() == nil {
+		switch {
+		case ctx.Err() != nil:
+			turnErr = ctx.Err()
+		case initialSaveErr != nil && finished != nil:
+			turnErr = scheduleErrorf("saving conversation: %w", "保存执行对话失败：%w", initialSaveErr)
+		case scopeErr != nil:
+			turnErr = scopeErr
+		case backend == nil:
+			turnErr = scheduleErrorf("AI backend %q was not found", "未找到 AI 后端 %q", backendID)
+		default:
+			turnErr = backend.RunTurn(ctx, req, func(ev Event) {
+				m.applyEvent(rt, asstIdx, ev, turnEngine)
+				if ev.Kind == EventDone && (ev.StopReason == "cancelled" || ev.StopReason == "canceled") {
+					cancel()
+				}
+			})
+		}
+		if turnErr != nil && ctx.Err() == nil {
 			m.mu.Lock()
 			if asstIdx < len(session.Messages) && session.Messages[asstIdx].Error == "" {
-				session.Messages[asstIdx].Error = err.Error()
+				session.Messages[asstIdx].Error = turnErr.Error()
 			}
 			m.mu.Unlock()
 		}
@@ -667,7 +782,7 @@ func (m *Manager) SendPrompt(session *Session, backendID, prompt string, attachm
 	return nil
 }
 
-func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event) {
+func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngine *engine.Engine) {
 	m.mu.Lock()
 	s := rt.Session
 	if s == nil || asstIdx >= len(s.Messages) {
@@ -751,9 +866,9 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event) {
 				if ev.AddedLines > 0 || ev.DeletedLines > 0 {
 					t.AddedLines = ev.AddedLines
 					t.DeletedLines = ev.DeletedLines
-				} else if !ev.IsError && t.FilePath != "" && !t.ReadOnly && m.eng != nil {
-					if abs, _, err := m.eng.ResolvePath(t.FilePath); err == nil {
-						for _, h := range m.eng.AgentFileHunks(abs) {
+				} else if !ev.IsError && t.FilePath != "" && !t.ReadOnly && turnEngine != nil {
+					if abs, _, err := turnEngine.ResolvePath(t.FilePath); err == nil {
+						for _, h := range turnEngine.AgentFileHunks(abs) {
 							t.AddedLines += h.NewCount
 							t.DeletedLines += h.OldCount
 						}
@@ -1035,6 +1150,10 @@ func cloneSession(s *Session) Session {
 		cp.Messages = make([]Message, len(s.Messages))
 		for i, msg := range s.Messages {
 			mc := msg
+			if msg.ScheduleProposal != nil {
+				proposal := *msg.ScheduleProposal
+				mc.ScheduleProposal = &proposal
+			}
 			if len(msg.Attachments) > 0 {
 				mc.Attachments = append([]ContextAttachment(nil), msg.Attachments...)
 			}

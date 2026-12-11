@@ -32,15 +32,16 @@ import (
 
 // CLIArgs holds parsed command-line options for Gode.
 type CLIArgs struct {
-	MCP         bool
-	Headless    bool
-	ShowVersion bool
-	NewWindow   bool
-	InstallCLI  bool
-	DiffMode    bool
-	DiffFileA   string
-	DiffFileB   string
-	Target      string
+	MCP           bool
+	RequireAttach bool
+	Headless      bool
+	ShowVersion   bool
+	NewWindow     bool
+	InstallCLI    bool
+	DiffMode      bool
+	DiffFileA     string
+	DiffFileB     string
+	Target        string
 }
 
 var (
@@ -70,6 +71,7 @@ func ParseCLIArgs(args []string) (CLIArgs, error) {
 	fs.SetOutput(io.Discard)
 	fs.BoolVar(&out.MCP, "mcp", false, "run as an MCP server over stdio (attaches/late-attaches to live GUI if open, otherwise runs headless)")
 	fs.BoolVar(&out.Headless, "headless", false, "force standalone headless engine in --mcp mode even if GUI is open")
+	fs.BoolVar(&out.RequireAttach, "require-attach", false, "use the existing workspace engine exclusively in --mcp mode")
 	fs.BoolVar(&out.ShowVersion, "version", false, "print Gode version and build info")
 	fs.BoolVar(&out.NewWindow, "new-window", false, "always open a new Gode window instead of reusing an existing instance")
 	fs.BoolVar(&out.NewWindow, "n", false, "shorthand for --new-window")
@@ -78,6 +80,9 @@ func ParseCLIArgs(args []string) (CLIArgs, error) {
 
 	if err := fs.Parse(filterLaunchArgs(args)); err != nil {
 		return out, err
+	}
+	if out.RequireAttach && (!out.MCP || out.Headless || out.DiffMode || out.InstallCLI || out.NewWindow) {
+		return out, errors.New("--require-attach requires --mcp and is incompatible with --headless or GUI flags")
 	}
 	if out.DiffMode {
 		if fs.NArg() < 2 {
@@ -179,7 +184,9 @@ func Run() {
 	}
 
 	if parsed.MCP {
-		runMCP(rootDir, parsed.Headless)
+		if err := runMCP(rootDir, parsed.Headless, parsed.RequireAttach); err != nil {
+			log.Fatalf("gode MCP exited: %v", err)
+		}
 		return
 	}
 
@@ -207,6 +214,7 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "  --install-cli           Install the 'gode' CLI launcher into PATH")
 	fmt.Fprintln(w, "  --mcp                   Run as an MCP server over stdio")
 	fmt.Fprintln(w, "  --headless              Force standalone headless engine in --mcp mode")
+	fmt.Fprintln(w, "  --require-attach        Connect only to an existing workspace engine in --mcp mode")
 	fmt.Fprintln(w, "  --version               Print Gode version and build info")
 }
 
@@ -584,11 +592,12 @@ func findWorkspaceRoot(dir string) string {
 }
 
 type windowRuntime struct {
-	mu     sync.Mutex
-	eng    *engine.Engine
-	ipcSrv *ipc.Server
-	mcpReg *mcpserver.WindowRegistry
-	closed bool
+	previousServices sync.WaitGroup
+	mu               sync.Mutex
+	eng              *engine.Engine
+	ipcSrv           *ipc.Server
+	mcpReg           *mcpserver.WindowRegistry
+	closed           bool
 }
 
 func (w *windowRuntime) beginClose() (*ipc.Server, *engine.Engine) {
@@ -604,6 +613,9 @@ func (w *windowRuntime) beginClose() (*ipc.Server, *engine.Engine) {
 	w.eng = nil
 	reg := w.mcpReg
 	w.mu.Unlock()
+	if srv != nil {
+		srv.StopAccepting()
+	}
 	if reg != nil && eng != nil {
 		reg.Unregister(eng)
 	}
@@ -625,8 +637,17 @@ func (w *windowRuntime) close() {
 
 func (w *windowRuntime) rebindWorkspace(newEng *engine.Engine) {
 	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		_ = newEng.Close()
+		return
+	}
 	oldSrv := w.ipcSrv
 	oldEng := w.eng
+	if oldEng != nil && oldEng != newEng {
+		w.previousServices.Add(1)
+		go func() { defer w.previousServices.Done(); oldEng.DrainBackgroundServices() }()
+	}
 	w.ipcSrv = nil
 	w.eng = newEng
 	reg := w.mcpReg
@@ -675,12 +696,16 @@ func initWindowRuntime(rootDir string, mcpReg *mcpserver.WindowRegistry) (*windo
 	return &windowRuntime{eng: eng, ipcSrv: ipcSrv, mcpReg: mcpReg}, mcpLabel, nil
 }
 
-const shutdownCleanupTimeout = 2500 * time.Millisecond
+const (
+	shutdownCleanupTimeout = 2500 * time.Millisecond
+	shutdownTaskTimeout    = 10 * time.Second
+)
 
 func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []string, skipWindowSessionPersist bool) {
 	var rtMu sync.Mutex
-	var cleanupWG sync.WaitGroup
+	var cleanupWG, servicesWG sync.WaitGroup
 	runtimes := map[*windowRuntime]bool{}
+	var shuttingDown bool
 
 	mcpReg := mcpserver.NewWindowRegistry()
 	var mcpGW *mcpserver.Gateway
@@ -696,48 +721,65 @@ func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []s
 		}
 	}
 
-	registerRT := func(rt *windowRuntime) {
+	registerRT := func(rt *windowRuntime) bool {
 		rtMu.Lock()
+		defer rtMu.Unlock()
+		if shuttingDown {
+			rt.close()
+			return false
+		}
 		runtimes[rt] = true
-		rtMu.Unlock()
+		return true
 	}
 	closeRTAsync := func(rt *windowRuntime) {
 		srv, eng := rt.beginClose()
-		// Unlink the Unix IPC socket immediately on the calling thread so a
-		// relaunching instance never collides with stale sockets, then close
-		// the engine (LSP/DAP/watcher) asynchronously so AppKit never stalls.
-		if srv != nil {
-			_ = srv.Close()
-		}
-		if eng == nil {
+		if eng == nil && srv == nil {
 			return
 		}
 		cleanupWG.Add(1)
+		servicesWG.Add(1)
 		go func() {
 			defer cleanupWG.Done()
-			_ = eng.Close()
+			if eng != nil {
+				eng.DrainBackgroundServices()
+			}
+			rt.previousServices.Wait()
+			servicesWG.Done()
+			if srv != nil {
+				_ = srv.Close()
+			}
+			if eng != nil {
+				_ = eng.Close()
+			}
 			debug.FreeOSMemory()
 		}()
 	}
 	cleanupRT := func(rt *windowRuntime) {
 		rtMu.Lock()
-		delete(runtimes, rt)
+		if runtimes[rt] {
+			delete(runtimes, rt)
+			closeRTAsync(rt)
+		}
 		rtMu.Unlock()
-		closeRTAsync(rt)
 	}
-	cleanupAll := func() {
+	cleanupAll := sync.OnceFunc(func() {
+		rtMu.Lock()
+		shuttingDown = true
+		for rt := range runtimes {
+			delete(runtimes, rt)
+			closeRTAsync(rt)
+		}
+		rtMu.Unlock()
 		if mcpGW != nil {
 			_ = mcpGW.Close()
 		}
-		rtMu.Lock()
-		all := make([]*windowRuntime, 0, len(runtimes))
-		for rt := range runtimes {
-			all = append(all, rt)
-		}
-		runtimes = map[*windowRuntime]bool{}
-		rtMu.Unlock()
-		for _, rt := range all {
-			closeRTAsync(rt)
+		servicesDone := make(chan struct{})
+		go func() { servicesWG.Wait(); close(servicesDone) }()
+		select {
+		case <-servicesDone:
+		case <-time.After(shutdownTaskTimeout):
+			log.Print("scheduled task shutdown timed out; unfinished runs will be recovered on next open")
+			return
 		}
 		done := make(chan struct{})
 		go func() {
@@ -749,7 +791,7 @@ func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []s
 		case <-time.After(shutdownCleanupTimeout):
 			log.Printf("shutdown cleanup timed out after %v; exiting cleanly", shutdownCleanupTimeout)
 		}
-	}
+	})
 	defer cleanupAll()
 
 	// Graceful SIGINT / SIGTERM cleanup so Unix sockets never leak across any open window.
@@ -772,8 +814,11 @@ func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []s
 			log.Printf("open new window %q failed: %v", dir, err)
 			return
 		}
-		registerRT(rt)
-		godeui.OpenWorkspaceWindow(rt.eng, mcpLabel, godeui.RunOptions{
+		eng := rt.eng // capture before signal handling gains access to the runtime
+		if !registerRT(rt) {
+			return
+		}
+		godeui.OpenWorkspaceWindow(eng, mcpLabel, godeui.RunOptions{
 			MCPGateway:        mcpGW,
 			OnWorkspaceSwitch: rt.rebindWorkspace,
 			OnOpenNewWindow:   openExtraWindow,
@@ -786,7 +831,10 @@ func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []s
 	if err != nil {
 		log.Fatalf("init engine: %v", err)
 	}
-	registerRT(primaryRT)
+	primaryEng := primaryRT.eng
+	if !registerRT(primaryRT) {
+		return
+	}
 	if mcpGW != nil {
 		mcpLabel = fmt.Sprintf("MCP :%d", mcpGW.Port())
 	}
@@ -806,21 +854,25 @@ func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []s
 		OnWindowClosed:           func() { cleanupRT(primaryRT) },
 		OnInstallCLI:             InstallCLI,
 	}
-	if err := godeui.RunWithOptions(primaryRT.eng, mcpLabel, opts); err != nil {
+	if err := godeui.RunWithOptions(primaryEng, mcpLabel, opts); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func runMCP(rootDir string, forceHeadless bool) {
+func runMCP(rootDir string, forceHeadless, requireAttach bool) error {
 	// MCP uses stdout for JSON-RPC framing; send all logs to stderr.
 	log.SetOutput(os.Stderr)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	if requireAttach {
+		return runAttachedMCP(ctx, rootDir, &mcp.StdioTransport{})
+	}
+
 	eng, err := engine.New(rootDir, "headless")
 	if err != nil {
-		log.Fatalf("init headless engine: %v", err)
+		return fmt.Errorf("init headless engine: %w", err)
 	}
 	defer eng.Close()
 
@@ -865,9 +917,14 @@ func runMCP(rootDir string, forceHeadless bool) {
 		log.Printf("gode MCP running forced headless for %s", rootDir)
 	}
 
-	srv := mcpserver.New(svc)
-	if err := srv.Run(ctx, &mcp.StdioTransport{}); err != nil {
-		fmt.Fprintf(os.Stderr, "gode MCP exited: %v\n", err)
-		os.Exit(1)
+	return mcpserver.New(svc).Run(ctx, &mcp.StdioTransport{})
+}
+
+func runAttachedMCP(ctx context.Context, rootDir string, transport mcp.Transport) error {
+	client, err := ipc.DialAttached(ctx, rootDir)
+	if err != nil {
+		return fmt.Errorf("workspace engine for %s is unavailable: %w", rootDir, err)
 	}
+	defer client.Close()
+	return mcpserver.New(client).Run(ctx, transport)
 }

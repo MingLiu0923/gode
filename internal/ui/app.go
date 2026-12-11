@@ -621,6 +621,8 @@ type App struct {
 	formatterCustomInputs map[string]string
 	rootHandle            ui.Handle
 	ai                    aiUIState
+	schedules             *workspaceSchedules
+	scheduleImport        scheduleImportState
 }
 
 // NewApp constructs a configured App ready for either live execution via Run or

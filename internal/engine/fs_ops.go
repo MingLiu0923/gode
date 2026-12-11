@@ -156,6 +156,35 @@ func ensureParentResolvesWithinDir(rootDir, abs string) error {
 	return nil
 }
 
+// CheckWorkspaceFileWrite also checks the final symlink, because writing a file
+// follows the link (unlike renaming or deleting the directory entry).
+func (e *Engine) CheckWorkspaceFileWrite(path string) error {
+	abs, _, err := e.ensureWithinRoot(path)
+	if err != nil {
+		return err
+	}
+	info, err := os.Lstat(abs)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil // an unsaved buffer may have no file yet
+	}
+	if err != nil || info.Mode()&os.ModeSymlink == 0 {
+		return err
+	}
+	target, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return err
+	}
+	for _, root := range e.WorkspaceRoots() {
+		dir, err := filepath.EvalSymlinks(root.Dir)
+		if err == nil {
+			if _, ok := pathWithinDir(dir, target); ok {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("file symlink points outside the workspace: %s", path)
+}
+
 // CreateFile creates a new empty file (and any missing parent dirs) in the workspace.
 func (e *Engine) CreateFile(relPath string) (string, error) {
 	abs, _, err := e.ensureWithinRoot(relPath)
