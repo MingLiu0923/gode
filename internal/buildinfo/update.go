@@ -213,21 +213,9 @@ func ReleaseRepo() (string, error) {
 	return slug, nil
 }
 
-// CheckForUpdates checks Gode's releases on GitHub (ReleaseRepo) for a
-// version newer than currentVersion. When the repository has no published
-// release yet, it looks at the release repository's version tags: those of
-// repoDir when repoDir is a checkout of that very repository, else those on
-// GitHub. Tags of any other project in repoDir are never read, and a release
-// service failure is reported rather than hidden.
-func CheckForUpdates(ctx context.Context, currentVersion, repoDir string) (UpdateResult, error) {
-	curVersion := strings.TrimPrefix(strings.TrimSpace(currentVersion), "v")
-	cur := "v" + curVersion
-	curSemver, curOK := parseSemver(curVersion)
-	slug, err := ReleaseRepo()
-	if err != nil {
-		return UpdateResult{}, err
-	}
-	includePre := curOK && curSemver.prerelease()
+// checkReleaseAPI preserves release notes, platform selection and the
+// tag-only fallback for repositories with no published release yet.
+func checkReleaseAPI(ctx context.Context, cur, slug, repoDir string, includePre bool) (UpdateResult, error) {
 	rel, err := latestGitHubRelease(ctx, cur, slug)
 	latest, releaseURL, notes, assets := rel.Tag, rel.Page, rel.Notes, rel.Assets
 	if err == nil && !includePre {
@@ -346,6 +334,9 @@ func githubGetPage(ctx context.Context, cur, rawURL string, into any) (string, e
 		return "", errNoRelease
 	}
 	if resp.StatusCode != http.StatusOK {
+		if until, limited := githubRateLimit(resp, time.Now()); limited {
+			return "", &RateLimitError{RetryAt: until}
+		}
 		return "", fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 	if err := json.NewDecoder(resp.Body).Decode(into); err != nil {

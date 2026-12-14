@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -38,6 +39,14 @@ var (
 	relaunchStarted  atomic.Bool
 )
 
+func updateCheckMessage(err error) string {
+	var limited *buildinfo.RateLimitError
+	if errors.As(err, &limited) {
+		return fmt.Sprintf(tr("GitHub API 已限流，发布页暂时不可用。请在 %s 后重试。", "GitHub API rate limit reached and the release page is unavailable. Try again after %s."), limited.RetryAt.Local().Format("15:04:05"))
+	}
+	return err.Error()
+}
+
 // checkForUpdatesAsync checks GitHub Releases (banmashushu/gode) for a newer version.
 // When manual is false (startup check), network errors are kept quiet in the status bar.
 func (a *App) checkForUpdatesAsync(manual bool) {
@@ -59,14 +68,18 @@ func (a *App) checkForUpdatesAsync(manual bool) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
-		res, err := buildinfo.CheckForUpdates(ctx, curVer, repoDir)
+		check := buildinfo.CheckForUpdates
+		if !manual {
+			check = buildinfo.CheckForUpdatesOnStartup
+		}
+		res, err := check(ctx, curVer, repoDir)
 		apply := func() {
 			a.updateChecking = false
-			a.updateChecked = true
+			a.updateChecked = err == nil
 			if err != nil {
+				a.updateErr = updateCheckMessage(err)
 				if manual {
-					a.updateErr = err.Error()
-					a.statusMsg = "检查更新失败: " + err.Error()
+					a.statusMsg = "检查更新失败: " + a.updateErr
 				}
 				return
 			}
@@ -319,7 +332,7 @@ func (a *App) settingsAboutPage(c *ui.Context, p theme.Palette) {
 				case a.updateChecking:
 					ui.Textf(c, "正在向 %s 查询最新版本...", repoSlug).FontSize(11).TextColor(p.Accent)
 				case a.updateErr != "":
-					ui.Text(c, "检查失败: "+a.updateErr).FontSize(11).TextColor(p.Error)
+					ui.Text(c, "检查失败: "+a.updateErr).FontSize(11).TextColor(p.Error).Wrap()
 				case a.updateResult.HasUpdate:
 					ui.Textf(c, "发现新版本 %s（当前版本 %s）", a.updateResult.Latest, a.updateResult.Current).
 						FontSize(11).Bold().TextColor(p.Success)
@@ -329,6 +342,13 @@ func (a *App) settingsAboutPage(c *ui.Context, p theme.Palette) {
 					ui.Text(c, "启动时自动静默检查，也可随时手动检测最新版本").FontSize(11).TextColor(p.TextMuted)
 				}
 			})
+			if a.updateErr != "" && !a.updateChecking && repoErr == nil {
+				if wincPillBtn(c, p, "about-release-fallback", a.tr("打开发布页", "Open releases"), false) {
+					if err := buildinfo.OpenURL(repoURL + "/releases/latest"); err != nil {
+						a.statusMsg = err.Error()
+					}
+				}
+			}
 			checkLabel := "检查更新"
 			if a.updateChecking {
 				checkLabel = "检查中..."
@@ -350,7 +370,7 @@ func (a *App) settingsAboutPage(c *ui.Context, p theme.Palette) {
 						ui.Textf(c, "已匹配本机安装包：%s（下载后自动校验 SHA256）", a.updateResult.AssetName).
 							FontSize(11).TextColor(p.TextMuted)
 					} else {
-						ui.Text(c, "当前版本为标签发布或无自动替换包，请前往 GitHub Releases 页面下载").
+						ui.Text(c, "未找到可验证的本机安装包，请前往 GitHub Releases 页面下载").
 							FontSize(11).TextColor(p.TextMuted)
 					}
 				})

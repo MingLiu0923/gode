@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo"
 	mygoui "github.com/egoist/mygo/ui"
@@ -450,5 +451,19 @@ func TestAboutPageRendersBilingualMarkdownAndSwitchesLanguage(t *testing.T) {
 	joinedExpanded := strings.Join(tester.Texts(), "\n")
 	if !strings.Contains(joinedExpanded, "History English release 1") {
 		t.Fatalf("expected oldest release visible after expanding full changelog")
+	}
+}
+
+func TestAboutShowsRateLimitRecovery(t *testing.T) {
+	t.Cleanup(func() { SetUILocale("zh-Hans") })
+	app, _ := newMediaTestApp(t, map[string][]byte{"main.go": []byte("package main\n")})
+	app.cfg.Locale = "zh-Hans"
+	SetUILocale("zh-Hans")
+	app.openSettings("about")
+	app.updateErr = updateCheckMessage(&buildinfo.RateLimitError{RetryAt: time.Date(2026, 12, 14, 16, 51, 57, 0, time.Local)})
+	tt := mygoui.NewTester(app.view, 1120, 820)
+	tt.Frame()
+	if !tt.HasText("16:51:57") || !tt.HasText("打开发布页") || tt.HasText("当前已是最新版本") {
+		t.Fatalf("missing recovery options: %q", tt.Texts())
 	}
 }
