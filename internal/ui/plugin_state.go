@@ -222,6 +222,7 @@ func (p appPluginConfigProvider) PluginSecretRefs(pluginID string) map[string]st
 // syncPluginConfigSnapshot copies current App.cfg.Plugins + workspace roots under
 // cfgMu so background RPC/MCP goroutines never race with UI thread mutations.
 func (a *App) syncPluginConfigSnapshot() {
+	a.navigation.catalog = nil
 	var roots []string
 	if a.eng != nil {
 		for _, r := range a.eng.WorkspaceRoots() {
@@ -488,8 +489,17 @@ func (a *App) openPluginDocument(uri string, refresh bool) {
 // clearPluginUIOnDisableOrUninstall cleans up stale sidebar, tab, and config UI
 // state when a plugin is disabled or uninstalled.
 func (a *App) clearPluginUIOnDisableOrUninstall(pluginID string, closeTabs bool) {
+	a.navigation.catalog = nil
+	for key, st := range a.plugins.sidebars {
+		if st.PluginID == pluginID {
+			st.querySeq++
+			delete(a.plugins.sidebars, key)
+		}
+	}
 	if strings.HasPrefix(a.plugins.activeSidebarKey, pluginID+":") {
 		a.plugins.activeSidebarKey = ""
+		a.sidebarTab = sidebarPlugins
+		a.centerPage("")
 	}
 	if a.plugins.market.ShowLogsPluginID == pluginID {
 		a.plugins.market.ShowLogsPluginID = ""
@@ -575,6 +585,7 @@ func (a *App) queryPluginSidebar(pluginID, viewID string, refresh bool) {
 				return
 			}
 			st.Result = &res
+			a.navigation.catalog = nil
 			if res.ActiveTab != "" {
 				st.Tab = res.ActiveTab
 			}
@@ -1090,7 +1101,17 @@ func (a *App) runBlockingAIWorkflowTurn(ctx context.Context, aiMgr *ai.Manager, 
 
 func mapPluginIcon(name string) theme.IconSpec {
 	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "book", "doc", "docs", "page":
+	case "book":
+		return theme.IconBook
+	case "database", "db":
+		return theme.IconDatabase
+	case "alert", "warning":
+		return theme.IconAlert
+	case "globe":
+		return theme.IconGlobe
+	case "code":
+		return theme.IconCode
+	case "doc", "docs", "page":
 		return theme.IconFile
 	case "calendar", "clock":
 		return theme.IconClock

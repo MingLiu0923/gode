@@ -81,7 +81,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 	// When the sidebar is collapsed, leave room on the left for macOS traffic lights + sidebar toggle.
 	leftPad := float32(8)
 	if !a.showSidebar {
-		leftPad = theme.TrafficLightPad
+		leftPad = railTitleInset(c)
 	}
 
 	// Detect duplicate basenames across open tabs (Winc top_bar.rs behavior).
@@ -157,6 +157,9 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 	}
 
 	bar.Children(func() {
+		if !a.showSidebar {
+			a.sidebarToggle(c, p)
+		}
 		// Stable left overflow button whenever tabs overflow (avoids ±24px layout jitter
 		// when X crosses 0 or MaxX during tab close / reveal).
 		if hasOverflow {
@@ -309,8 +312,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					}
 					m.Separator()
 					if m.Item(a.tr("在文件树中定位", "Reveal in File Tree")).Chosen() {
-						a.showSidebar = true
-						a.sidebarTab = 0
+						a.focusSidebar(sidebarFiles)
 						a.revealFileInTree(relSlash)
 					}
 					if m.Item(a.tr("审阅文件 Diff", "Open File Diff")).Chosen() {

@@ -14,7 +14,6 @@ import (
 	"gode/internal/git"
 	"gode/internal/keymap"
 	"gode/internal/theme"
-	"gode/pkg/godeplugin"
 )
 
 // aiEditReviewBanner renders the calm violet per-file & per-hunk review strip
@@ -539,8 +538,7 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 			ID: "locate-file", Category: "文件树", Title: "在文件树中定位当前打开的文件",
 			Shortcut: "",
 			Run: func() {
-				a.showSidebar = true
-				a.sidebarTab = 0
+				a.focusSidebar(sidebarFiles)
 				if rel := a.activeRelPath(); rel != "" {
 					a.revealFileInTree(rel)
 				}
@@ -933,6 +931,10 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 			},
 		},
 		{
+			ID: "plugins-center", Category: a.tr("插件", "Plugins"), Title: a.tr("打开插件中心", "Open Plugin Center"),
+			Run: func() { a.focusSidebar(sidebarPlugins) },
+		},
+		{
 			ID: "plugins-marketplace", Category: "插件", Title: "打开插件市场与扩展管理 (Plugin Marketplace)",
 			Shortcut: "",
 			Run:      func() { a.openSettings("plugins") },
@@ -955,9 +957,7 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 				Category: cat,
 				Title:    entry.Command.Title,
 				Run: func() {
-					a.executePluginAction(entry.PluginID, godeplugin.ActionExecuteParams{
-						ActionID: entry.Command.ID,
-					})
+					a.openTool(toolRef{PluginID: entry.PluginID, CommandID: entry.Command.ID})
 				},
 			})
 		}

@@ -371,9 +371,7 @@ func (a *App) resolveRepoRefForGitRepo(ctx context.Context, repo *git.Repo) (pr.
 // openPRSidebar switches the left sidebar to Git -> PR Inbox and loads PRs if needed.
 func (a *App) openPRSidebar() {
 	a.ensurePRState()
-	a.showSidebar = true
-	a.sidebarTab = 2
-	a.plugins.activeSidebarKey = ""
+	a.focusSidebar(sidebarGit)
 	a.pr.gitSidebarMode = gitSidebarModePR
 	a.pr.sidebarView = prSidebarViewInbox
 	cache := a.prRepoCacheFor(a.activePRRepoRoot())
@@ -737,9 +735,7 @@ func (a *App) switchPRSubtab(pt *prTab, subtab int) {
 	}
 	pt.Subtab = subtab
 	if subtab == prSubtabFiles {
-		a.showSidebar = true
-		a.sidebarTab = 2
-		a.plugins.activeSidebarKey = ""
+		a.focusSidebar(sidebarGit)
 		a.pr.gitSidebarMode = gitSidebarModePR
 		a.pr.sidebarView = prSidebarViewFiles
 	} else if subtab == prSubtabOverview && a.pr.sidebarView == prSidebarViewFiles {

@@ -26,10 +26,21 @@ type SavedBreakpoint struct {
 	Source       string `json:"source,omitempty"`
 }
 
+// PluginShortcut identifies a view, its optional sub-tab, or an explicitly
+// selected command. Never persist query strings, plugin results or credentials.
+type PluginShortcut struct {
+	PluginID  string `json:"plugin_id"`
+	ViewID    string `json:"view_id,omitempty"`
+	TabID     string `json:"tab_id,omitempty"`
+	CommandID string `json:"command_id,omitempty"`
+}
+
 // WorkspaceSession remembers open tabs, active file, cursor positions, layout,
 // split editor tabs, and Hot Exit unsaved buffer snapshots per workspace root
 // at ~/.config/gode/sessions/<hash>.json.
 type WorkspaceSession struct {
+	SidebarPins           []PluginShortcut     `json:"sidebar_pins"`
+	RecentPluginTools     []PluginShortcut     `json:"recent_plugin_tools,omitempty"`
 	ExtraRoots            []string             `json:"extra_roots,omitempty"`
 	OpenFiles             []string             `json:"open_files,omitempty"`
 	RecentFiles           []string             `json:"recent_files,omitempty"`

@@ -905,6 +905,7 @@ func (a *App) uninstallPluginAsync(pluginID string) {
 				a.plugins.market.InstallErr = err.Error()
 				return
 			}
+			a.navigation.forgetPlugin(pluginID)
 			a.notifyToast(a.tr("已卸载插件", "Plugin Uninstalled"), pluginID, "info")
 			a.syncPluginMCPBridge()
 			a.refreshMarketplaceAsync()

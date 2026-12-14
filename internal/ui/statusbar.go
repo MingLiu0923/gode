@@ -235,12 +235,10 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 						if it.target == "" {
 							a.openProjectPicker()
 						} else if it.isFile {
-							a.showSidebar = true
-							a.sidebarTab = 0
+							a.focusSidebar(sidebarFiles)
 							a.revealFileInTree(tab.doc.RelPath)
 						} else {
-							a.showSidebar = true
-							a.sidebarTab = 0
+							a.focusSidebar(sidebarFiles)
 							a.expandAncestors(it.target + "/_")
 							a.expandedDirs[it.target] = true
 							a.treeSelectedDir = it.target
@@ -673,8 +671,7 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 						matched := false
 						for _, sc := range a.plugins.mgr.SidebarContributions() {
 							if sc.PluginID == sbItem.PluginID {
-								a.showSidebar = true
-								a.plugins.activeSidebarKey = sc.PluginID + ":" + sc.View.ID
+								a.openTool(toolRef{PluginID: sc.PluginID, ViewID: sc.View.ID})
 								matched = true
 								break
 							}

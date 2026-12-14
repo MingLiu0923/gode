@@ -66,6 +66,7 @@ type Manager struct {
 	reloadMu       sync.Mutex
 	mu             sync.RWMutex
 	closed         atomic.Bool
+	catalogVersion atomic.Uint64
 	userDir        string
 	devDirs        []string
 	bundledDirs    []string
@@ -273,6 +274,7 @@ func (m *Manager) Reload() {
 		m.order = append(m.order, id)
 	}
 	sort.Strings(m.order)
+	m.catalogVersion.Add(1)
 	m.toolIndex = make(map[string]string)
 	m.toolDefs = nil
 	m.mu.Unlock()
@@ -336,6 +338,10 @@ func (m *Manager) Instance(pluginID string) (*Instance, bool) {
 	inst, ok := m.instances[pluginID]
 	return inst, ok
 }
+
+// CatalogVersion changes when discovery replaces the set of plugin manifests.
+// Consumers also invalidate their snapshot on changes to enablement settings.
+func (m *Manager) CatalogVersion() uint64 { return m.catalogVersion.Load() }
 
 // List returns deterministic snapshots of all discovered plugins.
 func (m *Manager) List() []PluginSnapshot {
@@ -486,6 +492,7 @@ func (m *Manager) DetachForSwap(pluginID string) error {
 			}
 		}
 		m.order = kept
+		m.catalogVersion.Add(1)
 		m.toolIndex = make(map[string]string)
 		m.toolDefs = nil
 	}
@@ -524,6 +531,7 @@ func (m *Manager) Close() {
 	}
 	m.instances = make(map[string]*Instance)
 	m.order = nil
+	m.catalogVersion.Add(1)
 	m.toolIndex = make(map[string]string)
 	m.toolDefs = nil
 	m.mu.Unlock()
