@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.7.10 (2026-12-14)
+
+### 中文
+
+- **切回插件标签即可继续浏览**。Jira、Confluence 和工时分别记住搜索条件、列表、展开的目录和滚动位置。切回时先显示已加载的结果，过期后在后台更新。点击刷新可以立即重查。
+- **Jira 工单筛选与排序**。用快捷视图查看当前迭代、今日任务或逾期工单，组合状态、类型、优先级、项目、经办人和截止日期。可保存常用筛选、切换排序或加载下一页。工单详情新增工时进度和排期入口。
+- **Confluence 常用文档**。首页集中展示收藏、最近阅读、工单关联文档和常用空间。可按空间、作者和更新时间缩小搜索范围，也可以从技术方案返回关联工单。
+- **升级提示**。上述 Atlassian 功能需要同时安装 [Atlassian Cloud v0.3.0](https://github.com/banmashushu/gode-plugins/releases/tag/atlassian-v0.3.0)。新版侧栏控件是插件协议 v1 的可选功能，旧插件仍可使用原来的界面。
+- **构建与发布**。发布时复用 macOS 验证，避免普通 CI 重复占用同一批运行器。手动发布可选择备用 macOS 运行器。
+
+### English
+
+- **Keep your place when switching plugin tabs.** Jira, Confluence and workload views retain their searches, lists, expanded folders and scroll positions. Returning to a tab shows cached results immediately and refreshes stale data in the background. Use Refresh to fetch the latest data on demand.
+- **Filter and sort Jira issues.** Start with a view such as the current sprint, today's tasks or overdue issues. Combine status, type, priority, project, assignee and due date filters. Save a view, change the sort order or load more results. Issue details now show time tracking progress and a shortcut to your schedule.
+- **Find Confluence pages faster.** The home view brings together favorites, recently read pages, linked documents and pinned spaces. Narrow searches by space, author and modification date, or follow a link from a design document back to its Jira issue.
+- **Upgrade both components.** Install [Atlassian Cloud v0.3.0](https://github.com/banmashushu/gode-plugins/releases/tag/atlassian-v0.3.0) alongside this Gode release to use the new Atlassian views. The new sidebar controls are optional extensions to plugin protocol v1, so existing plugins keep their familiar interface.
+- **Builds and releases.** Release pushes now avoid duplicate macOS CI jobs. Maintainers can select an alternate macOS runner for manual releases.
+
 ## v0.7.9 (2026-12-14)
 
 ### 中文
