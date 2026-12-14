@@ -12,6 +12,29 @@ import (
 	"gode/internal/theme"
 )
 
+func TestForgetRecentWorkspacePreservesOtherFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	raw := []byte(`{"recent_workspaces":["one","two"],"future":{"key":"value"},"ai":{"generate_follow_ups":true}}`)
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ForgetRecentWorkspace(path, "one")
+	if err != nil || !slices.Equal(got, []string{"two"}) {
+		t.Fatalf("recent entries = %v, err = %v", got, err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var settings struct{ Future map[string]string }
+	if json.Unmarshal(data, &settings) != nil || settings.Future["key"] != "value" || !Load(path).AI.GenerateFollowUps {
+		t.Fatal("lost an unrelated setting")
+	}
+	if Default().AI.GenerateFollowUps {
+		t.Fatal("model follow-ups should require opt-in")
+	}
+}
+
 func TestBuildLSPConfigsDefaultsIncludeBuiltins(t *testing.T) {
 	cfg := Default()
 	servers := cfg.BuildLSPConfigs()

@@ -3088,6 +3088,24 @@ func (a *App) settingsMCPPage(c *ui.Context, p theme.Palette) {
 			a.persistSettings()
 		}
 
+		a.settingsSwitchRowOnChange(c, p, "ai-follow-ups",
+			a.tr("使用当前模型生成追问", "Generate follow-up suggestions"),
+			a.tr("每次回答结束后，将本轮问题和回答的节选交给当前模型生成建议。可能产生额外用量。",
+				"Send excerpts of this turn to the current model after each reply. This can incur additional usage."),
+			&a.cfg.AI.GenerateFollowUps, false, func() {
+				a.persistSettings()
+				a.syncAIBackends()
+				enabled := a.cfg.AI.GenerateFollowUps
+				for _, other := range snapshotWindowApps() {
+					if other != nil && other != a && other.cfgPath == a.cfgPath {
+						other.postUI(func() {
+							other.cfg.AI.GenerateFollowUps = enabled
+							other.syncAIBackends()
+						})
+					}
+				}
+			})
+
 		a.settingsSwitchRow(c, p, "ai-fim-enabled",
 			a.tr("编辑器 AI 幽灵补全 (FIM)", "Editor AI Ghost Completion (FIM)"),
 			a.tr("编码停顿 600ms 后自动在光标后渲染淡色补全建议（Tab 采纳 / Esc 取消），需配置至少一个直连 API / Ollama 预设",

@@ -19,10 +19,20 @@ type SessionRuntime struct {
 	Session         *Session
 	Running         bool
 	PendingApproval bool
-	QueuedPrompts   []string
+	queuedPrompts   []queuedPrompt
 	SuggestedPrompt string
+	followUps       *followUpJob
 	cancel          context.CancelFunc
 	thinkStart      time.Time
+}
+
+type queuedPrompt struct {
+	text        string
+	attachments []ContextAttachment
+}
+
+func (rt *SessionRuntime) enqueue(text string, attachments []ContextAttachment) {
+	rt.queuedPrompts = append(rt.queuedPrompts, queuedPrompt{text: text, attachments: slices.Clone(attachments)})
 }
 
 // Manager coordinates multiple concurrent AI sessions, Pre-Turn Checkpoint
@@ -170,6 +180,11 @@ func (m *Manager) SyncBackends(cfg config.AIAgentSettings, godeBinPath string) {
 		cfg.CustomACPs[i].Env = maps.Clone(cfg.CustomACPs[i].Env)
 	}
 	m.mu.Lock()
+	if !cfg.GenerateFollowUps {
+		for _, rt := range m.sessions {
+			rt.cancelFollowUps()
+		}
+	}
 	m.lastCfg = cfg
 	m.lastGodeBin = godeBinPath
 	m.hasCfg = true
@@ -412,14 +427,18 @@ func (m *Manager) Close() {
 	if m == nil {
 		return
 	}
-	m.mu.RLock()
+	m.mu.Lock()
+	m.lastCfg.GenerateFollowUps = false
+	for _, rt := range m.sessions {
+		rt.cancelFollowUps()
+	}
 	var acps []*ACPBackend
 	for _, b := range m.backends {
 		if ab, ok := b.(*ACPBackend); ok {
 			acps = append(acps, ab)
 		}
 	}
-	m.mu.RUnlock()
+	m.mu.Unlock()
 	for _, ab := range acps {
 		ab.Close()
 	}
@@ -456,6 +475,7 @@ func (m *Manager) PutSession(s *Session) *SessionRuntime {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if rt, ok := m.sessions[s.ID]; ok {
+		rt.cancelFollowUps()
 		rt.Session = s
 		return rt
 	}
@@ -510,7 +530,8 @@ func (m *Manager) Cancel(sessionID string) {
 	rt := m.sessions[sessionID]
 	var cancel context.CancelFunc
 	if rt != nil {
-		rt.QueuedPrompts = nil
+		rt.cancelFollowUps()
+		rt.queuedPrompts = nil
 		rt.SuggestedPrompt = ""
 		cancel = rt.cancel
 	}
@@ -525,7 +546,7 @@ func (m *Manager) Cancel(sessionID string) {
 }
 
 // QueueFollowUp appends a follow-up prompt to run automatically once the current turn finishes.
-func (m *Manager) QueueFollowUp(sessionID, prompt string) bool {
+func (m *Manager) QueueFollowUp(sessionID, prompt string, attachments ...ContextAttachment) bool {
 	prompt = strings.TrimSpace(prompt)
 	if prompt == "" {
 		return false
@@ -536,7 +557,7 @@ func (m *Manager) QueueFollowUp(sessionID, prompt string) bool {
 		m.mu.Unlock()
 		return false
 	}
-	rt.QueuedPrompts = append(rt.QueuedPrompts, prompt)
+	rt.enqueue(prompt, attachments)
 	m.mu.Unlock()
 	m.notify()
 	return true
@@ -610,7 +631,7 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 		m.sessions[session.ID] = rt
 	}
 	if rt.Running {
-		rt.QueuedPrompts = append(rt.QueuedPrompts, prompt)
+		rt.enqueue(prompt, attachments)
 		m.mu.Unlock()
 		m.notify()
 		return nil
@@ -663,6 +684,7 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 
 	ctx, cancel := context.WithCancel(parent)
 	rt.Running = true
+	rt.cancelFollowUps()
 	rt.SuggestedPrompt = ""
 	rt.cancel = cancel
 	rt.thinkStart = time.Time{}
@@ -725,7 +747,7 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 			if turnEngine != nil && checkpointID != "" {
 				turnEngine.EndCheckpointTurn(checkpointID)
 			}
-			var nextQueued string
+			var nextQueued queuedPrompt
 			m.mu.Lock()
 			if checkpointID != "" && m.scheduledCheckpoint == checkpointID {
 				m.scheduledCheckpoint = ""
@@ -745,9 +767,13 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 			rt.Running = false
 			rt.cancel = nil
 			stillPresent := m.sessions[session.ID] == rt
-			if stillPresent && len(rt.QueuedPrompts) > 0 && ctx.Err() == nil {
-				nextQueued = rt.QueuedPrompts[0]
-				rt.QueuedPrompts = rt.QueuedPrompts[1:]
+			if stillPresent && len(rt.queuedPrompts) > 0 && ctx.Err() == nil {
+				nextQueued = rt.queuedPrompts[0]
+				rt.queuedPrompts[0] = queuedPrompt{}
+				rt.queuedPrompts = rt.queuedPrompts[1:]
+			} else if stillPresent && finished == nil && ctx.Err() == nil && turnErr == nil &&
+				m.lastCfg.GenerateFollowUps && asstIdx == len(session.Messages)-1 && session.Messages[asstIdx].Error == "" {
+				m.startFollowUpsLocked(rt, backend, req.Model, prompt, session.Messages[asstIdx].PlainText())
 			}
 			finalSnap := cloneSession(session)
 			if ctx.Err() != nil {
@@ -767,8 +793,8 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 			}
 			m.notify()
 
-			if nextQueued != "" {
-				_ = m.SendPrompt(session, backendID, nextQueued, nil, false)
+			if nextQueued.text != "" {
+				_ = m.SendPrompt(session, backendID, nextQueued.text, nextQueued.attachments, false)
 			}
 		}()
 
@@ -936,7 +962,10 @@ func (m *Manager) SnapshotSession(sessionID string) (Session, bool, []string, bo
 		return Session{}, false, nil, false
 	}
 	cp := cloneSession(rt.Session)
-	queued := append([]string(nil), rt.QueuedPrompts...)
+	var queued []string
+	for _, turn := range rt.queuedPrompts {
+		queued = append(queued, turn.text)
+	}
 	return cp, rt.Running, queued, true
 }
 
@@ -1042,11 +1071,24 @@ func (m *Manager) RenameSession(workspaceRoot, sessionID, newTitle string) error
 		return fmt.Errorf("session %q not found", sessionID)
 	}
 	m.mu.Lock()
-	rt.Session.Title = newTitle
-	rt.Session.UpdatedAt = time.Now()
-	snap := cloneSession(rt.Session)
+	session := rt.Session
+	oldTitle, oldTime := session.Title, session.UpdatedAt
+	session.Title = newTitle
+	session.UpdatedAt = time.Now()
+	snap := cloneSession(session)
 	m.mu.Unlock()
 	err := m.store.Save(&snap)
+	if err != nil {
+		// Keep any concurrent stream updates. Only undo this rename.
+		m.mu.Lock()
+		if rt.Session == session && session.Title == newTitle {
+			session.Title = oldTitle
+			if session.UpdatedAt == snap.UpdatedAt {
+				session.UpdatedAt = oldTime
+			}
+		}
+		m.mu.Unlock()
+	}
 	m.notify()
 	return err
 }

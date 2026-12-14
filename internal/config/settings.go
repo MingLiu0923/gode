@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -251,10 +252,11 @@ type AIAgentSettings struct {
 	BackendModels           map[string]string  `json:"backend_models,omitempty"`           // last chosen model per CLI backend ID (e.g. "claude_cli", "acp:antigravity", "acp:codex-acp")
 	AutoCollapseTreeOnSmall *bool              `json:"auto_collapse_tree_small,omitempty"` // nil defaults to true (< 1360px window width)
 	Presets                 []AIProviderPreset `json:"presets,omitempty"`
-	DisabledCLIs            map[string]bool    `json:"disabled_clis,omitempty"` // local CLI backend IDs explicitly disabled by user ("claude_cli" or "acp:<id>")
-	CustomACPs              []CustomACPConfig  `json:"custom_acps,omitempty"`   // user-added ACP CLI commands
-	FIMEnabled              bool               `json:"fim_enabled,omitempty"`   // editor AI ghost-text inline completion (uses direct API/Ollama preset)
-	FIMPresetID             string             `json:"fim_preset_id,omitempty"` // optional preset ID for FIM (empty = first available direct preset)
+	DisabledCLIs            map[string]bool    `json:"disabled_clis,omitempty"`       // local CLI backend IDs explicitly disabled by user ("claude_cli" or "acp:<id>")
+	CustomACPs              []CustomACPConfig  `json:"custom_acps,omitempty"`         // user-added ACP CLI commands
+	FIMEnabled              bool               `json:"fim_enabled,omitempty"`         // editor AI ghost-text inline completion (uses direct API/Ollama preset)
+	GenerateFollowUps       bool               `json:"generate_follow_ups,omitempty"` // opt in to one extra model call per interactive answer
+	FIMPresetID             string             `json:"fim_preset_id,omitempty"`       // optional preset ID for FIM (empty = first available direct preset)
 }
 
 // PluginRegistryConfig describes one official or private plugin marketplace index URL.
@@ -889,6 +891,51 @@ func Save(path string, cfg Settings) error {
 		return err
 	}
 	return writeFileAtomic(path, append(data, '\n'), 0o644)
+}
+
+// ForgetRecentWorkspace only rewrites recent_workspaces. Never replace the
+// user's other settings with defaults if the file can't be read or decoded.
+// An empty dir removes all recent entries.
+func ForgetRecentWorkspace(path, dir string) ([]string, error) {
+	if path == "" {
+		path = DefaultPath()
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var settings map[string]json.RawMessage
+	if err := json.Unmarshal(data, &settings); err != nil {
+		return nil, err
+	}
+	const key = "recent_workspaces"
+	if settings[key] == nil {
+		return nil, nil
+	}
+	var recent []string
+	if err := json.Unmarshal(settings[key], &recent); err != nil {
+		return nil, err
+	}
+	recent = slices.DeleteFunc(recent, func(item string) bool {
+		return dir == "" || filepath.Clean(item) == filepath.Clean(dir)
+	})
+	if len(recent) == 0 {
+		delete(settings, key)
+	} else {
+		settings[key], err = json.Marshal(recent)
+		if err != nil {
+			return nil, err
+		}
+	}
+	data, err = json.MarshalIndent(settings, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	return recent, writeFileAtomic(path, append(data, '\n'), info.Mode().Perm())
 }
 
 // RecordRecentWorkspace moves dir to the front of cfg.RecentWorkspaces (max 10).

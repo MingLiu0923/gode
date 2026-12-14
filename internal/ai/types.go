@@ -62,6 +62,8 @@ type ContextAttachment struct {
 	StartLine  int    `json:"start_line,omitempty"`  // 1-based
 	EndLine    int    `json:"end_line,omitempty"`    // 1-based
 	Content    string `json:"content,omitempty"`     // resolved text snippet injected into prompt
+	PathOnly   bool   `json:"path_only,omitempty"`   // a local file reference without inline data
+	Truncated  bool   `json:"truncated,omitempty"`   // only a prefix of the selected file was included
 	MimeType   string `json:"mime_type,omitempty"`   // for Kind == "image", e.g. "image/png", "image/jpeg"
 	ImagePath  string `json:"image_path,omitempty"`  // local temp/disk path to image bytes
 	DataBase64 string `json:"data_base64,omitempty"` // optional inline base64 payload (omitted when backed by ImagePath)

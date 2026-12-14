@@ -112,6 +112,9 @@ func (b *OpenAICompatBackend) RunTurn(ctx context.Context, req TurnRequest, emit
 
 	messages := b.buildInitialMessages(req)
 	tools := buildDirectToolDefs(req.Mode)
+	if req.DisableTools {
+		tools = nil
+	}
 
 	for step := 0; step < maxDirectAgentSteps; step++ {
 		if ctx.Err() != nil {
@@ -129,6 +132,9 @@ func (b *OpenAICompatBackend) RunTurn(ctx context.Context, req TurnRequest, emit
 			return err
 		}
 
+		if req.DisableTools && len(res.toolCalls) > 0 {
+			return errors.New("unexpected tool request in a text-only completion")
+		}
 		if len(res.toolCalls) == 0 {
 			reason := res.finishReason
 			if reason == "" {
@@ -264,6 +270,9 @@ func (b *OpenAICompatBackend) buildInitialMessages(req TurnRequest) []chatMsg {
 }
 
 func buildDirectSystemPrompt(req TurnRequest) string {
+	if req.DisableTools {
+		return "Respond only with the requested text. No tools are available."
+	}
 	var sb strings.Builder
 	sb.WriteString(req.scheduleInstructions())
 	sb.WriteString("You are Gode's built-in native Go & polyglot Coding Agent running directly inside the IDE.\n")

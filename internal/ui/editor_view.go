@@ -76,8 +76,10 @@ func (a *App) welcomeEmptyView(c *ui.Context, p theme.Palette) {
 				BorderWidth(1).BorderColor(p.Border).Clip().Children(func() {
 				ui.Row(c).Height(30).Padding(0, 12).AlignItems(ui.Center).
 					BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-					ui.Text(c, "最近项目").FontSize(11).Bold().TextColor(p.TextMuted).Grow(1)
-					ui.Text(c, "点击切换 · ↗ 新窗口并行开发").FontSize(10).TextColor(p.TextDim)
+					ui.Text(c, a.tr("最近项目", "Recent projects")).FontSize(11).Bold().TextColor(p.TextMuted).Grow(1)
+					if wincPillBtn(c, p, "wel-clear-recent", a.tr("清空列表", "Clear list"), false) {
+						a.clearRecentsOpen = true
+					}
 				})
 				ui.Column(c).Padding(4).Gap(1).Children(func() {
 					for _, dir := range recents {
@@ -90,19 +92,22 @@ func (a *App) welcomeEmptyView(c *ui.Context, p theme.Palette) {
 						if hovered {
 							row.Background(p.Hover)
 						}
-						var openNew bool
+						var actionClicked bool
 						row.Children(func() {
 							theme.DrawIcon(c, theme.IconFolder, 13, p.Accent)
 							ui.Text(c, name).FontSize(12).Bold().TextColor(p.Text).SingleLine()
 							ui.Text(c, target).FontSize(10.5).TextColor(p.TextDim).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 							if hovered {
-								if wincIconBtn(c, p, "wel-nw:"+target, theme.IconOpenExternal, 20, false, false, "在新窗口中打开") {
-									openNew = true
+								if wincIconBtn(c, p, "wel-nw:"+target, theme.IconOpenExternal, 20, false, false, a.tr("在新窗口中打开", "Open in new window")) {
+									actionClicked = true
 									a.openWorkspaceInNewWindow(target)
 								}
 							}
+							if a.recentRemoveButton(c, p, target) {
+								actionClicked = true
+							}
 						})
-						if row.Clicked() && !openNew {
+						if row.Clicked() && !actionClicked {
 							a.switchWorkspace(target)
 						}
 					}

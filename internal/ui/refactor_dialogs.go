@@ -1458,6 +1458,9 @@ func (a *App) projectPickerModal(c *ui.Context, p theme.Palette) {
 									actionClicked = true
 									a.openWorkspaceInNewWindow(target)
 								}
+								if !attached && a.recentRemoveButton(c, p, target) {
+									actionClicked = true
+								}
 							} else if active {
 								ui.Text(c, a.tr("✓ 主项目", "✓ Primary")).FontSize(10.5).Bold().TextColor(p.Accent)
 							} else if attached {
@@ -1479,6 +1482,9 @@ func (a *App) projectPickerModal(c *ui.Context, p theme.Palette) {
 							}
 							if m.Item(a.tr("在新窗口中打开", "Open in New Window")).Chosen() {
 								a.openWorkspaceInNewWindow(target)
+							}
+							if !attached && m.Item(a.tr("从最近项目移除", "Remove from recents")).Chosen() {
+								a.forgetRecentProject(target)
 							}
 							m.Separator()
 							if m.Item(a.tr("在访达中显示", "Reveal in Finder")).Chosen() {

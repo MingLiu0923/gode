@@ -8,12 +8,14 @@ import (
 	"math"
 	"os"
 	"runtime"
+	"strings"
 	"structs"
 	"sync"
 	"sync/atomic"
 	"unsafe"
 
 	"github.com/ebitengine/purego"
+	"github.com/ebitengine/purego/objc"
 )
 
 type cgPoint struct {
@@ -92,6 +94,55 @@ func loadCGPDF() bool {
 		cgPDF.ok = true
 	})
 	return cgPDF.ok
+}
+
+var loadPDFKit = sync.OnceValue(func() error {
+	_, err := purego.Dlopen("/System/Library/Frameworks/PDFKit.framework/PDFKit", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	return err
+})
+
+// PDFText extracts selectable text for a user-picked attachment. A locked
+// document or one without a text layer remains a local file reference.
+func PDFText(path string, limit int) (string, bool) {
+	if limit <= 0 || loadPDFKit() != nil {
+		return "", false
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	sel := objc.RegisterName
+	pool := objc.ID(objc.GetClass("NSAutoreleasePool")).Send(sel("new"))
+	defer pool.Send(sel("drain"))
+	name := objc.ID(objc.GetClass("NSString")).Send(sel("stringWithUTF8String:"), path)
+	url := objc.ID(objc.GetClass("NSURL")).Send(sel("fileURLWithPath:"), name)
+	doc := objc.ID(objc.GetClass("PDFDocument")).Send(sel("alloc")).Send(sel("initWithURL:"), url)
+	if doc == 0 {
+		return "", false
+	}
+	defer doc.Send(sel("release"))
+	if objc.Send[bool](doc, sel("isLocked")) || !objc.Send[bool](doc, sel("allowsCopying")) {
+		return "", false
+	}
+	var b strings.Builder
+	n := int(doc.Send(sel("pageCount")))
+	for i := 0; i < n; i++ {
+		if i == 128 || b.Len() >= limit {
+			return b.String(), true
+		}
+		s := doc.Send(sel("pageAtIndex:"), i).Send(sel("string"))
+		if s == 0 {
+			continue
+		}
+		text := objc.Send[string](s, sel("UTF8String"))
+		if b.Len() > 0 {
+			b.WriteByte('\n')
+		}
+		if len(text) > limit-b.Len() {
+			b.WriteString(truncateUTF8(text, limit-b.Len()))
+			return b.String(), true
+		}
+		b.WriteString(text)
+	}
+	return b.String(), false
 }
 
 func inspectPDFNative(filePath string) (int, bool) {

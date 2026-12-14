@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
@@ -29,6 +30,27 @@ func buildTestPDF(objs []string) []byte {
 	}
 	fmt.Fprintf(&b, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objs)+1, x)
 	return b.Bytes()
+}
+
+func TestAttachmentPDFText(t *testing.T) {
+	stream := "BT /F1 12 Tf 12 36 Td (Report entry) Tj ET\n"
+	b := buildTestPDF([]string{
+		"<< /Type /Catalog /Pages 2 0 R >>",
+		"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+		"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 90] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+		fmt.Sprintf("<< /Length %d >>\nstream\n%sendstream", len(stream), stream),
+		"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+	})
+	path := filepath.Join(t.TempDir(), "report.pdf")
+	if err := os.WriteFile(path, b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got, cut := PDFText(path, 1000); cut || !strings.Contains(got, "Report entry") {
+		t.Fatalf("text %q, truncated %v", got, cut)
+	}
+	if got, cut := PDFText(path, 6); !cut || got != "Report" {
+		t.Fatalf("prefix %q, truncated %v", got, cut)
+	}
 }
 
 // A document dropped without Close (an App or test discarding its renderer)

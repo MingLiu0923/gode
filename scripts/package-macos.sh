@@ -53,7 +53,7 @@ cat > "$APP_DIR/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-# Advertise the same Finder document types as the MyGo release build.
+# Include the same file associations and privacy prompts as the MyGo build.
 python3 - "$ROOT_DIR/mygo.json" "$APP_DIR/Contents/Info.plist" <<'PYPLIST'
 import json
 import plistlib
@@ -61,10 +61,10 @@ import sys
 
 manifest_path, plist_path = sys.argv[1:]
 with open(manifest_path, encoding="utf-8") as manifest:
-    types = json.load(manifest)["macos"]["infoPlist"]["CFBundleDocumentTypes"]
+    overrides = json.load(manifest)["macos"]["infoPlist"]
 with open(plist_path, "rb") as plist:
     info = plistlib.load(plist)
-info["CFBundleDocumentTypes"] = types
+info.update(overrides)
 with open(plist_path, "wb") as plist:
     plistlib.dump(info, plist)
 PYPLIST

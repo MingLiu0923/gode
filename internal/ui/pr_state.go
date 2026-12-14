@@ -1724,7 +1724,7 @@ func (a *App) openPRAIReviewSession(pt *prTab) bool {
 	}
 	a.ai.show = true
 	a.ai.popover = ""
-	a.ai.activeID = pt.AIReviewSessionID
+	a.selectAIConversation(pt.AIReviewSessionID)
 	a.ai.lastScrollSess = ""
 	return true
 }
@@ -1839,7 +1839,7 @@ func (a *App) startPRAIReviewChat(pt *prTab, forceNew bool) {
 		sess.Title = fmt.Sprintf("PR #%d Review", pt.Number)
 	}
 	a.ai.mgr.PutSession(sess)
-	a.ai.activeID = sess.ID
+	a.selectAIConversation(sess.ID)
 	a.ai.show = true
 	a.ai.popover = ""
 	a.ai.forkNext = false

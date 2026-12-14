@@ -958,10 +958,10 @@ func (a *App) startScheduleFollowUp(c *ui.Context, transcriptID string, run ai.S
 	}
 	runAtt := ai.BuildScheduledRunContextAttachment(run, wsRoot, activeRel)
 
-	a.ai.activeID = followSess.ID
+	a.selectAIConversation(followSess.ID)
 	a.ai.forkNext = forkCLI
 	a.ai.popover = ""
-	a.ai.sessionsDirty = true
+	a.ai.sessionsDirty.Store(true)
 	a.ai.schedules.followUpInput = ""
 	a.ai.schedules.message = ""
 	a.ai.attachments = []ai.ContextAttachment{runAtt}

@@ -82,8 +82,8 @@ func TestBuildClaudeArgsMultiRootAndModes(t *testing.T) {
 		PrimaryRoot:  "/ws/alpha",
 		DisableTools: true,
 	}, "/tmp/mcp.json", "")
-	if slices.Contains(utilArgs, "--mcp-config") {
-		t.Fatalf("expected DisableTools to omit --mcp-config: %v", utilArgs)
+	if slices.Contains(utilArgs, "--mcp-config") || !slices.Contains(utilArgs, "--no-session-persistence") {
+		t.Fatalf("expected a private utility session with no MCP: %v", utilArgs)
 	}
 	if !hasPair(utilArgs, "--tools", "") || !slices.Contains(utilArgs, "--strict-mcp-config") ||
 		!slices.Contains(utilArgs, "--disable-slash-commands") || !hasPair(utilArgs, "--permission-mode", "dontAsk") {

@@ -3,6 +3,7 @@ package ai
 import (
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 // IDEContextState summarizes live IDE signals used to synthesize relevant
@@ -14,19 +15,20 @@ type IDEContextState struct {
 	DebugPaused      bool
 	HasGitChanges    bool
 	ActiveFile       string
+	ModelSuggestions []string
+	English          bool
 }
 
-// FollowUpSuggestion represents one predicted next user prompt (either from
-// Claude Code's native `--prompt-suggestions` stream or Gode's live IDE state).
+// FollowUpSuggestion represents one predicted next user prompt.
 type FollowUpSuggestion struct {
 	Label         string // concise chip label shown above composer
 	Prompt        string // full prompt text populated on Tab or sent on click
-	Source        string // "native" or "ide"
+	Source        string // "native", "ide", "model" or "conversation"
 	SwitchToAgent bool   // true when accepting a Plan follow-up should exit Plan mode
 }
 
 // BuildFollowUpSuggestions returns up to 3 high-signal, deduplicated next-turn
-// suggestions combining any native CLI suggestion with live IDE context.
+// suggestions combining the last exchange with native CLI and live IDE hints.
 func BuildFollowUpSuggestions(sess Session, nativeSuggestion string, ide IDEContextState) []FollowUpSuggestion {
 	var out []FollowUpSuggestion
 	seen := make(map[string]bool)
@@ -66,6 +68,18 @@ func BuildFollowUpSuggestions(sess Session, nativeSuggestion string, ide IDECont
 				Source:        "ide",
 				SwitchToAgent: true,
 			})
+		}
+	}
+
+	// Show conversational prompts ahead of generic workspace actions. Keep
+	// the Plan handoff and native hints in their original positions.
+	local := conversationPrompts(sess, ide.English)
+	if len(local) != 0 {
+		for _, prompt := range ide.ModelSuggestions {
+			add(FollowUpSuggestion{Label: truncatePreview(prompt, 26), Prompt: prompt, Source: "model"})
+		}
+		if len(ide.ModelSuggestions) == 0 && sess.Mode != ModePlan && len(out) == 0 {
+			add(local[0])
 		}
 	}
 
@@ -112,5 +126,51 @@ func BuildFollowUpSuggestions(sess Session, nativeSuggestion string, ide IDECont
 		})
 	}
 
+	if len(ide.ModelSuggestions) == 0 {
+		for _, s := range local {
+			add(s)
+		}
+	}
 	return out
+}
+
+// Keep history and offline conversations useful without starting a model
+// request on render. Only inspect a bounded part of the last visible answer.
+func conversationPrompts(sess Session, english bool) []FollowUpSuggestion {
+	n := len(sess.Messages)
+	if n < 2 || sess.Messages[n-2].Role != "user" {
+		return nil
+	}
+	reply := sess.Messages[n-1]
+	if reply.Role != "assistant" || !reply.Done || reply.Error != "" {
+		return nil
+	}
+	text := reply.Text
+	for i := len(reply.Blocks) - 1; i >= 0; i-- {
+		if b := reply.Blocks[i]; b.Type == "text" && b.Text != "" {
+			text = b.Text
+			break
+		}
+	}
+	text = strings.TrimSpace(truncateUTF8Bytes(text, 1800))
+	if text == "" {
+		return nil
+	}
+	example, verify := "能举个具体例子吗？", "怎么验证这个结论？"
+	if english {
+		example, verify = "Can you give a concrete example?", "How can I verify this?"
+	}
+	if _, rest, ok := strings.Cut(text, "`"); ok {
+		if name, _, ok := strings.Cut(rest, "`"); ok && name != "" && !strings.ContainsAny(name, " \t\r\n") && utf8.RuneCountInString(name) <= 32 {
+			if english {
+				example = "Can you show an example using " + name + "?"
+			} else {
+				example = "能用 " + name + " 举个例子吗？"
+			}
+		}
+	}
+	return []FollowUpSuggestion{
+		{Label: truncatePreview(example, 26), Prompt: example, Source: "conversation"},
+		{Label: verify, Prompt: verify, Source: "conversation"},
+	}
 }

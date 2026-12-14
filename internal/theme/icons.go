@@ -92,6 +92,26 @@ var (
 		Weight:   sfsymbols.Regular,
 		Fallback: svg24Fill(`<rect x="5" y="5" width="14" height="14" rx="2.5"/>`),
 	}
+	IconRename = IconSpec{
+		SFName:   "pencil",
+		Weight:   sfsymbols.Medium,
+		Fallback: svg24(`<path d="m4 16 12-12a2.8 2.8 0 0 1 4 4L8 20l-5 1zM14 6l4 4"/>`),
+	}
+	IconSend = IconSpec{
+		SFName:   "arrow.up",
+		Weight:   sfsymbols.Medium,
+		Fallback: svg24(`<path d="M12 20V4m-7 7 7-7 7 7"/>`),
+	}
+	IconMicrophone = IconSpec{
+		SFName:   "mic",
+		Weight:   sfsymbols.Regular,
+		Fallback: svg24(`<rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10v2a7 7 0 0 0 14 0v-2M12 19v3M9 22h6"/>`),
+	}
+	IconSchedule = IconSpec{
+		SFName:   "clock",
+		Weight:   sfsymbols.Regular,
+		Fallback: svg24(`<circle cx="12" cy="12" r="9"/><path d="M12 6v6l4 2"/>`),
+	}
 	IconStepOvr = IconSpec{
 		SFName:   "arrow.uturn.right",
 		Weight:   sfsymbols.Medium,
@@ -276,6 +296,11 @@ var (
 		SFName:   "photo",
 		Weight:   sfsymbols.Regular,
 		Fallback: svg24(`<rect width="18" height="18" x="3" y="3" rx="2.5"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>`),
+	}
+	IconAttachment = IconSpec{
+		SFName:   "paperclip",
+		Weight:   sfsymbols.Regular,
+		Fallback: svg24(`<path d="m20 11-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8L13 2.5a3.7 3.7 0 0 1 5.2 5.2l-9.4 9.4a1.8 1.8 0 0 1-2.6-2.6L15 5.8"/>`),
 	}
 	IconNewWindow = IconSpec{
 		SFName:   "macwindow.badge.plus",

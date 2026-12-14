@@ -4,6 +4,9 @@ package docfmt
 
 import "image"
 
+// Without PDFKit, leave PDFs as local references.
+func PDFText(_ string, _ int) (string, bool) { return "", false }
+
 // nativePDF is never created where there is no native PDF renderer.
 type nativePDF struct {
 	pages int

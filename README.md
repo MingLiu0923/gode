@@ -13,6 +13,18 @@ Pure-Go AI-Native Go IDE built on [MyGo](https://github.com/egoist/mygo), unitin
   - Unified local Unix Socket IPC (`gode --mcp <dir>`) with transparent Late-Attach when the GUI opens later.
   - Permission Broker with 120s approval modal, red/green Diff preview for `editor_edit`, per-tool session approval, Multi-File AI Review Queue, and 1-click Claude Code / Cursor registration.
 
+## AI chat
+
+Use the pencil on the conversation header or **Rename** in history to edit the title. The paperclip opens a multi-file picker. You can also paste a screenshot and click its thumbnail to preview it. Files marked **Path only** require a backend that can access that local path.
+
+After an answer, click a suggested question to edit it in the composer or press **Tab** to insert the first suggestion. Existing action shortcuts such as running tests can still run immediately. **Settings → AI & MCP → Generate follow-up suggestions** optionally sends excerpts of the latest question and answer to the same model for up to three suggestions. This is off by default and may incur additional usage. Local suggestions work without an extra request.
+
+### Voice input on macOS
+
+In the packaged app, click the microphone, then **Stop & transcribe** or **Cancel**. Recording stops automatically after 60 seconds. The transcript is editable and sending is manual. Gode removes the temporary recording after transcription or cancellation.
+
+Gode requests on-device Apple speech recognition. If it is unavailable, Gode can use [whisper.cpp](https://github.com/ggml-org/whisper.cpp) locally. To enable the optional fallback, install `whisper-cpp` with Homebrew and place the multilingual [ggml-small.bin](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-small.bin) or [ggml-base.bin](https://huggingface.co/ggerganov/whisper.cpp/blob/main/ggml-base.bin) in `~/.config/gode/voice/`. Gode looks for `whisper-cli` in `/opt/homebrew/bin` and `/usr/local/bin`. It does not download a model or change system dictation settings.
+
 ## Mermaid previews
 
 Open a Markdown file with a `mermaid` code fence, or a standalone `.mmd` or `.mermaid` file, and choose **Preview** or **Split**. Gode renders diagrams locally using the [bundled Mermaid engine](internal/ui/mermaid/README.md) and the system WebView. No Atlassian account or plugin is required. Use the diagram toolbar to zoom, fit, or show the source. If a WebView is unavailable, the source remains visible.

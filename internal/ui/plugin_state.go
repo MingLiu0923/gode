@@ -998,7 +998,7 @@ func (a *App) runBlockingAIWorkflowTurn(ctx context.Context, aiMgr *ai.Manager, 
 	}
 	a.postUI(func() {
 		a.ai.show = true
-		a.ai.activeID = sess.ID
+		a.selectAIConversation(sess.ID)
 		a.ai.popover = ""
 	})
 	return aiMgr.SendPromptWait(ctx, sess, backendID, prompt, atts)

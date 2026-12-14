@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -239,6 +240,37 @@ type SessionStore struct {
 	saveMu  sync.Mutex
 }
 
+// On Windows, os.ReadFile opens a handle without FILE_SHARE_DELETE. A
+// concurrent rename over that path can then fail, leaving an unfinished
+// reply on disk. Separate windows have separate stores but share session
+// files. Guard only the open handle and the final rename/remove, keeping
+// JSON processing, directory scans and temporary writes outside the lock.
+var windowsSessionFiles sync.RWMutex
+
+func readSessionFile(path string) ([]byte, error) {
+	if runtime.GOOS == "windows" {
+		windowsSessionFiles.RLock()
+		defer windowsSessionFiles.RUnlock()
+	}
+	return os.ReadFile(path)
+}
+
+func replaceSessionFile(tmp, path string) error {
+	if runtime.GOOS == "windows" {
+		windowsSessionFiles.Lock()
+		defer windowsSessionFiles.Unlock()
+	}
+	return os.Rename(tmp, path)
+}
+
+func removeSessionFile(path string) error {
+	if runtime.GOOS == "windows" {
+		windowsSessionFiles.Lock()
+		defer windowsSessionFiles.Unlock()
+	}
+	return os.Remove(path)
+}
+
 // NewSessionStore creates a SessionStore rooted at baseDir (defaults to
 // ~/.config/gode/ai_sessions when baseDir is empty).
 func NewSessionStore(baseDir string) *SessionStore {
@@ -300,7 +332,7 @@ func (st *SessionStore) Save(s *Session) error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	if err := os.Rename(tmpPath, p); err != nil {
+	if err := replaceSessionFile(tmpPath, p); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
 	}
@@ -310,7 +342,7 @@ func (st *SessionStore) Save(s *Session) error {
 // Load reads a single persisted session by workspaceRoot and sessionID.
 func (st *SessionStore) Load(workspaceRoot, sessionID string) (*Session, error) {
 	p := st.sessionFilePath(workspaceRoot, sessionID)
-	data, err := os.ReadFile(p)
+	data, err := readSessionFile(p)
 	if errors.Is(err, os.ErrNotExist) {
 		if alternate, _ := st.aliasSession(workspaceRoot, sessionID, p); alternate != nil {
 			return alternate, nil
@@ -339,7 +371,7 @@ func (st *SessionStore) aliasSession(workspaceRoot, sessionID, preferredPath str
 		if path == preferredPath {
 			continue
 		}
-		raw, err := os.ReadFile(path)
+		raw, err := readSessionFile(path)
 		if err != nil {
 			continue
 		}
@@ -354,10 +386,10 @@ func (st *SessionStore) aliasSession(workspaceRoot, sessionID, preferredPath str
 // Delete removes a persisted session file from disk.
 func (st *SessionStore) Delete(workspaceRoot, sessionID string) error {
 	p := st.sessionFilePath(workspaceRoot, sessionID)
-	err := os.Remove(p)
+	err := removeSessionFile(p)
 	if errors.Is(err, os.ErrNotExist) {
 		if _, alias := st.aliasSession(workspaceRoot, sessionID, p); alias != "" {
-			return os.Remove(alias)
+			return removeSessionFile(alias)
 		}
 		return nil
 	}
@@ -395,7 +427,7 @@ func (st *SessionStore) List(workspaceRoot, query string) []SessionSummary {
 			if f.IsDir() || !strings.HasSuffix(f.Name(), ".json") {
 				continue
 			}
-			data, err := os.ReadFile(filepath.Join(dir, f.Name()))
+			data, err := readSessionFile(filepath.Join(dir, f.Name()))
 			if err != nil {
 				continue
 			}
