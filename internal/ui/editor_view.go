@@ -148,20 +148,25 @@ func (a *App) editorIslandCard(c *ui.Context, p theme.Palette, tab *editorTab) {
 				a.mediaPreviewPane(c, p, tab)
 			} else if isMarkdownFile(tab.doc.AbsPath) {
 				ms := a.mediaState()
+				standalone := isMermaidFile(tab.doc.AbsPath)
+				format := "Markdown"
+				if standalone {
+					format = "Mermaid"
+				}
 				var mdText string
 				if a.mdPreviewMode != 0 {
-					mdText = tab.doc.Buffer.String()
+					mdText = ms.mdDoc.text(tab.doc.Buffer)
 				}
 				ui.Row(c).Height(34).Shrink(0).Padding(0, 12).Gap(8).AlignItems(ui.Center).
 					Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 					ui.Text(c, tabDisplayTitle(tab.doc, tab.doc.AbsPath)).FontSize(12.5).Bold().TextColor(p.Text).SingleLine().Ellipsis("…")
 					ui.Row(c).Height(19).Padding(0, 6).Shrink(0).Center().Radius(4).Background(p.Accent.Alpha(0.14)).Children(func() {
-						ui.Text(c, "Markdown").FontSize(10).Bold().TextColor(p.Accent).SingleLine()
+						ui.Text(c, format).FontSize(10).Bold().TextColor(p.Accent).SingleLine()
 					})
 					ui.Textf(c, a.tr("%d 行", "%d lines"), tab.doc.Buffer.LineCount()).
 						FontSize(11).TextColor(p.TextDim).FontFeatures("tnum").SingleLine()
 					ui.Box(c).Grow(1)
-					if a.mdPreviewMode != 0 {
+					if a.mdPreviewMode != 0 && !standalone {
 						if wincPillBtn(c, p, "md-toc-toggle", a.tr("目录", "Outline"), ms.mdTOCOpen) {
 							ms.mdTOCOpen = !ms.mdTOCOpen
 						}

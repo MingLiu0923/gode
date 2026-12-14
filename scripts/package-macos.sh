@@ -18,6 +18,7 @@ fi
 
 (cd "$ROOT_DIR" && python3 scripts/go-macos.py build -ldflags="-s -w" -o "$BIN_DIR/Gode" .)
 cp "$ASSETS_DIR/Gode.icns" "$RES_DIR/Gode.icns"
+cp "$ROOT_DIR/resources/mermaid-notices.txt" "$RES_DIR/mermaid-notices.txt"
 
 cat > "$APP_DIR/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

@@ -43,6 +43,9 @@ type mediaAsset struct {
 type mediaPreviewState struct {
 	mdOpts      *markdown.Options
 	mdBaseDir   string
+	mdPath      string
+	mdDoc       markdownDocument
+	diagrams    diagramCache
 	mdPaletteID theme.ID
 	mdDark      bool
 	mdFontSize  float32
@@ -996,9 +999,6 @@ func (a *App) markdownPreviewScroll(c *ui.Context, p theme.Palette, text string)
 }
 
 func (a *App) markdownPreviewView(c *ui.Context, p theme.Palette, text, absPath string) {
-	if isMermaidFile(absPath) {
-		text = mermaidMarkdown(text)
-	}
 	baseDir := ""
 	if absPath != "" {
 		baseDir = filepath.Dir(absPath)
@@ -1008,6 +1008,20 @@ func (a *App) markdownPreviewView(c *ui.Context, p theme.Palette, text, absPath 
 
 	ms := a.mediaState()
 	opts := a.ensureMarkdownOptions(c.Services(), p, baseDir, absPath)
+	if ms.mdDoc.source != text {
+		ms.mdDoc = markdownDocument{source: text}
+	}
+	if isMermaidFile(absPath) {
+		sc := ui.Scroll(c.Key("mermaid-scroll:" + absPath)).Grow(1).MinHeight(0).FillWidth().Clip()
+		sc.Children(func() {
+			ui.Column(c).FillWidth().Padding(14).Children(func() {
+				origin := a.localDiagram(0, 0)
+				origin.paneHeight = sc.LayoutBounds().H - 28
+				a.diagramPanel(c, p, text, origin, nil)
+			})
+		})
+		return
+	}
 	scrollKey := "md-preview-scroll"
 	viewKey := "md-view"
 	if absPath != "" {
@@ -1089,6 +1103,13 @@ func (a *App) markdownPreviewView(c *ui.Context, p theme.Palette, text, absPath 
 	renderDoc(false)
 }
 
+func (a *App) releaseMarkdownPreview(absPath string) {
+	if asset := a.mediaCache[mediaUIStateKey]; asset != nil && asset.uiState != nil && asset.uiState.mdPath == absPath {
+		asset.uiState.mdDoc = markdownDocument{}
+		asset.uiState.mdPath = ""
+	}
+}
+
 func (a *App) ensureMarkdownOptions(services ui.Services, p theme.Palette, baseDir, absPath string) *markdown.Options {
 	ms := a.mediaState()
 	bodySize := float32(a.cfg.FontSize)
@@ -1111,7 +1132,7 @@ func (a *App) ensureMarkdownOptions(services ui.Services, p theme.Palette, baseD
 
 	if ms.mdOpts.Theme == nil || ms.mdPaletteID != p.ID || ms.mdDark != p.Dark || ms.mdFontSize != bodySize {
 		ms.mdOpts.Theme = buildMarkdownTheme(p, bodySize)
-		a.enableMermaid(ms.mdOpts, p)
+		a.bindMermaid(ms.mdOpts, p, true)
 		ms.mdPaletteID = p.ID
 		ms.mdDark = p.Dark
 		ms.mdFontSize = bodySize
@@ -1121,6 +1142,7 @@ func (a *App) ensureMarkdownOptions(services ui.Services, p theme.Palette, baseD
 	opts.OnLink = func(rawURL string) {
 		a.handleMarkdownLink(services, baseDir, opts, rawURL)
 	}
+	ms.mdPath = absPath
 	opts.CodeLink = func(code string) (string, bool) {
 		cand := strings.TrimSpace(code)
 		if cand == "" || strings.ContainsAny(cand, " \t\n") || !strings.ContainsAny(cand, "./:") {
