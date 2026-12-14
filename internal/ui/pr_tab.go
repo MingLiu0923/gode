@@ -24,6 +24,10 @@ func (a *App) prTabView(c *ui.Context, p theme.Palette, pt *prTab) {
 	ensurePRTabMaps(pt)
 	a.syncPRAIReviewFromSession(pt)
 
+	if pt.EditingTitle && c.Shortcut(0, ui.KeyEscape) {
+		a.cancelEditingPRTitle(pt)
+	}
+
 	// Scoped single-key navigation & review shortcuts when no modal is open
 	// and no text field / editor / terminal holds text input focus.
 	if !a.hasPRModalOpen() && !a.hasBlockingModal() && !c.FocusTakesText() {
@@ -143,11 +147,12 @@ func (a *App) prTabHeaderView(c *ui.Context, p theme.Palette, pt *prTab) {
 		prInfo = pt.Detail.PR
 	}
 
+	availW := a.prTabAvailableWidth(c)
 	ui.Column(c.Key("pr-hdr:"+pt.Key)).FillWidth().Shrink(0).
 		Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 		// Row 1: State pill + #N + Title + head -> base + Right action cluster
 		ui.Row(c.Key("pr-hdr-r1:"+pt.Key)).FillWidth().Padding(10, 16, 6, 16).Gap(8).
-			AlignItems(ui.Center).Children(func() {
+			AlignItems(ui.Center).Clip().Children(func() {
 			// State badge pill
 			prTabStateBadge(c, p, "pr-state:"+pt.Key, prInfo.State, prInfo.IsDraft)
 
@@ -155,27 +160,106 @@ func (a *App) prTabHeaderView(c *ui.Context, p theme.Palette, pt *prTab) {
 			ui.Textf(c, "#%d", pt.Number).Font(monoFam).FontSize(13).TextColor(p.TextDim).
 				Shrink(0).SingleLine()
 
-			// Bold PR title (ellipsis)
+			// Bold PR title (inline editable)
 			title := strings.TrimSpace(prInfo.Title)
 			if title == "" {
 				title = fmt.Sprintf("Pull Request #%d", pt.Number)
 			}
-			ui.Text(c, title).FontSize(14).Bold().TextColor(p.Text).
-				Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+			if pt.EditingTitle {
+				titleInp := ui.TextInput(c.Key("pr-title-edit-in:"+pt.Key), &pt.TitleDraft).
+					Grow(1).MinWidth(140).AutoFocus().
+					Placeholder(a.tr("输入 PR 标题 (Enter 保存, Esc 取消)…", "Enter PR title (Enter to save, Esc to cancel)…"))
+				if titleInp.Submitted() && !pt.TitleSaving {
+					a.savePRTitle(pt)
+				}
+				saveBtn := ui.Row(c.Key("pr-title-save:"+pt.Key)).Height(24).Padding(0, 9).Gap(4).Shrink(0).
+					Center().Radius(theme.RadiusRow).Transition(theme.HoverTransition())
+				if pt.TitleSaving {
+					saveBtn.Background(p.AccentFill.Alpha(0.6))
+				} else {
+					saveBtn.Cursor(ui.CursorPointer)
+					if saveBtn.Hovered() {
+						saveBtn.Background(p.Accent)
+					} else {
+						saveBtn.Background(p.AccentFill)
+					}
+				}
+				saveBtn.Children(func() {
+					if pt.TitleSaving {
+						wincSpinner(c, 10, p.OnAccent)
+					}
+					ui.Text(c, a.tr("保存", "Save")).FontSize(11).Bold().TextColor(p.OnAccent).SingleLine()
+				})
+				if !pt.TitleSaving && saveBtn.Clicked() {
+					a.savePRTitle(pt)
+				}
+				cancelBtn := ui.Row(c.Key("pr-title-cancel:"+pt.Key)).Height(24).Padding(0, 8).Shrink(0).
+					Center().Radius(theme.RadiusRow).Background(p.Hover).BorderWidth(1).BorderColor(p.Border).
+					Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+				if cancelBtn.Hovered() {
+					cancelBtn.Background(p.CurrentFile)
+				}
+				cancelBtn.Children(func() {
+					ui.Text(c, a.tr("取消", "Cancel")).FontSize(11).TextColor(p.TextMuted).SingleLine()
+				})
+				if !pt.TitleSaving && cancelBtn.Clicked() {
+					a.cancelEditingPRTitle(pt)
+				}
+			} else {
+				titleRow := ui.Row(c.Key("pr-title-wrap:" + pt.Key)).Grow(1).MinWidth(0).Gap(6).
+					AlignItems(ui.Center).Clip()
+				titleRow.Children(func() {
+					tEl := ui.Text(c, title).FontSize(14).Bold().TextColor(p.Text).
+						Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Tooltip(title)
+					if tEl.DoubleClicked() {
+						a.startEditingPRTitle(pt)
+					}
+					editTitleBtn := ui.Row(c.Key("pr-title-edit-btn:"+pt.Key)).Height(20).Padding(0, 6).Shrink(0).
+						Center().Radius(4).Cursor(ui.CursorPointer).Transition(theme.HoverTransition()).
+						Tooltip(a.tr("修改 PR 标题", "Edit PR Title"))
+					if editTitleBtn.Hovered() {
+						editTitleBtn.Background(p.Hover)
+					}
+					editTitleBtn.Children(func() {
+						ui.Text(c, a.tr("改标题", "Rename")).FontSize(10).TextColor(p.TextDim).SingleLine()
+					})
+					if editTitleBtn.Clicked() {
+						a.startEditingPRTitle(pt)
+					}
+				})
+			}
 
-			// Monospace head -> base pill
-			if prInfo.HeadRef != "" || prInfo.BaseRef != "" {
+			// Monospace head -> base pill (auto-hide while editing title or on tighter widths so action buttons never clip)
+			if !pt.EditingTitle && (prInfo.HeadRef != "" || prInfo.BaseRef != "") && (availW == 0 || availW >= 1140) {
 				branchLabel := fmt.Sprintf("%s → %s", prInfo.HeadRef, prInfo.BaseRef)
-				ui.Row(c.Key("pr-branch-pill:"+pt.Key)).Height(22).Padding(0, 8).Shrink(0).MaxWidth(240).
-					AlignItems(ui.Center).Radius(4).Background(p.Hover).
+				ui.Row(c.Key("pr-branch-pill:"+pt.Key)).Height(22).Padding(0, 8).Shrink(0).MaxWidth(210).
+					AlignItems(ui.Center).Radius(4).Background(p.Hover).Clip().
 					BorderWidth(1).BorderColor(p.Border).Tooltip(branchLabel).Children(func() {
 					ui.Text(c, branchLabel).Font(monoFam).FontSize(10.5).TextColor(p.TextMuted).
-						SingleLine().Ellipsis("…")
+						MinWidth(0).Grow(1).SingleLine().Ellipsis("…")
 				})
 			}
 
 			// Right action cluster
 			ui.Row(c.Key("pr-hdr-acts:" + pt.Key)).Shrink(0).Gap(6).AlignItems(ui.Center).Children(func() {
+				// + 带入 AI (attaches full PR context chip to AI sidebar composer without auto-sending)
+				attachTip := a.tr("将此 PR 的描述、变更与讨论作为上下文带入右侧 AI 对话框（不自动发送）", "Attach this PR's full context to the AI sidebar composer without auto-sending")
+				attachBtn := ui.Row(c.Key("pr-btn-attach-ai:"+pt.Key)).Height(24).Padding(0, 8).Gap(4).
+					Center().Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+					BorderWidth(1).BorderColor(p.AIViolet.Alpha(0.32)).
+					Transition(theme.HoverTransition()).
+					Label(attachTip).Tooltip(attachTip)
+				if attachBtn.Hovered() {
+					attachBtn.Background(p.AIViolet.Alpha(0.18))
+				} else {
+					attachBtn.Background(p.Hover)
+				}
+				attachBtn.Children(func() {
+					ui.Text(c, a.tr("+ 带入 AI", "+ Send to AI")).FontSize(11).TextColor(p.AIViolet).SingleLine()
+				})
+				if attachBtn.Clicked() {
+					a.attachPRToAI(c, pt)
+				}
 				// ✦ AI Review violet-tinted pill button (opens/starts Plan-mode AI sidebar review chat)
 				aiTip := a.tr("在右侧 AI 侧栏以 Plan 只读模式审查此 PR（继承当前默认权限，绝不自动提交到 GitHub）", "Open Plan-mode AI Review chat in sidebar (inherits your permission; never auto-posts to GitHub)")
 				aiBtn := ui.Row(c.Key("pr-btn-ai:"+pt.Key)).Height(24).Padding(0, 9).Gap(5).
@@ -478,56 +562,55 @@ func (a *App) prOverviewView(c *ui.Context, p theme.Palette, pt *prTab) {
 		return
 	}
 	opts, cmOpts := ensurePRMarkdownOptions(a, c.Services(), p, pt)
-	winW, _ := c.Size()
-	twoCol := winW == 0 || winW >= 920
+	availW := a.prTabAvailableWidth(c)
+	twoCol := availW == 0 || availW >= 860
+
+	renderLeftBody := func() {
+		// 1. Collapsible AI Review Summary Card
+		if pt.AIReviewSessionID != "" || pt.AIReviewLoading || pt.AIReview != nil || pt.AIReviewErr != "" {
+			a.prAIReviewCardView(c, p, pt)
+		}
+
+		// 2. PR Description Card
+		a.prDescriptionCardView(c, p, pt, det, opts)
+
+		// 3. Activity & Review Threads Section
+		a.prActivitySectionView(c, p, pt, det, cmOpts)
+	}
+
+	if twoCol {
+		// Wide/fullscreen two-column layout: full-width responsive main scroll on the left
+		// paired with a sticky right-docked metadata rail (no right-side dead void on 2K/4K displays).
+		ui.Row(c.Key("pr-ov-split:" + pt.Key)).Grow(1).MinHeight(0).FillWidth().
+			AlignItems(ui.Stretch).Clip().Children(func() {
+			ui.Scroll(c.Key("pr-ov-scroll:" + pt.Key)).Grow(1).MinWidth(0).FillHeight().MinHeight(0).Clip().
+				TrackScroll(&pt.OverviewScroll).Children(func() {
+				ui.Column(c.Key("pr-ov-main:"+pt.Key)).FillWidth().Padding(20, 24, 32, 24).Gap(16).Children(func() {
+					renderLeftBody()
+				})
+			})
+
+			ui.Scroll(c.Key("pr-ov-rail-scroll:"+pt.Key)).Width(296).Shrink(0).FillHeight().MinHeight(0).Clip().
+				BorderWidth(0, 0, 0, 1).BorderColor(p.Border).
+				TrackScroll(&pt.OverviewRailScroll).Children(func() {
+				ui.Column(c.Key("pr-ov-rail:"+pt.Key)).FillWidth().Padding(20, 16, 28, 16).Gap(12).Children(func() {
+					a.prOverviewRightRailView(c, p, pt, det)
+				})
+			})
+		})
+		return
+	}
 
 	ui.Scroll(c.Key("pr-ov-scroll:" + pt.Key)).Grow(1).MinHeight(0).FillWidth().Clip().
 		TrackScroll(&pt.OverviewScroll).Children(func() {
-		renderLeft := func() {
-			left := ui.Column(c.Key("pr-ov-main:" + pt.Key)).MinWidth(0).Gap(16)
-			if twoCol {
-				left.Grow(1).MaxWidth(820)
-			} else {
-				left.FillWidth()
-			}
-			left.Children(func() {
-				// 1. Collapsible AI Review Summary Card
-				if pt.AIReviewSessionID != "" || pt.AIReviewLoading || pt.AIReview != nil || pt.AIReviewErr != "" {
-					a.prAIReviewCardView(c, p, pt)
-				}
-
-				// 2. PR Description Card
-				a.prDescriptionCardView(c, p, pt, det, opts)
-
-				// 3. Activity & Review Threads Section
-				a.prActivitySectionView(c, p, pt, det, cmOpts)
+		ui.Column(c.Key("pr-ov-stack:"+pt.Key)).FillWidth().Padding(16, 18, 28, 18).Gap(18).Children(func() {
+			ui.Column(c.Key("pr-ov-main:" + pt.Key)).FillWidth().MinWidth(0).Gap(16).Children(func() {
+				renderLeftBody()
 			})
-		}
-
-		renderRight := func() {
-			right := ui.Column(c.Key("pr-ov-rail:" + pt.Key)).Shrink(0).Gap(12)
-			if twoCol {
-				right.Width(256)
-			} else {
-				right.FillWidth()
-			}
-			right.Children(func() {
+			ui.Column(c.Key("pr-ov-rail:" + pt.Key)).FillWidth().Gap(12).Children(func() {
 				a.prOverviewRightRailView(c, p, pt, det)
 			})
-		}
-
-		if twoCol {
-			ui.Row(c.Key("pr-ov-grid:"+pt.Key)).FillWidth().Padding(20, 24, 32, 24).Gap(24).
-				AlignItems(ui.Start).Children(func() {
-				renderLeft()
-				renderRight()
-			})
-		} else {
-			ui.Column(c.Key("pr-ov-stack:"+pt.Key)).FillWidth().Padding(16, 18, 28, 18).Gap(18).Children(func() {
-				renderLeft()
-				renderRight()
-			})
-		}
+		})
 	})
 }
 
@@ -803,6 +886,7 @@ func prHotspotSeverityStyle(p theme.Palette, sev string) (ui.Color, string) {
 
 func (a *App) prDescriptionCardView(c *ui.Context, p theme.Palette, pt *prTab, det *pr.PRDetail, opts *markdown.Options) {
 	author := prUserLogin(det.PR.Author)
+	bodyMD := pr.SanitizeMarkdown(det.PR.Body)
 	ui.Column(c.Key("pr-desc-card:"+pt.Key)).FillWidth().Padding(16, 18).Gap(12).
 		Radius(theme.RadiusCard).Background(p.CardBg).
 		BorderWidth(1).BorderColor(p.Border).Children(func() {
@@ -816,10 +900,15 @@ func (a *App) prDescriptionCardView(c *ui.Context, p theme.Palette, pt *prTab, d
 			if relUp := a.prRelTime(det.PR.UpdatedAt); relUp != "" && !det.PR.UpdatedAt.Equal(det.PR.CreatedAt) {
 				ui.Textf(c, a.tr("更新于 %s", "updated %s"), relUp).FontSize(11).TextColor(p.TextDim).SingleLine()
 			}
+			if bodyMD != "" {
+				if diffMicroTextBtn(c, p, "pr-desc-copy:"+pt.Key, a.tr("复制", "Copy"), false, a.tr("复制 PR 描述", "Copy PR description")) {
+					c.WriteClipboard(bodyMD)
+					a.notifyToast(a.tr("已复制 PR 描述", "Description Copied"), fmt.Sprintf("#%d", pt.Number), "ok")
+				}
+			}
 		})
 		ui.Box(c).FillWidth().Height(1).Background(p.Border.Alpha(0.7))
 
-		bodyMD := strings.TrimSpace(det.PR.Body)
 		if bodyMD == "" {
 			ui.Text(c, a.tr("暂无 PR 描述。", "No description provided.")).
 				FontSize(12.5).TextColor(p.TextDim)
@@ -858,22 +947,34 @@ func (a *App) prActivitySectionView(c *ui.Context, p theme.Palette, pt *prTab, d
 
 		// 2. General timeline comments
 		for ci, cm := range det.Timeline {
-			author := prUserLogin(cm.Author)
-			ui.Column(c.Key(fmt.Sprintf("pr-tl:%s:%s:%d", pt.Key, cm.ID, ci))).
+			comment := cm
+			author := prUserLogin(comment.Author)
+			body := pr.SanitizeMarkdown(comment.Body)
+			tlKey := fmt.Sprintf("pr-tl:%s:%s:%d", pt.Key, comment.ID, ci)
+			ui.Column(c.Key(tlKey)).
 				FillWidth().Padding(12, 14).Gap(8).Radius(theme.RadiusCard).
 				Background(p.GroupBg).BorderWidth(1).BorderColor(p.Border).Children(func() {
 				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 					prTabAvatarCircle(c, p, author, 20)
 					ui.Text(c, "@"+author).FontSize(11.5).Bold().TextColor(p.Text).SingleLine()
-					if rel := a.prRelTime(cm.CreatedAt); rel != "" {
+					if rel := a.prRelTime(comment.CreatedAt); rel != "" {
 						ui.Text(c, rel).FontSize(11).TextColor(p.TextDim).SingleLine()
 					}
+					ui.Box(c).Grow(1)
+					if body != "" {
+						if diffMicroTextBtn(c, p, tlKey+":copy", a.tr("复制", "Copy"), false, a.tr("复制评论内容", "Copy comment")) {
+							c.WriteClipboard(body)
+							a.notifyToast(a.tr("已复制评论内容", "Comment Copied"), "@"+author, "ok")
+						}
+						if prAIBadgeBtn(c, p, tlKey+":ai", a.tr("✦ 带入 AI", "✦ To AI"), a.tr("将此评论作为上下文带入右侧 AI 对话框", "Attach this comment to the AI sidebar composer")) {
+							a.attachPRCommentToAI(c, pt, comment)
+						}
+					}
 				})
-				body := strings.TrimSpace(cm.Body)
 				if body == "" {
 					ui.Text(c, a.tr("（无内容）", "(empty)")).FontSize(12).TextColor(p.TextDim)
 				} else {
-					markdown.View(c.Key(fmt.Sprintf("pr-tl-md:%s:%s:%d", pt.Key, cm.ID, ci)), body, cmOpts).FillWidth()
+					markdown.View(c.Key(fmt.Sprintf("pr-tl-md:%s:%s:%d", pt.Key, comment.ID, ci)), body, cmOpts).FillWidth()
 				}
 			})
 		}
@@ -1015,6 +1116,15 @@ func (a *App) prOverviewThreadCard(c *ui.Context, p theme.Palette, pt *prTab, th
 			}
 			ui.Box(c).Grow(1)
 
+			if copyTxt := formatPRThreadForCopy(th); copyTxt != "" {
+				if diffMicroTextBtn(c, p, key+":copy", a.tr("复制", "Copy"), false, a.tr("复制此评审讨论内容", "Copy review comment text")) {
+					c.WriteClipboard(copyTxt)
+					a.notifyToast(a.tr("已复制评论内容", "Comment Copied"), locLabel, "ok")
+				}
+				if prAIBadgeBtn(c, p, key+":ai", a.tr("✦ 带入 AI", "✦ To AI"), a.tr("将此评论及附近 Diff 上下文带入右侧 AI 对话框", "Attach this review comment and surrounding diff to AI chat")) {
+					a.attachPRThreadToAI(c, pt, th)
+				}
+			}
 			if th.Path != "" {
 				if diffMicroTextBtn(c, p, key+":diff", a.tr("在 Diff 中查看", "View in Diff"), false, "") {
 					a.jumpPRToFileLine(pt, th.Path, dispLine)
@@ -1032,18 +1142,26 @@ func (a *App) prOverviewThreadCard(c *ui.Context, p theme.Palette, pt *prTab, th
 		// Comments & Replies
 		ui.Column(c.Key(key+":body")).FillWidth().Padding(10, 12).Gap(8).Children(func() {
 			for ci, cm := range th.Comments {
+				replyCM := cm
 				if ci > 0 {
 					ui.Box(c).FillWidth().Height(1).Background(p.Border.Alpha(0.6))
 					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-						au := prUserLogin(cm.Author)
+						au := prUserLogin(replyCM.Author)
 						prTabAvatarCircle(c, p, au, 16)
 						ui.Text(c, "@"+au).FontSize(11).Bold().TextColor(p.Text).SingleLine()
-						if rel := a.prRelTime(cm.CreatedAt); rel != "" {
+						if rel := a.prRelTime(replyCM.CreatedAt); rel != "" {
 							ui.Text(c, rel).FontSize(10).TextColor(p.TextDim).SingleLine()
+						}
+						ui.Box(c).Grow(1)
+						if txt := pr.SanitizeMarkdown(replyCM.Body); txt != "" {
+							if diffMicroTextBtn(c, p, fmt.Sprintf("%s:rcopy:%d", key, ci), a.tr("复制", "Copy"), false, a.tr("复制此条回复", "Copy this reply")) {
+								c.WriteClipboard(txt)
+								a.notifyToast(a.tr("已复制回复内容", "Reply Copied"), "@"+au, "ok")
+							}
 						}
 					})
 				}
-				a.renderPRCommentBody(c, p, pt, th, cm, "", "", nil, fmt.Sprintf("%s:cm:%d", key, ci))
+				a.renderPRCommentBody(c, p, pt, th, replyCM, "", "", nil, fmt.Sprintf("%s:cm:%d", key, ci))
 			}
 		})
 
@@ -1149,12 +1267,33 @@ func (a *App) prOverviewRightRailView(c *ui.Context, p theme.Palette, pt *prTab,
 	// 3. Branch & Worktree Card
 	ui.Column(c.Key("pr-rail-wt:"+pt.Key)).FillWidth().Padding(12, 12).Gap(8).
 		Radius(theme.RadiusCard).Background(p.GroupBg).
-		BorderWidth(1).BorderColor(p.Border).Children(func() {
+		BorderWidth(1).BorderColor(p.Border).Clip().Children(func() {
 		ui.Text(c, a.tr("分支与 Worktree", "Branch & Worktree")).FontSize(11.5).Bold().TextColor(p.TextMuted)
-		ui.Row(c).FillWidth().Padding(6, 8).Radius(4).Background(p.CardBg).
-			BorderWidth(1).BorderColor(p.Border).Children(func() {
-			ui.Textf(c, "%s → %s", det.PR.HeadRef, det.PR.BaseRef).
-				Font(monoFam).FontSize(11).TextColor(p.Text).Wrap()
+		branchTip := fmt.Sprintf("%s → %s", det.PR.HeadRef, det.PR.BaseRef)
+		ui.Column(c).FillWidth().Padding(7, 9).Gap(4).Radius(4).Background(p.CardBg).
+			BorderWidth(1).BorderColor(p.Border).Clip().Tooltip(branchTip).Children(func() {
+			ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Clip().Children(func() {
+				ui.Text(c, det.PR.HeadRef).Font(monoFam).FontSize(11).Bold().TextColor(p.Text).
+					Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				if det.PR.HeadRef != "" {
+					copyBtn := ui.Row(c.Key("pr-rail-copy-branch:"+pt.Key)).Height(18).Padding(0, 5).Shrink(0).
+						Center().Radius(3).Cursor(ui.CursorPointer).Tooltip(a.tr("复制源分支名", "Copy head branch name"))
+					if copyBtn.Hovered() {
+						copyBtn.Background(p.Hover)
+					}
+					copyBtn.Children(func() {
+						ui.Text(c, a.tr("复制", "Copy")).FontSize(9.5).TextColor(p.TextDim).SingleLine()
+					})
+					if copyBtn.Clicked() {
+						c.WriteClipboard(det.PR.HeadRef)
+						a.notifyToast(a.tr("已复制分支名", "Branch Copied"), det.PR.HeadRef, "ok")
+					}
+				}
+			})
+			if det.PR.BaseRef != "" {
+				ui.Text(c, "→ "+det.PR.BaseRef).Font(monoFam).FontSize(10.5).TextColor(p.TextMuted).
+					FillWidth().MinWidth(0).SingleLine().Ellipsis("…")
+			}
 		})
 		wtBtn := ui.Row(c.Key("pr-rail-wt-open:"+pt.Key)).FillWidth().Height(28).Padding(0, 10).Gap(5).
 			Center().Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
@@ -1206,12 +1345,39 @@ func (a *App) prOverviewRightRailView(c *ui.Context, p theme.Palette, pt *prTab,
 		}
 	})
 
-	// 5. Labels Card
-	if len(det.PR.Labels) > 0 {
-		ui.Column(c.Key("pr-rail-labels:"+pt.Key)).FillWidth().Padding(12, 12).Gap(8).
-			Radius(theme.RadiusCard).Background(p.GroupBg).
-			BorderWidth(1).BorderColor(p.Border).Children(func() {
-			ui.Text(c, a.tr("标签", "Labels")).FontSize(11.5).Bold().TextColor(p.TextMuted)
+	// 5. Labels Card (always visible with edit action)
+	ui.Column(c.Key("pr-rail-labels:"+pt.Key)).FillWidth().Padding(12, 12).Gap(8).
+		Radius(theme.RadiusCard).Background(p.GroupBg).
+		BorderWidth(1).BorderColor(p.Border).Children(func() {
+		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, a.tr("标签", "Labels")).FontSize(11.5).Bold().TextColor(p.TextMuted).Grow(1).MinWidth(0)
+			editBtn := ui.Row(c.Key("pr-rail-labels-edit:"+pt.Key)).Height(20).Padding(0, 7).Shrink(0).Center().
+				Radius(4).Cursor(ui.CursorPointer).Transition(theme.HoverTransition()).
+				Tooltip(a.tr("添加或移除此 PR 的标签", "Add or remove PR labels"))
+			if editBtn.Hovered() {
+				editBtn.Background(p.Hover)
+			}
+			editBtn.Children(func() {
+				ui.Text(c, a.tr("编辑", "Edit")).FontSize(10.5).TextColor(p.Accent).SingleLine()
+			})
+			if editBtn.Clicked() {
+				a.openPRLabelModal(pt)
+			}
+		})
+		if len(det.PR.Labels) == 0 {
+			addHint := ui.Row(c.Key("pr-rail-labels-empty:" + pt.Key)).FillWidth().Height(26).Center().
+				Radius(theme.RadiusRow).Background(p.Hover).BorderWidth(1).BorderColor(p.Border).
+				Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+			if addHint.Hovered() {
+				addHint.Background(p.CurrentFile)
+			}
+			addHint.Children(func() {
+				ui.Text(c, a.tr("+ 添加标签", "+ Add labels")).FontSize(11).TextColor(p.TextMuted).SingleLine()
+			})
+			if addHint.Clicked() {
+				a.openPRLabelModal(pt)
+			}
+		} else {
 			ui.Row(c).FillWidth().Wrap().Gap(5).Children(func() {
 				for li, lb := range det.PR.Labels {
 					col := prTabLabelColor(lb.Color, p.Accent)
@@ -1222,8 +1388,8 @@ func (a *App) prOverviewRightRailView(c *ui.Context, p theme.Palette, pt *prTab,
 					})
 				}
 			})
-		})
-	}
+		}
+	})
 }
 
 // ==================== SUB-TAB 2: COMMITS ====================
@@ -1241,7 +1407,7 @@ func (a *App) prCommitsView(c *ui.Context, p theme.Palette, pt *prTab) {
 	monoFam := a.prMonoFamily()
 
 	ui.Scroll(c.Key("pr-commits-scroll:" + pt.Key)).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() {
-		ui.Column(c).FillWidth().Padding(18, 24, 28, 24).Gap(8).MaxWidth(960).Children(func() {
+		ui.Column(c).FillWidth().Padding(18, 24, 28, 24).Gap(8).Children(func() {
 			ui.Textf(c, a.tr("共 %d 次提交", "%d Commits"), len(det.Commits)).
 				FontSize(12).Bold().TextColor(p.TextMuted)
 
@@ -1706,4 +1872,24 @@ func normalizePRSide(side string) string {
 		return "LEFT"
 	}
 	return "RIGHT"
+}
+
+// prAIBadgeBtn renders a compact violet-tinted micro action pill (e.g. "✦ 带入 AI").
+func prAIBadgeBtn(c *ui.Context, p theme.Palette, key, label, tip string) bool {
+	btn := ui.Row(c.Key(key)).Height(20).Padding(0, 7).Shrink(0).Center().
+		Radius(4).Cursor(ui.CursorPointer).
+		BorderWidth(1).BorderColor(p.AIViolet.Alpha(0.35)).
+		Transition(theme.HoverTransition())
+	if tip != "" {
+		btn.Tooltip(tip)
+	}
+	if btn.Hovered() {
+		btn.Background(p.AIViolet.Alpha(0.22))
+	} else {
+		btn.Background(p.AIViolet.Alpha(0.11))
+	}
+	btn.Children(func() {
+		ui.Text(c, label).FontSize(10).Bold().TextColor(p.AIViolet).SingleLine()
+	})
+	return btn.Clicked()
 }

@@ -769,3 +769,61 @@ func TestGitHubFriendlyErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestGitHubProviderListAndSetLabels(t *testing.T) {
+	var putPayload map[string][]string
+	p := newTestGitHubProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/banmashushu/gode/labels":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[
+				{"name":"do not merge","color":"d93f0b","description":"Block merge"},
+				{"name":"ready","color":"0e8a16","description":"Ready to merge"}
+			]`))
+		case r.Method == http.MethodPut && r.URL.Path == "/repos/banmashushu/gode/issues/939/labels":
+			if err := json.NewDecoder(r.Body).Decode(&putPayload); err != nil {
+				t.Fatalf("decode PUT labels payload: %v", err)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[{"name":"ready","color":"0e8a16","description":"Ready to merge"}]`))
+		default:
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+	})
+
+	repoLabels, err := p.ListRepoLabels(context.Background(), testRepo)
+	if err != nil || len(repoLabels) != 2 || repoLabels[0].Name != "do not merge" || repoLabels[1].Description != "Ready to merge" {
+		t.Fatalf("ListRepoLabels unexpected: %+v err=%v", repoLabels, err)
+	}
+
+	updated, err := p.SetPRLabels(context.Background(), testRepo, 939, []string{"ready", " ready "})
+	if err != nil || len(updated) != 1 || updated[0].Name != "ready" {
+		t.Fatalf("SetPRLabels unexpected: %+v err=%v", updated, err)
+	}
+	if len(putPayload["labels"]) != 1 || putPayload["labels"][0] != "ready" {
+		t.Fatalf("expected deduplicated labels payload, got %+v", putPayload)
+	}
+}
+
+func TestGitHubProviderUpdatePR(t *testing.T) {
+	var patchPayload map[string]any
+	p := newTestGitHubProvider(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPatch || r.URL.Path != "/repos/banmashushu/gode/pulls/939" {
+			t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+		}
+		if err := json.NewDecoder(r.Body).Decode(&patchPayload); err != nil {
+			t.Fatalf("decode PATCH payload: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"node_id":"PR_939","number":939,"title":"[YAAS-24710] Updated title","state":"open"}`))
+	})
+
+	newTitle := "  [YAAS-24710] Updated title  "
+	got, err := p.UpdatePR(context.Background(), testRepo, 939, UpdatePRParams{Title: &newTitle})
+	if err != nil {
+		t.Fatalf("UpdatePR error: %v", err)
+	}
+	if got.Title != "[YAAS-24710] Updated title" || patchPayload["title"] != "[YAAS-24710] Updated title" {
+		t.Fatalf("unexpected updated PR: got=%+v payload=%+v", got, patchPayload)
+	}
+}

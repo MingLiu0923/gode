@@ -21,6 +21,9 @@ func (a *App) renderPRModals(c *ui.Context, p theme.Palette) {
 	if a.pr.reviewerModal.Open {
 		a.prRequestReviewerModal(c, p)
 	}
+	if a.pr.labelModal.Open {
+		a.prEditLabelsModal(c, p)
+	}
 }
 
 // prPrimaryActionBtn renders a primary pill button with loading spinner & disabled support.
@@ -417,6 +420,207 @@ func (a *App) prRequestReviewerModal(c *ui.Context, p theme.Palette) {
 						m.Submitting,
 					) {
 						a.submitPRReviewerModal()
+					}
+				})
+			})
+		})
+	})
+}
+
+// prEditLabelsModal renders an interactive GitHub label picker allowing search,
+// toggling repository labels, adding custom label names, and saving atomically.
+func (a *App) prEditLabelsModal(c *ui.Context, p theme.Palette) {
+	m := &a.pr.labelModal
+	if !m.Open {
+		return
+	}
+	var pt *prTab
+	for _, t := range a.pr.tabs {
+		if t.Key == m.TabKey {
+			pt = t
+			break
+		}
+	}
+
+	wincDialog(c, p, &m.Open, 440, 0, true, func() {
+		ui.Column(c.Key("pr-labels-dialog")).FillWidth().Children(func() {
+			// Header
+			ui.Row(c.Key("pr-labels-hdr")).Height(42).Padding(0, 14).Gap(8).AlignItems(ui.Center).
+				Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+				theme.DrawIcon(c, theme.IconPR, 14, p.Accent)
+				ui.Text(c, a.tr("编辑 PR 标签", "Edit PR Labels")).
+					FontSize(13).Bold().TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				if pt != nil {
+					if wincIconBtn(c, p, "pr-labels-refresh", theme.IconRefresh, 22, false, m.Loading, a.tr("刷新仓库标签", "Refresh repository labels")) {
+						a.loadPRRepoLabels(pt, true)
+					}
+				}
+				if wincIconBtn(c, p, "pr-labels-close", theme.IconClose, 22, false, false, a.tr("关闭 (Esc)", "Close (Esc)")) {
+					m.Open = false
+				}
+			})
+
+			// Body
+			ui.Column(c.Key("pr-labels-body")).Padding(14, 16).Gap(10).FillWidth().Children(func() {
+				// Search / custom label input
+				qTrim := strings.TrimSpace(m.Search)
+				qLow := strings.ToLower(qTrim)
+				inp := ui.TextInput(c.Key("pr-labels-search"), &m.Search).FillWidth().AutoFocus().
+					Placeholder(a.tr("搜索标签，或输入新标签名后回车添加…", "Filter labels, or type a label name and press Enter…"))
+				if inp.Submitted() && qTrim != "" {
+					a.addCustomPRModalLabel(qTrim)
+					qTrim = ""
+					qLow = ""
+				}
+
+				// Selected label preview pills (click × to remove)
+				if len(m.Selected) > 0 {
+					ui.Row(c.Key("pr-labels-sel-pills")).FillWidth().Wrap().Gap(5).Children(func() {
+						seen := make(map[string]bool, len(m.Selected))
+						renderSelPill := func(name, colorHex string) {
+							low := strings.ToLower(strings.TrimSpace(name))
+							if !m.Selected[low] || seen[low] {
+								return
+							}
+							seen[low] = true
+							col := prTabLabelColor(colorHex, p.Accent)
+							pill := ui.Row(c.Key("pr-lb-sel:"+low)).Height(21).Padding(0, 7).Gap(4).Center().
+								Radius(10.5).Background(col.Alpha(0.18)).BorderWidth(1).BorderColor(col.Alpha(0.45)).
+								Cursor(ui.CursorPointer).Tooltip(a.tr("点击移除标签", "Click to remove label"))
+							pill.Children(func() {
+								ui.Text(c, name).FontSize(10.5).Bold().TextColor(col).SingleLine()
+								ui.Text(c, "×").FontSize(11).Bold().TextColor(col.Alpha(0.85)).SingleLine()
+							})
+							if pill.Clicked() {
+								a.togglePRModalLabel(name)
+							}
+						}
+						for _, lb := range m.Available {
+							renderSelPill(lb.Name, lb.Color)
+						}
+						for low, ok := range m.Selected {
+							if ok && !seen[low] {
+								renderSelPill(m.Names[low], "")
+							}
+						}
+					})
+				}
+
+				// Repository labels checklist
+				exactMatch := false
+				filtered := make([]pr.Label, 0, len(m.Available))
+				for _, lb := range m.Available {
+					if qLow != "" {
+						if strings.EqualFold(lb.Name, qTrim) {
+							exactMatch = true
+						}
+						if !strings.Contains(strings.ToLower(lb.Name), qLow) &&
+							!strings.Contains(strings.ToLower(lb.Description), qLow) {
+							continue
+						}
+					}
+					filtered = append(filtered, lb)
+				}
+
+				ui.Column(c.Key("pr-labels-list-wrap")).FillWidth().MaxHeight(260).
+					Radius(theme.RadiusRow).Background(p.CardBg).
+					BorderWidth(1).BorderColor(p.Border).Clip().Children(func() {
+					if m.Loading && len(m.Available) == 0 {
+						ui.Row(c).FillWidth().Height(72).Center().Gap(8).Children(func() {
+							wincSpinner(c, 13, p.Accent)
+							ui.Text(c, a.tr("正在加载仓库标签…", "Loading repository labels…")).
+								FontSize(11.5).TextColor(p.TextMuted)
+						})
+					} else {
+						ui.Scroll(c.Key("pr-labels-scroll")).FillWidth().MaxHeight(258).Clip().Children(func() {
+							ui.Column(c).FillWidth().Padding(4).Gap(2).Children(func() {
+								if qTrim != "" && !exactMatch {
+									addRow := ui.Row(c.Key("pr-lb-custom-add")).FillWidth().Height(30).Padding(0, 8).Gap(6).
+										AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+										Background(p.Accent.Alpha(0.10)).Transition(theme.HoverTransition())
+									if addRow.Hovered() {
+										addRow.Background(p.Accent.Alpha(0.18))
+									}
+									addRow.Children(func() {
+										ui.Textf(c, a.tr("+ 添加标签 \"%s\"", "+ Add label \"%s\""), qTrim).
+											FontSize(11.5).Bold().TextColor(p.Accent).SingleLine().Ellipsis("…")
+									})
+									if addRow.Clicked() {
+										a.addCustomPRModalLabel(qTrim)
+									}
+								}
+
+								if len(filtered) == 0 && qTrim == "" {
+									ui.Row(c).FillWidth().Height(54).Center().Children(func() {
+										ui.Text(c, a.tr("暂无仓库标签，可在上方输入标签名后回车添加", "No repository labels found; type a name above and press Enter")).
+											FontSize(11).TextColor(p.TextDim)
+									})
+								}
+
+								for li, lb := range filtered {
+									item := lb
+									checked := m.Selected[strings.ToLower(item.Name)]
+									col := prTabLabelColor(item.Color, p.Accent)
+									row := ui.Row(c.Key(fmt.Sprintf("pr-lb-opt:%d:%s", li, item.Name))).
+										FillWidth().Padding(6, 8).Gap(8).AlignItems(ui.Center).
+										Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+										Transition(theme.HoverTransition())
+									if checked {
+										row.Background(p.Accent.Alpha(0.10))
+									} else if row.Hovered() {
+										row.Background(p.Hover)
+									}
+									row.Children(func() {
+										// Checkbox
+										cbBg := ui.Transparent
+										cbBorder := p.Border
+										if checked {
+											cbBg = p.Accent
+											cbBorder = p.Accent
+										}
+										ui.Row(c).Width(14).Height(14).Shrink(0).Center().Radius(3).
+											Background(cbBg).BorderWidth(1.2).BorderColor(cbBorder).Children(func() {
+											if checked {
+												theme.DrawIcon(c, theme.IconCheck, 9.5, p.OnAccent)
+											}
+										})
+										// Color dot
+										ui.Box(c).Width(9).Height(9).Shrink(0).Radius(4.5).Background(col)
+										// Name + description
+										ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+											ui.Text(c, item.Name).FontSize(11.5).Bold().TextColor(p.Text).SingleLine().Ellipsis("…")
+											if item.Description != "" {
+												ui.Text(c, item.Description).FontSize(10).TextColor(p.TextDim).SingleLine().Ellipsis("…")
+											}
+										})
+									})
+									if row.Clicked() {
+										a.togglePRModalLabel(item.Name)
+									}
+								}
+							})
+						})
+					}
+				})
+
+				prModalErrBanner(c, p, "pr-labels-err", m.Err)
+
+				// Footer
+				ui.Row(c.Key("pr-labels-footer")).FillWidth().Gap(8).AlignItems(ui.Center).Padding(2, 0, 0, 0).Children(func() {
+					ui.Textf(c, a.tr("已选 %d 个标签", "%d selected"), len(m.Selected)).
+						FontSize(11).TextColor(p.TextDim)
+					ui.Box(c).Grow(1)
+					if wincPillBtn(c, p, "pr-labels-cancel", a.tr("取消", "Cancel"), false) {
+						m.Open = false
+					}
+					if prPrimaryActionBtn(
+						c, p,
+						"pr-labels-submit",
+						a.tr("保存标签", "Save Labels"),
+						a.tr("保存中...", "Saving..."),
+						m.Submitting,
+					) || (!m.Submitting && c.Shortcut(ui.Cmd, ui.KeyEnter)) {
+						a.submitPRLabelModal()
 					}
 				})
 			})

@@ -856,6 +856,9 @@ func (a *App) attachPRCardContextMenu(c *ui.Context, el ui.Element, root string,
 		if m.Item(a.tr("打开 PR", "Open PR")).Chosen() {
 			a.openPRTab(prCur.Number, &prCur)
 		}
+		if m.Item(a.tr("✦ 将此 PR 带入 AI 对话", "✦ Send PR to AI Chat")).Chosen() {
+			a.attachPRSummaryToAI(c, root, cache.RepoRef, prCur)
+		}
 		if m.Item(a.tr("在新 Worktree 窗口打开", "Open in New Worktree Window")).Disabled(a.gitRepo == nil).Chosen() {
 			pt := a.findPRTab(root, prCur.Number)
 			if pt == nil {

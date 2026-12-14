@@ -71,8 +71,9 @@ type User struct {
 
 // Label represents a Pull Request label.
 type Label struct {
-	Name  string
-	Color string
+	Name        string
+	Color       string
+	Description string
 }
 
 // Reviewer pairs a user with their latest review decision on a PR.
@@ -210,6 +211,12 @@ type CreatePRParams struct {
 	Base                string
 	Draft               bool
 	MaintainerCanModify *bool
+}
+
+// UpdatePRParams configures updating mutable fields on an existing Pull Request.
+type UpdatePRParams struct {
+	Title *string
+	Body  *string
 }
 
 // AddInlineCommentParams configures creating an inline review comment or

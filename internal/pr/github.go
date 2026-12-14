@@ -1501,6 +1501,171 @@ func (g *GitHubProvider) RequestReviewers(ctx context.Context, repo RepoRef, prN
 	}, nil)
 }
 
+// ListRepoLabels fetches the repository's configured GitHub labels (up to 300).
+func (g *GitHubProvider) ListRepoLabels(ctx context.Context, repo RepoRef) ([]Label, error) {
+	if err := validateRepoRef(repo); err != nil {
+		return nil, err
+	}
+	tok, restBase, _, err := g.resolveEndpointAndToken(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+
+	nextURL := fmt.Sprintf("%s/repos/%s/%s/labels?per_page=100",
+		restBase, url.PathEscape(repo.Owner), url.PathEscape(repo.Repo))
+
+	var all []Label
+	for page := 0; page < 3 && nextURL != ""; page++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, nextURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		setGitHubHeaders(req, tok.Token, false)
+
+		resp, err := g.httpClient.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("获取仓库标签失败: %w", err)
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+		resp.Body.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return nil, formatGitHubHTTPError(resp.StatusCode, resp.Header, body)
+		}
+
+		var items []struct {
+			Name        string `json:"name"`
+			Color       string `json:"color"`
+			Description string `json:"description"`
+		}
+		if err := json.Unmarshal(body, &items); err != nil {
+			return nil, fmt.Errorf("解析仓库标签失败: %w", err)
+		}
+		for _, it := range items {
+			if name := strings.TrimSpace(it.Name); name != "" {
+				all = append(all, Label{
+					Name:        name,
+					Color:       strings.TrimPrefix(strings.TrimSpace(it.Color), "#"),
+					Description: strings.TrimSpace(it.Description),
+				})
+			}
+		}
+		nextURL = parseNextLink(resp.Header.Get("Link"))
+	}
+	return all, nil
+}
+
+// SetPRLabels replaces all labels on a GitHub Pull Request atomically via the
+// Issues Labels REST endpoint and returns the resulting label list with colors.
+func (g *GitHubProvider) SetPRLabels(ctx context.Context, repo RepoRef, prNumber int, labels []string) ([]Label, error) {
+	if err := validateRepoRef(repo); err != nil {
+		return nil, err
+	}
+	if prNumber <= 0 {
+		return nil, errors.New("PR 编号必须大于 0")
+	}
+
+	cleaned := make([]string, 0, len(labels))
+	seen := make(map[string]bool, len(labels))
+	for _, lb := range labels {
+		name := strings.TrimSpace(lb)
+		if name == "" {
+			continue
+		}
+		key := strings.ToLower(name)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		cleaned = append(cleaned, name)
+	}
+
+	tok, restBase, _, err := g.resolveEndpointAndToken(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/issues/%d/labels",
+		restBase, url.PathEscape(repo.Owner), url.PathEscape(repo.Repo), prNumber)
+	var respItems []struct {
+		Name        string `json:"name"`
+		Color       string `json:"color"`
+		Description string `json:"description"`
+	}
+	if err := g.doRESTJSON(ctx, http.MethodPut, endpoint, tok.Token, map[string]any{
+		"labels": cleaned,
+	}, &respItems); err != nil {
+		return nil, err
+	}
+	out := make([]Label, 0, len(respItems))
+	for _, it := range respItems {
+		if name := strings.TrimSpace(it.Name); name != "" {
+			out = append(out, Label{
+				Name:        name,
+				Color:       strings.TrimPrefix(strings.TrimSpace(it.Color), "#"),
+				Description: strings.TrimSpace(it.Description),
+			})
+		}
+	}
+	return out, nil
+}
+
+// UpdatePR updates mutable metadata (title and/or body) on a GitHub Pull Request.
+func (g *GitHubProvider) UpdatePR(ctx context.Context, repo RepoRef, prNumber int, p UpdatePRParams) (*PullRequest, error) {
+	if err := validateRepoRef(repo); err != nil {
+		return nil, err
+	}
+	if prNumber <= 0 {
+		return nil, errors.New("PR 编号必须大于 0")
+	}
+	payload := map[string]any{}
+	if p.Title != nil {
+		title := strings.TrimSpace(*p.Title)
+		if title == "" {
+			return nil, errors.New("PR 标题不能为空")
+		}
+		payload["title"] = title
+	}
+	if p.Body != nil {
+		payload["body"] = *p.Body
+	}
+	if len(payload) == 0 {
+		return nil, errors.New("未提供需要更新的字段")
+	}
+
+	tok, restBase, _, err := g.resolveEndpointAndToken(ctx, repo)
+	if err != nil {
+		return nil, err
+	}
+
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d",
+		restBase, url.PathEscape(repo.Owner), url.PathEscape(repo.Repo), prNumber)
+	var resp struct {
+		NodeID    string `json:"node_id"`
+		Number    int    `json:"number"`
+		Title     string `json:"title"`
+		Body      string `json:"body"`
+		State     string `json:"state"`
+		Draft     bool   `json:"draft"`
+		HTMLURL   string `json:"html_url"`
+		UpdatedAt string `json:"updated_at"`
+	}
+	if err := g.doRESTJSON(ctx, http.MethodPatch, endpoint, tok.Token, payload, &resp); err != nil {
+		return nil, err
+	}
+	return &PullRequest{
+		ID:        resp.NodeID,
+		Number:    nonZero(resp.Number, prNumber),
+		Title:     resp.Title,
+		Body:      resp.Body,
+		IsDraft:   resp.Draft,
+		URL:       resp.HTMLURL,
+		UpdatedAt: parseGitHubTime(resp.UpdatedAt),
+	}, nil
+}
+
 // --- HTTP / GraphQL Transport Helpers ---
 
 func (g *GitHubProvider) resolveEndpointAndToken(ctx context.Context, repo RepoRef) (TokenResult, string, string, error) {

@@ -12,6 +12,7 @@ type Provider interface {
 	GetPRDetail(ctx context.Context, repo RepoRef, number int) (*PRDetail, error)
 	GetCheckLog(ctx context.Context, repo RepoRef, check CheckRun) (string, error)
 	CreatePR(ctx context.Context, repo RepoRef, p CreatePRParams) (*PullRequest, error)
+	UpdatePR(ctx context.Context, repo RepoRef, prNumber int, p UpdatePRParams) (*PullRequest, error)
 	AddComment(ctx context.Context, repo RepoRef, prNumber int, prNodeID, body string) (*Comment, error)
 	ReplyToThread(ctx context.Context, repo RepoRef, prNumber int, threadID string, replyToCommentID int64, body string) (*Comment, error)
 	AddInlineComment(ctx context.Context, repo RepoRef, p AddInlineCommentParams) (*ReviewThread, error)
@@ -19,4 +20,6 @@ type Provider interface {
 	SubmitReview(ctx context.Context, repo RepoRef, p SubmitReviewParams) error
 	MergePR(ctx context.Context, repo RepoRef, p MergeParams) error
 	RequestReviewers(ctx context.Context, repo RepoRef, prNumber int, logins []string) error
+	ListRepoLabels(ctx context.Context, repo RepoRef) ([]Label, error)
+	SetPRLabels(ctx context.Context, repo RepoRef, prNumber int, labels []string) ([]Label, error)
 }

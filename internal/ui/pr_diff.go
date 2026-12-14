@@ -8,6 +8,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
+	"github.com/egoist/mygo/ui/markdown"
 
 	"gode/internal/git"
 	"gode/internal/keymap"
@@ -982,7 +983,7 @@ func (a *App) renderPRInlineThread(
 
 	if th.IsResolved {
 		ui.Row(c.Key(key+":reswrap")).FillWidth().Padding(4, 18, 4, 48).Children(func() {
-			bar := ui.Row(c.Key(key+":resbar")).FillWidth().MaxWidth(760).Height(28).Padding(0, 10).Gap(8).
+			bar := ui.Row(c.Key(key+":resbar")).FillWidth().MaxWidth(1040).Height(28).Padding(0, 10).Gap(8).
 				AlignItems(ui.Center).Radius(theme.RadiusRow).Background(p.GroupBg).
 				BorderWidth(1).BorderColor(p.Border).Cursor(ui.CursorPointer).
 				Transition(theme.HoverTransition())
@@ -1006,7 +1007,7 @@ func (a *App) renderPRInlineThread(
 	}
 
 	ui.Row(c.Key(key+":wrap")).FillWidth().Padding(6, 18, 8, 48).Children(func() {
-		ui.Column(c.Key(key + ":card")).FillWidth().MaxWidth(760).Radius(theme.RadiusCard).
+		ui.Column(c.Key(key + ":card")).FillWidth().MaxWidth(1040).Radius(theme.RadiusCard).
 			Background(p.CardBg).BorderWidth(1).BorderColor(borderCol).Clip().Children(func() {
 			// Card Header
 			ui.Row(c.Key(key+":hdr")).FillWidth().Padding(8, 12).Gap(7).AlignItems(ui.Center).
@@ -1029,6 +1030,15 @@ func (a *App) renderPRInlineThread(
 					})
 				}
 				ui.Box(c).Grow(1)
+				if copyTxt := formatPRThreadForCopy(th); copyTxt != "" {
+					if diffMicroTextBtn(c, p, key+":copy", a.tr("复制", "Copy"), false, a.tr("复制评论内容", "Copy comment text")) {
+						c.WriteClipboard(copyTxt)
+						a.notifyToast(a.tr("已复制评论内容", "Comment Copied"), th.Path, "ok")
+					}
+					if prAIBadgeBtn(c, p, key+":ai", a.tr("✦ 带入 AI", "✦ To AI"), a.tr("将此评论及附近 Diff 上下文带入右侧 AI 对话框", "Attach this review comment and diff context to AI chat")) {
+						a.attachPRThreadToAI(c, pt, th)
+					}
+				}
 				if diffMicroTextBtn(c, p, key+":resolve", a.tr("解决", "Resolve"), false, "") {
 					a.toggleResolvePRThread(pt, th)
 				}
@@ -1037,18 +1047,26 @@ func (a *App) renderPRInlineThread(
 			// Comments list
 			ui.Column(c.Key(key+":comments")).FillWidth().Padding(10, 12).Gap(8).Children(func() {
 				for ci, cm := range th.Comments {
+					replyCM := cm
 					if ci > 0 {
 						ui.Box(c).FillWidth().Height(1).Background(p.Border.Alpha(0.6))
 						ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-							au := prUserLogin(cm.Author)
+							au := prUserLogin(replyCM.Author)
 							prTabAvatarCircle(c, p, au, 16)
 							ui.Text(c, "@"+au).FontSize(11).Bold().TextColor(p.Text).SingleLine()
-							if rel := a.prRelTime(cm.CreatedAt); rel != "" {
+							if rel := a.prRelTime(replyCM.CreatedAt); rel != "" {
 								ui.Text(c, rel).FontSize(10).TextColor(p.TextDim).SingleLine()
+							}
+							ui.Box(c).Grow(1)
+							if txt := pr.SanitizeMarkdown(replyCM.Body); txt != "" {
+								if diffMicroTextBtn(c, p, fmt.Sprintf("%s:rcopy:%d", key, ci), a.tr("复制", "Copy"), false, a.tr("复制此条回复", "Copy this reply")) {
+									c.WriteClipboard(txt)
+									a.notifyToast(a.tr("已复制回复内容", "Reply Copied"), "@"+au, "ok")
+								}
 							}
 						})
 					}
-					a.renderPRCommentBody(c, p, pt, th, cm, origLine, langName, tok, fmt.Sprintf("%s:c:%d", key, ci))
+					a.renderPRCommentBody(c, p, pt, th, replyCM, origLine, langName, tok, fmt.Sprintf("%s:c:%d", key, ci))
 				}
 			})
 
@@ -1069,12 +1087,13 @@ func (a *App) renderPRCommentBody(
 	tok editor.Tokenizer,
 	key string,
 ) {
+	_, cmOpts := ensurePRMarkdownOptions(a, c.Services(), p, pt)
 	if sug, ok := pr.ParseSuggestion(cm.Body); ok {
 		monoFam := a.prMonoFamily()
 		codeFont := a.diffCodeFont()
 		ui.Column(c.Key(key + ":sugwrap")).FillWidth().Gap(8).Children(func() {
-			if sug.BeforeText != "" {
-				ui.Text(c, sug.BeforeText).FontSize(12).TextColor(p.Text).Wrap().LineHeight(1.45)
+			if before := pr.SanitizeMarkdown(sug.BeforeText); before != "" {
+				markdown.View(c.Key(key+":sug-before"), before, cmOpts).FillWidth()
 			}
 
 			// Sleek Suggested Change Diff Box
@@ -1123,19 +1142,19 @@ func (a *App) renderPRCommentBody(
 				})
 			})
 
-			if sug.AfterText != "" {
-				ui.Text(c, sug.AfterText).FontSize(12).TextColor(p.Text).Wrap().LineHeight(1.45)
+			if after := pr.SanitizeMarkdown(sug.AfterText); after != "" {
+				markdown.View(c.Key(key+":sug-after"), after, cmOpts).FillWidth()
 			}
 		})
 		return
 	}
 
-	body := strings.TrimSpace(cm.Body)
+	body := pr.SanitizeMarkdown(cm.Body)
 	if body == "" {
 		ui.Text(c, a.tr("（空评论）", "(empty comment)")).FontSize(12).TextColor(p.TextDim)
 		return
 	}
-	ui.Text(c, body).FontSize(12).TextColor(p.Text).Wrap().LineHeight(1.45)
+	markdown.View(c.Key(key+":md"), body, cmOpts).FillWidth()
 }
 
 func (a *App) renderPRThreadReplyBar(c *ui.Context, p theme.Palette, pt *prTab, th pr.ReviewThread, key string) {

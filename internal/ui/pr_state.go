@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/markdown"
@@ -76,6 +77,18 @@ type prReviewerModalState struct {
 	Err        string
 }
 
+type prLabelModalState struct {
+	Open       bool
+	TabKey     string
+	Search     string
+	Selected   map[string]bool   // lowercased label name -> true
+	Names      map[string]string // lowercased label name -> canonical label name
+	Available  []pr.Label
+	Loading    bool
+	Submitting bool
+	Err        string
+}
+
 type prHostFormState struct {
 	EditingID   string
 	Host        string
@@ -104,6 +117,8 @@ type prRepoCache struct {
 	ListSeq         uint64
 	BranchSeq       uint64
 	PostPushBranch  string
+	Labels          []pr.Label
+	LabelsLoaded    bool
 }
 
 type prTab struct {
@@ -133,6 +148,7 @@ type prTab struct {
 	ShowResolved       bool
 	OverviewComment    string
 	OverviewScroll     ui.ScrollState
+	OverviewRailScroll ui.ScrollState
 	DiffScroll         ui.ScrollState
 	ReplyDrafts        map[string]string
 	AppliedSuggestions map[string]bool
@@ -152,6 +168,9 @@ type prTab struct {
 	DraftedHotspots        map[string]bool
 
 	ActionBusy      string
+	EditingTitle    bool
+	TitleDraft      string
+	TitleSaving     bool
 	PostMergeBanner bool
 	MergedLocalHint string // branch or worktree path eligible for cleanup after merge
 
@@ -177,6 +196,7 @@ type prUIState struct {
 	createModal   prCreateModalState
 	reviewModal   prReviewModalState
 	reviewerModal prReviewerModalState
+	labelModal    prLabelModalState
 	hostForm      prHostFormState
 
 	providerMu    sync.Mutex
@@ -2219,12 +2239,714 @@ func ensurePRMarkdownOptions(a *App, services ui.Services, p theme.Palette, pt *
 	return opts, cmOpts
 }
 
+func (a *App) openPRLabelModal(pt *prTab) {
+	if pt == nil {
+		return
+	}
+	selected := make(map[string]bool)
+	names := make(map[string]string)
+	curLabels := pt.Summary.Labels
+	if pt.Detail != nil && len(pt.Detail.PR.Labels) > 0 {
+		curLabels = pt.Detail.PR.Labels
+	}
+	for _, lb := range curLabels {
+		name := strings.TrimSpace(lb.Name)
+		if name == "" {
+			continue
+		}
+		low := strings.ToLower(name)
+		selected[low] = true
+		names[low] = name
+	}
+	cache := a.prRepoCacheFor(pt.RepoRoot)
+	avail := append([]pr.Label(nil), cache.Labels...)
+	a.pr.labelModal = prLabelModalState{
+		Open:      true,
+		TabKey:    pt.Key,
+		Selected:  selected,
+		Names:     names,
+		Available: avail,
+	}
+	a.loadPRRepoLabels(pt, !cache.LabelsLoaded)
+}
+
+func (a *App) loadPRRepoLabels(pt *prTab, force bool) {
+	if pt == nil {
+		return
+	}
+	cache := a.prRepoCacheFor(pt.RepoRoot)
+	if !force && cache.LabelsLoaded {
+		a.pr.labelModal.Available = append([]pr.Label(nil), cache.Labels...)
+		a.pr.labelModal.Loading = false
+		return
+	}
+	a.pr.labelModal.Loading = true
+	a.pr.labelModal.Err = ""
+	prov := a.prProvider()
+	ref := pt.RepoRef
+	root := pt.RepoRoot
+	tabKey := pt.Key
+
+	run := func() ([]pr.Label, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		return prov.ListRepoLabels(ctx, ref)
+	}
+	apply := func(labels []pr.Label, err error) {
+		c := a.prRepoCacheFor(root)
+		if err == nil {
+			c.Labels = labels
+			c.LabelsLoaded = true
+		}
+		if !a.pr.labelModal.Open || a.pr.labelModal.TabKey != tabKey {
+			return
+		}
+		a.pr.labelModal.Loading = false
+		if err != nil {
+			a.pr.labelModal.Err = err.Error()
+			return
+		}
+		a.pr.labelModal.Available = append([]pr.Label(nil), labels...)
+	}
+	if a.win == nil {
+		labels, err := run()
+		apply(labels, err)
+		return
+	}
+	go func() {
+		labels, err := run()
+		a.postUI(func() { apply(labels, err) })
+	}()
+}
+
+func (a *App) togglePRModalLabel(name string) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	m := &a.pr.labelModal
+	if m.Selected == nil {
+		m.Selected = make(map[string]bool)
+	}
+	if m.Names == nil {
+		m.Names = make(map[string]string)
+	}
+	low := strings.ToLower(name)
+	if m.Selected[low] {
+		delete(m.Selected, low)
+		delete(m.Names, low)
+		return
+	}
+	m.Selected[low] = true
+	m.Names[low] = name
+}
+
+func (a *App) addCustomPRModalLabel(name string) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	m := &a.pr.labelModal
+	if m.Selected == nil {
+		m.Selected = make(map[string]bool)
+	}
+	if m.Names == nil {
+		m.Names = make(map[string]string)
+	}
+	low := strings.ToLower(name)
+	// Preserve canonical casing if the label already exists in repo labels.
+	for _, lb := range m.Available {
+		if strings.EqualFold(lb.Name, name) {
+			name = lb.Name
+			break
+		}
+	}
+	m.Selected[low] = true
+	m.Names[low] = name
+	m.Search = ""
+}
+
+func (a *App) submitPRLabelModal() {
+	m := &a.pr.labelModal
+	if !m.Open || m.Submitting {
+		return
+	}
+	var pt *prTab
+	for _, t := range a.pr.tabs {
+		if t.Key == m.TabKey {
+			pt = t
+			break
+		}
+	}
+	if pt == nil {
+		m.Open = false
+		return
+	}
+	// Preserve deterministic order: available repo labels first, then any custom labels sorted.
+	labels := make([]string, 0, len(m.Selected))
+	added := make(map[string]bool, len(m.Selected))
+	for _, lb := range m.Available {
+		low := strings.ToLower(strings.TrimSpace(lb.Name))
+		if m.Selected[low] && !added[low] {
+			labels = append(labels, lb.Name)
+			added[low] = true
+		}
+	}
+	var extras []string
+	for low, ok := range m.Selected {
+		if !ok || added[low] {
+			continue
+		}
+		if name := strings.TrimSpace(m.Names[low]); name != "" {
+			extras = append(extras, name)
+		}
+	}
+	slices.Sort(extras)
+	labels = append(labels, extras...)
+
+	m.Submitting = true
+	m.Err = ""
+	prov := a.prProvider()
+	ref := pt.RepoRef
+	num := pt.Number
+
+	run := func() ([]pr.Label, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		return prov.SetPRLabels(ctx, ref, num, labels)
+	}
+	apply := func(updated []pr.Label, err error) {
+		a.pr.labelModal.Submitting = false
+		if err != nil {
+			a.pr.labelModal.Err = err.Error()
+			return
+		}
+		pt.Summary.Labels = updated
+		if pt.Detail != nil {
+			pt.Detail.PR.Labels = updated
+		}
+		cache := a.prRepoCacheFor(pt.RepoRoot)
+		for i := range cache.PRs {
+			if cache.PRs[i].Number == num {
+				cache.PRs[i].Labels = updated
+				break
+			}
+		}
+		if cache.CurrentBranchPR != nil && cache.CurrentBranchPR.Number == num {
+			cache.CurrentBranchPR.Labels = updated
+		}
+		a.pr.labelModal.Open = false
+		a.notifyToast(a.tr("已更新 PR 标签", "PR Labels Updated"), fmt.Sprintf("#%d · %d %s", num, len(updated), a.tr("个标签", "labels")), "ok")
+	}
+	if a.win == nil {
+		updated, err := run()
+		apply(updated, err)
+		return
+	}
+	go func() {
+		updated, err := run()
+		a.postUI(func() { apply(updated, err) })
+	}()
+}
+
+// prTabAvailableWidth estimates the live content width of the PR editor island
+// (window width minus any open left sidebar and right AI sidebar).
+func (a *App) prTabAvailableWidth(c *ui.Context) float32 {
+	winW, _ := c.Size()
+	if winW <= 0 {
+		return 0
+	}
+	avail := winW - 2*theme.IslandMargin
+	if a.showSidebar {
+		sbW := a.sidebarWidth
+		if sbW <= 0 {
+			sbW = 240
+		}
+		avail -= sbW + theme.IslandGap
+	}
+	if a.ai.show {
+		aiW := a.ai.width
+		if aiW <= 0 {
+			aiW = aiSidebarDefaultW
+		}
+		avail -= aiW + theme.IslandGap
+	}
+	if avail < 320 {
+		avail = 320
+	}
+	return avail
+}
+
+func (a *App) startEditingPRTitle(pt *prTab) {
+	if pt == nil || pt.TitleSaving {
+		return
+	}
+	title := strings.TrimSpace(pt.Summary.Title)
+	if pt.Detail != nil && strings.TrimSpace(pt.Detail.PR.Title) != "" {
+		title = strings.TrimSpace(pt.Detail.PR.Title)
+	}
+	pt.TitleDraft = title
+	pt.EditingTitle = true
+}
+
+func (a *App) cancelEditingPRTitle(pt *prTab) {
+	if pt == nil || pt.TitleSaving {
+		return
+	}
+	pt.EditingTitle = false
+}
+
+func (a *App) savePRTitle(pt *prTab) {
+	if pt == nil || !pt.EditingTitle || pt.TitleSaving {
+		return
+	}
+	newTitle := strings.TrimSpace(pt.TitleDraft)
+	if newTitle == "" {
+		a.notifyToast(a.tr("标题不能为空", "Title Cannot Be Empty"), a.tr("请输入有效的 PR 标题", "Enter a non-empty Pull Request title"), "warning")
+		return
+	}
+	curTitle := strings.TrimSpace(pt.Summary.Title)
+	if pt.Detail != nil && strings.TrimSpace(pt.Detail.PR.Title) != "" {
+		curTitle = strings.TrimSpace(pt.Detail.PR.Title)
+	}
+	if newTitle == curTitle {
+		pt.EditingTitle = false
+		return
+	}
+
+	pt.TitleSaving = true
+	prov := a.prProvider()
+	ref := pt.RepoRef
+	num := pt.Number
+
+	run := func() (*pr.PullRequest, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		return prov.UpdatePR(ctx, ref, num, pr.UpdatePRParams{Title: &newTitle})
+	}
+	apply := func(updated *pr.PullRequest, err error) {
+		pt.TitleSaving = false
+		if err != nil {
+			a.notifyToast(a.tr("修改 PR 标题失败", "Update PR Title Failed"), err.Error(), "error")
+			return
+		}
+		finalTitle := newTitle
+		if updated != nil && strings.TrimSpace(updated.Title) != "" {
+			finalTitle = strings.TrimSpace(updated.Title)
+		}
+		pt.Summary.Title = finalTitle
+		if pt.Detail != nil {
+			pt.Detail.PR.Title = finalTitle
+		}
+		cache := a.prRepoCacheFor(pt.RepoRoot)
+		for i := range cache.PRs {
+			if cache.PRs[i].Number == num {
+				cache.PRs[i].Title = finalTitle
+				break
+			}
+		}
+		if cache.CurrentBranchPR != nil && cache.CurrentBranchPR.Number == num {
+			cache.CurrentBranchPR.Title = finalTitle
+		}
+		pt.EditingTitle = false
+		a.notifyToast(a.tr("已更新 PR 标题", "PR Title Updated"), fmt.Sprintf("#%d · %s", num, finalTitle), "ok")
+	}
+	if a.win == nil {
+		updated, err := run()
+		apply(updated, err)
+		return
+	}
+	go func() {
+		updated, err := run()
+		a.postUI(func() { apply(updated, err) })
+	}()
+}
+
+// formatPRThreadForCopy returns clean clipboard-ready text for a review thread
+// (stripping hidden HTML metadata comments).
+func formatPRThreadForCopy(th pr.ReviewThread) string {
+	if len(th.Comments) == 0 {
+		return ""
+	}
+	if len(th.Comments) == 1 {
+		return pr.SanitizeMarkdown(th.Comments[0].Body)
+	}
+	var sb strings.Builder
+	if th.Path != "" {
+		if line := prThreadAnchorLine(th); line > 0 {
+			fmt.Fprintf(&sb, "%s:%d\n\n", th.Path, line)
+		} else {
+			fmt.Fprintf(&sb, "%s\n\n", th.Path)
+		}
+	}
+	for i, cm := range th.Comments {
+		body := pr.SanitizeMarkdown(cm.Body)
+		if body == "" {
+			continue
+		}
+		if i > 0 {
+			sb.WriteString("\n\n---\n\n")
+		}
+		fmt.Fprintf(&sb, "@%s:\n%s", prUserLogin(cm.Author), body)
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+// extractPRDiffSnippet finds the diff hunk around filePath:line in pt.Files
+// so an attached PR comment carries the surrounding code context into AI chat.
+func extractPRDiffSnippet(pt *prTab, filePath string, line int) string {
+	if pt == nil || strings.TrimSpace(filePath) == "" {
+		return ""
+	}
+	norm := filepath.ToSlash(strings.TrimSpace(filePath))
+	for _, f := range pt.Files {
+		if filepath.ToSlash(f.RelPath) != norm {
+			continue
+		}
+		for _, h := range f.Hunks {
+			matched := line <= 0
+			if !matched {
+				for _, l := range h.CtxBefore {
+					if l.Num == line {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
+				for _, l := range h.RightLines {
+					if l.Num == line {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
+				for _, l := range h.LeftLines {
+					if l.Num == line {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched {
+				for _, l := range h.CtxAfter {
+					if l.Num == line {
+						matched = true
+						break
+					}
+				}
+			}
+			if !matched && h.NewStart > 0 && line >= h.NewStart && line <= h.NewStart+max(h.NewCount, 1) {
+				matched = true
+			}
+			if !matched {
+				continue
+			}
+			var sb strings.Builder
+			if h.Header != "" {
+				sb.WriteString(h.Header)
+				sb.WriteByte('\n')
+			}
+			written := 0
+			const maxLines = 40
+			appendSlice := func(prefix string, items []git.DiffLine) {
+				for _, l := range items {
+					if written >= maxLines {
+						return
+					}
+					sb.WriteString(prefix)
+					sb.WriteString(l.Text)
+					sb.WriteByte('\n')
+					written++
+				}
+			}
+			appendSlice(" ", h.CtxBefore)
+			appendSlice("-", h.LeftLines)
+			appendSlice("+", h.RightLines)
+			appendSlice(" ", h.CtxAfter)
+			return strings.TrimRight(sb.String(), "\n")
+		}
+		break
+	}
+	return ""
+}
+
+// attachPRThreadToAI attaches a review thread (plus nearby diff snippet) to the
+// right AI sidebar composer without auto-sending, so the user can ask AI to fix
+// the code, explain the comment, or draft a reply.
+func (a *App) attachPRThreadToAI(c *ui.Context, pt *prTab, th pr.ReviewThread) {
+	if pt == nil {
+		return
+	}
+	if a.ai.mgr == nil {
+		a.initAI()
+	}
+	a.openAISidebar(c)
+
+	dispLine := prThreadAnchorLine(th)
+	label := fmt.Sprintf("PR #%d 评论", pt.Number)
+	if th.Path != "" {
+		base := filepath.Base(filepath.ToSlash(th.Path))
+		if dispLine > 0 {
+			label = fmt.Sprintf("PR #%d · %s:%d", pt.Number, base, dispLine)
+		} else {
+			label = fmt.Sprintf("PR #%d · %s", pt.Number, base)
+		}
+	}
+
+	prInfo := pt.Summary
+	if pt.Detail != nil && pt.Detail.PR.Number > 0 {
+		prInfo = pt.Detail.PR
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "Pull Request #%d: %s\n", pt.Number, strings.TrimSpace(prInfo.Title))
+	if prInfo.HeadRef != "" || prInfo.BaseRef != "" {
+		fmt.Fprintf(&sb, "Branches: %s -> %s\n", prInfo.HeadRef, prInfo.BaseRef)
+	}
+	if th.Path != "" {
+		if dispLine > 0 {
+			fmt.Fprintf(&sb, "Location: %s:%d (%s)\n", th.Path, dispLine, normalizePRSide(th.Side))
+		} else {
+			fmt.Fprintf(&sb, "File: %s\n", th.Path)
+		}
+	}
+	if th.IsPending {
+		sb.WriteString("Status: Pending draft\n")
+	} else if th.IsResolved {
+		sb.WriteString("Status: Resolved\n")
+	}
+	sb.WriteString("\n### Review Comment Thread\n")
+	for i, cm := range th.Comments {
+		body := pr.SanitizeMarkdown(cm.Body)
+		if body == "" {
+			continue
+		}
+		if i > 0 {
+			sb.WriteString("\n---\n")
+		}
+		fmt.Fprintf(&sb, "@%s:\n%s\n", prUserLogin(cm.Author), body)
+	}
+	if snip := extractPRDiffSnippet(pt, th.Path, dispLine); snip != "" {
+		sb.WriteString("\n### Surrounding Diff\n```diff\n")
+		sb.WriteString(snip)
+		sb.WriteString("\n```\n")
+	}
+
+	startLine := th.StartLine
+	if startLine <= 0 {
+		startLine = dispLine
+	}
+	a.addAIAttachment(ai.ContextAttachment{
+		Kind:      "pr",
+		Label:     label,
+		Path:      th.Path,
+		StartLine: startLine,
+		EndLine:   dispLine,
+		Content:   strings.TrimSpace(sb.String()),
+	})
+	a.notifyToast(a.tr("已将评论带入 AI 对话", "Comment Attached to AI"), label, "ok")
+}
+
+// attachPRCommentToAI attaches a general PR timeline comment to the AI sidebar composer.
+func (a *App) attachPRCommentToAI(c *ui.Context, pt *prTab, cm pr.Comment) {
+	if pt == nil {
+		return
+	}
+	if a.ai.mgr == nil {
+		a.initAI()
+	}
+	a.openAISidebar(c)
+
+	author := prUserLogin(cm.Author)
+	label := fmt.Sprintf("PR #%d · @%s", pt.Number, author)
+	prInfo := pt.Summary
+	if pt.Detail != nil && pt.Detail.PR.Number > 0 {
+		prInfo = pt.Detail.PR
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "Pull Request #%d: %s\n", pt.Number, strings.TrimSpace(prInfo.Title))
+	if prInfo.HeadRef != "" || prInfo.BaseRef != "" {
+		fmt.Fprintf(&sb, "Branches: %s -> %s\n", prInfo.HeadRef, prInfo.BaseRef)
+	}
+	fmt.Fprintf(&sb, "\n### Comment by @%s\n%s\n", author, pr.SanitizeMarkdown(cm.Body))
+
+	a.addAIAttachment(ai.ContextAttachment{
+		Kind:    "pr",
+		Label:   label,
+		Content: strings.TrimSpace(sb.String()),
+	})
+	a.notifyToast(a.tr("已将评论带入 AI 对话", "Comment Attached to AI"), label, "ok")
+}
+
+// attachPRToAI attaches the entire Pull Request (metadata, description, changed files,
+// open review threads, check statuses, and prioritized diff excerpt) as a context chip
+// in the right AI sidebar composer without auto-sending.
+func (a *App) attachPRToAI(c *ui.Context, pt *prTab) {
+	if pt == nil {
+		return
+	}
+	if a.ai.mgr == nil {
+		a.initAI()
+	}
+	a.openAISidebar(c)
+
+	prInfo := pt.Summary
+	if pt.Detail != nil && pt.Detail.PR.Number > 0 {
+		prInfo = pt.Detail.PR
+	}
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "Pull Request #%d: %s\n", pt.Number, strings.TrimSpace(prInfo.Title))
+	fmt.Fprintf(&sb, "State: %s\n", prInfo.State)
+	if prInfo.HeadRef != "" || prInfo.BaseRef != "" {
+		fmt.Fprintf(&sb, "Branches: %s -> %s\n", prInfo.HeadRef, prInfo.BaseRef)
+	}
+	if au := prUserLogin(prInfo.Author); au != "" {
+		fmt.Fprintf(&sb, "Author: @%s\n", au)
+	}
+	if len(prInfo.Labels) > 0 {
+		names := make([]string, 0, len(prInfo.Labels))
+		for _, lb := range prInfo.Labels {
+			if lb.Name != "" {
+				names = append(names, lb.Name)
+			}
+		}
+		if len(names) > 0 {
+			fmt.Fprintf(&sb, "Labels: %s\n", strings.Join(names, ", "))
+		}
+	}
+	if prInfo.URL != "" {
+		fmt.Fprintf(&sb, "URL: %s\n", prInfo.URL)
+	}
+	if body := pr.SanitizeMarkdown(prInfo.Body); body != "" {
+		if len(body) > 4000 {
+			body = truncatePRUTF8Bytes(body, 4000) + "\n... [truncated]"
+		}
+		sb.WriteString("\n### Description\n")
+		sb.WriteString(body)
+		sb.WriteByte('\n')
+	}
+	if pt.Detail != nil {
+		if len(pt.Detail.Files) > 0 {
+			sb.WriteString("\n### Changed Files\n")
+			for _, f := range pt.Detail.Files {
+				fmt.Fprintf(&sb, "- %s (+%d -%d)\n", f.Path, f.Additions, f.Deletions)
+			}
+		}
+		if len(pt.Detail.Checks) > 0 {
+			sb.WriteString("\n### Checks\n")
+			for _, chk := range pt.Detail.Checks {
+				status := chk.Conclusion
+				if status == "" {
+					status = chk.Status
+				}
+				fmt.Fprintf(&sb, "- %s: %s\n", chk.Name, status)
+			}
+		}
+		// Include open review threads (capped cleanly so context stays focused).
+		openThreads := 0
+		for _, th := range pt.Detail.Threads {
+			if th.IsResolved || len(th.Comments) == 0 {
+				continue
+			}
+			if openThreads == 0 {
+				sb.WriteString("\n### Open Review Comments\n")
+			}
+			openThreads++
+			if openThreads > 12 {
+				sb.WriteString("- ... (additional open threads omitted)\n")
+				break
+			}
+			loc := th.Path
+			if ln := prThreadAnchorLine(th); ln > 0 {
+				loc = fmt.Sprintf("%s:%d", th.Path, ln)
+			}
+			txt := pr.SanitizeMarkdown(th.Comments[0].Body)
+			if len(txt) > 500 {
+				txt = truncatePRUTF8Bytes(txt, 500) + "…"
+			}
+			fmt.Fprintf(&sb, "- [%s] @%s: %s\n", loc, prUserLogin(th.Comments[0].Author), txt)
+		}
+		// Include prioritized diff excerpt (up to 16 KB).
+		const maxPRCtxDiff = 16 * 1024
+		var diffBuf strings.Builder
+		appendDiffs := func(secondary bool) {
+			for _, f := range pt.Detail.Files {
+				if f.Patch == "" || diffBuf.Len() >= maxPRCtxDiff {
+					continue
+				}
+				low := strings.ToLower(f.Path)
+				isSec := strings.HasSuffix(low, "_test.go") || strings.HasSuffix(low, ".md") || strings.HasSuffix(low, ".lock") || strings.HasSuffix(low, ".sum")
+				if isSec != secondary {
+					continue
+				}
+				chunk := "--- a/" + f.Path + "\n+++ b/" + f.Path + "\n" + f.Patch + "\n"
+				if diffBuf.Len()+len(chunk) > maxPRCtxDiff {
+					rem := maxPRCtxDiff - diffBuf.Len()
+					if rem > 128 {
+						diffBuf.WriteString(truncatePRUTF8Bytes(chunk, rem))
+						diffBuf.WriteString("\n... [truncated]\n")
+					}
+					break
+				}
+				diffBuf.WriteString(chunk)
+			}
+		}
+		appendDiffs(false)
+		appendDiffs(true)
+		if diffBuf.Len() > 0 {
+			sb.WriteString("\n### Diff\n```diff\n")
+			sb.WriteString(diffBuf.String())
+			sb.WriteString("```\n")
+		}
+	}
+
+	label := fmt.Sprintf("PR #%d", pt.Number)
+	a.addAIAttachment(ai.ContextAttachment{
+		Kind:    "pr",
+		Label:   label,
+		Content: strings.TrimSpace(sb.String()),
+	})
+	a.notifyToast(a.tr("已将 PR 带入 AI 对话", "PR Attached to AI"), fmt.Sprintf("#%d · %s", pt.Number, prInfo.Title), "ok")
+}
+
+// attachPRSummaryToAI attaches a PR from the sidebar list (reusing its open tab detail if loaded).
+func (a *App) attachPRSummaryToAI(c *ui.Context, repoRoot string, ref pr.RepoRef, item pr.PullRequest) {
+	key := a.prTabKey(repoRoot, item.Number)
+	for _, t := range a.pr.tabs {
+		if t.Key == key {
+			a.attachPRToAI(c, t)
+			return
+		}
+	}
+	tmp := &prTab{
+		Key:      key,
+		RepoRoot: repoRoot,
+		RepoRef:  ref,
+		Number:   item.Number,
+		Summary:  item,
+	}
+	a.attachPRToAI(c, tmp)
+}
+
+func truncatePRUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes || maxBytes <= 0 {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
 func (a *App) hasPRModalOpen() bool {
-	return a.pr.createModal.Open || a.pr.reviewModal.Open || a.pr.reviewerModal.Open
+	return a.pr.createModal.Open || a.pr.reviewModal.Open || a.pr.reviewerModal.Open || a.pr.labelModal.Open
 }
 
 func (a *App) closeAllPRModals() {
 	a.pr.createModal.Open = false
 	a.pr.reviewModal.Open = false
 	a.pr.reviewerModal.Open = false
+	a.pr.labelModal.Open = false
 }

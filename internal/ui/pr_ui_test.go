@@ -25,11 +25,14 @@ type mockPRProvider struct {
 	details         map[int]*pr.PRDetail
 	checkLogs       map[string]string
 	createdParams   []pr.CreatePRParams
+	updatedTitles   []string
 	addedComments   []string
 	inlineParams    []pr.AddInlineCommentParams
 	reviewParams    []pr.SubmitReviewParams
 	mergeParams     []pr.MergeParams
 	resolvedThreads map[string]bool
+	repoLabels      []pr.Label
+	setLabelCalls   [][]string
 	nextNumber      int
 }
 
@@ -146,7 +149,12 @@ func newMockPRProvider() *mockPRProvider {
 			"CHK_2": "0 issues found.\n",
 		},
 		resolvedThreads: map[string]bool{},
-		nextNumber:      413,
+		repoLabels: []pr.Label{
+			{Name: "do not merge", Color: "d93f0b", Description: "Hold merge until approved"},
+			{Name: "ready", Color: "0e8a16", Description: "Ready to merge"},
+			{Name: "backend", Color: "1d76db", Description: "Backend changes"},
+		},
+		nextNumber: 413,
 	}
 }
 
@@ -201,6 +209,26 @@ func (m *mockPRProvider) GetCheckLog(_ context.Context, _ pr.RepoRef, check pr.C
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.checkLogs[check.ID], nil
+}
+func (m *mockPRProvider) UpdatePR(_ context.Context, _ pr.RepoRef, prNumber int, p pr.UpdatePRParams) (*pr.PullRequest, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	title := ""
+	if p.Title != nil {
+		title = strings.TrimSpace(*p.Title)
+		m.updatedTitles = append(m.updatedTitles, title)
+	}
+	for i := range m.prs {
+		if m.prs[i].Number == prNumber && title != "" {
+			m.prs[i].Title = title
+		}
+	}
+	if d, ok := m.details[prNumber]; ok && title != "" {
+		d.PR.Title = title
+		cp := d.PR
+		return &cp, nil
+	}
+	return &pr.PullRequest{Number: prNumber, Title: title}, nil
 }
 func (m *mockPRProvider) CreatePR(_ context.Context, _ pr.RepoRef, p pr.CreatePRParams) (*pr.PullRequest, error) {
 	m.mu.Lock()
@@ -283,6 +311,37 @@ func (m *mockPRProvider) MergePR(_ context.Context, _ pr.RepoRef, p pr.MergePara
 }
 func (m *mockPRProvider) RequestReviewers(_ context.Context, _ pr.RepoRef, _ int, _ []string) error {
 	return nil
+}
+func (m *mockPRProvider) ListRepoLabels(_ context.Context, _ pr.RepoRef) ([]pr.Label, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return append([]pr.Label(nil), m.repoLabels...), nil
+}
+func (m *mockPRProvider) SetPRLabels(_ context.Context, _ pr.RepoRef, prNumber int, labels []string) ([]pr.Label, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.setLabelCalls = append(m.setLabelCalls, append([]string(nil), labels...))
+	colorByName := make(map[string]pr.Label, len(m.repoLabels))
+	for _, lb := range m.repoLabels {
+		colorByName[strings.ToLower(lb.Name)] = lb
+	}
+	out := make([]pr.Label, 0, len(labels))
+	for _, name := range labels {
+		if existing, ok := colorByName[strings.ToLower(name)]; ok {
+			out = append(out, existing)
+		} else {
+			out = append(out, pr.Label{Name: name, Color: "5319e7"})
+		}
+	}
+	for i := range m.prs {
+		if m.prs[i].Number == prNumber {
+			m.prs[i].Labels = out
+		}
+	}
+	if d, ok := m.details[prNumber]; ok {
+		d.PR.Labels = out
+	}
+	return out, nil
 }
 
 func setupPRTestRepo(t *testing.T) (*App, *mockPRProvider, string) {
@@ -718,4 +777,105 @@ func TestPRMCPPermissionModalAlwaysConfirmsAndRendersPreview(t *testing.T) {
 	if err := <-errCh; err != nil {
 		t.Fatalf("expected allow_once to approve pr_submit_review, got %v", err)
 	}
+}
+
+func TestPRWideFullscreenLayoutLabelEditingAndMarkdownComments(t *testing.T) {
+	app, prov, _ := setupPRTestRepo(t)
+	// Inject a long underscore branch name and a bot review comment with HTML metadata + Markdown.
+	det := prov.details[412]
+	det.PR.HeadRef = "YAAS-24710_YAAS-24869_7shifts_assignment_diff_update_long_branch_name"
+	det.PR.Labels = []pr.Label{{Name: "do not merge", Color: "d93f0b"}}
+	det.Threads = append(det.Threads, pr.ReviewThread{
+		ID:   "TH_BOT",
+		Path: "app/service/shift.go",
+		Line: 4,
+		Side: "RIGHT",
+		Comments: []pr.Comment{
+			{
+				ID:     "CM_BOT",
+				Author: pr.User{Login: "codex-bot"},
+				Body: "<!-- codex-ocr-finding:harbor-939 -->\n<!-- codex-ocr-rules:G-15 -->\n" +
+					"[Medium] 请检查 `assignment_sync_fail_reason` 逻辑\n\n- 非 JSON 体需要保留原文",
+				CreatedAt: time.Now(),
+			},
+		},
+	})
+
+	app.openPRTab(412, nil)
+	pt := app.activePRTab()
+	if pt == nil {
+		t.Fatalf("expected PR #412 tab open")
+	}
+
+	// Render at 2560x1440 wide secondary-display fullscreen dimensions.
+	tt := ui.NewTester(app.view, 2560, 1440)
+	tt.Frame()
+
+	// Verify HTML metadata comments are hidden while clean Markdown body renders.
+	if tt.HasText("codex-ocr-finding") || tt.HasText("codex-ocr-rules") {
+		t.Fatalf("expected HTML metadata comments stripped from rendered PR thread comment")
+	}
+	if !tt.HasText("assignment_sync_fail_reason") || !tt.HasText("do not merge") {
+		t.Fatalf("expected rendered comment text and existing label in overview")
+	}
+
+	// Open Edit Labels modal, toggle existing label off, add "ready" + custom label, and save.
+	app.openPRLabelModal(pt)
+	tt.Frame()
+	if !app.pr.labelModal.Open || len(app.pr.labelModal.Available) != 3 {
+		t.Fatalf("expected label modal open with 3 repo labels, got open=%v avail=%d", app.pr.labelModal.Open, len(app.pr.labelModal.Available))
+	}
+	if !tt.HasText("编辑 PR 标签") || !tt.HasText("Hold merge until approved") {
+		t.Fatalf("expected Edit PR Labels modal content rendered")
+	}
+	app.togglePRModalLabel("do not merge")
+	app.togglePRModalLabel("ready")
+	app.addCustomPRModalLabel("needs-qa")
+	app.submitPRLabelModal()
+	tt.Frame()
+
+	if app.pr.labelModal.Open {
+		t.Fatalf("expected label modal closed after save")
+	}
+	if len(prov.setLabelCalls) != 1 || len(pt.Detail.PR.Labels) != 2 {
+		t.Fatalf("expected SetPRLabels called once with 2 labels, calls=%+v got=%+v", prov.setLabelCalls, pt.Detail.PR.Labels)
+	}
+	if !tt.HasText("ready") || !tt.HasText("needs-qa") {
+		t.Fatalf("expected updated labels rendered in right rail")
+	}
+
+	// Inline PR title editing saves via UpdatePR and syncs across PR tab & cache.
+	app.startEditingPRTitle(pt)
+	pt.TitleDraft = "feat(pr): renamed PR title"
+	tt.Frame()
+	app.savePRTitle(pt)
+	tt.Frame()
+	if pt.EditingTitle || pt.Summary.Title != "feat(pr): renamed PR title" || pt.Detail.PR.Title != "feat(pr): renamed PR title" {
+		t.Fatalf("expected PR title updated cleanly, editing=%v summary=%q detail=%q", pt.EditingTitle, pt.Summary.Title, pt.Detail.PR.Title)
+	}
+	if len(prov.updatedTitles) != 1 || prov.updatedTitles[0] != "feat(pr): renamed PR title" {
+		t.Fatalf("expected provider UpdatePR called once, got %+v", prov.updatedTitles)
+	}
+
+	// Copy helper strips HTML comments cleanly.
+	botThread := pt.Detail.Threads[len(pt.Detail.Threads)-1]
+	copied := formatPRThreadForCopy(botThread)
+	if strings.Contains(copied, "codex-ocr-finding") || !strings.Contains(copied, "assignment_sync_fail_reason") {
+		t.Fatalf("unexpected formatted copy text: %q", copied)
+	}
+
+	// Sending a comment thread and the entire PR to AI attaches structured context chips without auto-sending.
+	app.initAI()
+	app.attachPRThreadToAI(nil, pt, botThread)
+	if !app.ai.show || len(app.ai.attachments) != 1 || app.ai.attachments[0].Kind != "pr" || !strings.Contains(app.ai.attachments[0].Content, "assignment_sync_fail_reason") {
+		t.Fatalf("expected PR comment attached to AI composer, show=%v atts=%+v", app.ai.show, app.ai.attachments)
+	}
+	if strings.Contains(app.ai.attachments[0].Content, "codex-ocr-finding") {
+		t.Fatalf("attached comment must strip HTML metadata comments")
+	}
+	app.attachPRToAI(nil, pt)
+	if len(app.ai.attachments) != 2 || app.ai.attachments[1].Label != "PR #412" || !strings.Contains(app.ai.attachments[1].Content, "renamed PR title") {
+		t.Fatalf("expected full PR attached to AI composer, atts=%+v", app.ai.attachments)
+	}
+	tt.Frame()
 }

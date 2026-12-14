@@ -42,6 +42,9 @@ func (s *stubPRToolProvider) GetCheckLog(context.Context, pr.RepoRef, pr.CheckRu
 func (s *stubPRToolProvider) CreatePR(context.Context, pr.RepoRef, pr.CreatePRParams) (*pr.PullRequest, error) {
 	return nil, nil
 }
+func (s *stubPRToolProvider) UpdatePR(context.Context, pr.RepoRef, int, pr.UpdatePRParams) (*pr.PullRequest, error) {
+	return nil, nil
+}
 func (s *stubPRToolProvider) AddComment(_ context.Context, _ pr.RepoRef, _ int, _, body string) (*pr.Comment, error) {
 	s.commentBodies = append(s.commentBodies, body)
 	return &pr.Comment{ID: "CM1", Body: body}, nil
@@ -63,6 +66,12 @@ func (s *stubPRToolProvider) SubmitReview(_ context.Context, _ pr.RepoRef, p pr.
 func (s *stubPRToolProvider) MergePR(context.Context, pr.RepoRef, pr.MergeParams) error { return nil }
 func (s *stubPRToolProvider) RequestReviewers(context.Context, pr.RepoRef, int, []string) error {
 	return nil
+}
+func (s *stubPRToolProvider) ListRepoLabels(context.Context, pr.RepoRef) ([]pr.Label, error) {
+	return nil, nil
+}
+func (s *stubPRToolProvider) SetPRLabels(context.Context, pr.RepoRef, int, []string) ([]pr.Label, error) {
+	return nil, nil
 }
 
 type prConfirmPermService struct {
