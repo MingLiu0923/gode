@@ -247,8 +247,7 @@ func (a *App) searchDialogModal(c *ui.Context, p theme.Palette) {
 					}
 					if wincPillBtn(c, p, "sd-dock", a.tr("固定到面板", "Dock"), false) {
 						a.searchDialogOpen = false
-						a.showSidebar = true
-						a.sidebarTab = 1
+						a.focusSidebar(sidebarSearch)
 						a.statusMsg = a.tr("已将搜索结果固定到左侧搜索面板", "Pinned search results to sidebar")
 					}
 					if wincIconBtn(c, p, "sd-close", theme.IconClose, 22, false, false, a.tr("关闭 (Esc)", "Close (Esc)")) {

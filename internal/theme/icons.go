@@ -18,6 +18,30 @@ type IconSpec struct {
 }
 
 var (
+	IconWorkload = IconSpec{
+		SFName: "calendar", Weight: sfsymbols.Regular,
+		Fallback: svg24(`<rect x="3" y="5" width="18" height="16" rx="2"/><path d="M7 3v4m10-4v4M3 10h18M7 14h6m-2 3h6"/>`),
+	}
+	IconDatabase = IconSpec{
+		SFName: "cylinder", Weight: sfsymbols.Regular,
+		Fallback: svg24(`<ellipse cx="12" cy="5.5" rx="8" ry="3.5"/><path d="M4 5.5v13a8 3.5 0 0 0 16 0v-13M4 12a8 3.5 0 0 0 16 0"/>`),
+	}
+	IconBook = IconSpec{
+		SFName: "book", Weight: sfsymbols.Regular,
+		Fallback: svg24(`<path d="M12 6c-3-2-6-2-10-1v14c4-1 7-1 10 1 3-2 6-2 10-1V5c-4-1-7-1-10 1zm0 0v14"/>`),
+	}
+	IconPluginCenter = IconSpec{
+		SFName: "square.grid.2x2", Weight: sfsymbols.Regular,
+		Fallback: svg24(`<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>`),
+	}
+	IconPin = IconSpec{
+		SFName: "pin", Weight: sfsymbols.Regular,
+		Fallback: svg24(`<path d="M14 3l7 7-3 1-4 5v3L5 10h3l5-4zM10 14l-7 7"/>`),
+	}
+	IconPinFill = IconSpec{
+		SFName: "pin.fill", Weight: sfsymbols.Regular,
+		Fallback: svg24Fill(`<path d="M14 2l8 8-4 2-3 4-.5 4L4 9.5l4-.5 4-3zM9 13l2 2-9 7z"/>`),
+	}
 	IconSidebar = IconSpec{
 		SFName:   "sidebar.left",
 		Weight:   sfsymbols.Regular,

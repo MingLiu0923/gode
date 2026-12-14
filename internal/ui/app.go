@@ -212,7 +212,8 @@ type App struct {
 
 	// Winc Island layout state
 	showSidebar     bool
-	sidebarTab      int // 0=Files, 1=Search, 2=Changes
+	sidebarTab      int // Files, Search, Changes, Dependencies, Plugin Center
+	navigation      pluginNavigation
 	sidebarWidth    float32
 	draggingSidebar bool
 	outlineOpen     bool
@@ -908,6 +909,7 @@ func newAppWithOptions(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit, 
 }
 
 func (a *App) restoreSession(sess *config.WorkspaceSession) bool {
+	a.restorePluginNavigation(sess)
 	if sess == nil {
 		return false
 	}
@@ -1069,6 +1071,8 @@ func (a *App) saveSession() {
 		ExtraRoots:            a.eng.ExtraRootDirs(),
 		Cursors:               make(map[string]config.CursorPos, len(a.openOrder)),
 		SidebarWidth:          a.sidebarWidth,
+		SidebarPins:           append([]config.PluginShortcut{}, a.navigation.pins...),
+		RecentPluginTools:     a.navigation.recent,
 		TerminalHeight:        a.bottomHeight,
 		GitLogHeight:          a.gitLogHeight,
 		GitLogOpen:            a.showGitLog,
@@ -2022,8 +2026,7 @@ func (a *App) bindEditorCallbacksForState(tab *editorTab, st *editor.State) {
 			a.persistSettings()
 		}
 		if m.Item("在文件树中定位此文件").Chosen() {
-			a.showSidebar = true
-			a.sidebarTab = 0
+			a.focusSidebar(sidebarFiles)
 			a.revealFileInTree(doc.RelPath)
 		}
 		if m.Item("复制 文件:行号 引用").Chosen() {
@@ -3883,11 +3886,10 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 		}
 	}
 	if triggered(keymap.ActionToggleOutline) {
-		if a.showSidebar && a.sidebarTab == 0 && a.outlineOpen {
+		if a.showSidebar && a.plugins.activeSidebarKey == "" && a.sidebarTab == 0 && a.outlineOpen {
 			a.outlineOpen = false
 		} else {
-			a.showSidebar = true
-			a.sidebarTab = 0
+			a.focusSidebar(sidebarFiles)
 			a.outlineOpen = true
 		}
 	}
@@ -3916,8 +3918,7 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 		a.toggleGitLogPanel()
 	}
 	if triggered(keymap.ActionCheckinProject) {
-		a.showSidebar = true
-		a.sidebarTab = 2
+		a.focusSidebar(sidebarGit)
 		a.refreshGit()
 	}
 	if triggered(keymap.ActionVcsPull) && a.gitStatus.IsRepo {
@@ -4083,8 +4084,7 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 			a.openQuickFixRange(tab.doc, sel.Anchor, sel.Head)
 		}
 		if triggered(keymap.ActionSelectInTree) {
-			a.showSidebar = true
-			a.sidebarTab = 0
+			a.focusSidebar(sidebarFiles)
 			a.revealFileInTree(filepath.ToSlash(tab.doc.RelPath))
 		}
 		if triggered(keymap.ActionPrevMethod) {
@@ -4493,99 +4493,95 @@ func (a *App) view(c *ui.Context) {
 				}
 			}
 
-			if !(showGitLog && a.gitLogMax) {
-				// Main Island Stage (Sidebar + Workspace/Editor/Terminal Island)
-				ui.Row(c.Key("main-stage")).Grow(1).FillWidth().MinHeight(0).
-					Padding(theme.IslandMargin, theme.IslandMargin, 0, theme.IslandMargin).Children(func() {
-					sbTrans := theme.SidebarTransition()
-					if a.draggingSidebar || winHidden {
-						sbTrans = theme.NoTransition()
-					}
-					if a.showSidebar {
-						ui.Box(c.Key("sidebar-island")).Width(a.sidebarWidth).Shrink(0).FillHeight().
-							Transition(sbTrans).Children(func() {
-							a.sidebarView(c, p)
+			// Keep the rail alive while the log or editor columns resize.
+			ui.Row(c.Key("workbench")).Grow(1).MinHeight(0).FillWidth().AlignItems(ui.Stretch).Children(func() {
+				a.activityRail(c, p)
+				ui.Column(c.Key("workbench-content")).Grow(1).MinWidth(0).MinHeight(0).Children(func() {
+					if !(showGitLog && a.gitLogMax) {
+						// Main Island Stage (Sidebar + Workspace/Editor/Terminal Island)
+						ui.Row(c.Key("main-stage")).Grow(1).FillWidth().MinHeight(0).
+							Padding(theme.IslandMargin, theme.IslandMargin, 0, theme.IslandMargin).Children(func() {
+							sbTrans := theme.SidebarTransition()
+							if a.draggingSidebar || winHidden {
+								sbTrans = theme.NoTransition()
+							}
+							if a.showSidebar {
+								ui.Box(c.Key("sidebar-island")).Width(a.sidebarWidth).Shrink(0).FillHeight().
+									Transition(sbTrans).Children(func() {
+									a.sidebarView(c, p)
+								})
+								a.draggingSidebar = wincVerticalSash(c, p, "sidebar-sash", &a.sidebarWidth,
+									theme.SidebarMinW, theme.SidebarMaxW, theme.SidebarDefaultW, false)
+							} else {
+								a.draggingSidebar = false
+							}
+							// Grow(1) flex container intentionally omits width/position Transition so
+							// it always takes exact flex geometry immediately (no overlap, no 60fps
+							// editor relayout, and no stuck blank void on occluded/background windows).
+							ui.Box(c.Key("workspace-col")).Grow(1).MinWidth(0).FillHeight().Children(func() {
+								tab = a.currentTab()
+								a.workspaceColumn(c, p, tab, effBottomH, bottomMaxSash, winHidden)
+							})
+
+							// Right-docked Native AI Agent Island (v2)
+							aiTrans := ui.ElementTransition{
+								Duration: theme.DurSidebar,
+								Ease:     ui.EaseOut,
+								Width:    true,
+								Enter:    &ui.Motion{XPercent: 100, Opacity: 0},
+								Exit:     &ui.Motion{XPercent: 100, Opacity: 0},
+							}
+							if a.ai.dragging || winHidden {
+								aiTrans = theme.NoTransition()
+							}
+							if a.ai.show {
+								a.ai.dragging = wincVerticalSash(c, p, "ai-sidebar-sash", &a.ai.width,
+									aiSidebarMinW, aiSidebarMaxW, aiSidebarDefaultW, true)
+								ui.Box(c.Key("ai-sidebar-island")).Width(a.ai.width).Shrink(0).FillHeight().
+									Transition(aiTrans).Children(func() {
+									a.aiSidebarView(c, p)
+								})
+							} else {
+								a.ai.dragging = false
+							}
 						})
-						a.draggingSidebar = wincVerticalSash(c, p, "sidebar-sash", &a.sidebarWidth,
-							theme.SidebarMinW, theme.SidebarMaxW, theme.SidebarDefaultW, false)
-					} else {
-						a.draggingSidebar = false
 					}
-					// Grow(1) flex container intentionally omits width/position Transition so
-					// it always takes exact flex geometry immediately (no overlap, no 60fps
-					// editor relayout, and no stuck blank void on occluded/background windows).
-					ui.Box(c.Key("workspace-col")).Grow(1).MinWidth(0).FillHeight().Children(func() {
-						tab = a.currentTab()
-						a.workspaceColumn(c, p, tab, effBottomH, bottomMaxSash, winHidden)
-					})
 
-					// Right-docked Native AI Agent Island (v2)
-					aiTrans := ui.ElementTransition{
-						Duration: theme.DurSidebar,
-						Ease:     ui.EaseOut,
-						Width:    true,
-						Enter:    &ui.Motion{XPercent: 100, Opacity: 0},
-						Exit:     &ui.Motion{XPercent: 100, Opacity: 0},
-					}
-					if a.ai.dragging || winHidden {
-						aiTrans = theme.NoTransition()
-					}
-					if a.ai.show {
-						a.ai.dragging = wincVerticalSash(c, p, "ai-sidebar-sash", &a.ai.width,
-							aiSidebarMinW, aiSidebarMaxW, aiSidebarDefaultW, true)
-						ui.Box(c.Key("ai-sidebar-island")).Width(a.ai.width).Shrink(0).FillHeight().
-							Transition(aiTrans).Children(func() {
-							a.aiSidebarView(c, p)
+					// Independent Full-Width Bottom Git Log Island (coexists with Terminal Island!)
+					if showGitLog {
+						glTrans := theme.PanelTransition()
+						if a.draggingGitLog || winHidden {
+							glTrans = theme.NoTransition()
+						}
+						if !a.gitLogMax {
+							a.draggingGitLog = wincHorizontalSash(c, p, "gitlog-sash", &a.gitLogHeight,
+								180, gitLogMaxSash, 330, true)
+						} else {
+							a.draggingGitLog = false
+						}
+						glTopPad := float32(0)
+						if a.gitLogMax {
+							glTopPad = theme.IslandMargin
+						}
+						glBox := ui.Box(c.Key("gitlog-island")).FillWidth().
+							Padding(glTopPad, theme.IslandMargin, 0, theme.IslandMargin).
+							Transition(glTrans)
+						if a.gitLogMax {
+							glBox.Grow(1).MinHeight(0)
+						} else {
+							glBox.Height(effGitLogH).Shrink(0)
+						}
+						glBox.Children(func() {
+							a.gitLogIslandView(c, p)
 						})
 					} else {
-						a.ai.dragging = false
+						a.draggingGitLog = false
 					}
-				})
-			}
 
-			// Independent Full-Width Bottom Git Log Island (coexists with Terminal Island!)
-			if showGitLog {
-				glTrans := theme.PanelTransition()
-				if a.draggingGitLog || winHidden {
-					glTrans = theme.NoTransition()
-				}
-				if !a.gitLogMax {
-					a.draggingGitLog = wincHorizontalSash(c, p, "gitlog-sash", &a.gitLogHeight,
-						180, gitLogMaxSash, 330, true)
-				} else {
-					a.draggingGitLog = false
-				}
-				glTopPad := float32(0)
-				if a.gitLogMax {
-					glTopPad = theme.IslandMargin
-				}
-				glBox := ui.Box(c.Key("gitlog-island")).FillWidth().
-					Padding(glTopPad, theme.IslandMargin, 0, theme.IslandMargin).
-					Transition(glTrans)
-				if a.gitLogMax {
-					glBox.Grow(1).MinHeight(0)
-				} else {
-					glBox.Height(effGitLogH).Shrink(0)
-				}
-				glBox.Children(func() {
-					a.gitLogIslandView(c, p)
 				})
-			} else {
-				a.draggingGitLog = false
-			}
-
+			})
 			// Winc recessed 26px status bar
 			a.statusBarView(c, p, tab)
-		})
-
-		// Pinned top-left Sidebar Toggle button (aligned right beside macOS traffic lights, stays fixed when sidebar collapses!)
-		bar := c.TitleBar()
-		toggleLeft := max(bar.Left, 76) + 6
-		toggleTop := theme.IslandMargin + (theme.TopBarHeight-26)/2
-		ui.Box(c).Absolute().Left(toggleLeft).Top(toggleTop).Children(func() {
-			if wincIconBtn(c, p, "pinned-sb-toggle", theme.IconSidebar, 26, false, false, a.tr("展开/收起侧边栏", "Toggle Sidebar")) {
-				a.showSidebar = !a.showSidebar
-			}
 		})
 
 		// Finder file/folder drag-over frosted glass drop overlay

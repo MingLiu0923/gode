@@ -2226,8 +2226,7 @@ func (a *App) undoLastCommitAction() {
 			if strings.TrimSpace(a.gitCommitMsg) == "" && strings.TrimSpace(oldMsg) != "" {
 				a.gitCommitMsg = oldMsg
 			}
-			a.showSidebar = true
-			a.sidebarTab = 2
+			a.focusSidebar(sidebarGit)
 			msg := a.tr("已撤销上次提交，更改已保留在暂存区", "Last commit undone; changes kept staged")
 			a.statusMsg = msg
 			a.notifyToast(label, msg, "success")

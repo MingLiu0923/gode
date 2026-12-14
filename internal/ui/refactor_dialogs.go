@@ -885,8 +885,7 @@ func (a *App) addFolderToWorkspace(dir string) {
 	}
 	a.expandedDirs[root.Name] = true
 	a.clearTreeSelection()
-	a.showSidebar = true
-	a.sidebarTab = 0
+	a.focusSidebar(sidebarFiles)
 
 	config.RecordRecentWorkspace(&a.cfg, root.Dir)
 	a.persistSettings()
@@ -1111,6 +1110,16 @@ func (a *App) switchWorkspace(dir string) {
 	a.closeAllTerminals()
 
 	a.eng = newEng
+	a.plugins.activeSidebarKey = ""
+	a.plugins.sidebars = nil
+	if a.sidebarTab == sidebarPlugins {
+		a.sidebarTab = sidebarFiles
+	}
+	var navigationSession *config.WorkspaceSession
+	if a.cfgPath == config.DefaultPath() {
+		navigationSession = config.LoadSession(newEng.RootDir())
+	}
+	a.restorePluginNavigation(navigationSession)
 	a.syncPluginConfigSnapshot()
 	newEng.SetGUIAttached(true)
 	newEng.SetMCPPolicy(a.cfg.MCPMode, false)

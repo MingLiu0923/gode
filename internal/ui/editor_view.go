@@ -1482,8 +1482,7 @@ func (a *App) editorMinimapView(c *ui.Context, p theme.Palette, tab *editorTab, 
 			a.symbolPickerIdx = 0
 		}
 		if m.Item(a.tr("在侧边栏展开大纲", "Show Outline in Sidebar")).Chosen() {
-			a.showSidebar = true
-			a.sidebarTab = 0
+			a.focusSidebar(sidebarFiles)
 			a.outlineOpen = true
 		}
 		m.Separator()

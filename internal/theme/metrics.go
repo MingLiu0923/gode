@@ -6,6 +6,9 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
+// ActivityRailWidth is independent of the resizable sidebar drawer.
+const ActivityRailWidth float32 = 42
+
 // Winc Island layout geometry constants (DIPs).
 const (
 	IslandMargin     float32 = 6

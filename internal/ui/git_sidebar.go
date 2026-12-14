@@ -2524,8 +2524,7 @@ func (a *App) gitFileRowWithIndent(c *ui.Context, p theme.Palette, f git.FileSta
 			a.openFileHistory(rel)
 		}
 		if m.Item(a.tr("在文件树中定位", "Reveal in File Tree")).Chosen() {
-			a.showSidebar = true
-			a.sidebarTab = 0
+			a.focusSidebar(sidebarFiles)
 			absPath := filepath.Clean(filepath.Join(a.activeGitRootDir(), filepath.FromSlash(rel)))
 			a.revealFileInTree(a.eng.VirtualRelPath(absPath))
 		}
