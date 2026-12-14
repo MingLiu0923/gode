@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.7.4 (2026-12-14)
+
+### 中文
+
+- **离线预览 Mermaid 图表**　在 Markdown 中使用 `mermaid` 代码块，或直接打开 `.mmd`、`.mermaid` 文件。选择「预览」或「分栏」即可查看甘特图、流程图、时序图、类图等。支持缩放、适应宽度和切换源码。图表由内置 Mermaid 引擎和系统 WebView 在本机渲染，无需安装 Atlassian 插件或登录。系统 WebView 不可用时保留源码。
+- **个人工时与排期**　在插件市场安装或升级 [Atlassian Cloud v0.2.0](https://github.com/banmashushu/gode-plugins/releases/tag/atlassian-v0.2.0)，打开「Atlassian → 工时」。日、周、月视图会显示计划工时、可用工时和超载情况。点击日期查看当天安排，点击任务条直接打开 Jira 工单。缺少日期或预估的任务会列在「待补全」中。
+- **执行任务与转 AI**　任务确认窗口和 AI 输入框会先打开，工单和相关文档在后台加载。等待时可以编辑分支名、测试范围或提示词，资料就绪后再执行或发送。切换会话后，旧请求返回的资料不会加入新对话。
+- **工单刷新**　保存预估或工时后，再次查看关联工单、改动历史或排期时，Gode 会重新获取数据。
+
+### English
+
+- **Offline Mermaid previews** — Open a Markdown document with a `mermaid` code block or a standalone `.mmd` or `.mermaid` file. Choose Preview or Split to view Gantt charts, flowcharts, sequence diagrams, class diagrams and more. Zoom, fit the diagram or switch to source. The bundled Mermaid engine runs locally in the system WebView without an Atlassian account or plugin. If the WebView is unavailable, Gode shows the source.
+- **Personal workload and schedules** — Install or update [Atlassian Cloud v0.2.0](https://github.com/banmashushu/gode-plugins/releases/tag/atlassian-v0.2.0) in the Plugin Marketplace. Open the workload tab in the Atlassian sidebar to see planned hours, capacity and overloads by day, week or month. Select a date to inspect that day or a task bar to open its Jira issue. Tasks missing dates or estimates appear under “Needs details”.
+- **Task and AI workflows** — The task dialog and AI composer open while issue details and linked documents load in the background. You can edit the branch, test scope or prompt as you wait, then start the task or send the prompt when the context is ready. Switching sessions keeps late attachments out of the new conversation.
+- **Fresh issue data** — After an estimate or worklog edit, Gode reloads affected issues, change history and schedules when you revisit them.
+
 ## v0.7.3 (2026-12-14)
 
 - perf: speed up minimap edits, multi-root startup and AI diff review (#3 by @MingLiu0923)
