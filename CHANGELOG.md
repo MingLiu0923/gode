@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.7.11 (2026-12-14)
+
+- feat: improve AI chat suggestions, attachments, voice input and recent projects (#4 by @MingLiu0923)
+- fix(ai): protect Windows chat history replacements from concurrent readers (96bcf67)
+- test(chat): wait for the final transcript before workspace cleanup (8c932d7)
+- test(mermaid): tolerate subpixel rounding after collapsing long diagrams (647d5e2)
+- feat: suggest next questions and fall back to local Whisper for voice input (fe8d1a0)
+- feat: improve AI chat attachments, voice input and recent projects (a326373)
+
 ## v0.7.10 (2026-12-14)
 
 ### 中文

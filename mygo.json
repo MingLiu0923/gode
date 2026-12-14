@@ -1,7 +1,7 @@
 {
   "name": "gode",
   "identifier": "dev.gode.ide",
-  "version": "0.7.10",
+  "version": "0.7.11",
   "out": "build",
   "copyright": "Copyright (c) 2026 banmashushu (MIT License)",
   "urlSchemes": [
@@ -118,8 +118,8 @@
   "macos": {
     "minimumSystemVersion": "13.0",
     "infoPlist": {
-      "NSMicrophoneUsageDescription": "录制你在 AI 对话中主动发起的语音输入。Record voice input when you tap the microphone in chat.",
-      "NSSpeechRecognitionUsageDescription": "在本机将录音转写为可编辑的对话草稿。Transcribe recordings on this Mac into editable chat drafts.",
+      "NSMicrophoneUsageDescription": "\u5f55\u5236\u4f60\u5728 AI \u5bf9\u8bdd\u4e2d\u4e3b\u52a8\u53d1\u8d77\u7684\u8bed\u97f3\u8f93\u5165\u3002Record voice input when you tap the microphone in chat.",
+      "NSSpeechRecognitionUsageDescription": "\u5728\u672c\u673a\u5c06\u5f55\u97f3\u8f6c\u5199\u4e3a\u53ef\u7f16\u8f91\u7684\u5bf9\u8bdd\u8349\u7a3f\u3002Transcribe recordings on this Mac into editable chat drafts.",
       "LSApplicationCategoryType": "public.app-category.developer-tools",
       "CFBundleDocumentTypes": [
         {
