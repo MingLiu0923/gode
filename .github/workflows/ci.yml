@@ -36,8 +36,11 @@ jobs:
       - name: MyGo vet
         run: go tool mygo vet .
 
+      - name: Check initial AppKit keyboard focus
+        run: CGO_ENABLED=0 python3 scripts/go-macos.py run scripts/check-macos-focus.go
+
       - name: Run UI tests
-        run: CGO_ENABLED=0 go test -count=1 ./internal/ui/...
+        run: CGO_ENABLED=0 python3 scripts/go-macos.py test -count=1 ./internal/ui/...
 
       - name: Run core tests with race detector
         run: |
