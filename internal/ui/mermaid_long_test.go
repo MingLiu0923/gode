@@ -78,10 +78,11 @@ func TestMermaidLongInlineExpansionAndScroll(t *testing.T) {
 	tt := ui.NewTester(func(c *ui.Context) { a.markdownPreviewView(c, p, src, "long.md") }, 840, 720)
 	tt.Frame()
 	compact := nativeCanvasBounds(t, tt)
-	const delta = 46
+	// Clipping subtracts float32 edges. Fractional font metrics can round
+	// both positions and heights differently as the canvas moves.
+	const delta, tolerance = 46, 0.01
 	tt.Scroll(350, compact.Y+55, 0, delta)
-	// Fractional font metrics can round the two canvas positions differently.
-	if after := nativeCanvasBounds(t, tt); math.Abs(float64(compact.Y)-float64(after.Y)-delta) > 0.01 {
+	if after := nativeCanvasBounds(t, tt); math.Abs(float64(compact.Y)-float64(after.Y)-delta) > tolerance {
 		t.Fatalf("inline diagram stole the page scroll: %v -> %v", compact, after)
 	}
 	clickDiagramControl(t, tt, tr("展开长图", "Expand"))
@@ -100,8 +101,8 @@ func TestMermaidLongInlineExpansionAndScroll(t *testing.T) {
 		t.Fatalf("scroll lost collapse control: %v", r)
 	}
 	clickDiagramControl(t, tt, tr("收起长图", "Collapse"))
-	if r := nativeCanvasBounds(t, tt); r.H != compact.H || r.Y < 0 || r.Y >= 300 {
-		t.Fatalf("collapse lost the chart: %v", r)
+	if r := nativeCanvasBounds(t, tt); math.Abs(float64(r.H)-float64(compact.H)) > tolerance || r.Y < 0 || r.Y >= 300 {
+		t.Fatalf("collapse lost the chart: %v -> %v", compact, r)
 	}
 }
 

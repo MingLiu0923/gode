@@ -1,10 +1,10 @@
 # Gode 原生 Mermaid 扩展方案
 
-2026-12-14 · 方案待实施 · 基线 [v0.7.8](https://github.com/banmashushu/gode/releases/tag/v0.7.8) · [现有架构](mermaid-native-design.md) · [四种已支持图表](mermaid-native-examples.md)
+2026-12-14 · 方案待实施 · [四类图的实现基线](https://github.com/banmashushu/gode/tree/b6fdb3df1526269e7750709ef074f5ba1722f1e9) · [现有架构](mermaid-native-design.md) · [四种已支持图表](mermaid-native-examples.md)
 
 **建议下一步先做饼图，单独验收后再接时间线。** 饼图可以复用现有多边形绘制、命中检测和图例文本，适合先验证新图种的接入流程。时间线可以验证同一时间点对应多行源码、长图滚动和宽图浏览。两者都不依赖复杂的连线路由。
 
-v0.7.8 原生支持流程图、时序图、甘特图和思维导图。下文的七个示例在这个版本中应显示「自动兼容」。这些示例也用作后续验收文档，接入一类后只有对应图块切换到「原生」。点击「兼容预览」可与[内置 Mermaid 12.4.1](../internal/ui/mermaid/README.md) 对照。
+当前原生支持流程图、时序图、甘特图和思维导图。下文的七个示例在这套实现中应显示「自动兼容」。这些示例也用作后续验收文档，接入一类后只有对应图块切换到「原生」。点击「兼容预览」可与[内置 Mermaid 12.4.1](../internal/ui/mermaid/README.md) 对照。
 
 ## 1. 交付顺序和边界
 
