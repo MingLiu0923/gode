@@ -1,8 +1,8 @@
 package ui
 
 import (
-	"fmt"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -25,21 +25,42 @@ func (a *App) pluginSidebarBody(c *ui.Context, p theme.Palette, pluginID, viewID
 			a.pluginViewTabs(c, p, st)
 		}
 
+		if st.Result != nil && st.Result.Controls != nil && st.Result.Controls.Menu {
+			a.sidebarViewMenu(c, p, st)
+		}
 		// Search box
 		ui.Row(c).Padding(6, 8, 4, 8).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
 			placeholder := a.tr("搜索工单号、关键词或 JQL...", "Search key, keyword, or JQL...")
 			if st.Result != nil && st.Result.SearchPlaceholder != "" {
 				placeholder = st.Result.SearchPlaceholder
 			}
-			sf := ui.SearchField(c.Key("psb-search:"+pluginID), &st.Query).Grow(1).MinWidth(0).
+			before := st.Query
+			sf := ui.SearchField(c.Key("psb-search:"+pluginID+":"+viewID+":"+st.Tab), &st.Query).Grow(1).MinWidth(0).
 				Placeholder(placeholder)
-			if sf.Submitted() {
-				a.queryPluginSidebar(pluginID, viewID, true)
+			if sf.Submitted() || before != "" && st.Query == "" {
+				a.submitPluginQuery(st)
+			} else if before != st.Query && st.Result != nil && st.Result.CacheSeconds > 0 {
+				if st.searchTimer != nil {
+					st.searchTimer.Stop()
+				}
+				q := st.Query
+				st.searchTimer = time.AfterFunc(380*time.Millisecond, func() {
+					a.postUI(func() {
+						if st.searchTimer == nil || st.Query != q {
+							return
+						}
+						if a.plugins.sidebars[pluginID+":"+viewID] == st {
+							a.submitPluginQuery(st)
+						} else {
+							st.LoadedOnce = false
+						}
+					})
+				})
 			}
 		})
 
 		// Fall back to a single menu when equal-width chips would obscure filters.
-		if st.Result != nil && len(st.Result.Filters) > 0 {
+		if st.Result != nil && len(st.Result.Filters) > 0 && (st.Result.Controls == nil || !st.Result.Controls.Menu && strings.TrimSpace(st.Query) == "") {
 			ui.Row(c).Padding(2, 8, 6, 8).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
 				filters := st.Result.Filters
 				widest := float32(0)
@@ -90,8 +111,11 @@ func (a *App) pluginSidebarBody(c *ui.Context, p theme.Palette, pluginID, viewID
 			})
 		}
 
-		// Loading / error bar
-		if st.Loading {
+		if st.Result != nil && st.Result.Controls != nil {
+			a.sidebarControls(c, p, st)
+		}
+		// A background refresh must not shift the list under the pointer.
+		if st.Loading && (st.Result == nil || len(st.Result.Items) == 0) {
 			ui.Row(c).Padding(6, 10).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
 				ui.Text(c, a.tr("正在加载...", "Loading...")).FontSize(11).TextColor(p.TextMuted)
 			})
@@ -115,6 +139,12 @@ func (a *App) pluginSidebarBody(c *ui.Context, p theme.Palette, pluginID, viewID
 					if es.Description != "" {
 						ui.Text(c, es.Description).FontSize(11).TextColor(p.TextMuted).Wrap()
 					}
+					if ctrl := st.Result.Controls; ctrl != nil && len(ctrl.Scopes) > 0 && st.Options.Scope != "all" && ctrl.DefaultScope != "all" {
+						if wincPillBtn(c, p, "psb-wide-empty", a.tr("搜索全部空间", "Search All Spaces"), false) {
+							st.Options.Scope = "all"
+							a.submitPluginQuery(st)
+						}
+					}
 					if es.ActionID != "" && es.ActionLabel != "" {
 						if wincPillBtn(c, p, "psb-empty-act", es.ActionLabel, true) {
 							a.executePluginAction(pluginID, godeplugin.ActionExecuteParams{ActionID: es.ActionID})
@@ -126,107 +156,26 @@ func (a *App) pluginSidebarBody(c *ui.Context, p theme.Palette, pluginID, viewID
 		}
 
 		// Scrollable item tree/list
-		if st.Result != nil && len(st.Result.Items) > 0 {
-			ui.Scroll(c.Key("psb-scroll:" + pluginID + ":" + st.Tab)).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() {
+		if st.Result != nil && (len(st.Result.Items) > 0 || st.Result.NextCursor != "") {
+			ui.Scroll(c.Key("psb-scroll:" + pluginID + ":" + viewID + ":" + st.Tab)).TrackScroll(&st.scroll).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() {
 				ui.Column(c).Padding(2, 6, 12, 6).Gap(2).FillWidth().Children(func() {
 					for _, item := range st.Result.Items {
-						a.renderPluginTreeItem(c, p, st, item, 0)
+						a.renderPluginTreeItem(c, p, st, item, 0, "")
+					}
+					if st.Result.NextCursor != "" && !st.Loading && wincPillBtn(c, p, "psb-next", a.tr("加载更多", "Load More"), false) {
+						a.fetchPluginItems(st, st.Result.NextCursor, false)
+					}
+					if ctrl := st.Result.Controls; ctrl != nil && len(ctrl.Scopes) > 0 && st.Query != "" && ((st.Options.Scope == "" && ctrl.DefaultScope != "all") || st.Options.Scope != "" && st.Options.Scope != "all") {
+						if sidebarChip(c, p, "psb-all-spaces", a.tr("搜索全部空间", "Search All Spaces"), false) {
+							st.Options.Scope = "all"
+							a.submitPluginQuery(st)
+						}
 					}
 				})
 			})
 		}
 	})
-}
-
-func (a *App) renderPluginTreeItem(c *ui.Context, p theme.Palette, st *pluginSidebarViewState, item godeplugin.ViewItem, depth int) {
-	padL := float32(8 + depth*14)
-	isActive := item.DocumentURI != "" && a.plugins.activeTabKey == "pdoc:"+item.DocumentURI
-	row := ui.Row(c.Key(fmt.Sprintf("psb-item:%s:%s:%d", st.PluginID, item.ID, depth))).
-		FillWidth().Padding(5, 8, 5, padL).Gap(6).AlignItems(ui.Center).
-		Radius(theme.RadiusRow).Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
-	if isActive {
-		row.Background(p.Selected)
-	} else if row.Hovered() {
-		row.Background(p.Hover)
-	}
-
-	row.Children(func() {
-		if item.HasChildren {
-			chev := theme.IconChevR
-			if st.Expanded[item.ID] {
-				chev = theme.IconChevD
-			}
-			theme.DrawIcon(c, chev, 10, p.TextDim)
-		}
-		iconColor := p.TextMuted
-		if item.BadgeTone != "" {
-			_, iconColor = pluginToneColors(p, item.BadgeTone)
-		}
-		if item.Icon == "status" {
-			scheduleStatus(c, p, item.BadgeTone)
-		} else {
-			theme.DrawIcon(c, mapPluginIcon(item.Icon), 13, iconColor)
-		}
-		ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-			titleCol := p.Text
-			if isActive {
-				titleCol = p.Accent
-			}
-			ui.Text(c, item.Title).FontSize(11.5).TextColor(titleCol).SingleLine().Ellipsis("…")
-			if item.Subtitle != "" {
-				ui.Text(c, item.Subtitle).FontSize(10).TextColor(p.TextDim).SingleLine().Ellipsis("…")
-			}
-		})
-		if item.Badge != "" {
-			bg, fg := pluginToneColors(p, item.BadgeTone)
-			ui.Row(c).Height(16).Padding(0, 5).Shrink(0).Center().Radius(4).Background(bg).Children(func() {
-				ui.Text(c, item.Badge).FontSize(9.5).Bold().TextColor(fg).SingleLine()
-			})
-		}
-	})
-
-	if len(item.ContextActions) > 0 {
-		row.ContextMenu(func(m *ui.Menu) {
-			for _, act := range item.ContextActions {
-				actCopy := act
-				if m.Item(actCopy.Label).Chosen() {
-					if actCopy.ID == "open_browser" && strings.TrimSpace(actCopy.Payload) != "" {
-						c.Services().OpenURL(actCopy.Payload)
-					} else {
-						a.executePluginAction(st.PluginID, godeplugin.ActionExecuteParams{
-							ActionID:    actCopy.ID,
-							DocumentURI: item.DocumentURI,
-							ItemID:      item.ID,
-							Payload:     actCopy.Payload,
-						})
-					}
-				}
-			}
-		})
-	}
-
-	if row.Clicked() {
-		if item.HasChildren && item.DocumentURI == "" {
-			a.togglePluginTreeNode(st, item)
-		} else if item.DocumentURI != "" {
-			a.openPluginDocument(item.DocumentURI, false)
-			if item.HasChildren {
-				a.togglePluginTreeNode(st, item)
-			}
-		}
-	}
-
-	if item.HasChildren && st.Expanded[item.ID] {
-		if st.ChildLoad[item.ID] {
-			ui.Row(c).Padding(2, 8, 2, padL+18).Children(func() {
-				ui.Text(c, a.tr("加载子页面...", "Loading...")).FontSize(10.5).TextColor(p.TextDim)
-			})
-		} else {
-			for _, ch := range st.Children[item.ID] {
-				a.renderPluginTreeItem(c, p, st, ch, depth+1)
-			}
-		}
-	}
+	a.sidebarDialog(c, p, st)
 }
 
 func pluginToneColors(p theme.Palette, tone string) (bg, fg ui.Color) {
@@ -246,8 +195,13 @@ func pluginToneColors(p theme.Palette, tone string) (bg, fg ui.Color) {
 
 func (a *App) selectPluginFilter(st *pluginSidebarViewState, id string) {
 	st.FilterID = id
-	st.Query = ""
-	a.queryPluginSidebar(st.PluginID, st.ViewID, false)
+	if st.Result == nil || st.Result.Controls == nil || !st.Result.Controls.Menu {
+		st.Query = ""
+		st.Options = godeplugin.ViewOptions{}
+	} else if st.Result.Controls.QueryOverridesFilter {
+		st.Query = ""
+	}
+	a.submitPluginQuery(st)
 }
 
 // Allow enough space for CJK glyphs before switching to the menu presentation.

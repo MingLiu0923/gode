@@ -648,6 +648,18 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 			if a.plugins.mgr != nil {
 				for _, sb := range a.plugins.mgr.StatusBarEntries() {
 					sbItem := sb
+					// The last RPC may belong to a hidden tab or a child query.
+					if st := a.plugins.sidebars[a.plugins.activeSidebarKey]; st != nil && st.PluginID == sb.PluginID && st.Result != nil {
+						sbItem.StatusText = st.Result.StatusText
+						if st.Result.Controls != nil && sbItem.StatusText != "" {
+							for _, tab := range st.Result.Tabs {
+								if tab.ID == st.Tab {
+									sbItem.StatusText = fmt.Sprintf("%s (%d)", tab.Label, len(st.Result.Items))
+									break
+								}
+							}
+						}
+					}
 					pBtn := ui.Row(c.Key("sb-plugin-"+sbItem.PluginID+"-"+sbItem.ID)).Height(24).Padding(0, 7).Gap(4).
 						AlignItems(ui.Center).Shrink(0).Radius(5).Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
 					if pBtn.Hovered() {

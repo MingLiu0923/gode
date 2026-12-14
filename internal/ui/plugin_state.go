@@ -12,6 +12,7 @@ import (
 
 	"gode/internal/ai"
 	"gode/internal/buildinfo"
+	"gode/internal/config"
 	"gode/internal/git"
 	"gode/internal/plugins"
 	"gode/internal/secrets"
@@ -36,22 +37,6 @@ type pluginDocTab struct {
 	mdPalette  string
 	mdDark     bool
 	mdFontSize float32
-}
-
-type pluginSidebarViewState struct {
-	PluginID   string
-	ViewID     string
-	Tab        string
-	FilterID   string
-	Query      string
-	Result     *godeplugin.ViewQueryResult
-	Expanded   map[string]bool
-	Children   map[string][]godeplugin.ViewItem
-	ChildLoad  map[string]bool
-	Loading    bool
-	Err        string
-	LoadedOnce bool
-	querySeq   uint64
 }
 
 type pluginPromptFormState struct {
@@ -327,6 +312,9 @@ func (a *App) closePlugins() {
 }
 
 func (a *App) hasBlockingPluginModal() bool {
+	if active := a.plugins.sidebars[a.plugins.activeSidebarKey]; active != nil && active.dialog.open && a.showSidebar {
+		return true
+	}
 	return a.plugins.promptForm.Open || a.plugins.wfModal.Open || a.plugins.permConfirm.Open
 }
 
@@ -530,112 +518,6 @@ func shortPluginDocTitle(uri string) string {
 	return "Document"
 }
 
-func (a *App) ensurePluginSidebarState(pluginID, viewID string) *pluginSidebarViewState {
-	key := pluginID + ":" + viewID
-	if a.plugins.sidebars == nil {
-		a.plugins.sidebars = make(map[string]*pluginSidebarViewState)
-	}
-	st := a.plugins.sidebars[key]
-	if st == nil {
-		st = &pluginSidebarViewState{
-			PluginID:  pluginID,
-			ViewID:    viewID,
-			Expanded:  make(map[string]bool),
-			Children:  make(map[string][]godeplugin.ViewItem),
-			ChildLoad: make(map[string]bool),
-		}
-		a.plugins.sidebars[key] = st
-	}
-	return st
-}
-
-func (a *App) queryPluginSidebar(pluginID, viewID string, refresh bool) {
-	if a.plugins.mgr == nil {
-		return
-	}
-	st := a.ensurePluginSidebarState(pluginID, viewID)
-	st.Loading = true
-	st.Err = ""
-	st.LoadedOnce = true
-	st.querySeq++
-	if refresh {
-		st.Children = make(map[string][]godeplugin.ViewItem)
-		st.ChildLoad = make(map[string]bool)
-	}
-	seq := st.querySeq
-	params := godeplugin.ViewQueryParams{
-		ViewID:   viewID,
-		Tab:      st.Tab,
-		Query:    st.Query,
-		FilterID: st.FilterID,
-		Refresh:  refresh,
-	}
-	mgr := a.plugins.mgr
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-		defer cancel()
-		res, err := mgr.QueryView(ctx, pluginID, params)
-		a.postUI(func() {
-			if st.querySeq != seq {
-				return
-			}
-			st.Loading = false
-			if err != nil {
-				st.Err = err.Error()
-				return
-			}
-			st.Result = &res
-			a.navigation.catalog = nil
-			if res.ActiveTab != "" {
-				st.Tab = res.ActiveTab
-			}
-			if res.ActiveFilt != "" {
-				st.FilterID = res.ActiveFilt
-			}
-		})
-	}()
-}
-
-func (a *App) togglePluginTreeNode(st *pluginSidebarViewState, item godeplugin.ViewItem) {
-	if st == nil || !item.HasChildren || a.plugins.mgr == nil {
-		return
-	}
-	if st.Expanded[item.ID] {
-		st.Expanded[item.ID] = false
-		return
-	}
-	st.Expanded[item.ID] = true
-	if len(st.Children[item.ID]) > 0 || st.ChildLoad[item.ID] {
-		return
-	}
-	st.ChildLoad[item.ID] = true
-	mgr := a.plugins.mgr
-	tabSnap := st.Tab
-	seqSnap := st.querySeq
-	params := godeplugin.ViewQueryParams{
-		ViewID:   st.ViewID,
-		Tab:      st.Tab,
-		FilterID: st.FilterID,
-		ParentID: item.ID,
-	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-		defer cancel()
-		res, err := mgr.QueryView(ctx, st.PluginID, params)
-		a.postUI(func() {
-			if st.Tab != tabSnap || st.querySeq != seqSnap {
-				return
-			}
-			st.ChildLoad[item.ID] = false
-			if err != nil {
-				a.notifyToast(st.PluginID, err.Error(), "error")
-				return
-			}
-			st.Children[item.ID] = res.Items
-		})
-	}()
-}
-
 func (a *App) executePluginAction(pluginID string, params godeplugin.ActionExecuteParams) {
 	if a.plugins.mgr == nil {
 		return
@@ -708,9 +590,14 @@ func (a *App) handlePluginActionResult(pluginID, docURI string, res godeplugin.A
 	if res.RefreshDocument && docURI != "" {
 		a.openPluginDocument(docURI, true)
 	}
-	if res.RefreshView && a.plugins.activeSidebarKey != "" {
-		if st := a.plugins.sidebars[a.plugins.activeSidebarKey]; st != nil && st.PluginID == pluginID {
-			a.queryPluginSidebar(st.PluginID, st.ViewID, true)
+	if res.RefreshView || len(res.RefreshTabs) > 0 {
+		a.invalidatePluginViews(pluginID, res.RefreshTabs)
+	}
+	if res.QuickAction != nil {
+		for _, pt := range a.plugins.tabs {
+			if pt.PluginID == pluginID && pt.URI == docURI && pt.View != nil && pt.View.Details != nil {
+				pt.View.Details.QuickAction = res.QuickAction
+			}
 		}
 	}
 	if res.InvokeAI != nil {
@@ -825,10 +712,21 @@ func (a *App) savePluginConfigForm(pluginID string) error {
 		}
 	}
 	a.persistSettings()
+	mgr := a.plugins.mgr
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_ = a.plugins.mgr.PushConfig(ctx, pluginID)
+		err := mgr.PushConfig(ctx, pluginID)
+		a.postUI(func() {
+			if mgr != a.plugins.mgr {
+				return
+			}
+			if err != nil {
+				a.notifyToast(pluginID, err.Error(), "error")
+				return
+			}
+			a.resetPluginViews(pluginID)
+		})
 	}()
 	return nil
 }
@@ -883,14 +781,21 @@ func (a *App) applyPluginPersistedState(pluginID string, st godeplugin.HostPersi
 		}
 	}
 	if dirty {
-		a.persistSettings()
-	}
-	if st.RefreshViews {
-		for _, sb := range a.plugins.sidebars {
-			if sb.PluginID == pluginID {
-				a.queryPluginSidebar(sb.PluginID, sb.ViewID, true)
+		// Changes to a plugin's own state (e.g. recent documents) must
+		// not reconfigure language servers or toolchains.
+		a.syncPluginConfigSnapshot()
+		if a.cfgPath != "" {
+			if err := config.Save(a.cfgPath, a.cfg); err != nil {
+				a.notifyToast(pluginID, err.Error(), "error")
 			}
 		}
+	}
+	if st.RefreshViews {
+		a.resetPluginViews(pluginID)
+	} else if len(st.RefreshTabs) > 0 {
+		a.invalidatePluginViews(pluginID, st.RefreshTabs)
+	} else if st.RefreshLocal {
+		a.refreshMatchingViews(pluginID, func(st *pluginSidebarViewState) bool { return st.Result != nil && st.Result.Local })
 	}
 }
 
@@ -1103,6 +1008,14 @@ func mapPluginIcon(name string) theme.IconSpec {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "book":
 		return theme.IconBook
+	case "star":
+		return theme.IconStar
+	case "pin":
+		return theme.IconPin
+	case "history":
+		return theme.IconHistory
+	case "bug":
+		return theme.IconDebug
 	case "database", "db":
 		return theme.IconDatabase
 	case "alert", "warning":

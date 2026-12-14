@@ -334,24 +334,16 @@ func (a *App) openTool(ref toolRef) {
 		a.plugins.activeSidebarKey = ref.PluginID + ":" + ref.ViewID
 		if ref.TabID != "" {
 			st := a.ensurePluginSidebarState(ref.PluginID, ref.ViewID)
-			if st.Tab != ref.TabID || !st.LoadedOnce {
+			if st.Tab != ref.TabID || !st.LoadedOnce || st.needsRefresh() {
 				a.switchPluginTab(st, ref.TabID)
 			}
+		} else if st := a.plugins.sidebars[a.plugins.activeSidebarKey]; st != nil && st.needsRefresh() {
+			a.queryPluginSidebar(st.PluginID, st.ViewID, false)
 		}
 	default:
 		a.focusSidebar(sidebarPlugins)
 		a.centerPage("plugin:" + ref.PluginID)
 	}
-}
-
-func (a *App) switchPluginTab(st *pluginSidebarViewState, id string) {
-	st.Tab = id
-	st.Query, st.FilterID = "", ""
-	st.Expanded = make(map[string]bool)
-	st.Children = make(map[string][]godeplugin.ViewItem)
-	st.ChildLoad = make(map[string]bool)
-	a.navigation.remember(toolRef{PluginID: st.PluginID, ViewID: st.ViewID, TabID: id})
-	a.queryPluginSidebar(st.PluginID, st.ViewID, false)
 }
 
 func (a *App) currentRailPin() toolRef {

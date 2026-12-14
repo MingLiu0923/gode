@@ -721,6 +721,8 @@ func (m *Manager) handlePersistState(pluginID string, st godeplugin.HostPersistS
 		}
 	}
 	sanitized := godeplugin.HostPersistStateParams{
+		RefreshLocal: st.RefreshLocal,
+		RefreshTabs:  st.RefreshTabs,
 		StatusText:   st.StatusText,
 		Connected:    st.Connected,
 		RefreshViews: st.RefreshViews,

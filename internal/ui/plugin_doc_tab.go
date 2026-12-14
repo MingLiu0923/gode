@@ -25,7 +25,8 @@ func (a *App) pluginDocTabView(c *ui.Context, p theme.Palette, pt *pluginDocTab)
 	if pt.stale && !pt.Loading {
 		a.openPluginDocument(pt.URI, true)
 	}
-	ui.Column(c.Key("pdoc-root:" + pt.Key)).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() {
+	root := ui.Column(c.Key("pdoc-root:" + pt.Key)).Grow(1).MinHeight(0).FillWidth().Clip()
+	root.Children(func() {
 		if pt.Loading && pt.View == nil {
 			ui.Column(c).Grow(1).FillWidth().Center().Gap(8).Children(func() {
 				ui.Text(c, a.tr("正在加载文档...", "Loading document...")).FontSize(13).TextColor(p.TextMuted)
@@ -61,50 +62,55 @@ func (a *App) pluginDocTabView(c *ui.Context, p theme.Palette, pt *pluginDocTab)
 			ui.Text(c, pt.Err).FontSize(11.5).TextColor(p.Error).Wrap()
 		}
 
-		// Header toolbar: kind badge + title + actions + TOC toggle + browser link
-		ui.Column(c).FillWidth().Shrink(0).Padding(10, 16, 10, 16).Gap(8).
-			Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				if doc.KindBadge != "" {
-					ui.Row(c).Height(20).Padding(0, 7).Shrink(0).Center().Radius(4).Background(p.Accent.Alpha(0.15)).Children(func() {
-						ui.Text(c, doc.KindBadge).FontSize(10.5).Bold().TextColor(p.Accent).SingleLine()
-					})
-				}
-				ui.Text(c, doc.Title).FontSize(14.5).Bold().TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-				if wincPillBtn(c, p, "pdoc-toc-btn", a.tr("目录", "Outline"), pt.TOCOpen) {
-					pt.TOCOpen = !pt.TOCOpen
-				}
-				if doc.ExternalURL != "" {
-					if wincPillBtn(c, p, "pdoc-ext-btn", a.tr("浏览器打开", "Open in Browser"), false) {
-						c.Services().OpenURL(doc.ExternalURL)
-					}
-				}
-			})
-
-			// Metadata pills + Action buttons row
-			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-				for i, m := range doc.Meta {
-					bg, fg := pluginToneColors(p, m.Tone)
-					ui.Row(c.Key(fmt.Sprintf("pdoc-meta:%d", i))).Height(22).Padding(0, 7).Gap(4).Shrink(0).
-						AlignItems(ui.Center).Radius(4).Background(bg).Children(func() {
-						ui.Text(c, m.Label+":").FontSize(10.5).TextColor(p.TextDim).SingleLine()
-						ui.Text(c, m.Value).FontSize(10.5).Bold().TextColor(fg).SingleLine()
-					})
-				}
-				ui.Box(c).Grow(1)
-				for _, act := range doc.Actions {
-					actCopy := act
-					if wincPillBtn(c, p, "pdoc-act-"+actCopy.ID, actCopy.Label, actCopy.Primary) {
-						a.executePluginAction(pt.PluginID, godeplugin.ActionExecuteParams{
-							ActionID:    actCopy.ID,
-							DocumentURI: doc.URI,
-							Payload:     actCopy.Payload,
+		wide := root.Bounds().W == 0 || root.Bounds().W >= 660
+		if doc.Details != nil {
+			a.pluginDetailsHeader(c, p, pt)
+		} else {
+			// Header toolbar: kind badge + title + actions + TOC toggle + browser link
+			ui.Column(c).FillWidth().Shrink(0).Padding(10, 16, 10, 16).Gap(8).
+				Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+					if doc.KindBadge != "" {
+						ui.Row(c).Height(20).Padding(0, 7).Shrink(0).Center().Radius(4).Background(p.Accent.Alpha(0.15)).Children(func() {
+							ui.Text(c, doc.KindBadge).FontSize(10.5).Bold().TextColor(p.Accent).SingleLine()
 						})
 					}
-				}
-			})
-		})
+					ui.Text(c, doc.Title).FontSize(14.5).Bold().TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+					if wincPillBtn(c, p, "pdoc-toc-btn", a.tr("目录", "Outline"), pt.TOCOpen) {
+						pt.TOCOpen = !pt.TOCOpen
+					}
+					if doc.ExternalURL != "" {
+						if wincPillBtn(c, p, "pdoc-ext-btn", a.tr("浏览器打开", "Open in Browser"), false) {
+							c.Services().OpenURL(doc.ExternalURL)
+						}
+					}
+				})
 
+				// Metadata pills + Action buttons row
+				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+					for i, m := range doc.Meta {
+						bg, fg := pluginToneColors(p, m.Tone)
+						ui.Row(c.Key(fmt.Sprintf("pdoc-meta:%d", i))).Height(22).Padding(0, 7).Gap(4).Shrink(0).
+							AlignItems(ui.Center).Radius(4).Background(bg).Children(func() {
+							ui.Text(c, m.Label+":").FontSize(10.5).TextColor(p.TextDim).SingleLine()
+							ui.Text(c, m.Value).FontSize(10.5).Bold().TextColor(fg).SingleLine()
+						})
+					}
+					ui.Box(c).Grow(1)
+					for _, act := range doc.Actions {
+						actCopy := act
+						if wincPillBtn(c, p, "pdoc-act-"+actCopy.ID, actCopy.Label, actCopy.Primary) {
+							a.executePluginAction(pt.PluginID, godeplugin.ActionExecuteParams{
+								ActionID:    actCopy.ID,
+								DocumentURI: doc.URI,
+								Payload:     actCopy.Payload,
+							})
+						}
+					}
+				})
+			})
+
+		}
 		// Body + Optional right TOC Outline
 		opts, cmOpts := a.ensurePluginMarkdownOptions(c.Services(), p, pt)
 		headings := extractMarkdownHeadings(doc.MarkdownBody)
@@ -118,6 +124,9 @@ func (a *App) pluginDocTabView(c *ui.Context, p theme.Palette, pt *pluginDocTab)
 			}
 			sc.Children(func() {
 				ui.Column(c).FillWidth().Padding(18, 26, 28, 26).Gap(18).Children(func() {
+					if d := doc.Details; d != nil && d.BodyHeading != "" {
+						ui.Text(c, d.BodyHeading).FontSize(15).Bold().TextColor(p.Text)
+					}
 					// Markdown Body rendered natively by MyGo markdown.View
 					ui.Column(c).FillWidth().MaxWidth(860).Children(func() {
 						markdown.View(c.Key("pdoc-md:"+pt.Key), doc.MarkdownBody, opts).FillWidth()
@@ -153,12 +162,15 @@ func (a *App) pluginDocTabView(c *ui.Context, p theme.Palette, pt *pluginDocTab)
 									ui.Text(c, a.tr("打开 →", "Open →")).FontSize(11).TextColor(p.Accent).Shrink(0)
 								})
 								if row.Clicked() && item.DocumentURI != "" {
-									a.openPluginDocument(item.DocumentURI, false)
+									a.openLinkedPluginItem(pt.PluginID, item)
 								}
 							}
 						})
 					}
 
+					if !wide && pt.TOCOpen && doc.Details != nil {
+						a.pluginDocDetails(c, p, pt)
+					}
 					// Comments section
 					if len(doc.Comments) > 0 {
 						ui.Column(c).FillWidth().MaxWidth(860).Gap(10).Children(func() {
@@ -180,17 +192,21 @@ func (a *App) pluginDocTabView(c *ui.Context, p theme.Palette, pt *pluginDocTab)
 			})
 		}
 
-		if pt.TOCOpen && len(headings) > 0 {
+		hasDetails := doc.Details != nil && (doc.Details.Heading != "" || len(doc.Details.Related) > 0)
+		if pt.TOCOpen && ((len(headings) > 0 && (doc.Details == nil || wide)) || hasDetails && wide) {
 			ui.Row(c).Grow(1).MinHeight(0).FillWidth().AlignItems(ui.Stretch).Clip().Children(func() {
 				renderMain(true)
 				ui.Column(c.Key("pdoc-toc:"+pt.Key)).Width(212).Shrink(0).FillHeight().MinHeight(0).Clip().
 					Background(p.GroupBg).BorderWidth(0, 0, 0, 1).BorderColor(p.Border).Children(func() {
-					ui.Row(c).Height(30).Shrink(0).Padding(0, 12).AlignItems(ui.Center).
-						BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-						ui.Text(c, a.tr("目录大纲", "Outline")).FontSize(11).Bold().TextColor(p.TextMuted)
-					})
+
 					ui.Scroll(c.Key("pdoc-toc-scroll:" + pt.Key)).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() {
 						ui.Column(c).Padding(6, 6).Gap(2).FillWidth().Children(func() {
+							if hasDetails && doc.Details.Heading != "" {
+								a.pluginDocDetails(c, p, pt)
+							}
+							if len(headings) > 0 {
+								ui.Text(c, a.tr("目录大纲", "Outline")).FontSize(12).Bold().Padding(5, 6).TextColor(p.TextMuted)
+							}
 							for hi, hd := range headings {
 								hItem := hd
 								padL := float32(8 + (hItem.Level-1)*10)
@@ -211,6 +227,9 @@ func (a *App) pluginDocTabView(c *ui.Context, p theme.Palette, pt *pluginDocTab)
 									opts.Anchor = "#" + hItem.Slug
 									opts.AnchorVersion++
 								}
+							}
+							if hasDetails && doc.Details.Heading == "" {
+								a.pluginDocDetails(c, p, pt)
 							}
 						})
 					})
