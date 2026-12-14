@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.7.3 (2026-12-14)
+
+- perf: speed up minimap edits, multi-root startup and AI diff review (#3 by @MingLiu0923)
+- fix(macos): attach the content view before assigning keyboard focus (5cd3b94)
+- fix(ai): deliver ACP commands queued during turn setup (1480e8c)
+- perf(ui): reuse the restored session for initial window dimensions (44f8522)
+- perf(ui): defer workspace scans and load Git baselines for visible editors (b6a08d5)
+- perf(ui): scan minimap lines in one pass over immutable snapshots (d6b8aff)
+- perf(engine): cache AI review hunks and highlights per open document (d4506e9)
+
 ## v0.7.2 (2026-12-14)
 
 ### 中文
