@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.7.5 (2026-12-14)
+
+### 中文
+
+- **修复检查更新时的 HTTP 403**。GitHub API 达到请求上限时，Gode 改用同一仓库的公开发布页查找最新稳定版。只在该版本的 SHA-256 清单列出匹配当前平台的安装包时提供一键更新，安装前仍会校验文件。
+- 启动时如果已是最新版本，Gode 不再额外请求 GitHub API。遇到限流后，各窗口会共享重试时间。如果发布页也暂时不可用，「关于 Gode」会显示本地重试时间和手动下载入口。
+- 如果旧版本仍然显示 403，可从本页下载对应平台的安装包完成这次升级。
+
+### English
+
+- **Fixed HTTP 403 errors when checking for updates.** When the GitHub API rate limit is reached, Gode checks the same repository's public release page for the latest stable version. One-click updates through this fallback require a matching platform package in the release's SHA-256 manifest. Gode verifies the download before installation.
+- Startup checks skip the extra API request when Gode is up to date. Windows share a retry deadline after rate limiting. If the release page is also unavailable, About Gode shows the local retry time and a link to open the release page.
+- If an older version still reports HTTP 403, download the installer for your platform from this page to complete this upgrade.
+
 ## v0.7.4 (2026-12-14)
 
 ### 中文
