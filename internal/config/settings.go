@@ -109,6 +109,7 @@ type Settings struct {
 	GitPullStrategy         string              `json:"git_pull_strategy,omitempty"`     // "ask", "merge", "rebase", "ff-only"
 	GitGroupByDir           bool                `json:"git_group_by_dir"`                // IDEA-style compacted directory tree in Git changes & commit files
 	GitFavoriteBranches     map[string][]string `json:"git_favorite_branches,omitempty"` // Per-repository IDEA-style favorite branches ("local:<name>" or "remote:<name>")
+	GitPRHosts              []PRHostConfig      `json:"git_pr_hosts,omitempty"`          // Git/PR hosting provider authentication & API endpoint overrides
 	UsagesGroupByDir        bool                `json:"usages_group_by_dir"`             // IDEA-style compacted directory tree in Find Usages panel
 
 	// Passenger MCP (global local HTTP/SSE gateway + Unix socket IPC)
@@ -132,6 +133,90 @@ type Settings struct {
 
 	// Workspace history for Winc Project Switcher
 	RecentWorkspaces []string `json:"recent_workspaces,omitempty"`
+}
+
+// PRHostConfig configures authentication and optional API endpoint overrides
+// for a Git hosting provider (GitHub.com, GitHub Enterprise, etc.).
+// TokenRef stores "$ENV_VAR" or "keychain:<account>" — never plaintext secrets.
+type PRHostConfig struct {
+	ID          string `json:"id"`
+	Provider    string `json:"provider,omitempty"`     // default "github"
+	Host        string `json:"host"`                   // e.g. "github.com", "gh-personal", or "git.corp.com"
+	OwnerFilter string `json:"owner_filter,omitempty"` // optional owner/org filter (e.g. "banmashushu" vs "chowbus")
+	APIBaseURL  string `json:"api_base_url,omitempty"` // optional override for GHE, e.g. "https://git.corp.com/api/v3"
+	TokenRef    string `json:"token_ref,omitempty"`    // "$ENV_VAR" or "keychain:<account>"
+}
+
+// MatchPRHost selects the most specific PRHostConfig matching the given
+// canonical host, optional SSH hostAlias, and repository owner (case-insensitive).
+// Precedence: owner+hostAlias > owner+host > owner-prefix+hostAlias > owner-prefix+host > hostAlias > host.
+func (s *Settings) MatchPRHost(host, hostAlias, owner string) (PRHostConfig, bool) {
+	if s == nil || len(s.GitPRHosts) == 0 {
+		return PRHostConfig{}, false
+	}
+	normHost := strings.ToLower(strings.TrimSpace(host))
+	normAlias := strings.ToLower(strings.TrimSpace(hostAlias))
+	normOwner := strings.Trim(strings.ToLower(strings.TrimSpace(owner)), "/")
+	if normHost == "" && normAlias == "" {
+		return PRHostConfig{}, false
+	}
+
+	var (
+		best      PRHostConfig
+		bestScore int
+	)
+	for _, cfg := range s.GitPRHosts {
+		cfgHost := strings.ToLower(strings.TrimSpace(cfg.Host))
+		if cfgHost == "" {
+			continue
+		}
+		matchedAlias := normAlias != "" && cfgHost == normAlias
+		matchedHost := normHost != "" && cfgHost == normHost
+		if !matchedAlias && !matchedHost {
+			continue
+		}
+
+		distinctAlias := matchedAlias && normAlias != normHost
+		cfgOwner := strings.Trim(strings.ToLower(strings.TrimSpace(cfg.OwnerFilter)), "/")
+
+		var score int
+		if cfgOwner != "" {
+			if normOwner == "" {
+				continue
+			}
+			switch {
+			case cfgOwner == normOwner:
+				if distinctAlias {
+					score = 6
+				} else {
+					score = 5
+				}
+			case strings.HasPrefix(normOwner, cfgOwner+"/"):
+				if distinctAlias {
+					score = 4
+				} else {
+					score = 3
+				}
+			default:
+				continue
+			}
+		} else {
+			if distinctAlias {
+				score = 2
+			} else {
+				score = 1
+			}
+		}
+
+		if score > bestScore {
+			bestScore = score
+			best = cfg
+		}
+	}
+	if bestScore == 0 {
+		return PRHostConfig{}, false
+	}
+	return best, true
 }
 
 // AIProviderPreset defines one direct-API LLM backend preset (OpenAI-compatible

@@ -199,6 +199,7 @@ func RequestInlineEdit(ctx context.Context, mgr *Manager, backendID string, req 
 		PrimaryRoot:    req.PrimaryRoot,
 		WorkspaceRoots: req.WorkspaceRoots,
 		ActiveFile:     req.FilePath,
+		DisableTools:   true,
 	})
 	if err != nil {
 		return "", err
@@ -238,12 +239,13 @@ func GenerateCommitMessage(ctx context.Context, mgr *Manager, backendID, primary
 		"<git_diff>\n" + diffText + "\n</git_diff>"
 
 	raw, err := runSingleShotBackend(ctx, backend, TurnRequest{
-		SessionID:   "git-commit-" + NewSessionID(),
-		TurnID:      fmt.Sprintf("cm-%d", time.Now().UnixNano()),
-		Prompt:      prompt,
-		Mode:        ModeAsk,
-		Approval:    ApprovalReadOnly,
-		PrimaryRoot: primaryRoot,
+		SessionID:    "git-commit-" + NewSessionID(),
+		TurnID:       fmt.Sprintf("cm-%d", time.Now().UnixNano()),
+		Prompt:       prompt,
+		Mode:         ModeAsk,
+		Approval:     ApprovalReadOnly,
+		PrimaryRoot:  primaryRoot,
+		DisableTools: true,
 	})
 	if err != nil {
 		return "", err

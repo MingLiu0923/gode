@@ -24,10 +24,10 @@ const (
 	claudeAgentDisallowedTools = "Edit,Write,NotebookEdit"
 
 	// Read-only Gode MCP tools allowed in Plan/Ask mode.
-	claudeReadOnlyAllowedTools = "mcp__gode__workspace_roots,mcp__gode__workspace_files,mcp__gode__workspace_search,mcp__gode__editor_context,mcp__gode__editor_read,mcp__gode__lsp_diagnostics,mcp__gode__lsp_hover,mcp__gode__lsp_definition,mcp__gode__lsp_references,mcp__gode__lsp_implementations,mcp__gode__lsp_symbols,mcp__gode__lsp_type_definition,mcp__gode__lsp_workspace_symbols,mcp__gode__lsp_code_actions,mcp__gode__debug_list_breakpoints,mcp__gode__debug_state,mcp__gode__git_status,mcp__gode__git_diff,mcp__gode__git_log,mcp__gode__git_blame"
+	claudeReadOnlyAllowedTools = "mcp__gode__workspace_roots,mcp__gode__workspace_files,mcp__gode__workspace_search,mcp__gode__editor_context,mcp__gode__editor_read,mcp__gode__lsp_diagnostics,mcp__gode__lsp_hover,mcp__gode__lsp_definition,mcp__gode__lsp_references,mcp__gode__lsp_implementations,mcp__gode__lsp_symbols,mcp__gode__lsp_type_definition,mcp__gode__lsp_workspace_symbols,mcp__gode__lsp_code_actions,mcp__gode__debug_list_breakpoints,mcp__gode__debug_state,mcp__gode__git_status,mcp__gode__git_diff,mcp__gode__git_log,mcp__gode__git_blame,mcp__gode__pr_list,mcp__gode__pr_get"
 
 	// Mutating tools explicitly blocked in Plan/Ask mode.
-	claudeReadOnlyDisallowedTools = "Edit,Write,NotebookEdit,Bash,mcp__gode__editor_edit,mcp__gode__editor_save,mcp__gode__workspace_create_file,mcp__gode__workspace_rename_path,mcp__gode__workspace_delete_path,mcp__gode__lsp_format,mcp__gode__lsp_rename,mcp__gode__lsp_apply_code_action,mcp__gode__go_test_run,mcp__gode__go_profile,mcp__gode__go_build,mcp__gode__go_vet,mcp__gode__debug_toggle_breakpoint,mcp__gode__debug_launch,mcp__gode__debug_control,mcp__gode__debug_eval,mcp__gode__git_stage,mcp__gode__git_commit"
+	claudeReadOnlyDisallowedTools = "Edit,Write,NotebookEdit,Bash,mcp__gode__editor_edit,mcp__gode__editor_save,mcp__gode__workspace_create_file,mcp__gode__workspace_rename_path,mcp__gode__workspace_delete_path,mcp__gode__lsp_format,mcp__gode__lsp_rename,mcp__gode__lsp_apply_code_action,mcp__gode__go_test_run,mcp__gode__go_profile,mcp__gode__go_build,mcp__gode__go_vet,mcp__gode__debug_toggle_breakpoint,mcp__gode__debug_launch,mcp__gode__debug_control,mcp__gode__debug_eval,mcp__gode__git_stage,mcp__gode__git_commit,mcp__gode__pr_add_comment,mcp__gode__pr_add_inline_comment,mcp__gode__pr_submit_review"
 )
 
 // DetectClaudeCLI auto-discovers a local `claude` CLI binary and queries its version.
@@ -433,63 +433,69 @@ func BuildClaudeArgs(req TurnRequest, mcpConfigPath, defaultModel string) []stri
 		args = append(args, "--input-format", "stream-json")
 	}
 
-	if mcpConfigPath != "" {
-		args = append(args, "--mcp-config", mcpConfigPath)
-		if req.requireMCPAttach || req.schedulePermission != "" {
-			args = append(args, "--strict-mcp-config")
+	if req.DisableTools {
+		// Pure text single-shot utility call (commit message, PR draft, inline edit):
+		// skip MCP config and disable tool/slash-command discovery so claude -p replies quickly.
+		args = append(args, "--strict-mcp-config", "--tools", "", "--disable-slash-commands", "--permission-mode", "dontAsk")
+	} else {
+		if mcpConfigPath != "" {
+			args = append(args, "--mcp-config", mcpConfigPath)
+			if req.requireMCPAttach || req.schedulePermission != "" {
+				args = append(args, "--strict-mcp-config")
+			}
 		}
-	}
 
-	// Pass all attached secondary multi-root folders so even read-only native
-	// CLI tools (Read/Glob/Grep) can access every mounted project cleanly.
-	for i, r := range req.WorkspaceRoots {
-		if i == 0 || strings.TrimSpace(r.Dir) == "" {
-			continue
+		// Pass all attached secondary multi-root folders so even read-only native
+		// CLI tools (Read/Glob/Grep) can access every mounted project cleanly.
+		for i, r := range req.WorkspaceRoots {
+			if i == 0 || strings.TrimSpace(r.Dir) == "" {
+				continue
+			}
+			args = append(args, "--add-dir", r.Dir)
 		}
-		args = append(args, "--add-dir", r.Dir)
-	}
 
-	mode := req.Mode
-	if mode == "" {
-		mode = ModeAgent
-	}
-	switch {
-	case req.schedulePermission != "":
-		// Native tools cannot delegate every mutation to the task's approval
-		// broker. Expose only Gode's per-run MCP server; it enforces the policy
-		// when performing the operation, including noninteractive executions.
-		allowed := "mcp__gode__*"
-		if req.schedulePermission == ScheduleReadOnly || mode == ModeAsk || mode == ModePlan {
-			allowed = claudeReadOnlyAllowedTools
+		mode := req.Mode
+		if mode == "" {
+			mode = ModeAgent
 		}
-		args = append(args, "--restricted", "--tools", "", "--disable-slash-commands",
-			"--permission-mode", "dontAsk", "--allowedTools", allowed)
-	case mode == ModePlan || mode == ModeAsk:
-		args = append(args,
-			"--permission-mode", "plan",
-			"--allowedTools", claudeReadOnlyAllowedTools,
-			"--disallowedTools", claudeReadOnlyDisallowedTools,
-		)
-	default:
-		// Agent mode: map Gode's unified ApprovalPolicy to Claude CLI's native
-		// --permission-mode AND route file edits through Gode's MCP tools so live
-		// buffers, Pre-Turn Checkpoints, and Hunk review work seamlessly.
-		cliPermMode := "acceptEdits"
-		allowedTools := "mcp__gode__*"
-		switch req.Approval {
-		case ApprovalAuto:
-			cliPermMode = "auto"
-		case ApprovalBypass:
-			cliPermMode = "bypassPermissions"
-		case ApprovalReadOnly:
-			cliPermMode = "dontAsk"
-			allowedTools = claudeReadOnlyAllowedTools + ",mcp__gode__editor_edit,mcp__gode__lsp_format"
+		switch {
+		case req.schedulePermission != "":
+			// Native tools cannot delegate every mutation to the task's approval
+			// broker. Expose only Gode's per-run MCP server; it enforces the policy
+			// when performing the operation, including noninteractive executions.
+			allowed := "mcp__gode__*"
+			if req.schedulePermission == ScheduleReadOnly || mode == ModeAsk || mode == ModePlan {
+				allowed = claudeReadOnlyAllowedTools
+			}
+			args = append(args, "--restricted", "--tools", "", "--disable-slash-commands",
+				"--permission-mode", "dontAsk", "--allowedTools", allowed)
+		case mode == ModePlan || mode == ModeAsk:
+			args = append(args,
+				"--permission-mode", "plan",
+				"--allowedTools", claudeReadOnlyAllowedTools,
+				"--disallowedTools", claudeReadOnlyDisallowedTools,
+			)
+		default:
+			// Agent mode: map Gode's unified ApprovalPolicy to Claude CLI's native
+			// --permission-mode AND route file edits through Gode's MCP tools so live
+			// buffers, Pre-Turn Checkpoints, and Hunk review work seamlessly.
+			cliPermMode := "acceptEdits"
+			allowedTools := "mcp__gode__*"
+			switch req.Approval {
+			case ApprovalAuto:
+				cliPermMode = "auto"
+			case ApprovalBypass:
+				cliPermMode = "bypassPermissions"
+			case ApprovalReadOnly:
+				cliPermMode = "dontAsk"
+				allowedTools = claudeReadOnlyAllowedTools + ",mcp__gode__editor_edit,mcp__gode__lsp_format"
+			}
+			args = append(args,
+				"--permission-mode", cliPermMode,
+				"--allowedTools", allowedTools,
+				"--disallowedTools", claudeAgentDisallowedTools,
+			)
 		}
-		args = append(args,
-			"--permission-mode", cliPermMode,
-			"--allowedTools", allowedTools,
-			"--disallowedTools", claudeAgentDisallowedTools,
-		)
 	}
 
 	if sid := strings.TrimSpace(req.CLISessionID); sid != "" {
@@ -753,13 +759,17 @@ func (b *ClaudeCLIBackend) RunTurn(ctx context.Context, req TurnRequest, emit fu
 		primaryRoot = req.WorkspaceRoots[0].Dir
 	}
 	req.PrimaryRoot = primaryRoot
-	gwURL, gwTok := b.gatewayConfig()
-	mcpCfgPath, err := writeTempMCPConfig(b.GodeBinaryPath, req, gwURL, gwTok)
-	if err != nil {
-		emit(Event{Kind: EventError, Err: err.Error()})
-		return err
+	var mcpCfgPath string
+	if !req.DisableTools {
+		gwURL, gwTok := b.gatewayConfig()
+		var err error
+		mcpCfgPath, err = writeTempMCPConfig(b.GodeBinaryPath, req, gwURL, gwTok)
+		if err != nil {
+			emit(Event{Kind: EventError, Err: err.Error()})
+			return err
+		}
+		defer os.Remove(mcpCfgPath)
 	}
-	defer os.Remove(mcpCfgPath)
 
 	args := BuildClaudeArgs(req, mcpCfgPath, b.DefaultModel)
 	cmd := exec.Command(bin, args...)

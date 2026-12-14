@@ -29,6 +29,7 @@ var reservedBuiltinTools = map[string]bool{
 	"go_test_run": true, "go_profile": true, "go_build": true, "go_vet": true,
 	"deps_list": true, "deps_sync": true, "deps_vulncheck": true,
 	"git_status": true, "git_diff": true, "git_log": true, "git_blame": true, "git_stage": true, "git_commit": true,
+	"pr_list": true, "pr_get": true, "pr_add_comment": true, "pr_add_inline_comment": true, "pr_submit_review": true,
 }
 
 // registerPluginTools dynamically mounts MCP tools exported by enabled Gode

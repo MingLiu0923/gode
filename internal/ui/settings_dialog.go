@@ -18,6 +18,8 @@ import (
 	"gode/internal/engine"
 	"gode/internal/keymap"
 	"gode/internal/lsp"
+	"gode/internal/pr"
+	"gode/internal/secrets"
 	"gode/internal/theme"
 )
 
@@ -35,7 +37,7 @@ var settingsNavItems = []settingsNavItem{
 	{id: "editor", zhLabel: "编辑器", enLabel: "Editor", icon: theme.IconCode, keywords: "editor font size thicken ligatures minimap sticky wrap cursor tab blame inlay error lens codelens"},
 	{id: "formatting", zhLabel: "格式化", enLabel: "Formatting", icon: theme.IconSymbol, keywords: "format formatting formatter autosave auto save fmt gofmt goimports gofumpt gopls prettier biome ruff black rustfmt java imports"},
 	{id: "lsp", zhLabel: "语言服务器", enLabel: "LSP Servers", icon: theme.IconCube, keywords: "lsp gopls vtsls pyright rust jdtls language server memory rss gomemlimit scope exclude staticcheck composite literal inlay goproxy goprivate goroot maven java_home toolchain deps build 内存 聚焦 休眠 排除 静态分析 字面量 工具链 依赖 构建 仓库"},
-	{id: "git", zhLabel: "Git", enLabel: "Git", icon: theme.IconGit, keywords: "git diff split unified blame whitespace pull merge rebase strategy sync fetch"},
+	{id: "git", zhLabel: "Git", enLabel: "Git", icon: theme.IconGit, keywords: "git diff split unified blame whitespace pull merge rebase strategy sync fetch pr pull request github ghe token auth 认证 凭据"},
 	{id: "terminal", zhLabel: "终端", enLabel: "Terminal", icon: theme.IconTerm, keywords: "terminal shell zsh bash fish venv prompt cursor blink weight debug"},
 	{id: "keymap", zhLabel: "快捷键", enLabel: "Keymap", icon: theme.IconKeyboard, keywords: "keymap shortcut idea goland vscode winc xml"},
 	{id: "modules", zhLabel: "模块", enLabel: "Modules", icon: theme.IconPanel, keywords: "modules git terminal lsp debug dap mcp enable disable"},
@@ -2198,6 +2200,361 @@ func (a *App) settingsGitPage(c *ui.Context, p theme.Palette) {
 			a.tr("开启后隐藏提交说明，仅在当前行尾显示作者与相对时间", "Show compact author and relative time only"),
 			&a.cfg.GutterBlame, true)
 	})
+
+	a.settingsGitPRAuthCard(c, p)
+}
+
+func (a *App) settingsGitPRAuthCard(c *ui.Context, p theme.Palette) {
+	settingsCard(c, p, a.tr("Pull Requests 与 GitHub 认证", "Pull Requests & GitHub Auth"), func() {
+		ui.Column(c).FillWidth().Padding(10, 14).Gap(10).Children(func() {
+			// 1. Current auto-detected auth status row
+			var authSt pr.AuthStatus
+			var repoLabel string
+			if a.pr.repos != nil {
+				if cache := a.pr.repos[a.activePRRepoRoot()]; cache != nil {
+					authSt = cache.AuthStatus
+					if cache.RepoRef.Owner != "" && cache.RepoRef.Repo != "" {
+						repoLabel = cache.RepoRef.Owner + "/" + cache.RepoRef.Repo
+					}
+				}
+			}
+
+			statusDotCol := p.Warning
+			statusText := a.tr("未检测到登录 — 可运行 gh auth login 或在下方添加 Token", "Not authenticated — run gh auth login or add a token below")
+			if authSt.Authenticated {
+				statusDotCol = p.Success
+				userSuffix := ""
+				if authSt.User.Login != "" {
+					userSuffix = " (@" + authSt.User.Login + ")"
+				}
+				switch authSt.Source {
+				case "gh":
+					statusText = a.tr("gh CLI 已登录", "gh CLI authenticated") + userSuffix
+				case "env":
+					statusText = a.tr("环境变量 Token", "Environment Token") + userSuffix
+				case "settings":
+					statusText = a.tr("自定义 Host 凭据", "Custom Host Credentials") + userSuffix
+				default:
+					statusText = a.tr("已认证", "Authenticated") + userSuffix
+				}
+				if authSt.Host != "" {
+					statusText += " · " + authSt.Host
+				}
+			}
+
+			ui.Row(c.Key("pr-auth-status-row")).FillWidth().Padding(8, 10).Gap(8).AlignItems(ui.Center).
+				Radius(theme.RadiusRow).Background(p.GroupBg).BorderWidth(1).BorderColor(p.Border).Children(func() {
+				ui.Box(c).Width(8).Height(8).Radius(4).Background(statusDotCol).Shrink(0)
+				ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+					ui.Text(c, statusText).FontSize(11.5).Bold().TextColor(p.Text).Wrap()
+					if repoLabel != "" {
+						ui.Text(c, a.tr("当前仓库：", "Active repo: ")+repoLabel).FontSize(10).TextColor(p.TextDim).SingleLine().Ellipsis("…")
+					} else if !authSt.Authenticated && authSt.Error != "" {
+						ui.Text(c, authSt.Error).FontSize(10).TextColor(p.TextDim).Wrap()
+					}
+				})
+				if wincPillBtn(c, p, "pr-auth-refresh", a.tr("刷新检测", "Refresh"), false) {
+					if a.gitRepo != nil {
+						a.refreshPRList(true)
+					} else {
+						a.testPRHostConnection()
+					}
+				}
+			})
+
+			// 2. Configured GitPRHosts rows
+			if len(a.cfg.GitPRHosts) > 0 {
+				ui.Column(c).FillWidth().Gap(5).Children(func() {
+					for idx, hc := range a.cfg.GitPRHosts {
+						i := idx
+						item := hc
+						row := ui.Row(c.Key(fmt.Sprintf("pr-host-row-%d-%s", i, item.ID))).FillWidth().Padding(7, 10).Gap(8).
+							AlignItems(ui.Center).Radius(theme.RadiusRow).Background(p.GroupBg).BorderWidth(1).BorderColor(p.Border)
+						if a.pr.hostForm.EditingID != "" && a.pr.hostForm.EditingID == item.ID {
+							row.BorderColor(p.Accent.Alpha(0.55))
+						}
+						row.Children(func() {
+							ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+								ui.Row(c).Gap(6).AlignItems(ui.Center).Wrap().Children(func() {
+									ui.Text(c, item.Host).FontSize(12).Bold().TextColor(p.Text).SingleLine()
+									if item.OwnerFilter != "" {
+										ui.Row(c).Height(16).Padding(0, 5).Center().Radius(3).Background(p.Accent.Alpha(0.14)).Shrink(0).Children(func() {
+											ui.Text(c, "@"+item.OwnerFilter).FontSize(9.5).Bold().TextColor(p.Accent).SingleLine()
+										})
+									}
+									tokenLabel := a.tr("未设置 Token", "No Token")
+									if strings.HasPrefix(item.TokenRef, "keychain:") {
+										tokenLabel = "🔐 " + item.TokenRef
+									} else if strings.HasPrefix(item.TokenRef, "$") {
+										tokenLabel = item.TokenRef
+									} else if item.TokenRef != "" {
+										tokenLabel = "🔐 keychain"
+									}
+									ui.Text(c, tokenLabel).FontSize(10.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
+								})
+								if item.APIBaseURL != "" {
+									ui.Text(c, "API: "+item.APIBaseURL).FontSize(10).TextColor(p.TextDim).SingleLine().Ellipsis("…")
+								}
+							})
+							if wincPillBtn(c, p, fmt.Sprintf("pr-host-edit-%d", i), a.tr("编辑", "Edit"), false) {
+								a.pr.hostForm = prHostFormState{
+									EditingID:   item.ID,
+									Host:        item.Host,
+									OwnerFilter: item.OwnerFilter,
+									APIBaseURL:  item.APIBaseURL,
+								}
+								if strings.HasPrefix(item.TokenRef, "$") {
+									a.pr.hostForm.TokenInput = item.TokenRef
+								}
+							}
+							if wincDangerBtn(c, p, fmt.Sprintf("pr-host-del-%d", i), a.tr("删除", "Delete")) {
+								if strings.HasPrefix(item.TokenRef, "keychain:") {
+									_ = secrets.Delete(secrets.ServiceGit, item.TokenRef)
+								}
+								a.cfg.GitPRHosts = append(a.cfg.GitPRHosts[:i], a.cfg.GitPRHosts[i+1:]...)
+								if a.pr.hostForm.EditingID == item.ID {
+									a.pr.hostForm.EditingID = ""
+								}
+								a.persistSettings()
+								a.syncPRAuthConfigs()
+							}
+						})
+					}
+				})
+			}
+
+			// 3. Compact inline form: Add / Update GitHub Host Credentials
+			f := &a.pr.hostForm
+			ui.Column(c.Key("pr-host-form")).FillWidth().Padding(10, 12).Gap(7).Radius(theme.RadiusBar).
+				Background(p.CardBg).BorderWidth(1).BorderColor(p.Border).Children(func() {
+				formTitle := a.tr("添加 / 更新 GitHub Host 凭据", "Add / Update GitHub Host Credentials")
+				if f.EditingID != "" {
+					formTitle = a.tr("更新 GitHub Host 凭据", "Update GitHub Host Credentials")
+				}
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
+					ui.Text(c, formTitle).FontSize(11.5).Bold().TextColor(p.Text).Grow(1)
+					if f.EditingID != "" {
+						if wincPillBtn(c, p, "pr-host-cancel-edit", a.tr("取消编辑", "Cancel Edit"), false) {
+							*f = prHostFormState{}
+						}
+					}
+				})
+
+				fieldRow := func(key, label, placeholder string, val *string) {
+					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, label).FontSize(11).TextColor(p.TextMuted).Width(88).Shrink(0)
+						ui.TextInput(c.Key(key), val).Grow(1).Placeholder(placeholder)
+					})
+				}
+				fieldRow("pr-host-input", "Host", "github.com / gh-personal / git.company.com", &f.Host)
+				fieldRow("pr-owner-input", a.tr("Owner 过滤", "Owner Filter"), a.tr("可选，如 banmashushu 或 chowbus", "Optional, e.g. banmashushu or chowbus"), &f.OwnerFilter)
+				fieldRow("pr-api-input", "API Base URL", a.tr("可选（仅 GitHub Enterprise，如 https://git.company.com/api/v3）", "Optional (GHE only, e.g. https://git.company.com/api/v3)"), &f.APIBaseURL)
+				fieldRow("pr-token-input", "Token", a.tr("$GITHUB_TOKEN 或粘贴 PAT（将安全存入 macOS 钥匙串）", "$GITHUB_TOKEN or paste PAT (stored safely in OS Keychain)"), &f.TokenInput)
+
+				if f.Err != "" {
+					ui.Text(c, "✕ "+f.Err).FontSize(11).TextColor(p.Error).Wrap()
+				}
+				if f.TestMsg != "" {
+					msgCol := p.Error
+					prefix := "✕ "
+					if f.TestOK {
+						msgCol = p.Success
+						prefix = "✓ "
+					}
+					ui.Text(c, prefix+f.TestMsg).FontSize(11).TextColor(msgCol).Wrap()
+				}
+
+				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+					testLbl := a.tr("测试连接", "Test Connection")
+					if f.TestRunning {
+						testLbl = a.tr("测试中…", "Testing…")
+					}
+					if wincPillBtn(c, p, "pr-host-test", testLbl, false) && !f.TestRunning {
+						a.testPRHostConnection()
+					}
+					ui.Box(c).Grow(1)
+					if wincPillBtn(c, p, "pr-host-save", a.tr("保存凭据", "Save Credentials"), true) {
+						a.savePRHostForm()
+					}
+				})
+			})
+		})
+	})
+}
+
+func prHostConfigSlug(host, owner string) string {
+	raw := strings.ToLower(strings.TrimSpace(host))
+	if o := strings.ToLower(strings.TrimSpace(owner)); o != "" {
+		raw += "-" + o
+	}
+	var b strings.Builder
+	prevDash := false
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			b.WriteRune(r)
+			prevDash = false
+		} else if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	slug := strings.Trim(b.String(), "-")
+	if slug == "" {
+		return "github"
+	}
+	return slug
+}
+
+func (a *App) savePRHostForm() {
+	f := &a.pr.hostForm
+	f.Err = ""
+	f.TestMsg = ""
+
+	host := strings.TrimSpace(f.Host)
+	owner := strings.TrimSpace(f.OwnerFilter)
+	apiBase := strings.TrimSpace(f.APIBaseURL)
+	tokRaw := strings.TrimSpace(f.TokenInput)
+	if host == "" {
+		f.Err = a.tr("请填写 Host（如 github.com、gh-personal 或 git.company.com）", "Host is required (e.g. github.com, gh-personal, or git.company.com)")
+		return
+	}
+
+	existingIdx := -1
+	if f.EditingID != "" {
+		for i, item := range a.cfg.GitPRHosts {
+			if item.ID == f.EditingID {
+				existingIdx = i
+				break
+			}
+		}
+	}
+	if existingIdx < 0 {
+		for i, item := range a.cfg.GitPRHosts {
+			if strings.EqualFold(strings.TrimSpace(item.Host), host) &&
+				strings.EqualFold(strings.TrimSpace(item.OwnerFilter), owner) {
+				existingIdx = i
+				break
+			}
+		}
+	}
+
+	id := f.EditingID
+	if id == "" && existingIdx >= 0 {
+		id = a.cfg.GitPRHosts[existingIdx].ID
+	}
+	if id == "" {
+		baseID := prHostConfigSlug(host, owner)
+		id = baseID
+		for suffix := 2; ; suffix++ {
+			dup := false
+			for _, item := range a.cfg.GitPRHosts {
+				if item.ID == id {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				break
+			}
+			id = fmt.Sprintf("%s-%d", baseID, suffix)
+		}
+	}
+
+	var tokenRef string
+	if existingIdx >= 0 {
+		tokenRef = a.cfg.GitPRHosts[existingIdx].TokenRef
+	}
+	if tokRaw != "" {
+		if strings.HasPrefix(tokRaw, "$") || strings.HasPrefix(tokRaw, "keychain:") {
+			tokenRef = tokRaw
+		} else {
+			ref, err := secrets.Save(secrets.ServiceGit, "pr:"+id, tokRaw)
+			if err != nil {
+				f.Err = a.tr("保存至系统钥匙串失败：", "Failed to save to OS keychain: ") + err.Error()
+				return
+			}
+			tokenRef = ref
+		}
+	} else if tokenRef == "" && apiBase == "" {
+		f.Err = a.tr("请输入 $ENV_VAR 或粘贴 Personal Access Token", "Enter $ENV_VAR or paste a Personal Access Token")
+		return
+	}
+
+	entry := config.PRHostConfig{
+		ID:          id,
+		Provider:    "github",
+		Host:        host,
+		OwnerFilter: owner,
+		APIBaseURL:  apiBase,
+		TokenRef:    tokenRef,
+	}
+	if existingIdx >= 0 {
+		a.cfg.GitPRHosts[existingIdx] = entry
+	} else {
+		a.cfg.GitPRHosts = append(a.cfg.GitPRHosts, entry)
+	}
+
+	a.persistSettings()
+	a.syncPRAuthConfigs()
+	*f = prHostFormState{
+		TestOK:  true,
+		TestMsg: a.tr("凭据已安全保存", "Credentials saved securely"),
+	}
+}
+
+func (a *App) testPRHostConnection() {
+	f := &a.pr.hostForm
+	if f.TestRunning {
+		return
+	}
+	a.syncPRAuthConfigs()
+	prov := a.prProvider()
+	root := a.activePRRepoRoot()
+	f.TestRunning = true
+	f.TestMsg = ""
+	f.Err = ""
+
+	run := func() pr.AuthStatus {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		return prov.AuthStatus(ctx)
+	}
+	apply := func(st pr.AuthStatus) {
+		a.pr.hostForm.TestRunning = false
+		if root != "" && root != "." {
+			a.prRepoCacheFor(root).AuthStatus = st
+		}
+		if st.Authenticated {
+			a.pr.hostForm.TestOK = true
+			who := st.User.Login
+			if who != "" {
+				who = "@" + who
+			} else {
+				who = "OK"
+			}
+			host := st.Host
+			if host == "" {
+				host = "github.com"
+			}
+			a.pr.hostForm.TestMsg = fmt.Sprintf(a.tr("连接成功：%s (%s · %s)", "Connected: %s (%s · %s)"), who, host, st.Source)
+		} else {
+			a.pr.hostForm.TestOK = false
+			if st.Error != "" {
+				a.pr.hostForm.TestMsg = st.Error
+			} else {
+				a.pr.hostForm.TestMsg = a.tr("未检测到有效 GitHub 凭据", "No valid GitHub credentials found")
+			}
+		}
+	}
+
+	if a.win == nil {
+		apply(run())
+		return
+	}
+	go func() {
+		st := run()
+		a.postUI(func() { apply(st) })
+	}()
 }
 
 func (a *App) settingsModulesPage(c *ui.Context, p theme.Palette) {

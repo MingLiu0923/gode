@@ -15,6 +15,7 @@ import (
 	"gode/internal/deps"
 	"gode/internal/engine"
 	"gode/internal/gotools"
+	"gode/internal/pr"
 	"gode/pkg/godeplugin"
 )
 
@@ -32,6 +33,8 @@ type ServerOptions struct {
 	Windows                *WindowRegistry    // when non-nil, registers workspace_windows & workspace_select
 	SessionRouter          *RoutingService    // session-scoped multi-window router for workspace_select
 	PluginTools            PluginToolProvider // optional dynamic plugin MCP tool bridge
+	PRProvider             pr.Provider        // optional override for PR MCP tool testing
+	PRRepoRef              *pr.RepoRef        // optional repo ref override for PR MCP tool testing
 }
 
 type policyWrappedService struct {
@@ -90,6 +93,7 @@ func NewWithOptions(svc engine.Service, opts ServerOptions) *mcp.Server {
 	registerGoTools(srv, wrapped)
 	registerDepsTools(srv, wrapped)
 	registerGitTools(srv, wrapped)
+	registerPRTools(srv, wrapped, opts.PRProvider, opts.PRRepoRef)
 	if opts.PluginTools != nil {
 		registerPluginTools(srv, wrapped, opts.PluginTools)
 	}

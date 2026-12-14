@@ -338,6 +338,21 @@ var (
 		Weight:   sfsymbols.Regular,
 		Fallback: svg24Fill(`<polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/>`),
 	}
+	IconPR = IconSpec{
+		SFName:   "arrow.triangle.pull",
+		Weight:   sfsymbols.Regular,
+		Fallback: svg24(`<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M6 8.5v7"/><path d="M13 6h2a3 3 0 0 1 3 3v6.5"/><path d="M15.5 3.5 13 6l2.5 2.5"/>`),
+	}
+	IconPRMerge = IconSpec{
+		SFName:   "arrow.triangle.merge",
+		Weight:   sfsymbols.Regular,
+		Fallback: svg24(`<circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M6 8.5v7"/><path d="M8.5 6.5c4 1 6.5 4.5 9.5 9"/>`),
+	}
+	IconComment = IconSpec{
+		SFName:   "bubble.left",
+		Weight:   sfsymbols.Regular,
+		Fallback: svg24(`<path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/>`),
+	}
 )
 
 // DrawIcon draws ic via MyGo's pixel-snapped vector SVG glyph renderer (`ui.Icon`),

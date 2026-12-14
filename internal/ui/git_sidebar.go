@@ -14,6 +14,7 @@ import (
 	"gode/internal/ai"
 	"gode/internal/git"
 	"gode/internal/keymap"
+	"gode/internal/pr"
 	"gode/internal/theme"
 )
 
@@ -332,6 +333,7 @@ func (a *App) refreshGit() {
 			invalidateTreeModTimeCache()
 			return
 		}
+		a.onGitStateRefreshedForPR()
 		var (
 			local    []git.BranchInfo
 			remote   []git.BranchInfo
@@ -475,6 +477,7 @@ func (a *App) refreshGit() {
 					if a.gitPushModalOpen && !a.gitPushModalLoading && headChanged {
 						a.reloadGitPushPreview()
 					}
+					a.onGitStateRefreshedForPR()
 				}
 			}
 			if rerun {
@@ -1517,6 +1520,103 @@ func (a *App) changesSidebarBody(c *ui.Context, p theme.Palette) {
 
 	ui.Column(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
 		a.renderGitRepoSwitcherBar(c, p)
+
+		// Compact 28px Segmented Mode Bar: Changes | PR
+		var prBadgeCount int
+		var prHasReviewReq bool
+		if a.pr.repos != nil {
+			if cache := a.pr.repos[a.activePRRepoRoot()]; cache != nil && len(cache.PRs) > 0 {
+				reviewReq := 0
+				openCount := 0
+				for _, item := range cache.PRs {
+					if item.State == pr.StateOpen || item.State == pr.StateDraft {
+						openCount++
+						if item.ReviewRequested {
+							reviewReq++
+						}
+					}
+				}
+				if reviewReq > 0 {
+					prBadgeCount = reviewReq
+					prHasReviewReq = true
+				} else {
+					prBadgeCount = openCount
+				}
+			}
+		}
+		ui.Row(c.Key("git-sb-mode-bar")).Height(28).Shrink(0).FillWidth().Padding(3, 6).Gap(3).
+			AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+			changesActive := a.pr.gitSidebarMode == gitSidebarModeChanges
+			changesBtn := ui.Row(c.Key("git-sb-mode-changes")).Height(22).Grow(1).MinWidth(0).Padding(0, 6).Gap(4).
+				Center().Radius(theme.RadiusRow).Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+			if changesActive {
+				changesBtn.Background(p.CurrentFile).BorderWidth(1).BorderColor(p.Border)
+			} else if changesBtn.Hovered() {
+				changesBtn.Background(p.Hover)
+			}
+			changesBtn.Children(func() {
+				lblCol := p.TextMuted
+				if changesActive {
+					lblCol = p.Text
+				}
+				lbl := ui.Text(c, a.tr("变更", "Changes")).FontSize(11).TextColor(lblCol).SingleLine()
+				if changesActive {
+					lbl.Bold()
+				}
+			})
+			if changesBtn.Clicked() {
+				a.pr.gitSidebarMode = gitSidebarModeChanges
+			}
+
+			prModeActive := a.pr.gitSidebarMode == gitSidebarModePR
+			prBtn := ui.Row(c.Key("git-sb-mode-pr")).Height(22).Grow(1).MinWidth(0).Padding(0, 6).Gap(4).
+				Center().Radius(theme.RadiusRow).Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+			if prModeActive {
+				prBtn.Background(p.CurrentFile).BorderWidth(1).BorderColor(p.Border)
+			} else if prBtn.Hovered() {
+				prBtn.Background(p.Hover)
+			}
+			prBtn.Children(func() {
+				icCol := p.TextMuted
+				lblCol := p.TextMuted
+				if prModeActive {
+					icCol = p.Accent
+					lblCol = p.Text
+				}
+				theme.DrawIcon(c, theme.IconPR, 11, icCol)
+				lbl := ui.Text(c, "PR").FontSize(11).TextColor(lblCol).SingleLine()
+				if prModeActive {
+					lbl.Bold()
+				}
+				if prBadgeCount > 0 {
+					badgeBg := p.Hover
+					badgeFg := p.TextMuted
+					if prHasReviewReq {
+						badgeBg = p.Warning.Alpha(0.18)
+						badgeFg = p.Warning
+					} else if prModeActive {
+						badgeBg = p.Accent.Alpha(0.16)
+						badgeFg = p.Accent
+					}
+					ui.Row(c).Height(14).Padding(0, 4).Center().Radius(7).Background(badgeBg).Shrink(0).Children(func() {
+						ui.Textf(c, "%d", prBadgeCount).FontSize(9.5).Bold().TextColor(badgeFg).FontFeatures("tnum").SingleLine()
+					})
+				}
+			})
+			if prBtn.Clicked() {
+				a.pr.gitSidebarMode = gitSidebarModePR
+				cache := a.prRepoCacheFor(a.activePRRepoRoot())
+				if !cache.Loading && cache.LoadedAt.IsZero() {
+					a.refreshPRList(false)
+				}
+			}
+		})
+
+		if a.pr.gitSidebarMode == gitSidebarModePR {
+			a.prSidebarBody(c, p)
+			return
+		}
+
 		// 1. Top Header Bar (30px): Branch switcher pill + Pull/Push/Fetch/All-Diff/Refresh icons
 		ui.Row(c).Height(30).Shrink(0).Padding(0, 6, 0, 8).Gap(2).AlignItems(ui.Center).
 			BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {

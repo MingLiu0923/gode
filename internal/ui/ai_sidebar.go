@@ -2996,6 +2996,9 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 							} else if att.Kind == "scheduled_run" {
 								theme.DrawIcon(c, theme.IconHistory, 10, tint)
 								ui.Text(c, att.Label).FontSize(10.5).TextColor(tint).SingleLine()
+							} else if att.Kind == "pr" {
+								theme.DrawIcon(c, theme.IconPR, 10, tint)
+								ui.Text(c, att.Label).FontSize(10.5).TextColor(tint).SingleLine()
 							} else {
 								ui.Text(c, "@"+att.Label).FontSize(10.5).TextColor(tint).SingleLine()
 							}

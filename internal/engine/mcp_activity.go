@@ -150,7 +150,8 @@ func (e *Engine) RequestMCPPermission(ctx context.Context, tool, risk, argsJSON 
 		return fmt.Errorf("MCP tool %q denied by policy (Deny)", tool)
 	}
 	e.agentActiveTool = tool
-	if !e.guiAttached || strings.EqualFold(e.mcpMode, "Auto") || e.mcpSessionAllowed || e.mcpAllowedTools[tool] {
+	alwaysConfirm := risk == "pr_review"
+	if !e.guiAttached || (!alwaysConfirm && (strings.EqualFold(e.mcpMode, "Auto") || e.mcpSessionAllowed || e.mcpAllowedTools[tool])) {
 		e.mcpMu.Unlock()
 		e.notifyChange()
 		return nil
@@ -168,7 +169,7 @@ func (e *Engine) RequestMCPPermission(ctx context.Context, tool, risk, argsJSON 
 			e.mcpMu.Unlock()
 			return fmt.Errorf("MCP tool %q denied by policy (Deny)", tool)
 		}
-		if !e.guiAttached || strings.EqualFold(e.mcpMode, "Auto") || e.mcpSessionAllowed || e.mcpAllowedTools[tool] {
+		if !e.guiAttached || (!alwaysConfirm && (strings.EqualFold(e.mcpMode, "Auto") || e.mcpSessionAllowed || e.mcpAllowedTools[tool])) {
 			e.mcpMu.Unlock()
 			return nil
 		}
@@ -211,20 +212,24 @@ func (e *Engine) RequestMCPPermission(ctx context.Context, tool, risk, argsJSON 
 		switch decision {
 		case "allow_session":
 			clearPending(false)
-			e.mcpMu.Lock()
-			e.mcpSessionAllowed = true
-			e.mcpMu.Unlock()
-			e.notifyChange()
+			if !alwaysConfirm {
+				e.mcpMu.Lock()
+				e.mcpSessionAllowed = true
+				e.mcpMu.Unlock()
+				e.notifyChange()
+			}
 			return nil
 		case "allow_tool":
 			clearPending(false)
-			e.mcpMu.Lock()
-			if e.mcpAllowedTools == nil {
-				e.mcpAllowedTools = make(map[string]bool)
+			if !alwaysConfirm {
+				e.mcpMu.Lock()
+				if e.mcpAllowedTools == nil {
+					e.mcpAllowedTools = make(map[string]bool)
+				}
+				e.mcpAllowedTools[tool] = true
+				e.mcpMu.Unlock()
+				e.notifyChange()
 			}
-			e.mcpAllowedTools[tool] = true
-			e.mcpMu.Unlock()
-			e.notifyChange()
 			return nil
 		case "allow_once":
 			clearPending(false)
@@ -251,13 +256,15 @@ func (e *Engine) ResolvePermission(id, decision string) {
 		e.mcpMu.Unlock()
 		return
 	}
-	if decision == "allow_session" {
-		e.mcpSessionAllowed = true
-	} else if decision == "allow_tool" {
-		if e.mcpAllowedTools == nil {
-			e.mcpAllowedTools = make(map[string]bool)
+	if p.req.Risk != "pr_review" {
+		if decision == "allow_session" {
+			e.mcpSessionAllowed = true
+		} else if decision == "allow_tool" {
+			if e.mcpAllowedTools == nil {
+				e.mcpAllowedTools = make(map[string]bool)
+			}
+			e.mcpAllowedTools[p.req.Tool] = true
 		}
-		e.mcpAllowedTools[p.req.Tool] = true
 	}
 	ch := p.resp
 	e.pendingPerm = nil

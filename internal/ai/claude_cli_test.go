@@ -74,6 +74,21 @@ func TestBuildClaudeArgsMultiRootAndModes(t *testing.T) {
 	if !hasPair(planArgs, "--disallowedTools", claudeReadOnlyDisallowedTools) {
 		t.Fatalf("expected read-only disallowedTools in Plan mode: %v", planArgs)
 	}
+
+	// DisableTools utility mode skips MCP startup and disables tools/slash commands for fast one-shot replies.
+	utilArgs := BuildClaudeArgs(TurnRequest{
+		Mode:         ModeAsk,
+		Approval:     ApprovalReadOnly,
+		PrimaryRoot:  "/ws/alpha",
+		DisableTools: true,
+	}, "/tmp/mcp.json", "")
+	if slices.Contains(utilArgs, "--mcp-config") {
+		t.Fatalf("expected DisableTools to omit --mcp-config: %v", utilArgs)
+	}
+	if !hasPair(utilArgs, "--tools", "") || !slices.Contains(utilArgs, "--strict-mcp-config") ||
+		!slices.Contains(utilArgs, "--disable-slash-commands") || !hasPair(utilArgs, "--permission-mode", "dontAsk") {
+		t.Fatalf("expected fast zero-tool utility flags: %v", utilArgs)
+	}
 }
 
 func TestClaudeStreamParserFullLifecycleAndDedup(t *testing.T) {

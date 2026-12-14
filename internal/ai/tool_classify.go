@@ -110,6 +110,28 @@ func ClassifyTool(rawName, inputJSON string) ToolMeta {
 		return ToolMeta{CanonicalName: canon, Category: "git_read", Verb: "查看提交历史", Target: strArg("root", "query"), ReadOnly: true}
 	case "git_blame":
 		return ToolMeta{CanonicalName: canon, Category: "git_read", Verb: "查看 Blame", Target: path, FilePath: path, ReadOnly: true}
+	case "pr_list":
+		return ToolMeta{CanonicalName: canon, Category: "git_read", Verb: "查看 PR 列表", Target: strArg("state", "query"), ReadOnly: true}
+	case "pr_get":
+		num := intArg("pr_number", "number")
+		tgt := ""
+		if num > 0 {
+			tgt = fmt.Sprintf("#%d", num)
+		}
+		return ToolMeta{CanonicalName: canon, Category: "git_read", Verb: "查看 PR 详情", Target: tgt, ReadOnly: true}
+	case "pr_add_comment":
+		num := intArg("pr_number", "number")
+		tgt := fmt.Sprintf("PR #%d", num)
+		return ToolMeta{CanonicalName: canon, Category: "git_write", Verb: "发表 PR 评论", Target: tgt, ReadOnly: false}
+	case "pr_add_inline_comment":
+		num := intArg("pr_number", "number")
+		tgt := fmt.Sprintf("PR #%d %s", num, pathWithLine)
+		return ToolMeta{CanonicalName: canon, Category: "git_write", Verb: "添加 PR 行内评论", Target: strings.TrimSpace(tgt), FilePath: path, ReadOnly: false}
+	case "pr_submit_review":
+		num := intArg("pr_number", "number")
+		ev := strArg("event")
+		tgt := strings.TrimSpace(fmt.Sprintf("PR #%d %s", num, ev))
+		return ToolMeta{CanonicalName: canon, Category: "git_write", Verb: "提交 PR 审批", Target: tgt, ReadOnly: false}
 	case "debug_list_breakpoints", "debug_state":
 		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "查看调试状态", ReadOnly: true}
 	case "update_plan", "TodoWrite", "update_steps":

@@ -14,6 +14,7 @@ import (
 
 	"gode/internal/git"
 	"gode/internal/keymap"
+	"gode/internal/pr"
 	"gode/internal/theme"
 )
 
@@ -2429,6 +2430,12 @@ func (a *App) gitLogGraphCol(c *ui.Context, p theme.Palette, uiSt *gitLogUIState
 						if m.Item(a.tr("查看此提交差异 (View Commit Diff)", "View Commit Diff")).Chosen() {
 							a.openCommitDiffTab(sha, short, firstParent, subj)
 						}
+						if prNums := pr.ExtractPRNumbers(subj); len(prNums) > 0 {
+							prNum := prNums[0]
+							if m.Item(fmt.Sprintf(a.tr("打开关联 Pull Request (#%d)", "Open Pull Request (#%d)"), prNum)).Chosen() {
+								a.openPRTab(prNum, nil)
+							}
+						}
 						if pf := filepath.ToSlash(strings.TrimSpace(a.gitLogPathFilter)); pf != "" {
 							if m.Item(a.tr("查看 ", "View ") + filepath.Base(pf) + a.tr(" 在此提交的差异", " Diff in Commit")).Chosen() {
 								a.openCommitFileDiffTab(sha, short, firstParent, subj, pf, "")
@@ -2796,6 +2803,29 @@ func (a *App) gitLogDetailCol(c *ui.Context, p theme.Palette, uiSt *gitLogUIStat
 				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Start).Children(func() {
 					ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
 						ui.Text(c, selected.Subject).FontSize(12).Bold().TextColor(p.Text)
+						if prNums := pr.ExtractPRNumbers(selected.Subject); len(prNums) > 0 {
+							ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Wrap().Children(func() {
+								for _, num := range prNums {
+									prNum := num
+									pill := ui.Row(c.Key(fmt.Sprintf("det-pr:%s:%d", selected.SHA, prNum))).
+										Height(18).Padding(0, 6).Gap(3).AlignItems(ui.Center).Radius(4).
+										Background(p.Accent.Alpha(0.13)).BorderWidth(1).BorderColor(p.Accent.Alpha(0.28)).
+										Cursor(ui.CursorPointer).Shrink(0).
+										Tooltip(fmt.Sprintf(a.tr("打开关联 Pull Request #%d", "Open Pull Request #%d"), prNum)).
+										Transition(theme.HoverTransition())
+									if pill.Hovered() {
+										pill.Background(p.Accent.Alpha(0.22))
+									}
+									pill.Children(func() {
+										theme.DrawIcon(c, theme.IconPR, 10, p.Accent)
+										ui.Textf(c, "#%d", prNum).FontSize(10).Bold().TextColor(p.Accent).FontFeatures("tnum").SingleLine()
+									})
+									if pill.Clicked() {
+										a.openPRTab(prNum, nil)
+									}
+								}
+							})
+						}
 						if selected.Body != "" {
 							ui.Text(c, selected.Body).FontSize(11).TextColor(p.TextMuted)
 						}

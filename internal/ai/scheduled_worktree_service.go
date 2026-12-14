@@ -65,6 +65,12 @@ func (s *scheduledToolService) RequestMCPPermission(ctx context.Context, tool, r
 	if risk != "" && (s.req.schedulePermission == ScheduleReadOnly || s.req.Mode == ModePlan || s.req.Mode == ModeAsk || s.req.Approval == ApprovalReadOnly) {
 		return scheduleErrorf("scheduled task is read-only, denied %s", "定时任务使用只读权限，已拒绝 %s", tool)
 	}
+	if risk == "pr_review" {
+		if s.host != nil {
+			return s.host.RequestMCPPermission(ctx, tool, risk, argsJSON)
+		}
+		return scheduleErrorf("PR action %s requires interactive confirmation", "PR 操作 %s 必须由人工交互确认", tool)
+	}
 	return nil
 }
 

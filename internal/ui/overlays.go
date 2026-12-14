@@ -577,6 +577,35 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 			Run:      func() { a.openBranchPickerModal() },
 		},
 		{
+			ID: "pr-inbox", Category: "Git", Title: a.tr("打开 Pull Requests 列表 (PR Inbox)", "Open Pull Requests (PR Inbox)"),
+			Shortcut: "",
+			Run:      func() { a.openPRSidebar() },
+		},
+		{
+			ID: "pr-current-branch", Category: "Git", Title: a.tr("打开当前分支 Pull Request", "Open Current Branch Pull Request"),
+			Shortcut: "",
+			Run: func() {
+				if !a.gitStatus.IsRepo {
+					return
+				}
+				if curPR := a.findCachedPRForBranch(a.gitStatus.Branch); curPR != nil {
+					prCopy := *curPR
+					a.openPRTab(prCopy.Number, &prCopy)
+				} else {
+					a.openCreatePRModal(a.gitStatus.Branch)
+				}
+			},
+		},
+		{
+			ID: "pr-create", Category: "Git", Title: a.tr("新建 Pull Request...", "Create Pull Request..."),
+			Shortcut: "",
+			Run: func() {
+				if a.gitStatus.IsRepo {
+					a.openCreatePRModal("")
+				}
+			},
+		},
+		{
 			ID: "git-log", Category: "Git", Title: "打开 Git Log 分支树与提交图",
 			Shortcut: a.shortcutHint(keymap.ActionGitLog),
 			Run: func() {

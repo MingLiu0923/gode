@@ -174,6 +174,7 @@ type TurnRequest struct {
 	ActiveFile         string                 `json:"active_file,omitempty"`
 	Attachments        []ContextAttachment    `json:"attachments,omitempty"`
 	History            []Message              `json:"history,omitempty"` // prior turns for stateless API backends or cross-backend handoff
+	DisableTools       bool                   `json:"disable_tools,omitempty"`
 }
 
 // Backend executes one streaming AI turn and emits unified Events.

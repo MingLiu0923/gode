@@ -18,6 +18,8 @@ const (
 	ServiceAI = "com.banmashushu.gode.ai"
 	// ServicePlugins is the keychain service namespace used by plugins and private registries.
 	ServicePlugins = "com.banmashushu.gode.plugins"
+	// ServiceGit is the keychain service namespace used by Git/PR hosting credentials.
+	ServiceGit = "com.banmashushu.gode.git"
 )
 
 // Backend abstracts OS-level secret storage for testing and cross-platform support.

@@ -799,3 +799,209 @@ func TestToolchainSettingsRoundTripAndEnvHelpers(t *testing.T) {
 		t.Fatalf("cleared.MavenToolchainEnv() = %v, want nil", env)
 	}
 }
+
+func TestPRHostConfigMatchAndPersistence(t *testing.T) {
+	// 1. Nil receiver and empty list safely return no match.
+	var nilSettings *Settings
+	if _, ok := nilSettings.MatchPRHost("github.com", "", "banmashushu"); ok {
+		t.Fatalf("nil Settings.MatchPRHost should return false")
+	}
+	def := Default()
+	if _, ok := def.MatchPRHost("github.com", "", "banmashushu"); ok {
+		t.Fatalf("empty GitPRHosts.MatchPRHost should return false")
+	}
+
+	// Verify git_pr_hosts is omitted from JSON when empty.
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	if err := Save(path, def); err != nil {
+		t.Fatalf("Save default: %v", err)
+	}
+	rawDef, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("ReadFile default: %v", err)
+	}
+	var defJSON map[string]any
+	if err := json.Unmarshal(rawDef, &defJSON); err != nil {
+		t.Fatalf("Unmarshal default JSON: %v", err)
+	}
+	if _, exists := defJSON["git_pr_hosts"]; exists {
+		t.Fatalf("expected empty git_pr_hosts to be omitted from JSON")
+	}
+
+	// 2. Specificity ordering: owner+alias > owner+host > owner-prefix > alias > host (case-insensitive).
+	cfg := Default()
+	cfg.GitPRHosts = []PRHostConfig{
+		{
+			ID:       "gh-generic",
+			Provider: "github",
+			Host:     "github.com",
+			TokenRef: "$GITHUB_TOKEN",
+		},
+		{
+			ID:       "gh-alias-only",
+			Provider: "github",
+			Host:     "gh-personal",
+			TokenRef: "keychain:git:gh-personal",
+		},
+		{
+			ID:          "gh-owner-host",
+			Provider:    "github",
+			Host:        "GitHub.COM",
+			OwnerFilter: "BanMaShuShu",
+			TokenRef:    "keychain:git:personal-owner",
+		},
+		{
+			ID:          "gh-owner-alias",
+			Provider:    "github",
+			Host:        "GH-Personal",
+			OwnerFilter: "banmashushu",
+			TokenRef:    "keychain:git:personal-exact",
+		},
+		{
+			ID:          "gh-work",
+			Provider:    "github",
+			Host:        "github.com",
+			OwnerFilter: "chowbus",
+			TokenRef:    "keychain:git:work",
+		},
+		{
+			ID:          "ghe-corp-group",
+			Provider:    "github",
+			Host:        "git.corp.com",
+			OwnerFilter: "platform",
+			APIBaseURL:  "https://git.corp.com/api/v3",
+			TokenRef:    "$CORP_GH_TOKEN",
+		},
+		{
+			ID:          "ghe-corp-subgroup",
+			Provider:    "github",
+			Host:        "git.corp.com",
+			OwnerFilter: "platform/core",
+			APIBaseURL:  "https://git.corp.com/api/v3",
+			TokenRef:    "$CORP_CORE_TOKEN",
+		},
+	}
+
+	// Persistence round-trip.
+	if err := Save(path, cfg); err != nil {
+		t.Fatalf("Save with GitPRHosts: %v", err)
+	}
+	loaded := Load(path)
+	if len(loaded.GitPRHosts) != len(cfg.GitPRHosts) {
+		t.Fatalf("loaded len(GitPRHosts) = %d, want %d", len(loaded.GitPRHosts), len(cfg.GitPRHosts))
+	}
+
+	tests := []struct {
+		name      string
+		host      string
+		hostAlias string
+		owner     string
+		wantID    string
+		wantOK    bool
+	}{
+		{
+			name:      "owner+alias beats owner+host, alias, and host",
+			host:      "github.com",
+			hostAlias: "gh-personal",
+			owner:     "banmashushu",
+			wantID:    "gh-owner-alias",
+			wantOK:    true,
+		},
+		{
+			name:      "owner+host beats unrelated alias and generic host",
+			host:      "github.com",
+			hostAlias: "gh-other-alias",
+			owner:     "BANMASHUSHU",
+			wantID:    "gh-owner-host",
+			wantOK:    true,
+		},
+		{
+			name:      "owner+host beats generic host when alias matches canonical",
+			host:      "github.com",
+			hostAlias: "github.com",
+			owner:     "chowbus",
+			wantID:    "gh-work",
+			wantOK:    true,
+		},
+		{
+			name:      "alias without owner filter beats generic host for different owner",
+			host:      "github.com",
+			hostAlias: "gh-personal",
+			owner:     "other-org",
+			wantID:    "gh-alias-only",
+			wantOK:    true,
+		},
+		{
+			name:      "alias without owner filter matches when owner is empty",
+			host:      "github.com",
+			hostAlias: "GH-PERSONAL",
+			owner:     "",
+			wantID:    "gh-alias-only",
+			wantOK:    true,
+		},
+		{
+			name:      "falls back to generic host when owner and alias do not match",
+			host:      "github.com",
+			hostAlias: "gh-unconfigured",
+			owner:     "someone-else",
+			wantID:    "gh-generic",
+			wantOK:    true,
+		},
+		{
+			name:      "nested group exact match beats top-level group prefix",
+			host:      "git.corp.com",
+			hostAlias: "",
+			owner:     "platform/core",
+			wantID:    "ghe-corp-subgroup",
+			wantOK:    true,
+		},
+		{
+			name:      "top-level group prefix matches subgroup when no exact subgroup rule exists",
+			host:      "git.corp.com",
+			hostAlias: "",
+			owner:     "platform/payments",
+			wantID:    "ghe-corp-group",
+			wantOK:    true,
+		},
+		{
+			name:      "group prefix does not match partial string without slash",
+			host:      "git.corp.com",
+			hostAlias: "",
+			owner:     "platform-extra",
+			wantOK:    false,
+		},
+		{
+			name:      "unknown host returns false",
+			host:      "gitlab.com",
+			hostAlias: "",
+			owner:     "banmashushu",
+			wantOK:    false,
+		},
+		{
+			name:      "empty host and alias returns false",
+			host:      "",
+			hostAlias: "",
+			owner:     "banmashushu",
+			wantOK:    false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := loaded.MatchPRHost(tc.host, tc.hostAlias, tc.owner)
+			if ok != tc.wantOK {
+				t.Fatalf("MatchPRHost(%q, %q, %q) ok=%v (got %+v), want ok=%v", tc.host, tc.hostAlias, tc.owner, ok, got, tc.wantOK)
+			}
+			if ok && got.ID != tc.wantID {
+				t.Fatalf("MatchPRHost(%q, %q, %q) ID=%q, want %q", tc.host, tc.hostAlias, tc.owner, got.ID, tc.wantID)
+			}
+		})
+	}
+
+	// Verify APIBaseURL and TokenRef survived round-trip.
+	corp, ok := loaded.MatchPRHost("git.corp.com", "", "platform/core")
+	if !ok || corp.APIBaseURL != "https://git.corp.com/api/v3" || corp.TokenRef != "$CORP_CORE_TOKEN" {
+		t.Fatalf("unexpected corp PRHostConfig after reload: %+v", corp)
+	}
+}

@@ -13,6 +13,7 @@ import (
 
 	"gode/internal/config"
 	"gode/internal/git"
+	"gode/internal/pr"
 	"gode/internal/theme"
 )
 
@@ -723,6 +724,21 @@ func (a *App) branchContextMenu(c *ui.Context, m *ui.Menu, info git.BranchInfo, 
 			done()
 			a.openGitSetUpstreamModal(target, info.Upstream)
 		}
+		bPR := a.findCachedPRForBranch(target)
+		hasOpenPR := bPR != nil && (bPR.State == pr.StateOpen || bPR.State == pr.StateDraft)
+		if bPR != nil {
+			prCopy := *bPR
+			if m.Item(fmt.Sprintf(a.tr("查看关联 PR #%d", "View Pull Request #%d"), prCopy.Number)).Chosen() {
+				done()
+				a.openPRTab(prCopy.Number, &prCopy)
+			}
+		}
+		if !hasOpenPR {
+			if m.Item(a.tr("创建 Pull Request...", "Create Pull Request...")).Chosen() {
+				done()
+				a.openCreatePRModal(target)
+			}
+		}
 		if !isCur {
 			m.Separator()
 			if m.Item(fmt.Sprintf(a.tr("合并到 '%s' (Merge)", "Merge into '%s'"), curLabel)).Chosen() {
@@ -795,6 +811,13 @@ func (a *App) branchContextMenu(c *ui.Context, m *ui.Menu, info git.BranchInfo, 
 	}
 	if m.Item(a.tr("基于此分支新建工作树...", "New Worktree from Here...")).Chosen() {
 		a.openNewBranchFormFrom(target, true, shortName)
+	}
+	if bPR := a.findCachedPRForBranch(target); bPR != nil {
+		prCopy := *bPR
+		if m.Item(fmt.Sprintf(a.tr("查看关联 PR #%d", "View Pull Request #%d"), prCopy.Number)).Chosen() {
+			done()
+			a.openPRTab(prCopy.Number, &prCopy)
+		}
 	}
 	m.Separator()
 	if m.Item(fmt.Sprintf(a.tr("合并到 '%s' (Merge)", "Merge into '%s'"), curLabel)).Chosen() {
@@ -1593,6 +1616,22 @@ func (a *App) renderBranchPickerLeafRow(
 			lbl.TextColor(p.Text)
 		}
 
+		if bPR := a.findCachedPRForBranch(info.Name); bPR != nil {
+			prCol := p.Accent
+			if bPR.State == pr.StateMerged {
+				prCol = p.AIViolet
+			} else if bPR.State == pr.StateClosed {
+				prCol = p.Error
+			} else if bPR.State == pr.StateDraft || bPR.IsDraft {
+				prCol = p.TextMuted
+			}
+			ui.Row(c).Height(15).Padding(0, 4).Center().Radius(3.5).
+				Background(prCol.Alpha(0.14)).Shrink(0).
+				Tooltip(fmt.Sprintf("PR #%d: %s", bPR.Number, bPR.Title)).Children(func() {
+				ui.Textf(c, "#%d", bPR.Number).FontSize(9.5).Bold().TextColor(prCol).FontFeatures("tnum").SingleLine()
+			})
+		}
+
 		if inOtherWT {
 			ui.Row(c).Height(15).Padding(0, 4).Center().Radius(3.5).
 				Background(p.AIViolet.Alpha(0.14)).Shrink(0).
@@ -1958,6 +1997,25 @@ func (a *App) branchPickerActionPane(c *ui.Context, p theme.Palette, info git.Br
 						a.branchPickerOpen = false
 						a.openGitSetUpstreamModal(target, info.Upstream)
 					})
+					bPR := a.findCachedPRForBranch(target)
+					hasOpenPR := bPR != nil && (bPR.State == pr.StateOpen || bPR.State == pr.StateDraft)
+					if bPR != nil {
+						prCopy := *bPR
+						prIc := theme.IconPR
+						if prCopy.State == pr.StateMerged {
+							prIc = theme.IconPRMerge
+						}
+						actionItem("view-pr", prIc, fmt.Sprintf(a.tr("查看关联 PR #%d", "View Pull Request #%d"), prCopy.Number), false, func() {
+							a.branchPickerOpen = false
+							a.openPRTab(prCopy.Number, &prCopy)
+						})
+					}
+					if !hasOpenPR {
+						actionItem("create-pr", theme.IconPR, a.tr("创建 Pull Request...", "Create Pull Request..."), false, func() {
+							a.branchPickerOpen = false
+							a.openCreatePRModal(target)
+						})
+					}
 					actionItem("log", theme.IconHistory, a.tr("在 Git Log 中查看历史", "Show in Git Log"), false, func() {
 						a.showBranchInGitLog(target)
 					})
@@ -2024,6 +2082,17 @@ func (a *App) branchPickerActionPane(c *ui.Context, p theme.Palette, info git.Br
 					actionItem("log", theme.IconHistory, a.tr("在 Git Log 中查看历史", "Show in Git Log"), false, func() {
 						a.showBranchInGitLog(target)
 					})
+					if bPR := a.findCachedPRForBranch(target); bPR != nil {
+						prCopy := *bPR
+						prIc := theme.IconPR
+						if prCopy.State == pr.StateMerged {
+							prIc = theme.IconPRMerge
+						}
+						actionItem("view-remote-pr", prIc, fmt.Sprintf(a.tr("查看关联 PR #%d", "View Pull Request #%d"), prCopy.Number), false, func() {
+							a.branchPickerOpen = false
+							a.openPRTab(prCopy.Number, &prCopy)
+						})
+					}
 					sep()
 					favIc := theme.IconStar
 					favLbl := a.tr("收藏分支 (Add to Favorites)", "Add to Favorites")

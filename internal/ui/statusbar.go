@@ -15,6 +15,7 @@ import (
 	"gode/internal/keymap"
 	"gode/internal/lsp"
 	"gode/internal/plugins"
+	"gode/internal/pr"
 	"gode/internal/theme"
 )
 
@@ -109,6 +110,47 @@ func displayLanguageName(langID, relPath string) string {
 		}
 		return "Plain Text"
 	}
+}
+
+type lspIndicator struct {
+	label, tip string
+	dot        ui.Color
+	busy       bool
+}
+
+func lspStatusIndicator(p theme.Palette, name, status, progress string) lspIndicator {
+	// gopls keeps this $/progress item open until the workspace recovers,
+	// even while the server is ready. Match the title only, not file names.
+	title, _, _ := strings.Cut(progress, ":")
+	var loadError string
+	switch {
+	case strings.EqualFold(strings.TrimSpace(title), "Error loading workspace"):
+		loadError = progress
+	case status == "error: workspace load failed": // window/showMessage fallback
+		loadError = status
+	}
+	if loadError != "" {
+		return lspIndicator{
+			label: name + tr(" · 加载失败", " · Load failed"),
+			tip:   name + " · " + loadError,
+			dot:   p.Error,
+		}
+	}
+
+	ind := lspIndicator{label: name, tip: name + " · " + status, dot: p.TextDim}
+	switch {
+	case strings.HasPrefix(status, "error"), strings.HasPrefix(status, "unavailable"),
+		strings.HasPrefix(status, "failed"), strings.HasPrefix(status, "not installed"), status == "disconnected":
+		ind.dot = p.Error
+	case progress != "":
+		ind.busy = true
+		ind.tip += " (" + progress + ")"
+	case strings.HasPrefix(status, "start"), strings.HasPrefix(status, "index"):
+		ind.busy = true
+	case strings.HasPrefix(status, "ready"), status == "connected":
+		ind.dot = p.Success
+	}
+	return ind
 }
 
 // statusBarView renders a roomy 36px recessed bottom status bar on FrameBg:
@@ -473,19 +515,6 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					if isGopls && !isMissing && !instRun && !isHibernated {
 						a.refreshGoplsRSSAsync()
 					}
-					lspBusy := instRun || strings.Contains(lspStat, "start") || strings.Contains(lspStat, "index") || lspProgress != ""
-					lspDot := p.TextDim
-					if instRun {
-						lspDot = p.Accent
-					} else if isHibernated {
-						lspDot = p.TextDim
-					} else if strings.Contains(lspStat, "ready") || strings.Contains(lspStat, "connected") {
-						lspDot = p.Success
-					} else if lspBusy {
-						lspDot = p.Warning
-					} else if strings.Contains(lspStat, "err") || strings.Contains(lspStat, "fail") || strings.Contains(lspStat, "unavailable") || isMissing {
-						lspDot = p.Error
-					}
 					rssText := ""
 					if isGopls && !isHibernated && a.goplsRSSBytes > 0 {
 						rssText = lsp.FormatBytesShort(a.goplsRSSBytes)
@@ -494,15 +523,20 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					if isGopls && a.eng != nil {
 						scopedDirs = a.cfg.ScopedDirsForWorkspace(a.eng.RootDir())
 					}
-					lspTip := fmt.Sprintf("%s · %s", lspName, lspStat)
-					if instRun {
-						lspTip = fmt.Sprintf(a.tr("正在安装 %s：%s", "Installing %s: %s"), lspName, instMsg)
-					} else if isHibernated {
-						lspTip = fmt.Sprintf(a.tr("%s · 已休眠 (0 MB)\n后台窗口空闲后已自动释放内存，聚焦编辑或右键可从磁盘缓存快速唤醒", "%s · Hibernated (0 MB)\nMemory released while unfocused; focus or right-click to wake quickly from disk cache"), lspName)
-					} else if lspProgress != "" {
-						lspTip = fmt.Sprintf("%s · %s (%s)", lspName, lspStat, lspProgress)
-					} else if isMissing && canInstall {
-						lspTip = fmt.Sprintf(a.tr("%s 未安装 · 点击打开设置一键安装（或右键直接安装）", "%s not installed · Click to open settings or right-click to install"), lspName)
+					var ind lspIndicator
+					switch {
+					case instRun:
+						ind.busy = true
+						ind.label = a.tr("安装 ", "Installing ") + lspName + "…"
+						ind.tip = fmt.Sprintf(a.tr("正在安装 %s：%s", "Installing %s: %s"), lspName, instMsg)
+					case isHibernated:
+						ind.label, ind.dot = lspName, p.TextDim
+						ind.tip = fmt.Sprintf(a.tr("%s · 已休眠 (0 MB)\n后台窗口空闲后已自动释放内存，聚焦编辑或右键可从磁盘缓存快速唤醒", "%s · Hibernated (0 MB)\nMemory released while unfocused; focus or right-click to wake quickly from disk cache"), lspName)
+					case isMissing && canInstall:
+						ind.label, ind.dot = lspName+a.tr(" · 未安装", " · Missing"), p.Error
+						ind.tip = fmt.Sprintf(a.tr("%s 未安装 · 点击打开设置一键安装（或右键直接安装）", "%s not installed · Click to open settings or right-click to install"), lspName)
+					default:
+						ind = lspStatusIndicator(p, lspName, lspStat, lspProgress)
 					}
 					if isGopls && !isHibernated {
 						var extra []string
@@ -529,27 +563,21 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 						if len(scopedDirs) > 0 {
 							extra = append(extra, a.tr("聚焦目录: ", "Scope: ")+strings.Join(scopedDirs, ", "))
 						}
-						lspTip += "\n" + strings.Join(extra, " · ") + "\n" + a.tr("左键打开设置 · 右键休眠 / 重启 / 切换内存档位或聚焦目录", "Click for settings · Right-click to hibernate, restart, change limit, or scope dirs")
+						ind.tip += "\n" + strings.Join(extra, " · ") + "\n" + a.tr("左键打开设置 · 右键休眠 / 重启 / 切换内存档位或聚焦目录", "Click for settings · Right-click to hibernate, restart, change limit, or scope dirs")
 					}
 					lspBtn := ui.Row(c.Key("sb-lsp")).Height(26).Padding(0, 7).Gap(5).AlignItems(ui.Center).
 						Shrink(0).Radius(5).Cursor(ui.CursorPointer).Transition(theme.HoverTransition()).
-						Tooltip(lspTip)
+						Tooltip(ind.tip)
 					if lspBtn.Hovered() {
 						lspBtn.Background(p.Hover)
 					}
 					lspBtn.Children(func() {
-						if lspBusy {
+						if ind.busy {
 							wincSpinner(c, 13, p.Accent)
 						} else {
-							ui.Box(c).Width(7).Height(7).Radius(3.5).Shrink(0).Background(lspDot)
+							ui.Box(c).Width(7).Height(7).Radius(3.5).Shrink(0).Background(ind.dot)
 						}
-						label := lspName
-						if instRun {
-							label = a.tr("安装 ", "Installing ") + lspName + "…"
-						} else if isMissing && canInstall {
-							label = lspName + a.tr(" · 未安装", " · Missing")
-						}
-						ui.Text(c, label).FontSize(12.5).TextColor(p.TextMuted).SingleLine()
+						ui.Text(c, ind.label).FontSize(12.5).TextColor(p.TextMuted).SingleLine()
 						if !instRun && !isMissing {
 							if isHibernated {
 								ui.Text(c, a.tr("· 已休眠", "· Hibernated")).FontSize(11.5).TextColor(p.TextDim).SingleLine()
@@ -781,6 +809,7 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 
 			// Git Branch chip (matching Winc `🌿 branch ⌄`, roomy single-line)
 			if a.cfg.ModuleEnabled("git") && a.gitStatus.IsRepo && a.gitStatus.Branch != "" {
+				curPR := a.findCachedPRForBranch(a.gitStatus.Branch)
 				brTip := a.tr("切换 Git 分支 / 拉取 / 推送", "Switch Git Branch / Pull / Push")
 				if multiRoot {
 					brTip = fmt.Sprintf("%s · %s", filepath.Base(a.activeGitRootDir()), brTip)
@@ -836,6 +865,21 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 						a.openGitReflogModal()
 					}
 					m.Separator()
+					if curPR != nil {
+						prItem := *curPR
+						if m.Item(fmt.Sprintf(a.tr("打开当前分支 PR (#%d)", "Open Current Branch PR (#%d)"), prItem.Number)).Chosen() {
+							a.openPRTab(prItem.Number, &prItem)
+						}
+					} else {
+						curBr := a.gitStatus.Branch
+						if m.Item(a.tr("为当前分支创建 Pull Request...", "Create Pull Request for Current Branch...")).Chosen() {
+							a.openCreatePRModal(curBr)
+						}
+					}
+					if m.Item(a.tr("打开 Pull Requests 列表", "Open Pull Requests")).Chosen() {
+						a.openPRSidebar()
+					}
+					m.Separator()
 					if m.Item(a.tr("打开全宽 Git Log 提交历史", "Open Git Log History")).Chosen() {
 						a.openGitLogPanel()
 					}
@@ -845,6 +889,44 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				})
 				if brBtn.Clicked() {
 					a.openBranchPickerAt("statusbar")
+				}
+
+				if curPR != nil {
+					prCopy := *curPR
+					prIcon := theme.IconPR
+					prCol := p.GitAdd
+					if prCopy.State == pr.StateMerged {
+						prIcon = theme.IconPRMerge
+						prCol = p.AIViolet
+					} else if prCopy.State == pr.StateClosed {
+						prCol = p.Error
+					} else if prCopy.State == pr.StateDraft || prCopy.IsDraft {
+						prCol = p.TextMuted
+					}
+					prTip := fmt.Sprintf(a.tr("PR #%d: %s（点击打开 PR 面板）", "PR #%d: %s (click to open PR)"), prCopy.Number, prCopy.Title)
+					prChip := ui.Row(c.Key("sb-pr-chip")).Height(24).Padding(0, 6).Gap(4).AlignItems(ui.Center).
+						Shrink(0).Radius(5).Background(prCol.Alpha(0.11)).BorderWidth(1).BorderColor(prCol.Alpha(0.24)).
+						Cursor(ui.CursorPointer).Transition(theme.HoverTransition()).Tooltip(prTip)
+					if prChip.Hovered() {
+						prChip.Background(prCol.Alpha(0.20))
+					}
+					prChip.Children(func() {
+						theme.DrawIcon(c, prIcon, 12, prCol)
+						ui.Textf(c, "#%d", prCopy.Number).FontSize(11.5).Bold().TextColor(prCol).FontFeatures("tnum").SingleLine()
+						if prCopy.ChecksSummary.Total > 0 {
+							switch {
+							case prCopy.ChecksSummary.Fail > 0:
+								ui.Textf(c, "✗ %d", prCopy.ChecksSummary.Fail).FontSize(10.5).Bold().TextColor(p.Error).FontFeatures("tnum").SingleLine()
+							case prCopy.ChecksSummary.Pending > 0:
+								ui.Text(c, "◔").FontSize(10.5).Bold().TextColor(p.Warning).SingleLine()
+							case prCopy.ChecksSummary.Pass > 0:
+								ui.Text(c, "✓").FontSize(10.5).Bold().TextColor(p.GitAdd).SingleLine()
+							}
+						}
+					})
+					if prChip.Clicked() {
+						a.openPRTab(prCopy.Number, &prCopy)
+					}
 				}
 			}
 

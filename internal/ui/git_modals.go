@@ -399,8 +399,18 @@ func (a *App) pushCurrentBranchQuick() {
 		return
 	}
 	repo := a.gitRepo
+	pushedBranch := strings.TrimSpace(a.gitStatus.Branch)
+	hasWin := a.win != nil
 	a.runGitOp("Git Push", func(ctx context.Context) error {
-		return repo.PushSmart(ctx)
+		err := repo.PushSmart(ctx)
+		if err == nil {
+			if !hasWin {
+				a.onGitBranchPushedForPR(pushedBranch)
+			} else {
+				a.postUI(func() { a.onGitBranchPushedForPR(pushedBranch) })
+			}
+		}
+		return err
 	})
 }
 
@@ -679,10 +689,26 @@ func (a *App) gitPushPreviewModal(c *ui.Context, p theme.Palette) {
 		} else if prev.Branch != "" {
 			label = a.tr("推送 ", "Push ") + prev.Branch
 		}
+		pushedBranch := strings.TrimSpace(opts.Branch)
+		if pushedBranch == "" {
+			pushedBranch = strings.TrimSpace(prev.Branch)
+		}
+		if pushedBranch == "" {
+			pushedBranch = curBr
+		}
 		a.gitPushModalOpen = false
 		repo := a.gitRepo
+		hasWin := a.win != nil
 		a.runGitOp(label, func(ctx context.Context) error {
-			return repo.PushWithOptions(ctx, opts)
+			err := repo.PushWithOptions(ctx, opts)
+			if err == nil {
+				if !hasWin {
+					a.onGitBranchPushedForPR(pushedBranch)
+				} else {
+					a.postUI(func() { a.onGitBranchPushedForPR(pushedBranch) })
+				}
+			}
+			return err
 		})
 	}
 

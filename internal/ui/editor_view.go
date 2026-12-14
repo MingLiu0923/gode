@@ -139,6 +139,8 @@ func (a *App) editorIslandCard(c *ui.Context, p theme.Palette, tab *editorTab) {
 			a.diffTabView(c, p, dt)
 		} else if pt := a.activePluginTab(); pt != nil {
 			a.pluginDocTabView(c, p, pt)
+		} else if prt := a.activePRTab(); prt != nil {
+			a.prTabView(c, p, prt)
 		} else if tab == nil {
 			a.welcomeEmptyView(c, p)
 		} else if a.page == 0 {

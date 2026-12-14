@@ -135,6 +135,9 @@ func (a *App) mcpPermissionModal(c *ui.Context, p theme.Palette) {
 	case "exec":
 		riskLabel = "运行命令"
 		riskCol = p.Error
+	case "pr_review":
+		riskLabel = "PR 审批与评论"
+		riskCol = p.AIViolet
 	}
 
 	open := true
@@ -168,16 +171,30 @@ func (a *App) mcpPermissionModal(c *ui.Context, p theme.Palette) {
 					})
 				})
 
-				ui.Text(c, "只读查询工具（搜索、阅读、LSP、Git 状态）会自动静默放行；写入、调试或执行类工具需经您确认。").
-					FontSize(11).TextColor(p.TextDim)
+				descText := "只读查询工具（搜索、阅读、LSP、Git 状态）会自动静默放行；写入、调试或执行类工具需经您确认。"
+				if perm.Risk == "pr_review" {
+					descText = "此操作将以您的 GitHub 账号发送 PR 审批或评论，必须由您逐次人工确认（不支持自动放行）。"
+				}
+				ui.Text(c, descText).FontSize(11).TextColor(p.TextDim)
 
-				// Visual Diff preview for editor_edit, formatted JSON for other tools
+				// Visual Diff preview for editor_edit, human-readable PR card for pr_review, formatted JSON otherwise
 				var editPreview struct {
 					Path    string `json:"path"`
 					OldText string `json:"old_text"`
 					NewText string `json:"new_text"`
 				}
 				isEditDiff := perm.Tool == "editor_edit" && json.Unmarshal([]byte(perm.ArgsJSON), &editPreview) == nil && (editPreview.OldText != "" || editPreview.NewText != "")
+
+				var prPreview struct {
+					PRNumber  int    `json:"pr_number"`
+					Event     string `json:"event"`
+					Path      string `json:"path"`
+					Line      int    `json:"line"`
+					Side      string `json:"side"`
+					Body      string `json:"body"`
+					AsPending *bool  `json:"as_pending"`
+				}
+				isPRPreview := perm.Risk == "pr_review" && json.Unmarshal([]byte(perm.ArgsJSON), &prPreview) == nil && prPreview.PRNumber > 0
 
 				prettyArgs := prettyPrintJSON(perm.ArgsJSON)
 				ui.Column(c).Grow(1).FillWidth().Background(p.CardBg).Radius(theme.RadiusTab).
@@ -187,11 +204,13 @@ func (a *App) mcpPermissionModal(c *ui.Context, p theme.Palette) {
 						hdr := "调用参数 (Arguments JSON)"
 						if isEditDiff {
 							hdr = "代码改动预览 (Diff Preview · " + editPreview.Path + ")"
+						} else if isPRPreview {
+							hdr = fmt.Sprintf("GitHub PR #%d 操作预览", prPreview.PRNumber)
 						}
 						ui.Text(c, hdr).FontSize(10.5).Bold().TextColor(p.TextDim)
 					})
 					ui.Scroll(c).Grow(1).FillWidth().Children(func() {
-						ui.Column(c).Padding(8, 10).Gap(2).Children(func() {
+						ui.Column(c).Padding(8, 10).Gap(4).Children(func() {
 							if isEditDiff {
 								if editPreview.OldText != "" {
 									for i, l := range strings.Split(editPreview.OldText, "\n") {
@@ -207,6 +226,40 @@ func (a *App) mcpPermissionModal(c *ui.Context, p theme.Palette) {
 										})
 									}
 								}
+							} else if isPRPreview {
+								ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+									ui.Textf(c, "PR #%d", prPreview.PRNumber).FontSize(12).Bold().TextColor(p.Accent)
+									if ev := strings.ToUpper(strings.TrimSpace(prPreview.Event)); ev != "" {
+										evCol := p.Accent
+										if ev == "APPROVE" {
+											evCol = p.GitAdd
+										} else if ev == "REQUEST_CHANGES" {
+											evCol = p.Error
+										}
+										ui.Row(c).Height(19).Padding(0, 7).Center().Radius(4).Background(evCol.Alpha(0.16)).Children(func() {
+											ui.Text(c, ev).FontSize(10.5).Bold().TextColor(evCol).SingleLine()
+										})
+									}
+									if prPreview.Path != "" {
+										loc := prPreview.Path
+										if prPreview.Line > 0 {
+											loc = fmt.Sprintf("%s:%d", prPreview.Path, prPreview.Line)
+										}
+										ui.Text(c, loc).FontSize(11).TextColor(p.TextMuted).SingleLine()
+									}
+									if perm.Tool == "pr_add_inline_comment" {
+										pend := prPreview.AsPending == nil || *prPreview.AsPending
+										if pend {
+											ui.Row(c).Height(19).Padding(0, 7).Center().Radius(4).Background(p.Warning.Alpha(0.16)).Children(func() {
+												ui.Text(c, "Pending 草稿").FontSize(10).Bold().TextColor(p.Warning).SingleLine()
+											})
+										}
+									}
+								})
+								if strings.TrimSpace(prPreview.Body) != "" {
+									ui.Box(c).FillWidth().Height(1).Background(p.Border)
+									ui.Text(c, prPreview.Body).FontSize(11.5).TextColor(p.Text).Wrap().LineHeight(1.4)
+								}
 							} else {
 								ui.Text(c, prettyArgs).FontSize(11.5).TextColor(p.Text)
 							}
@@ -215,7 +268,7 @@ func (a *App) mcpPermissionModal(c *ui.Context, p theme.Palette) {
 				})
 			})
 
-			// Footer action buttons (Deny / Allow Once / Allow This Tool / Allow All Session)
+			// Footer action buttons (PR review actions ALWAYS require per-action confirmation)
 			ui.Row(c).Height(52).Padding(0, 16).Gap(8).AlignItems(ui.Center).Background(p.GroupBg).
 				BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
 				if wincDangerBtn(c, p, "perm-deny", "拒绝 (Deny)") {
@@ -223,17 +276,24 @@ func (a *App) mcpPermissionModal(c *ui.Context, p theme.Palette) {
 					a.statusMsg = "已拒绝 MCP 调用: " + perm.Tool
 				}
 				ui.Box(c).Grow(1)
-				if wincPillBtn(c, p, "perm-once", "仅允许本次", false) {
-					a.eng.ResolvePermission(perm.ID, "allow_once")
-					a.statusMsg = "已放行本次 MCP 调用: " + perm.Tool
-				}
-				if wincPillBtn(c, p, "perm-tool", "允许此类工具", false) {
-					a.eng.ResolvePermission(perm.ID, "allow_tool")
-					a.statusMsg = "已在本会话允许工具: " + perm.Tool
-				}
-				if wincPillBtn(c, p, "perm-session", "全部允许", true) {
-					a.eng.ResolvePermission(perm.ID, "allow_session")
-					a.statusMsg = "已授权本次会话所有 MCP 调用"
+				if perm.Risk == "pr_review" {
+					if wincPillBtn(c, p, "perm-once", "确认发送本次 PR 操作", true) {
+						a.eng.ResolvePermission(perm.ID, "allow_once")
+						a.statusMsg = "已确认发送 PR 操作: " + perm.Tool
+					}
+				} else {
+					if wincPillBtn(c, p, "perm-once", "仅允许本次", false) {
+						a.eng.ResolvePermission(perm.ID, "allow_once")
+						a.statusMsg = "已放行本次 MCP 调用: " + perm.Tool
+					}
+					if wincPillBtn(c, p, "perm-tool", "允许此类工具", false) {
+						a.eng.ResolvePermission(perm.ID, "allow_tool")
+						a.statusMsg = "已在本会话允许工具: " + perm.Tool
+					}
+					if wincPillBtn(c, p, "perm-session", "全部允许", true) {
+						a.eng.ResolvePermission(perm.ID, "allow_session")
+						a.statusMsg = "已授权本次会话所有 MCP 调用"
+					}
 				}
 			})
 		})
