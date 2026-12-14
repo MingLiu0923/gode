@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -289,6 +290,9 @@ func (e *Engine) clearAgentFileState(cleanAbs string) {
 	e.mu.Lock()
 	delete(e.aiEdited, cleanAbs)
 	delete(e.aiBaselines, cleanAbs)
+	if doc := e.docs[cleanAbs]; doc != nil {
+		doc.agentDiff = nil
+	}
 	e.mu.Unlock()
 }
 
@@ -389,9 +393,16 @@ func (e *Engine) AgentBaselineContent(absPath string) (string, bool) {
 	return "", false
 }
 
-// AgentFileHunks computes ordered diff hunks between the pre-AI snapshot baseline
-// and the current content of absPath.
-func (e *Engine) AgentFileHunks(absPath string) []AgentHunk {
+// One immutable result per open document. Accepting a hunk replaces the
+// baseline without changing the live buffer version.
+type agentDiff struct {
+	baseline             *FileSnapshot
+	version, diskVersion uint64
+	hunks                []AgentHunk
+	ranges               [][2]int
+}
+
+func (e *Engine) agentFileDiff(absPath string, allowDisk bool) *agentDiff {
 	clean := filepath.Clean(absPath)
 	e.mu.RLock()
 	if !e.aiEdited[clean] {
@@ -400,25 +411,74 @@ func (e *Engine) AgentFileHunks(absPath string) []AgentHunk {
 	}
 	snap := e.aiBaselines[clean]
 	doc := e.docs[clean]
+	var cached *agentDiff
+	if doc != nil {
+		cached = doc.agentDiff
+	}
 	e.mu.RUnlock()
 
-	var oldText, newText string
-	if snap != nil {
-		oldText = snap.PreContent
-	} else if doc != nil && doc.Original != nil {
-		oldText = doc.Original.String()
-	} else {
+	// Closed files have no reliable content version. Never cache disk reads.
+	if doc == nil {
+		if allowDisk && snap != nil {
+			if data, err := os.ReadFile(clean); err == nil {
+				return &agentDiff{hunks: computeAgentHunks(snap.PreContent, string(data))}
+			}
+		}
 		return nil
 	}
 
-	if doc != nil {
-		newText = doc.Buffer.String()
-	} else if data, err := os.ReadFile(clean); err == nil {
-		newText = string(data)
+	current := doc.Buffer.Snapshot()
+	var disk editor.Snapshot
+	if snap == nil {
+		if doc.Original == nil {
+			return nil
+		}
+		disk = doc.Original.Snapshot()
+	}
+	if cached != nil && cached.baseline == snap && cached.version == current.Version() && cached.diskVersion == disk.Version() {
+		return cached
+	}
+
+	var oldText string
+	if snap != nil {
+		oldText = snap.PreContent
 	} else {
+		oldText = disk.String()
+	}
+	newText := current.String()
+	d := &agentDiff{baseline: snap, version: current.Version(), diskVersion: disk.Version()}
+	d.hunks = computeAgentHunks(oldText, newText)
+	// The gutter treats an empty buffer as one blank row. Hunk actions
+	// treat it as zero lines so inserting/reverting text remains lossless.
+	if oldText == "" || newText == "" {
+		d.ranges = diffChangedNewLineSpans(strings.Split(oldText, "\n"), strings.Split(newText, "\n"))
+	} else {
+		d.ranges = agentHunkRanges(d.hunks)
+	}
+
+	// Do the expensive work outside the engine lock. A competing refresh,
+	// close or acceptance must not be overwritten by this result.
+	e.mu.Lock()
+	if e.docs[clean] == doc && e.aiEdited[clean] && e.aiBaselines[clean] == snap && doc.agentDiff == cached {
+		doc.agentDiff = d
+	}
+	e.mu.Unlock()
+	return d
+}
+
+// AgentFileHunks returns caller-owned ordered diff hunks between the pre-AI
+// snapshot baseline and the current content of absPath.
+func (e *Engine) AgentFileHunks(absPath string) []AgentHunk {
+	d := e.agentFileDiff(absPath, true)
+	if d == nil {
 		return nil
 	}
-	return computeAgentHunks(oldText, newText)
+	hunks := slices.Clone(d.hunks)
+	for i := range hunks {
+		hunks[i].OldLines = slices.Clone(hunks[i].OldLines)
+		hunks[i].NewLines = slices.Clone(hunks[i].NewLines)
+	}
+	return hunks
 }
 
 // AgentEditedReviews returns rich review summaries (with +N/-M line counts and hunks)
@@ -474,7 +534,10 @@ func (e *Engine) AcceptAgentHunk(absPath string, hunkIndex int) error {
 		e.aiBaselines = make(map[string]*FileSnapshot)
 	}
 	if snap := e.aiBaselines[clean]; snap != nil {
-		snap.PreContent = newBaseline
+		// Readers may still be computing a diff against the previous snapshot.
+		updated := *snap
+		updated.PreContent = newBaseline
+		e.aiBaselines[clean] = &updated
 	} else {
 		e.aiBaselines[clean] = &FileSnapshot{
 			AbsPath:       clean,
@@ -556,9 +619,10 @@ func computeAgentHunks(oldText, newText string) []AgentHunk {
 	if oldText == newText {
 		return nil
 	}
-	oldLines := splitLinesPreserveEmpty(oldText)
-	newLines := splitLinesPreserveEmpty(newText)
+	return computeAgentLineHunks(splitLinesPreserveEmpty(oldText), splitLinesPreserveEmpty(newText))
+}
 
+func computeAgentLineHunks(oldLines, newLines []string) []AgentHunk {
 	pre := 0
 	for pre < len(oldLines) && pre < len(newLines) && oldLines[pre] == newLines[pre] {
 		pre++
