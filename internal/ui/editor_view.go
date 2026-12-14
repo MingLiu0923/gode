@@ -746,6 +746,7 @@ func (a *App) editorPaneWithDebug(c *ui.Context, p theme.Palette, tab *editorTab
 		return
 	}
 
+	a.loadHeadDiffBase(tab)
 	st := tab.editor
 	a.applyEditorSettings(st, p, tab.doc.AbsPath)
 	st.ReadOnly = tab.doc.ExternalReadOnly
@@ -3700,6 +3701,7 @@ func (a *App) splitEditorPane(c *ui.Context, p theme.Palette) {
 		a.splitOpenOrder = append(a.splitOpenOrder, a.splitAbs)
 	}
 
+	a.loadHeadDiffBase(splitTab)
 	a.applyEditorSettings(st, p, splitTab.doc.AbsPath)
 	st.ReadOnly = splitTab.doc.ExternalReadOnly
 	st.DiffBase = splitTab.editor.DiffBase

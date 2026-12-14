@@ -12,7 +12,7 @@ import (
 	"gode/internal/engine"
 )
 
-func initTestGitRepo(t *testing.T, dir string) bool {
+func initTestGitRepo(t testing.TB, dir string) bool {
 	t.Helper()
 	if _, err := exec.LookPath("git"); err != nil {
 		return false

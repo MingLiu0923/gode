@@ -441,6 +441,8 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 		Content:              ui.View(a.view),
 	})
 	a.win = win
+	a.deferWorkspaceInit = false
+	a.updateWindowWorkspaceTitle()
 	registerWindowApp(win, a)
 	a.startWorkspaceSchedules()
 
