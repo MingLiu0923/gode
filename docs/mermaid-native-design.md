@@ -1,6 +1,6 @@
 # Gode 原生 Mermaid 接入技术方案
 
-2026-12-14 · 自动选择渲染器 · 基于 MyGo v0.11.1 · [打开示例](mermaid-native-examples.md)
+2026-12-14 · 自动选择渲染器 · 基于 MyGo v0.11.1 · [打开示例](mermaid-native-examples.md) · [后续图种接入方案](mermaid-native-expansion.md)
 
 **甘特图、流程图、时序图和思维导图已接入原生渲染。** 四种图共用源码定位、绘制、缩放、拖动和命中检测，各自保留时间、依赖、消息或层级语义。原生路径使用 Go 和 MyGo，离线工作，无需浏览器、Node.js 或 JavaScript 运行时。
 
