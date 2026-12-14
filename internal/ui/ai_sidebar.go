@@ -42,6 +42,7 @@ type aiStreamScroll struct {
 }
 
 type aiUIState struct {
+	contextLoad *pluginContextLoad
 	show        bool
 	width       float32
 	dragging    bool
@@ -195,6 +196,7 @@ func (a *App) syncAIBackends() {
 }
 
 func (a *App) resetAIForWorkspaceSwitch() {
+	a.ai.contextLoad = nil
 	if a.ai.mgr != nil {
 		if a.ai.activeID != "" {
 			a.ai.mgr.Cancel(a.ai.activeID)
@@ -995,6 +997,9 @@ func (a *App) attachAIImageFile(path string) bool {
 }
 
 func (a *App) submitAIComposer() {
+	if a.ai.contextLoad != nil {
+		return
+	}
 	if a.ai.mgr == nil {
 		return
 	}
@@ -1817,6 +1822,7 @@ func (a *App) ensureAIMarkdownOptions(c *ui.Context, p theme.Palette) *markdown.
 	}
 	if a.ai.mdThemeSig != sig {
 		a.ai.mdOpts.Theme = buildMarkdownTheme(p, 12.5)
+		a.enableMermaid(a.ai.mdOpts, p)
 		a.ai.mdThemeSig = sig
 	}
 	return a.ai.mdOpts
@@ -2964,6 +2970,13 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 		BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
 		ui.Column(c.Key("ai-composer-card")).FillWidth().Radius(theme.RadiusBar).Background(p.GroupBg).
 			BorderWidth(1).BorderColor(p.Border).Padding(6, 8).Gap(5).Children(func() {
+			if load := a.ai.contextLoad; load != nil {
+				if load.session != a.ai.activeID {
+					a.ai.contextLoad = nil
+				} else {
+					a.pluginContextProgress(c, p, load)
+				}
+			}
 			// Context chips row (removable)
 			if len(a.ai.attachments) > 0 {
 				ui.Row(c).FillWidth().Wrap().Gap(4).Children(func() {
@@ -3378,7 +3391,7 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 						a.statusMsg = a.tr("已停止当前 AI 任务", "Stopped AI task")
 					}
 				} else {
-					canSend := strings.TrimSpace(a.ai.input) != "" || len(a.ai.attachments) > 0
+					canSend := a.ai.contextLoad == nil && (strings.TrimSpace(a.ai.input) != "" || len(a.ai.attachments) > 0)
 					sendBtn := ui.Row(c.Key("ai-send-btn")).Height(22).Padding(0, 10).Center().Shrink(0).
 						Radius(5).Cursor(ui.CursorPointer)
 					if canSend {

@@ -22,6 +22,9 @@ func (a *App) pluginDocTabView(c *ui.Context, p theme.Palette, pt *pluginDocTab)
 		return
 	}
 
+	if pt.stale && !pt.Loading {
+		a.openPluginDocument(pt.URI, true)
+	}
 	ui.Column(c.Key("pdoc-root:" + pt.Key)).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() {
 		if pt.Loading && pt.View == nil {
 			ui.Column(c).Grow(1).FillWidth().Center().Gap(8).Children(func() {
@@ -49,6 +52,14 @@ func (a *App) pluginDocTabView(c *ui.Context, p theme.Palette, pt *pluginDocTab)
 			return
 		}
 		doc := pt.View
+		if doc.Schedule != nil {
+			a.pluginScheduleView(c, p, pt)
+			return
+		}
+
+		if pt.Err != "" {
+			ui.Text(c, pt.Err).FontSize(11.5).TextColor(p.Error).Wrap()
+		}
 
 		// Header toolbar: kind badge + title + actions + TOC toggle + browser link
 		ui.Column(c).FillWidth().Shrink(0).Padding(10, 16, 10, 16).Gap(8).
@@ -319,8 +330,10 @@ func (a *App) ensurePluginMarkdownOptions(services ui.Services, p theme.Palette,
 	if pt.mdOpts.Theme == nil || pt.mdPalette != string(p.ID) || pt.mdDark != p.Dark || pt.mdFontSize != bodySize {
 		th := buildMarkdownTheme(p, bodySize)
 		pt.mdOpts.Theme = th
+		a.enableMermaid(pt.mdOpts, p)
 		if pt.cmOpts != nil {
 			pt.cmOpts.Theme = buildMarkdownTheme(p, max(11.5, bodySize-1))
+			a.enableMermaid(pt.cmOpts, p)
 		}
 		pt.mdPalette = string(p.ID)
 		pt.mdDark = p.Dark

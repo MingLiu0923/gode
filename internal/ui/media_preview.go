@@ -121,7 +121,7 @@ func isMediaPreviewFile(path string) bool {
 
 func isMarkdownFile(path string) bool {
 	switch strings.ToLower(filepath.Ext(path)) {
-	case ".md", ".markdown", ".mdx":
+	case ".md", ".markdown", ".mdx", ".mmd", ".mermaid":
 		return true
 	default:
 		return false
@@ -996,6 +996,9 @@ func (a *App) markdownPreviewScroll(c *ui.Context, p theme.Palette, text string)
 }
 
 func (a *App) markdownPreviewView(c *ui.Context, p theme.Palette, text, absPath string) {
+	if isMermaidFile(absPath) {
+		text = mermaidMarkdown(text)
+	}
 	baseDir := ""
 	if absPath != "" {
 		baseDir = filepath.Dir(absPath)
@@ -1108,6 +1111,7 @@ func (a *App) ensureMarkdownOptions(services ui.Services, p theme.Palette, baseD
 
 	if ms.mdOpts.Theme == nil || ms.mdPaletteID != p.ID || ms.mdDark != p.Dark || ms.mdFontSize != bodySize {
 		ms.mdOpts.Theme = buildMarkdownTheme(p, bodySize)
+		a.enableMermaid(ms.mdOpts, p)
 		ms.mdPaletteID = p.ID
 		ms.mdDark = p.Dark
 		ms.mdFontSize = bodySize

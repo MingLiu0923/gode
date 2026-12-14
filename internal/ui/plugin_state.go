@@ -21,6 +21,7 @@ import (
 )
 
 type pluginDocTab struct {
+	stale      bool
 	Key        string
 	URI        string
 	PluginID   string
@@ -63,6 +64,7 @@ type pluginPromptFormState struct {
 }
 
 type pluginWorkflowModalState struct {
+	contextLoad       *pluginContextLoad
 	Open              bool
 	PluginID          string
 	Spec              *godeplugin.WorkflowLaunchSpec
@@ -400,6 +402,10 @@ func (a *App) openPluginDocument(uri string, refresh bool) {
 		a.plugins.tabs = append(a.plugins.tabs, pt)
 	}
 	a.activatePluginTab(pt.Key)
+	if pt.stale {
+		refresh = true
+		pt.stale = false
+	}
 
 	if pt.View != nil && !refresh && !pt.Loading {
 		return
@@ -627,6 +633,7 @@ func (a *App) executePluginAction(pluginID string, params godeplugin.ActionExecu
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
+		params.DeferContext = params.FormValues == nil
 		res, err := mgr.ExecuteAction(ctx, pluginID, params)
 		a.postUI(func() {
 			a.plugins.promptForm.Submitting = false
@@ -639,6 +646,21 @@ func (a *App) executePluginAction(pluginID string, params godeplugin.ActionExecu
 			}
 			a.plugins.promptForm.Open = false
 			a.handlePluginActionResult(pluginID, params.DocumentURI, res)
+			if res.ContextPending && params.DeferContext {
+				params.DeferContext = false
+				load := &pluginContextLoad{pluginID: pluginID, params: params}
+				switch {
+				case res.OpenWorkflowDialog != nil:
+					a.plugins.wfModal.contextLoad = load
+				case res.InvokeAI != nil && !res.InvokeAI.AutoSend:
+					load.forAI = true
+					load.session = a.ai.activeID
+					a.ai.contextLoad = load
+				default:
+					return
+				}
+				a.loadPluginContext(load)
+			}
 		})
 	}()
 }
@@ -662,6 +684,15 @@ func (a *App) handlePluginActionResult(pluginID, docURI string, res godeplugin.A
 	}
 	if res.OpenDocumentURI != "" {
 		a.openPluginDocument(res.OpenDocumentURI, false)
+	}
+	for _, prefix := range res.InvalidateDocumentPrefixes {
+		for _, pt := range a.plugins.tabs {
+			if pt.PluginID == pluginID && (pt.URI == prefix || strings.HasSuffix(prefix, "/") && strings.HasPrefix(pt.URI, prefix)) {
+				pt.stale = true
+				pt.loadSeq++
+				pt.Loading = false
+			}
+		}
 	}
 	if res.RefreshDocument && docURI != "" {
 		a.openPluginDocument(docURI, true)
@@ -910,7 +941,7 @@ func (a *App) openPluginWorkflowModal(pluginID string, spec *godeplugin.Workflow
 
 func (a *App) launchPluginWorkflow() {
 	m := &a.plugins.wfModal
-	if m.Spec == nil || a.eng == nil {
+	if m.Spec == nil || m.contextLoad != nil || a.eng == nil {
 		return
 	}
 	if a.plugins.wfRun.cancel != nil {
@@ -1061,6 +1092,8 @@ func mapPluginIcon(name string) theme.IconSpec {
 	switch strings.ToLower(strings.TrimSpace(name)) {
 	case "book", "doc", "docs", "page":
 		return theme.IconFile
+	case "calendar", "clock":
+		return theme.IconClock
 	case "issue", "checklist", "task":
 		return theme.IconCheck
 	case "folder", "space":

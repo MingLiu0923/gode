@@ -352,7 +352,9 @@ func TestDebugPanelM1WatchToolbarMuteAndSetVariableUI(t *testing.T) {
 		t.Fatalf("expected Watch section auto-expanded after 加入 Watch")
 	}
 
-	// Collapse / expand Watch toggle via header click.
+	// Adding the watch runs asynchronously. Render the confirmed engine
+	// state before the tester looks up the updated header in the last frame.
+	tt.Frame()
 	if err := tt.Click("Watch (1)"); err != nil {
 		t.Fatalf("Click Watch (1) collapse: %v", err)
 	}

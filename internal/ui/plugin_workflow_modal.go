@@ -38,6 +38,7 @@ func (a *App) pluginWorkflowModal(c *ui.Context, p theme.Palette) {
 					ui.Column(c).FillWidth().Padding(10, 12).Gap(6).Radius(theme.RadiusCard).
 						Background(p.GroupBg).BorderWidth(1).BorderColor(p.Border).Children(func() {
 						ui.Text(c, a.tr("1. 注入 AI 上下文", "1. AI Context Attachments")).FontSize(11.5).Bold().TextColor(p.Text)
+						a.pluginContextProgress(c, p, m.contextLoad)
 						for i, att := range spec.Attachments {
 							idx := i
 							checked := idx < len(m.SelectedAtt) && m.SelectedAtt[idx]
@@ -165,7 +166,9 @@ func (a *App) pluginWorkflowModal(c *ui.Context, p theme.Palette) {
 					m.Open = false
 				}
 				canStart := !(m.Mode == workflow.ModeNewBranch && m.DirtyCount > 0 && m.DirtyPolicy == workflow.DirtyPolicyFail)
-				if canStart {
+				if m.contextLoad != nil {
+					ui.Text(c, a.tr("请等待资料就绪", "Waiting for context")).FontSize(11).TextColor(p.TextMuted)
+				} else if canStart {
 					if wincPillBtn(c, p, "pwf-start-btn", a.tr("开始执行", "Start Workflow"), true) {
 						a.launchPluginWorkflow()
 					}
