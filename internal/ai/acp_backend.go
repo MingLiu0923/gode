@@ -42,11 +42,12 @@ type ACPProbeStatus struct {
 // JSON-RPC 2.0 stdio CLI (Antigravity `agy`, Cursor `cursor-agent`,
 // `codex-acp`, `opencode`, `gemini`, `goose`, custom `*-acp`, etc.).
 type ACPBackend struct {
-	Info           DiscoveredACP
-	GodeBinaryPath string
-	GatewayURL     string // live local HTTP MCP gateway URL
-	InternalToken  string // in-memory shared secret authenticating built-in sidebar callers
-	Broker         *ApprovalBroker
+	Info            DiscoveredACP
+	GodeBinaryPath  string
+	GatewayURL      string // live local HTTP MCP gateway URL
+	InternalToken   string // in-memory shared secret authenticating built-in sidebar callers
+	Broker          *ApprovalBroker
+	suggestionsOnly bool // isolated, read-only helper with no MCP or permission grants
 
 	mu                  sync.Mutex
 	procs               map[string]*acpSessionProc // keyed by Gode sessionID
@@ -468,6 +469,9 @@ func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*ac
 
 	gwURL, gwTok := b.gatewayConfig()
 	primaryMCP, primaryKind, stdioMCP := buildACPMCPServerCandidates(b.GodeBinaryPath, req, gwURL, gwTok)
+	if b.suggestionsOnly {
+		primaryMCP, primaryKind, stdioMCP = nil, "", nil
+	}
 	if req.requireMCPAttach && len(primaryMCP) == 0 {
 		client.close()
 		return nil, fmt.Errorf("%s requires an attached workspace MCP server", b.Info.Name)
@@ -553,11 +557,11 @@ func (b *ACPBackend) applyTurnConfig(ctx context.Context, proc *acpSessionProc, 
 
 	// 1. Mode / permission policy (adapted to the exact mode IDs advertised by this ACP server!).
 	desiredMode := acpModeForRequest(req.Mode, req.Approval, availModes)
-	if req.schedulePermission != "" {
+	if req.schedulePermission != "" || b.suggestionsOnly {
 		// ACP mode IDs are provider-specific. "plan" and "accept-edits" do
 		// not guarantee that native tools ask before modifying the workspace.
 		if !proc.supportsReadOnly && proc.readOnlyOptionID == "" {
-			return fmt.Errorf("%s does not advertise a read-only native mode for scheduled tasks", b.Info.Name)
+			return fmt.Errorf("%s does not advertise a read-only native mode", b.Info.Name)
 		}
 	} else if desiredMode != "" && desiredMode != proc.lastMode {
 		if err := proc.client.call(cfgCtx, "session/set_mode", map[string]any{
@@ -602,6 +606,8 @@ func (b *ACPBackend) applyTurnConfig(ctx context.Context, proc *acpSessionProc, 
 		if err == nil {
 			proc.lastModel = model
 			proc.currentModel = model
+		} else if b.suggestionsOnly && proc.currentModel != model {
+			return fmt.Errorf("%s could not select the requested model: %w", b.Info.Name, err)
 		}
 	}
 
@@ -642,9 +648,9 @@ func (b *ACPBackend) applyTurnConfig(ctx context.Context, proc *acpSessionProc, 
 			}
 		}
 	}
-	if req.schedulePermission != "" {
+	if req.schedulePermission != "" || b.suggestionsOnly {
 		// Apply this last, after model/collaboration settings that can alter
-		// agent defaults. Never send a scheduled prompt without a positive ACK.
+		// agent defaults. Require a positive ACK before sending the prompt.
 		method := "session/set_mode"
 		params := map[string]any{"sessionId": proc.acpSessionID, "modeId": "read-only"}
 		if !proc.supportsReadOnly {
@@ -654,7 +660,7 @@ func (b *ACPBackend) applyTurnConfig(ctx context.Context, proc *acpSessionProc, 
 			params = map[string]any{"sessionId": proc.acpSessionID, "configId": proc.readOnlyOptionID, "value": "read-only"}
 		}
 		if err := proc.client.call(cfgCtx, method, params, nil); err != nil {
-			return fmt.Errorf("%s did not accept the scheduled task's read-only native mode: %w", b.Info.Name, err)
+			return fmt.Errorf("%s did not accept read-only native mode: %w", b.Info.Name, err)
 		}
 		proc.lastMode = "read-only"
 	}
@@ -1120,6 +1126,9 @@ func (p *acpSessionProc) handleNotify(method string, params json.RawMessage) {
 func (p *acpSessionProc) handleRequest(ctx context.Context, method string, params json.RawMessage) (any, *acpRPCError) {
 	if method != "session/request_permission" {
 		return nil, &acpRPCError{Code: -32601, Message: "method not supported by gode client: " + method}
+	}
+	if p.backend != nil && p.backend.suggestionsOnly {
+		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
 	}
 	p.mu.Lock()
 	turn := p.activeTurn

@@ -437,6 +437,9 @@ func BuildClaudeArgs(req TurnRequest, mcpConfigPath, defaultModel string) []stri
 		// Pure text single-shot utility call (commit message, PR draft, inline edit):
 		// skip MCP config and disable tool/slash-command discovery so claude -p replies quickly.
 		args = append(args, "--strict-mcp-config", "--tools", "", "--disable-slash-commands", "--permission-mode", "dontAsk")
+		if req.CLISessionID == "" {
+			args = append(args, "--no-session-persistence")
+		}
 	} else {
 		if mcpConfigPath != "" {
 			args = append(args, "--mcp-config", mcpConfigPath)

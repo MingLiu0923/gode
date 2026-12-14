@@ -21,6 +21,7 @@ type SessionRuntime struct {
 	PendingApproval bool
 	queuedPrompts   []queuedPrompt
 	SuggestedPrompt string
+	followUps       *followUpJob
 	cancel          context.CancelFunc
 	thinkStart      time.Time
 }
@@ -179,6 +180,11 @@ func (m *Manager) SyncBackends(cfg config.AIAgentSettings, godeBinPath string) {
 		cfg.CustomACPs[i].Env = maps.Clone(cfg.CustomACPs[i].Env)
 	}
 	m.mu.Lock()
+	if !cfg.GenerateFollowUps {
+		for _, rt := range m.sessions {
+			rt.cancelFollowUps()
+		}
+	}
 	m.lastCfg = cfg
 	m.lastGodeBin = godeBinPath
 	m.hasCfg = true
@@ -421,14 +427,18 @@ func (m *Manager) Close() {
 	if m == nil {
 		return
 	}
-	m.mu.RLock()
+	m.mu.Lock()
+	m.lastCfg.GenerateFollowUps = false
+	for _, rt := range m.sessions {
+		rt.cancelFollowUps()
+	}
 	var acps []*ACPBackend
 	for _, b := range m.backends {
 		if ab, ok := b.(*ACPBackend); ok {
 			acps = append(acps, ab)
 		}
 	}
-	m.mu.RUnlock()
+	m.mu.Unlock()
 	for _, ab := range acps {
 		ab.Close()
 	}
@@ -465,6 +475,7 @@ func (m *Manager) PutSession(s *Session) *SessionRuntime {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if rt, ok := m.sessions[s.ID]; ok {
+		rt.cancelFollowUps()
 		rt.Session = s
 		return rt
 	}
@@ -519,6 +530,7 @@ func (m *Manager) Cancel(sessionID string) {
 	rt := m.sessions[sessionID]
 	var cancel context.CancelFunc
 	if rt != nil {
+		rt.cancelFollowUps()
 		rt.queuedPrompts = nil
 		rt.SuggestedPrompt = ""
 		cancel = rt.cancel
@@ -672,6 +684,7 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 
 	ctx, cancel := context.WithCancel(parent)
 	rt.Running = true
+	rt.cancelFollowUps()
 	rt.SuggestedPrompt = ""
 	rt.cancel = cancel
 	rt.thinkStart = time.Time{}
@@ -758,6 +771,9 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 				nextQueued = rt.queuedPrompts[0]
 				rt.queuedPrompts[0] = queuedPrompt{}
 				rt.queuedPrompts = rt.queuedPrompts[1:]
+			} else if stillPresent && finished == nil && ctx.Err() == nil && turnErr == nil &&
+				m.lastCfg.GenerateFollowUps && asstIdx == len(session.Messages)-1 && session.Messages[asstIdx].Error == "" {
+				m.startFollowUpsLocked(rt, backend, req.Model, prompt, session.Messages[asstIdx].PlainText())
 			}
 			finalSnap := cloneSession(session)
 			if ctx.Err() != nil {

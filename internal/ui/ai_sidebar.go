@@ -42,23 +42,29 @@ type aiStreamScroll struct {
 	lastScrollYSeen float32
 }
 
+type chatDraft struct {
+	text        string
+	attachments []ai.ContextAttachment
+}
+
 type aiUIState struct {
-	contextLoad     *pluginContextLoad
-	show            bool
-	width           float32
-	dragging        bool
-	mgr             *ai.Manager
-	activeID        string
-	forkNext        bool
-	input           string
-	composer        ui.Handle
-	attachments     []ai.ContextAttachment
-	filePick        *attachmentPick
-	fileDialog      attachmentDialog
-	images          chatImageState
-	voice           *chatVoice
-	voiceRunner     voice.Runner
-	focusVoiceDraft bool
+	contextLoad      *pluginContextLoad
+	show             bool
+	width            float32
+	dragging         bool
+	mgr              *ai.Manager
+	activeID         string
+	drafts           map[string]chatDraft
+	forkNext         bool
+	input            string
+	composer         ui.Handle
+	attachments      []ai.ContextAttachment
+	filePick         *attachmentPick
+	fileDialog       attachmentDialog
+	images           chatImageState
+	voice            *chatVoice
+	voiceRunner      voice.Runner
+	focusComposerEnd bool
 	aiStreamScroll
 
 	// Interactive UI toggles
@@ -211,7 +217,7 @@ func (a *App) resetAIForWorkspaceSwitch() {
 	a.ai.images.thumbs = nil
 	a.ai.images.full = nil
 	a.ai.renamingID = ""
-	a.ai.focusVoiceDraft = false
+	a.ai.focusComposerEnd = false
 	a.ai.contextLoad = nil
 	if a.ai.mgr != nil {
 		if a.ai.activeID != "" {
@@ -221,6 +227,8 @@ func (a *App) resetAIForWorkspaceSwitch() {
 	a.clearFIMGhost()
 	a.closeInlineAIEdit()
 	a.ai.activeID = ""
+	a.ai.drafts = nil
+	a.ai.input, a.ai.lastObservedInput = "", ""
 	a.ai.forkNext = false
 	a.ai.attachments = nil
 	a.ai.popover = ""
@@ -465,7 +473,7 @@ func (a *App) importBatchExternalSessions(exts []ai.ExternalSession, targetWorks
 	msg := fmt.Sprintf(a.tr("新增导入 %d 条，跳过已导入 %d 条", "Imported %d, skipped %d existing"), imported, skipped)
 	a.notifyToast(a.tr("历史对话批量导入完成", "History Import Complete"), msg, "success")
 	if last != nil && a.eng != nil && sameWorkspaceDir(last.WorkspaceRoot, a.eng.RootDir()) {
-		a.ai.activeID = last.ID
+		a.selectAIConversation(last.ID)
 		a.ai.forkNext = false
 		a.ai.importOpen = false
 	}
@@ -604,16 +612,38 @@ func (a *App) ensureActiveAISession() *ai.Session {
 	// Try loading the most recent persisted session for this workspace.
 	if list := a.ai.mgr.Store().List(wsRoot, ""); len(list) > 0 {
 		if rt := a.ai.mgr.GetRuntime(wsRoot, list[0].ID); rt != nil && rt.Session != nil {
-			a.ai.activeID = rt.Session.ID
+			a.selectAIConversation(rt.Session.ID)
 			return rt.Session
 		}
 	}
 	return a.newAIDraftSession()
 }
 
-func (a *App) newAIDraftSession() *ai.Session {
+// Keep pending text and attachments scoped to one conversation in this
+// workspace. Switching back restores the draft without writing it to disk.
+func (a *App) selectAIConversation(id string) {
+	old := a.ai.activeID
+	if old == id {
+		return
+	}
 	a.cancelAttachmentPick()
 	a.cancelVoice()
+	a.ai.images.full = nil
+	a.ai.contextLoad = nil
+	a.ai.focusComposerEnd = false
+	if old != "" && id != "" && (a.ai.input != "" || len(a.ai.attachments) > 0) {
+		if a.ai.drafts == nil {
+			a.ai.drafts = make(map[string]chatDraft)
+		}
+		a.ai.drafts[old] = chatDraft{a.ai.input, a.ai.attachments}
+	}
+	draft := a.ai.drafts[id]
+	delete(a.ai.drafts, id)
+	a.ai.input, a.ai.lastObservedInput, a.ai.attachments = draft.text, draft.text, draft.attachments
+	a.ai.activeID = id
+}
+
+func (a *App) newAIDraftSession() *ai.Session {
 	if a.ai.mgr == nil || a.eng == nil {
 		return nil
 	}
@@ -640,7 +670,7 @@ func (a *App) newAIDraftSession() *ai.Session {
 	s := ai.NewDraftSession(a.eng.RootDir(), bID, bKind, model, mode, approval)
 	s.ScopeRoot = scope
 	a.ai.mgr.PutSession(s)
-	a.ai.activeID = s.ID
+	a.selectAIConversation(s.ID)
 	a.ai.forkNext = false
 	a.ai.popover = ""
 	a.ai.renamingID = ""
@@ -938,13 +968,16 @@ func (a *App) projectRuleFiles() []string {
 	return names
 }
 
-func (a *App) aiFollowUpSuggestions(sess ai.Session, reviews []engine.AgentFileReview) []ai.FollowUpSuggestion {
+func (a *App) aiFollowUpSuggestions(sess ai.Session, reviews []engine.AgentFileReview) ([]ai.FollowUpSuggestion, bool) {
 	if a.ai.mgr == nil {
-		return nil
+		return nil, false
 	}
+	model, pending := a.ai.mgr.ModelFollowUps(sess.ID)
 	ide := ai.IDEContextState{
-		ReviewFileCount: len(reviews),
-		HasGitChanges:   len(a.gitStatus.Staged)+len(a.gitStatus.Unstaged)+len(a.gitStatus.Conflicts) > 0,
+		ModelSuggestions: model,
+		English:          a.cfg.Locale == "en",
+		ReviewFileCount:  len(reviews),
+		HasGitChanges:    len(a.gitStatus.Staged)+len(a.gitStatus.Unstaged)+len(a.gitStatus.Conflicts) > 0,
 	}
 	if tab := a.currentTab(); tab != nil && tab.doc != nil {
 		ide.ActiveFile = tab.doc.RelPath
@@ -964,7 +997,7 @@ func (a *App) aiFollowUpSuggestions(sess ai.Session, reviews []engine.AgentFileR
 			ide.DebugPaused = true
 		}
 	}
-	return ai.BuildFollowUpSuggestions(sess, a.ai.mgr.SuggestedPrompt(sess.ID), ide)
+	return ai.BuildFollowUpSuggestions(sess, a.ai.mgr.SuggestedPrompt(sess.ID), ide), pending
 }
 
 func (a *App) acceptAIFollowUp(sess ai.Session, s ai.FollowUpSuggestion, sendNow bool) {
@@ -984,6 +1017,7 @@ func (a *App) acceptAIFollowUp(sess ai.Session, s ai.FollowUpSuggestion, sendNow
 	}
 	a.ai.input = s.Prompt
 	a.ai.lastObservedInput = s.Prompt
+	a.ai.focusComposerEnd = true
 	a.ai.popover = ""
 	a.statusMsg = a.tr("已填入下一句建议（按 Enter 发送）", "Filled suggested prompt (Enter to send)")
 }
@@ -1307,7 +1341,7 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 	case "fork":
 		clearInput()
 		if forked, err := a.ai.mgr.ForkSession(sess.WorkspaceRoot, sess.ID); err == nil && forked != nil {
-			a.ai.activeID = forked.ID
+			a.selectAIConversation(forked.ID)
 			a.ai.forkNext = forked.CLISessionID != ""
 			a.ai.sessionsDirty.Store(true)
 			a.notifyToast(a.tr("已创建对话分支", "Forked Conversation"), forked.Title, "info")
@@ -1900,8 +1934,10 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 	}
 	reviews := a.eng.AgentEditedReviews()
 	var suggestions []ai.FollowUpSuggestion
-	if !running && pending == nil && pendingQ == nil {
-		suggestions = a.aiFollowUpSuggestions(sess, reviews)
+	var generatingSuggestions bool
+	if !running && pending == nil && pendingQ == nil && a.ai.input == "" && len(a.ai.attachments) == 0 &&
+		a.ai.filePick == nil && a.ai.voice == nil && a.ai.contextLoad == nil && a.ai.renamingID == "" {
+		suggestions, generatingSuggestions = a.aiFollowUpSuggestions(sess, reviews)
 	}
 
 	// Scoped shortcuts for Sticky Approval Card / Question Card when visible!
@@ -1990,8 +2026,8 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 			}
 
 			// 9. Smart Next-Turn Follow-Up Suggestions Strip (above composer when idle & empty)
-			if !running && pending == nil && pendingQ == nil && strings.TrimSpace(a.ai.input) == "" && len(suggestions) > 0 {
-				a.aiFollowUpBar(c, p, sess, suggestions)
+			if len(suggestions) > 0 && sess.ID == a.ai.activeID {
+				a.aiFollowUpBar(c, p, sess, suggestions, generatingSuggestions)
 			}
 
 			// 10. Composer Card (Chips + TextArea + / @ 🖼 Settings ⚡ Scope · Context% · Send/Stop)
@@ -2983,15 +3019,24 @@ func (a *App) aiPlanStepsBar(c *ui.Context, p theme.Palette, steps []ai.PlanStep
 	})
 }
 
-func (a *App) aiFollowUpBar(c *ui.Context, p theme.Palette, sess ai.Session, suggestions []ai.FollowUpSuggestion) {
+func (a *App) aiFollowUpBar(c *ui.Context, p theme.Palette, sess ai.Session, suggestions []ai.FollowUpSuggestion, pending bool) {
 	ui.Row(c.Key("ai-followup-bar")).FillWidth().Padding(5, 8, 2, 8).Gap(4).Wrap().AlignItems(ui.Center).Children(func() {
+		if pending {
+			ui.Text(c, a.tr("生成追问…", "Suggesting…")).FontSize(10.5).TextColor(p.TextMuted)
+		} else if suggestions[0].Source == "model" || suggestions[0].Source == "conversation" {
+			ui.Text(c, a.tr("建议追问", "Ask next")).FontSize(10.5).TextColor(p.TextMuted)
+		}
 		for idx, item := range suggestions {
 			s := item
-			chip := ui.Row(c.Key(fmt.Sprintf("ai-followup-%d", idx))).Height(22).Padding(0, 8).Gap(4).
+			draft := s.Source == "model" || s.Source == "conversation"
+			chip := ui.Row(c.Key(fmt.Sprintf("ai-followup-%s-%d", s.Source, idx))).Height(22).Padding(0, 8).Gap(4).
 				AlignItems(ui.Center).Radius(11).Cursor(ui.CursorPointer).
 				Background(p.GroupBg).BorderWidth(1).BorderColor(p.Border).
 				Tooltip(s.Prompt)
-			if s.Source == "native" || s.SwitchToAgent {
+			if draft {
+				chip.Tooltip(a.tr("填入草稿 · ", "Insert into draft · ") + s.Prompt)
+			}
+			if s.Source == "native" || s.Source == "model" || s.SwitchToAgent {
 				chip.Background(p.AIViolet.Alpha(0.10)).BorderColor(p.AIViolet.Alpha(0.32))
 			}
 			if chip.Hovered() {
@@ -2999,14 +3044,14 @@ func (a *App) aiFollowUpBar(c *ui.Context, p theme.Palette, sess ai.Session, sug
 			}
 			chip.Children(func() {
 				icCol := p.TextMuted
-				if s.Source == "native" || s.SwitchToAgent {
+				if s.Source == "native" || s.Source == "model" || s.SwitchToAgent {
 					icCol = p.AIViolet
 				}
 				theme.DrawIcon(c, theme.IconAI, 9.5, icCol)
-				ui.Text(c, s.Label).FontSize(10.5).TextColor(p.Text).SingleLine()
+				ui.Text(c, s.Label).FontSize(10.5).TextColor(p.Text).SingleLine().Ellipsis("…").MinWidth(0)
 			})
 			if chip.Clicked() {
-				a.acceptAIFollowUp(sess, s, true)
+				a.acceptAIFollowUp(sess, s, !draft)
 			}
 		}
 	})
@@ -3179,8 +3224,8 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 						return false
 					})
 
-				if a.ai.focusVoiceDraft {
-					a.ai.focusVoiceDraft = false
+				if a.ai.focusComposerEnd {
+					a.ai.focusComposerEnd = false
 					a.ai.composer.Focus(c)
 					end := len([]rune(a.ai.input))
 					ta.SetTextSelection(end, end)
@@ -3773,7 +3818,7 @@ func (a *App) aiSessionListRow(c *ui.Context, p theme.Palette, item ai.SessionSu
 		}
 		if m.Item(a.tr("从此分支 (Fork)", "Fork Conversation")).Chosen() {
 			if forked, err := a.ai.mgr.ForkSession(item.WorkspaceRoot, item.ID); err == nil && forked != nil {
-				a.ai.activeID = forked.ID
+				a.selectAIConversation(forked.ID)
 				a.ai.forkNext = forked.CLISessionID != ""
 				a.ai.popover = ""
 				a.ai.sessionsDirty.Store(true)
@@ -3788,12 +3833,7 @@ func (a *App) aiSessionListRow(c *ui.Context, p theme.Palette, item ai.SessionSu
 		}
 		m.Separator()
 		if m.Item(a.tr("删除对话", "Delete Conversation")).Chosen() {
-			_ = a.ai.mgr.DeleteSession(item.WorkspaceRoot, item.ID)
-			if a.ai.activeID == item.ID {
-				a.ai.activeID = ""
-				a.ensureActiveAISession()
-			}
-			a.ai.sessionsDirty.Store(true)
+			a.deleteAIConversation(item)
 		}
 	})
 
@@ -3855,12 +3895,7 @@ func (a *App) aiSessionListRow(c *ui.Context, p theme.Palette, item ai.SessionSu
 			})
 			if delBtn.Clicked() {
 				actionClicked = true
-				_ = a.ai.mgr.DeleteSession(item.WorkspaceRoot, item.ID)
-				if a.ai.activeID == item.ID {
-					a.ai.activeID = ""
-					a.ensureActiveAISession()
-				}
-				a.ai.sessionsDirty.Store(true)
+				a.deleteAIConversation(item)
 			}
 		}
 	})
@@ -3870,16 +3905,27 @@ func (a *App) aiSessionListRow(c *ui.Context, p theme.Palette, item ai.SessionSu
 	}
 }
 
+func (a *App) deleteAIConversation(item ai.SessionSummary) {
+	if err := a.ai.mgr.DeleteSession(item.WorkspaceRoot, item.ID); err != nil {
+		a.notifyToast(a.tr("无法删除对话", "Could not delete conversation"), err.Error(), "error")
+		return
+	}
+	delete(a.ai.drafts, item.ID)
+	if a.ai.activeID == item.ID {
+		a.selectAIConversation("")
+		a.ensureActiveAISession()
+	}
+	a.ai.sessionsDirty.Store(true)
+}
+
 func (a *App) openSavedAISession(item ai.SessionSummary) {
-	a.cancelAttachmentPick()
-	a.cancelVoice()
 	if !sameWorkspaceDir(item.WorkspaceRoot, a.eng.RootDir()) {
 		if info, err := os.Stat(item.WorkspaceRoot); err == nil && info.IsDir() {
 			a.switchWorkspace(item.WorkspaceRoot)
 		}
 	}
 	if rt := a.ai.mgr.GetRuntime(item.WorkspaceRoot, item.ID); rt != nil && rt.Session != nil {
-		a.ai.activeID = rt.Session.ID
+		a.selectAIConversation(rt.Session.ID)
 		a.ai.forkNext = false
 		a.ai.popover = ""
 	}

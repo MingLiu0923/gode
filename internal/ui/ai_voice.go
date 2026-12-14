@@ -70,7 +70,7 @@ func (a *App) startVoice() {
 			}
 			a.ai.input += text
 			a.ai.lastObservedInput = a.ai.input
-			a.ai.focusVoiceDraft = true
+			a.ai.focusComposerEnd = true
 		})
 	}()
 }
@@ -81,6 +81,12 @@ func (a *App) voiceError(err error) string {
 		return a.tr("请在系统设置 → 隐私与安全性 → 麦克风中允许 Gode。", "Allow Gode under System Settings → Privacy & Security → Microphone.")
 	case errors.Is(err, voice.ErrSpeech):
 		return a.tr("请在系统设置 → 隐私与安全性 → 语音识别中允许 Gode。", "Allow Gode under System Settings → Privacy & Security → Speech Recognition.")
+	case errors.Is(err, voice.ErrDictationDisabled):
+		return a.tr("系统听写服务未启用 (201)。请在系统设置 → 键盘中开启听写，或安装本机 Whisper。", "Dictation is disabled (201). Enable it under System Settings → Keyboard, or install local Whisper.")
+	case errors.Is(err, voice.ErrService):
+		return a.tr("本机语音服务连接中断，请检查听写设置或安装本机 Whisper。", "Local speech service disconnected. Check Dictation or install local Whisper.") + " " + err.Error()
+	case errors.Is(err, voice.ErrFallback):
+		return a.tr("离线转写失败，请检查 whisper-cli 和模型文件。", "Offline transcription failed. Check whisper-cli and the model file.")
 	case errors.Is(err, voice.ErrOffline):
 		return a.tr("当前语言的本机语音识别不可用，请检查系统听写语言和语言包。", "On-device recognition is unavailable. Check your dictation language and language pack.")
 	case errors.Is(err, voice.ErrNoSpeech):

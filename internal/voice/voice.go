@@ -28,13 +28,17 @@ type Status struct {
 type Runner func(context.Context, <-chan struct{}, func(Status)) (string, error)
 
 var (
-	ErrMicrophone  = errors.New("microphone access denied")
-	ErrSpeech      = errors.New("speech recognition access denied")
-	ErrOffline     = errors.New("on-device speech recognition unavailable")
-	ErrAudio       = errors.New("microphone recording failed")
-	ErrNoSpeech    = errors.New("no speech recognized")
-	ErrUnsupported = errors.New("voice input requires the packaged macOS app")
-	ErrBusy        = errors.New("another recording is in progress")
+	ErrMicrophone        = errors.New("microphone access denied")
+	ErrSpeech            = errors.New("speech recognition access denied")
+	ErrOffline           = errors.New("on-device speech recognition unavailable")
+	ErrDictationDisabled = errors.New("system speech service disabled")
+	ErrService           = errors.New("speech recognition service disconnected")
+	ErrRecognition       = errors.New("speech recognition failed")
+	ErrFallback          = errors.New("local whisper transcription failed")
+	ErrAudio             = errors.New("microphone recording failed")
+	ErrNoSpeech          = errors.New("no speech recognized")
+	ErrUnsupported       = errors.New("voice input requires the packaged macOS app")
+	ErrBusy              = errors.New("another recording is in progress")
 )
 
 type device interface {
@@ -50,7 +54,7 @@ func capture(ctx context.Context, stop <-chan struct{}, report func(Status), d d
 		return "", err
 	}
 	defer os.RemoveAll(dir)
-	path := filepath.Join(dir, "input.caf")
+	path := filepath.Join(dir, "input.wav")
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}

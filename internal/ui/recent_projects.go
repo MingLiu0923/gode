@@ -22,20 +22,17 @@ func (a *App) recentRemoveButton(c *ui.Context, p theme.Palette, path string) bo
 // An empty path clears history, including older entries outside the welcome
 // screen's five rows. Open windows and their session files are independent.
 func (a *App) forgetRecentProject(path string) bool {
-	cfg := config.Load(a.cfgPath)
-	cfg.RecentWorkspaces = slices.DeleteFunc(cfg.RecentWorkspaces, func(dir string) bool {
-		return path == "" || filepath.Clean(dir) == filepath.Clean(path)
-	})
-	if err := config.Save(a.cfgPath, cfg); err != nil {
+	recent, err := config.ForgetRecentWorkspace(a.cfgPath, path)
+	if err != nil {
 		a.notifyToast(a.tr("无法更新最近项目", "Could not update recent projects"), err.Error(), "error")
 		return false
 	}
-	a.cfg.RecentWorkspaces = cfg.RecentWorkspaces
+	a.cfg.RecentWorkspaces = recent
 	// Another window saving its preferences must not put old entries back.
 	for _, other := range snapshotWindowApps() {
-		if other != a && other.cfgPath == a.cfgPath {
-			other.cfg.RecentWorkspaces = slices.Clone(cfg.RecentWorkspaces)
-			other.postUI(func() {})
+		if other != nil && other != a && other.cfgPath == a.cfgPath {
+			entries := slices.Clone(recent)
+			other.postUI(func() { other.cfg.RecentWorkspaces = entries })
 		}
 	}
 	return true

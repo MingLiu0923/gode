@@ -958,7 +958,7 @@ func (a *App) startScheduleFollowUp(c *ui.Context, transcriptID string, run ai.S
 	}
 	runAtt := ai.BuildScheduledRunContextAttachment(run, wsRoot, activeRel)
 
-	a.ai.activeID = followSess.ID
+	a.selectAIConversation(followSess.ID)
 	a.ai.forkNext = forkCLI
 	a.ai.popover = ""
 	a.ai.sessionsDirty.Store(true)

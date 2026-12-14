@@ -72,6 +72,7 @@ func TestChatAttachmentButton(t *testing.T) {
 func TestChatFilePickerCancelAndLateResult(t *testing.T) {
 	for _, switchChat := range []bool{false, true} {
 		app := chatTestApp(t)
+		original := app.ensureActiveAISession().Summary()
 		app.ai.input = "draft"
 		p := selectedFile(t, t.TempDir(), "data.log", []byte("log line"))
 		ready := make(chan func(), 1)
@@ -93,6 +94,12 @@ func TestChatFilePickerCancelAndLateResult(t *testing.T) {
 			apply()
 		case <-time.After(3 * time.Second):
 			t.Fatal("picker timed out")
+		}
+		if switchChat {
+			if app.ai.input != "" || len(app.ai.attachments) > 0 {
+				t.Fatal("selection leaked into another conversation")
+			}
+			app.openSavedAISession(original)
 		}
 		if app.ai.filePick != nil || len(app.ai.attachments) > 0 || app.ai.input != "draft" {
 			t.Fatal("cancelled selection changed the draft")

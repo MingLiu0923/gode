@@ -2,9 +2,13 @@ package voice
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/ebitengine/purego"
 	"github.com/ebitengine/purego/objc"
@@ -55,22 +59,31 @@ func Run(ctx context.Context, stop <-chan struct{}, report func(Status)) (string
 			return "", ErrUnsupported
 		}
 	}
-	if err := authorize(ctx); err != nil {
+	if err := authorizeMicrophone(ctx); err != nil {
 		return "", err
 	}
-	r := send(class("SFSpeechRecognizer"), "new")
-	if r == 0 {
+	d := &macDevice{offline: findWhisper()}
+	if d.offline == nil || time.Now().Unix() >= retrySpeechAfter.Load() {
+		err := authorizeSpeech(ctx)
+		if err == nil {
+			r := send(class("SFSpeechRecognizer"), "new")
+			if r != 0 {
+				defer send(r, "release")
+				if objc.Send[bool](r, objc.RegisterName("supportsOnDeviceRecognition")) && objc.Send[bool](r, objc.RegisterName("isAvailable")) {
+					d.recognizer = r
+				}
+			}
+		} else if d.offline == nil || ctx.Err() != nil {
+			return "", err
+		}
+	}
+	if d.recognizer == 0 && d.offline == nil {
 		return "", ErrOffline
 	}
-	defer send(r, "release")
-	if !objc.Send[bool](r, objc.RegisterName("supportsOnDeviceRecognition")) ||
-		!objc.Send[bool](r, objc.RegisterName("isAvailable")) {
-		return "", ErrOffline
-	}
-	return capture(ctx, stop, report, &macDevice{recognizer: r})
+	return capture(ctx, stop, report, d)
 }
 
-func authorize(ctx context.Context) error {
+func authorizeMicrophone(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -97,9 +110,14 @@ func authorize(ctx context.Context) error {
 	default:
 		return ErrMicrophone
 	}
+	return ctx.Err()
+}
+
+func authorizeSpeech(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	const authorized = 3
 	speech := class("SFSpeechRecognizer")
 	switch send(speech, "authorizationStatus") {
 	case 0:
@@ -125,10 +143,12 @@ func authorize(ctx context.Context) error {
 type macDevice struct {
 	recorder   objc.ID
 	recognizer objc.ID
+	offline    *whisper
 }
 
 func recordingFormat() objc.ID {
-	return send(send(class("AVAudioFormat"), "alloc"), "initStandardFormatWithSampleRate:channels:", float64(16000), uint32(1))
+	const pcmInt16 = 3
+	return send(send(class("AVAudioFormat"), "alloc"), "initWithCommonFormat:sampleRate:channels:interleaved:", uintptr(pcmInt16), float64(16000), uint32(1), true)
 }
 
 func (d *macDevice) start(path string) error {
@@ -166,27 +186,90 @@ func recognitionRequest(path string) objc.ID {
 	return req
 }
 
+// A disconnected local service can keep reporting the same failure. Cancel
+// that task and allow the next recording to use Whisper without another storm.
+var retrySpeechAfter atomic.Int64
+
 func (d *macDevice) transcribe(ctx context.Context, path string) (string, error) {
+	if d.recognizer == 0 {
+		return d.offline.transcribe(ctx, path)
+	}
+	native := ctx
+	if d.offline != nil {
+		var cancel context.CancelFunc
+		native, cancel = context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+	}
+	text, err := d.transcribeApple(native, path)
+	if ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if err == nil || d.offline == nil {
+		return text, err
+	}
+	if errors.Is(err, ErrDictationDisabled) || errors.Is(err, ErrService) {
+		retrySpeechAfter.Store(time.Now().Add(5 * time.Minute).Unix())
+	}
+	return d.offline.transcribe(ctx, path)
+}
+
+func speechError(domain string, code int) error {
+	kind := ErrRecognition
+	switch domain {
+	case "kLSRErrorDomain":
+		switch code {
+		case 102, 300:
+			kind = ErrOffline
+		case 201:
+			kind = ErrDictationDisabled
+		}
+	case "kAFAssistantErrorDomain":
+		switch code {
+		case 1101, 1107:
+			kind = ErrService
+		case 1110:
+			kind = ErrNoSpeech
+		case 1700:
+			kind = ErrSpeech
+		}
+	}
+	return fmt.Errorf("%w (%s %d)", kind, domain, code)
+}
+
+func (d *macDevice) transcribeApple(ctx context.Context, path string) (string, error) {
 	req := recognitionRequest(path)
 	if req == 0 {
 		return "", ErrOffline
 	}
 	defer send(req, "release")
-	result := make(chan string, 1)
+	type reply struct {
+		text string
+		err  error
+	}
+	result := make(chan reply, 1)
+	var once sync.Once
 	block := objc.NewBlock(func(_ objc.Block, res, err objc.ID) {
-		var text string
-		if res != 0 && objc.Send[bool](res, objc.RegisterName("isFinal")) {
-			s := send(send(res, "bestTranscription"), "formattedString")
-			if s != 0 {
-				text = objc.Send[string](s, objc.RegisterName("UTF8String"))
-			}
-		} else if err == 0 {
+		final := res != 0 && objc.Send[bool](res, objc.RegisterName("isFinal"))
+		if !final && err == 0 {
 			return
 		}
-		select {
-		case result <- text:
-		default:
-		}
+		once.Do(func() {
+			var out reply
+			if final {
+				s := send(send(res, "bestTranscription"), "formattedString")
+				if s != 0 {
+					out.text = strings.TrimSpace(objc.Send[string](s, objc.RegisterName("UTF8String")))
+				}
+			}
+			if out.text == "" {
+				out.err = ErrNoSpeech
+				if err != 0 {
+					domain := objc.Send[string](send(err, "domain"), objc.RegisterName("UTF8String"))
+					out.err = speechError(domain, int(send(err, "code")))
+				}
+			}
+			result <- out
+		})
 	})
 	defer block.Release()
 	task := send(d.recognizer, "recognitionTaskWithRequest:resultHandler:", req, block)
@@ -197,7 +280,10 @@ func (d *macDevice) transcribe(ctx context.Context, path string) (string, error)
 	case <-ctx.Done():
 		send(task, "cancel")
 		return "", ctx.Err()
-	case text := <-result:
-		return text, nil
+	case out := <-result:
+		if out.err != nil {
+			send(task, "cancel")
+		}
+		return out.text, out.err
 	}
 }

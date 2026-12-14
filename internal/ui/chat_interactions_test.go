@@ -55,6 +55,71 @@ func chatClick(t *testing.T, tt *ui.Tester, label string) {
 	tt.Frame()
 }
 
+func TestChatNextPromptIsEditableAndDoesNotSend(t *testing.T) {
+	app := chatTestApp(t)
+	app.cfg.AI.GenerateFollowUps = true
+	app.syncAIBackends()
+	sess := app.ensureActiveAISession()
+	sess.BackendID = "suggest"
+	sess.Mode = ai.ModeAsk
+	mock := &scriptedCapBackend{id: sess.BackendID, onTurn: func(r ai.TurnRequest, emit func(ai.Event)) {
+		reply := "返回的金额包含税费。"
+		if r.DisableTools {
+			reply = `["税费怎么计算？","退货时税费如何处理？"]`
+		}
+		emit(ai.Event{Kind: ai.EventTextDelta, Text: reply})
+		emit(ai.Event{Kind: ai.EventDone})
+	}}
+	app.ai.mgr.RegisterBackend(mock)
+	app.ai.input = "金额包含税费吗？"
+	app.submitAIComposer()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if got, pending := app.ai.mgr.ModelFollowUps(sess.ID); !pending && len(got) > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no suggested prompts")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	tt := ui.NewTester(app.view, 1440, 900)
+	tt.Frame()
+	chatClick(t, tt, "退货时税费如何处理？")
+	tt.Type("请举例。")
+	tt.Frame()
+	if app.ai.input != "退货时税费如何处理？请举例。" || len(mock.prompts) != 2 || tt.HasText("税费怎么计算？") {
+		t.Fatalf("unexpected draft %q or extra request %d", app.ai.input, len(mock.prompts))
+	}
+	app.ai.input = ""
+	app.ai.attachments = []ai.ContextAttachment{{Kind: "file", Label: "draft.txt", Content: "draft"}}
+	tt.Frame()
+	if tt.HasText("税费怎么计算？") {
+		t.Fatal("suggestions could send an unrelated attachment")
+	}
+}
+
+func TestChatDraftStaysInOriginalConversation(t *testing.T) {
+	app := chatTestApp(t)
+	first := app.ensureActiveAISession()
+	first.Messages = []ai.Message{{Role: "user", Text: "First", Done: true}}
+	app.ai.input = "draft from voice"
+	app.addAIAttachment(ai.ContextAttachment{Kind: "file", Label: "notes.md", Content: "private draft"})
+	second := app.newAIDraftSession()
+	if len(app.ai.attachments) != 0 || app.ai.input != "" {
+		t.Fatal("new chat inherited the previous draft")
+	}
+	app.ai.input = "another question"
+	app.openSavedAISession(first.Summary())
+	if app.ai.input != "draft from voice" || len(app.ai.attachments) != 1 || app.ai.attachments[0].Content != "private draft" {
+		t.Fatal("draft was lost when switching back")
+	}
+	app.openSavedAISession(second.Summary())
+	if app.ai.input != "another question" || len(app.ai.attachments) != 0 {
+		t.Fatal("draft crossed chats")
+	}
+}
+
 func TestChatRenameFromHeader(t *testing.T) {
 	app := chatTestApp(t)
 	sess := app.ensureActiveAISession()
@@ -247,6 +312,7 @@ func TestChatVoiceDraftAndCancellation(t *testing.T) {
 	for _, action := range []string{"stop", "cancel", "switch", "hide", "transcribing", "denied"} {
 		t.Run(action, func(t *testing.T) {
 			app := chatTestApp(t)
+			original := app.ensureActiveAISession().Summary()
 			callbacks := make(chan func(), 16)
 			app.testPostUIHook = func(f func()) { callbacks <- f }
 			app.ai.voiceRunner = func(ctx context.Context, stop <-chan struct{}, report func(voice.Status)) (string, error) {
@@ -303,6 +369,12 @@ func TestChatVoiceDraftAndCancellation(t *testing.T) {
 			if action != "denied" {
 				next()
 			}
+			if action == "switch" {
+				if app.ai.input != "" {
+					t.Fatal("voice draft crossed conversations")
+				}
+				app.openSavedAISession(original)
+			}
 			want := "原草稿"
 			if action == "stop" {
 				want += " 测试语音"
@@ -324,6 +396,20 @@ func TestChatNarrowRecorderTimer(t *testing.T) {
 	tt.Frame()
 	if r, ok := tt.Find("00:15"); !ok || r.W < 30 {
 		t.Fatalf("elapsed time hidden in narrow sidebar: %+v", r)
+	}
+}
+
+func TestWelcomeRemovePreservesInvalidSettings(t *testing.T) {
+	app := chatTestApp(t)
+	broken := []byte(`{"recent_workspaces":["old"],"ai":`)
+	if err := os.WriteFile(app.cfgPath, broken, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if app.forgetRecentProject("old") {
+		t.Fatal("removal should fail on unreadable settings")
+	}
+	if data, err := os.ReadFile(app.cfgPath); err != nil || !bytes.Equal(broken, data) {
+		t.Fatal("overwrote unreadable settings")
 	}
 }
 
