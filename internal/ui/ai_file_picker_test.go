@@ -165,6 +165,10 @@ func TestChatQueuedAttachments(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("missing follow-up turn")
 	}
+	saved := waitForSavedChat(t, app, session, 4)
+	if atts := saved.Messages[2].Attachments; len(atts) != 1 || atts[0].Content != "attached text" {
+		t.Fatal("queued attachments missing from saved conversation")
+	}
 }
 
 func selectedFile(t *testing.T, dir, name string, data []byte) string {

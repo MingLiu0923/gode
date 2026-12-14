@@ -148,11 +148,22 @@ func TestChatSuggestionLifecycle(t *testing.T) {
 			if next().DisableTools {
 				t.Fatal("first request was not the user turn")
 			}
+			// The helper can start before the interactive turn's final Save.
+			// Wait for that write before allowing t.TempDir cleanup to run.
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				saved, err := m.Store().Load(s.WorkspaceRoot, s.ID)
+				if err == nil && len(saved.Messages) == 2 && saved.Messages[1].Done {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("turn was not persisted: %v", err)
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
 			if mode == "off" || mode == "scheduled" {
-				select {
-				case <-b.calls:
+				if prompts, pending := m.ModelFollowUps(s.ID); pending || len(prompts) != 0 || len(b.calls) != 0 {
 					t.Fatal("unexpected generation")
-				case <-time.After(100 * time.Millisecond):
 				}
 				return
 			}
@@ -169,7 +180,7 @@ func TestChatSuggestionLifecycle(t *testing.T) {
 				}
 				return
 			}
-			deadline := time.Now().Add(time.Second)
+			deadline = time.Now().Add(time.Second)
 			var got []string
 			for time.Now().Before(deadline) {
 				got, _ = m.ModelFollowUps(s.ID)

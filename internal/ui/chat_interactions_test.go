@@ -55,6 +55,23 @@ func chatClick(t *testing.T, tt *ui.Tester, label string) {
 	tt.Frame()
 }
 
+// The backend can emit its last event before the manager finishes saving
+// the conversation. Don't tear down the test workspace during that write.
+func waitForSavedChat(t *testing.T, app *App, s *ai.Session, messages int) *ai.Session {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		saved, err := app.ai.mgr.Store().Load(s.WorkspaceRoot, s.ID)
+		if err == nil && len(saved.Messages) == messages && saved.Messages[messages-1].Done {
+			return saved
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected %d persisted messages with a completed reply: %v", messages, err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
 func TestChatNextPromptIsEditableAndDoesNotSend(t *testing.T) {
 	app := chatTestApp(t)
 	app.cfg.AI.GenerateFollowUps = true
@@ -73,6 +90,7 @@ func TestChatNextPromptIsEditableAndDoesNotSend(t *testing.T) {
 	app.ai.mgr.RegisterBackend(mock)
 	app.ai.input = "金额包含税费吗？"
 	app.submitAIComposer()
+	waitForSavedChat(t, app, sess, 2)
 	deadline := time.Now().Add(3 * time.Second)
 	for {
 		if got, pending := app.ai.mgr.ModelFollowUps(sess.ID); !pending && len(got) > 0 {
@@ -222,10 +240,7 @@ func TestChatSentImageAndIconSend(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("send icon did not submit")
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for app.ai.mgr.IsRunning(sess.ID) && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
-	}
+	waitForSavedChat(t, app, sess, 2)
 	tt.Frame()
 	if len(app.ai.attachments) != 0 || !tt.HasText("自定义标题") {
 		t.Fatal("draft not cleared or name overwritten")
