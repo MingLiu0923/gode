@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.7.2 (2026-12-14)
+
+### 中文
+
+- **全新插件系统与官方插件市场（Plugin Host Protocol v1 + Marketplace）**：
+  - 新增独立子进程 `stdio` JSON-RPC 2.0 插件宿主（`pkg/godeplugin` + `internal/plugins`），支持声明式原生侧栏视图、虚拟文档标签页（含原生 `markdown.View`、目录大纲 TOC、鉴权图片缓存 `gode-asset://` 与代码路径直跳）、命令面板入口、底部状态栏项以及内置/全局 MCP 工具桥接（写操作继承 Gode 审批保护，禁止覆盖内置工具）。
+  - 在 **设置 → 插件市场** 新增完整的「发现市场 / 已安装 / 插件源与本地加载」管理页：默认接入官方静态市场源 `banmashushu/gode-plugins`（首批上架 **Atlassian Cloud · Confluence & Jira** 官方插件，支持 OAuth 2.0 浏览器一键登录与 API Token 双模式），并支持添加企业私有源（同源 HTTPS Bearer Token）、URL 直装与本地开发目录加载。
+  - 全链路安装与运行时安全防护：安装/升级前强制弹出权限确认弹窗，自动执行 SHA-256 摘要校验、防路径穿越/符号链接/256 MiB 解压炸弹拦截、压缩包内 `gode-plugin.json` 权限一致性校验；内置 60 秒 3 次崩溃熔断保护与运行时 stderr 日志查看。
+  - 统一抽取 `internal/secrets` 跨平台系统钥匙串封装（macOS Keychain + `$ENV_VAR` 引用），插件凭据与 OAuth 刷新令牌支持 `host/persistState` 命名空间隔离回写，绝不向 `settings.json` 写入明文密钥；设置表单支持 `enum` 分段切换、`showWhen` 条件显隐与声明式操作按钮。
+- **插件驱动的「一键执行任务 & 自动跑测」流水线（`internal/workflow`）**：
+  - 新增插件任务确认弹窗与本地执行流水线：支持自动带入工单与关联技术文档上下文，默认在**当前工作区新建规范分支**（检测到未提交改动时支持一键切换为**独立 Git Worktree** 或自动 Stash 隔离），确定性驱动内置 AI 侧栏完成编码，并自动执行 `go vet` + `go test` 循环校验与失败自动回传 AI 修复。
+
+### English
+
+- **Plugin System & Official Plugin Marketplace (Plugin Host Protocol v1)**:
+  - Introduced an out-of-process stdio JSON-RPC 2.0 plugin host (`pkg/godeplugin` + `internal/plugins`) with declarative native sidebar views, virtual document tabs (native `markdown.View`, TOC outline, authenticated `gode-asset://` image caching, and clickable source links), Command Palette commands, status bar pills, and built-in/global MCP tool bridging (preserving write approval guards and protecting built-in tool names from shadowing).
+  - Added **Settings → Plugin Marketplace** with **Discover**, **Installed**, and **Registries & Dev** tabs: connects to the official static registry `banmashushu/gode-plugins` (featuring the first official **Atlassian Cloud · Confluence & Jira** plugin with OAuth 2.0 browser sign-in and API Token modes), plus private enterprise registries with same-origin HTTPS Bearer tokens, direct archive URL installs, and local dev plugin directories.
+  - Enforced end-to-end install & runtime security: explicit permission confirmation modal before install/upgrade, mandatory SHA-256 verification, safe archive extraction (blocking path traversal, symlinks, and 256 MiB decompression bombs), archive manifest permission enforcement, 3-crashes-in-60s circuit breaker, and bounded stderr log viewer.
+  - Unified OS Keychain credential storage in `internal/secrets` with scoped plugin `host/persistState` writeback for OAuth token rotation (never writing plaintext secrets to `settings.json`), plus `enum` segmented controls, `showWhen` conditional visibility, and declarative `settingsActions` in plugin configuration forms.
+- **One-Click Plugin Task & Auto-Test Workflow (`internal/workflow`)**:
+  - Added a confirmation modal and local workflow runner for plugin-launched tasks: pre-attaches issue/doc context, defaults to creating a new branch in the current workspace (with dirty-tree guard and 1-click switch to an isolated Git Worktree or stash), deterministically runs the built-in AI sidebar turn, and runs automated `go vet` + `go test` verification with auto-fix retries.
+
+
 ## v0.7.1 (2026-12-14)
 
 ### 中文
@@ -21,7 +44,6 @@
 - **Dedicated Running Tasks List**:
   - Added a **`Running (N)`** tab in the **Scheduled tasks** toolbar, wired the chat running banner directly to the **Running tasks** view, added an inline running summary section at the top of the task list when active runs exist, and added live clickable **Running** badges on active task cards.
   - Each running card shows live status (`Running`, `Approval needed`, or `Input needed`), elapsed duration, source badges, worktree path copy, one-click **View conversation / Review approval**, **Stop run** for local runs, and manual **Refresh** to rescan live external Claude/Codex sessions immediately.
-
 
 ## v0.7.0 (2026-12-12)
 
