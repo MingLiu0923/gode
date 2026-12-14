@@ -170,6 +170,7 @@ type App struct {
 	cachedEditorBindings []editor.Binding
 
 	win                    *mygo.Window
+	initialWindowSize      mygo.Size
 	files                  []engine.FileEntry
 	workspaceDirs          []string
 	openOrder              []string // ordered clean absPaths shown in the top tab strip
@@ -819,6 +820,7 @@ func newAppWithOptions(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit, 
 		mcpLabel:              mcpLabel,
 		cfgPath:               cfgPath,
 		cfg:                   cfg,
+		initialWindowSize:     mygo.Size{Width: 1420, Height: 900},
 		lastSyncedTheme:       cfg.Theme,
 		bindings:              keymap.Resolve(cfg.KeymapPreset, cfg.KeymapOverrides),
 		tabs:                  make(map[string]*editorTab),
@@ -907,6 +909,16 @@ func newAppWithOptions(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit, 
 func (a *App) restoreSession(sess *config.WorkspaceSession) bool {
 	if sess == nil {
 		return false
+	}
+	// Retain only the dimensions so window creation need not decode the
+	// entire Hot Exit session (including unsaved buffers) a second time.
+	if a.cfg.RememberWindowBounds {
+		if sess.WindowWidth >= 900 && sess.WindowWidth <= 3840 {
+			a.initialWindowSize.Width = int(sess.WindowWidth)
+		}
+		if sess.WindowHeight >= 600 && sess.WindowHeight <= 2160 {
+			a.initialWindowSize.Height = int(sess.WindowHeight)
+		}
 	}
 	// Restore any attached multi-root workspace folders first so saved cross-root
 	// open tabs and split tabs resolve cleanly.

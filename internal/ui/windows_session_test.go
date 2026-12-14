@@ -52,18 +52,26 @@ func savedMultiRootWorkspace(t testing.TB) (string, string, bool) {
 	return first, second, hasGit
 }
 
-func TestAsyncMultiRootRestore(t *testing.T) {
-	first, second, hasGit := savedMultiRootWorkspace(t)
-	eng, err := engine.New(first, "gui")
+func newRestoredTestApp(t testing.TB, root string) (*App, func()) {
+	t.Helper()
+	eng, err := engine.New(root, "gui")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer eng.Close()
 	app := newAppWithOptions(eng, "", config.DefaultPath(), true, false)
-	defer app.stopAllTimers()
-	defer app.cleanupPerAppCaches()
-	defer app.ai.mgr.Close()
-	defer app.closePlugins()
+	return app, func() {
+		app.stopAllTimers()
+		app.cleanupPerAppCaches()
+		app.closePlugins()
+		app.ai.mgr.Close()
+		eng.Close()
+	}
+}
+
+func TestAsyncMultiRootRestore(t *testing.T) {
+	first, second, hasGit := savedMultiRootWorkspace(t)
+	app, closeApp := newRestoredTestApp(t, first)
+	defer closeApp()
 	if len(app.files) != 0 || len(app.workspaceDirs) != 0 || len(app.gitStatusByRoot) != 0 {
 		t.Error("restoring tabs ran file or Git scans before the window was attached")
 	}
@@ -114,21 +122,47 @@ func BenchmarkAsyncMultiRootRestore(b *testing.B) {
 	}
 	b.ReportAllocs()
 	for b.Loop() {
-		eng, err := engine.New(root, "gui")
-		if err != nil {
-			b.Fatal(err)
-		}
-		app := newAppWithOptions(eng, "", config.DefaultPath(), true, false)
+		app, closeApp := newRestoredTestApp(b, root)
 		b.StopTimer()
 		if len(app.openOrder) != 30 || !app.splitOpen {
+			closeApp()
 			b.Fatal("incomplete session restore")
 		}
-		app.stopAllTimers()
-		app.cleanupPerAppCaches()
-		app.closePlugins()
-		app.ai.mgr.Close()
-		eng.Close()
+		closeApp()
 		b.StartTimer()
+	}
+}
+
+func TestRestoreWindowSizeWithoutTabs(t *testing.T) {
+	home, root := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	for _, tc := range []struct {
+		name          string
+		remember      bool
+		width, height float32
+		want          mygo.Size
+	}{
+		{"saved", true, 1300, 750, mygo.Size{Width: 1300, Height: 750}},
+		{"ignore invalid width", true, 800, 750, mygo.Size{Width: 1420, Height: 750}},
+		{"ignore invalid height", true, 1200, 2800, mygo.Size{Width: 1200, Height: 900}},
+		{"disabled", false, 1300, 750, mygo.Size{Width: 1420, Height: 900}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.RememberWindowBounds = tc.remember
+			if err := config.Save(config.DefaultPath(), cfg); err != nil {
+				t.Fatal(err)
+			}
+			if err := config.SaveSession(root, config.WorkspaceSession{WindowWidth: tc.width, WindowHeight: tc.height}); err != nil {
+				t.Fatal(err)
+			}
+			app, closeApp := newRestoredTestApp(t, root)
+			defer closeApp()
+			if app.initialWindowSize != tc.want {
+				t.Errorf("window size = %+v, want %+v", app.initialWindowSize, tc.want)
+			}
+		})
 	}
 }
 
@@ -151,16 +185,8 @@ func TestRestoreSavedAISessionBeforeListingHistory(t *testing.T) {
 		if err := config.SaveSession(root, config.WorkspaceSession{ActiveAISessionID: tc.id}); err != nil {
 			t.Fatal(err)
 		}
-		eng, err := engine.New(root, "gui")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer eng.Close()
-		app := newAppWithOptions(eng, "", config.DefaultPath(), true, false)
-		defer app.stopAllTimers()
-		defer app.cleanupPerAppCaches()
-		defer app.ai.mgr.Close()
-		defer app.closePlugins()
+		app, closeApp := newRestoredTestApp(t, root)
+		defer closeApp()
 		if app.ai.activeID != tc.want {
 			t.Errorf("saved %q: restored %q, want %q", tc.id, app.ai.activeID, tc.want)
 		}
