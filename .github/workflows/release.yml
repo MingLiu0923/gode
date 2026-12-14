@@ -155,7 +155,7 @@ jobs:
           go test -count=1 "${PKGS[@]}"
 
       - name: Build macOS app & DMG
-        run: go tool mygo build -platform darwin/arm64
+        run: python3 scripts/go-macos.py tool mygo build -platform darwin/arm64
 
       - name: Package macOS artifacts
         run: |

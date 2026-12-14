@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -531,11 +532,7 @@ func (e *Engine) IsAgentEdited(absPath string) bool {
 
 // ClearAgentEdited accepts/dismisses the AI edit review banner for absPath.
 func (e *Engine) ClearAgentEdited(absPath string) {
-	clean := filepath.Clean(absPath)
-	e.mu.Lock()
-	delete(e.aiEdited, clean)
-	delete(e.aiBaselines, clean)
-	e.mu.Unlock()
+	e.clearAgentFileState(filepath.Clean(absPath))
 	e.notifyChange()
 }
 
@@ -584,6 +581,11 @@ func (e *Engine) AgentEditedFiles() []string {
 func (e *Engine) AcceptAllAgentEdits() int {
 	e.mu.Lock()
 	n := len(e.aiEdited)
+	for path := range e.aiEdited {
+		if doc := e.docs[path]; doc != nil {
+			doc.agentDiff = nil
+		}
+	}
 	e.aiEdited = make(map[string]bool)
 	e.aiBaselines = make(map[string]*FileSnapshot)
 	e.mu.Unlock()
@@ -614,103 +616,23 @@ func (e *Engine) RevertAllAgentEdits() (int, error) {
 // back to doc.Original when no snapshot exists), so user's own unsaved edits are
 // never confused with AI changes.
 func (e *Engine) AgentEditedLineRanges(absPath string) [][2]int {
-	clean := filepath.Clean(absPath)
-	e.mu.RLock()
-	if !e.aiEdited[clean] {
-		e.mu.RUnlock()
+	d := e.agentFileDiff(absPath, false)
+	if d == nil {
 		return nil
 	}
-	doc, ok := e.docs[clean]
-	snap := e.aiBaselines[clean]
-	e.mu.RUnlock()
-	if !ok || doc == nil {
-		return nil
-	}
-	var baseline string
-	if snap != nil {
-		baseline = snap.PreContent
-	} else if doc.Original != nil {
-		baseline = doc.Original.String()
-	} else {
-		return nil
-	}
-	return diffChangedNewLineSpans(
-		strings.Split(baseline, "\n"),
-		strings.Split(doc.Buffer.String(), "\n"),
-	)
+	return slices.Clone(d.ranges)
 }
 
 func diffChangedNewLineSpans(oldLines, newLines []string) [][2]int {
-	if len(newLines) == 0 {
-		return nil
-	}
-	// 1. Trim identical prefix & suffix in O(N).
-	pre := 0
-	for pre < len(oldLines) && pre < len(newLines) && oldLines[pre] == newLines[pre] {
-		pre++
-	}
-	suf := 0
-	for suf < len(oldLines)-pre && suf < len(newLines)-pre &&
-		oldLines[len(oldLines)-1-suf] == newLines[len(newLines)-1-suf] {
-		suf++
-	}
-	oldMid := oldLines[pre : len(oldLines)-suf]
-	newMid := newLines[pre : len(newLines)-suf]
-	if len(newMid) == 0 {
-		return nil
-	}
-	if len(oldMid) == 0 {
-		return [][2]int{{pre, pre + len(newMid) - 1}}
-	}
+	return agentHunkRanges(computeAgentLineHunks(oldLines, newLines))
+}
 
-	// 2. For moderate middle windows, run exact LCS to separate multiple scattered hunks.
-	m, n := len(oldMid), len(newMid)
-	if m*n > 250_000 {
-		return [][2]int{{pre, pre + n - 1}}
-	}
-	dp := make([]int, (m+1)*(n+1))
-	stride := n + 1
-	for i := m - 1; i >= 0; i-- {
-		for j := n - 1; j >= 0; j-- {
-			if oldMid[i] == newMid[j] {
-				dp[i*stride+j] = dp[(i+1)*stride+(j+1)] + 1
-			} else {
-				a, b := dp[(i+1)*stride+j], dp[i*stride+(j+1)]
-				if a >= b {
-					dp[i*stride+j] = a
-				} else {
-					dp[i*stride+j] = b
-				}
-			}
-		}
-	}
-	matched := make([]bool, n)
-	i, j := 0, 0
-	for i < m && j < n {
-		if oldMid[i] == newMid[j] {
-			matched[j] = true
-			i++
-			j++
-		} else if dp[(i+1)*stride+j] >= dp[i*stride+(j+1)] {
-			i++
-		} else {
-			j++
-		}
-	}
+func agentHunkRanges(hunks []AgentHunk) [][2]int {
 	var spans [][2]int
-	inSpan := false
-	start := 0
-	for idx, ok := range matched {
-		if !ok && !inSpan {
-			inSpan = true
-			start = pre + idx
-		} else if ok && inSpan {
-			spans = append(spans, [2]int{start, pre + idx - 1})
-			inSpan = false
+	for _, h := range hunks {
+		if h.NewCount > 0 {
+			spans = append(spans, [2]int{h.NewStart, h.NewStart + h.NewCount - 1})
 		}
-	}
-	if inSpan {
-		spans = append(spans, [2]int{start, pre + n - 1})
 	}
 	return spans
 }

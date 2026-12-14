@@ -16,8 +16,13 @@ Pure-Go AI-Native Go IDE built on [MyGo](https://github.com/egoist/mygo), unitin
 ## Quick Start
 
 ```bash
-# Build & run on any Go repository
+# Build on macOS
+python3 scripts/go-macos.py build -o bin/gode ./cmd/gode
+
+# Build on Linux or Windows
 go build -o bin/gode ./cmd/gode
+
+# Run on any Go repository
 ./bin/gode /path/to/your/go-repo
 
 # Jump directly into an already-open Gode window
@@ -28,6 +33,13 @@ go build -o bin/gode ./cmd/gode
 
 # Package macOS Gode.app
 ./scripts/package-macos.sh
+
+# Build the native macOS bundle with MyGo and check AppKit keyboard focus
+python3 scripts/go-macos.py tool mygo build -skip-dmg
+python3 scripts/go-macos.py run scripts/check-macos-focus.go
 ```
+
+The macOS wrapper applies the MyGo v0.11.1 window initialization fix in a
+temporary Go workspace. It leaves the shared module cache unchanged.
 
 After changing `fileAssociations` in `mygo.json`, run `python3 scripts/sync-macos-document-types.py` to refresh the macOS file and folder declarations.

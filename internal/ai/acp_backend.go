@@ -1024,6 +1024,16 @@ func (p *acpSessionProc) close() {
 
 func (p *acpSessionProc) setActiveTurn(t *acpTurnState) {
 	p.mu.Lock()
+	// Commands can arrive while RunTurn configures the session, after its
+	// initial drain. Deliver them outside the lock, then atomically switch
+	// to live delivery once no more notifications are queued.
+	for len(p.pendingCommands) > 0 {
+		cmds := p.pendingCommands
+		p.pendingCommands = nil
+		p.mu.Unlock()
+		t.emit(Event{Kind: EventSessionInit, SlashCommands: cmds})
+		p.mu.Lock()
+	}
 	p.activeTurn = t
 	p.mu.Unlock()
 }

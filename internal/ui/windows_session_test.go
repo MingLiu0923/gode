@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -9,9 +10,191 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"gode/internal/ai"
 	"gode/internal/config"
 	"gode/internal/engine"
 )
+
+func savedMultiRootWorkspace(t testing.TB) (string, string, bool) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	parent := t.TempDir()
+	first, second := filepath.Join(parent, "one"), filepath.Join(parent, "two")
+	hasGit := true
+	var files []string
+	for _, dir := range []string{first, second} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 15 {
+			name := fmt.Sprintf("%02d.txt", i)
+			files = append(files, filepath.Base(dir)+"/"+name)
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(filepath.Base(dir)+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		hasGit = initTestGitRepo(t, dir) && hasGit
+		if err := os.WriteFile(filepath.Join(dir, "00.txt"), []byte("disk\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const active = "two/00.txt"
+	if err := config.SaveSession(first, config.WorkspaceSession{
+		ExtraRoots: []string{second}, OpenFiles: files, ActiveFile: active,
+		SplitRightTabs: []string{"one/00.txt"}, ActiveSplitTab: "one/00.txt",
+		Cursors:        map[string]config.CursorPos{active: {Line: 1, Col: 2}},
+		UnsavedBuffers: map[string]string{active: "pending\nedit\n"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return first, second, hasGit
+}
+
+func newRestoredTestApp(t testing.TB, root string) (*App, func()) {
+	t.Helper()
+	eng, err := engine.New(root, "gui")
+	if err != nil {
+		t.Fatal(err)
+	}
+	app := newAppWithOptions(eng, "", config.DefaultPath(), true, false)
+	return app, func() {
+		app.stopAllTimers()
+		app.cleanupPerAppCaches()
+		app.closePlugins()
+		app.ai.mgr.Close()
+		eng.Close()
+	}
+}
+
+func TestAsyncMultiRootRestore(t *testing.T) {
+	first, second, hasGit := savedMultiRootWorkspace(t)
+	app, closeApp := newRestoredTestApp(t, first)
+	defer closeApp()
+	if len(app.files) != 0 || len(app.workspaceDirs) != 0 || len(app.gitStatusByRoot) != 0 {
+		t.Error("restoring tabs ran file or Git scans before the window was attached")
+	}
+	tab := app.currentTab()
+	if len(app.openOrder) != 30 || app.activeAbs != filepath.Join(second, "00.txt") || app.activeGitRoot != second ||
+		!app.splitOpen || app.splitAbs != filepath.Join(first, "00.txt") {
+		t.Fatalf("restored tabs %v, active %q, Git %q, split %q", app.openOrder, app.activeAbs, app.activeGitRoot, app.splitAbs)
+	}
+	if pos := tab.editor.CursorPos(); pos.Line != 1 || pos.Col != 2 || tab.doc.Buffer.String() != "pending\nedit\n" {
+		t.Fatalf("restored caret %+v, text %q", pos, tab.doc.Buffer.String())
+	}
+	app.openInitialFile(filepath.Join(first, "00.txt"), 0, 0)
+	if len(app.gitStatusByRoot) != 0 || app.activeGitRoot != first {
+		t.Error("opening an initial file must switch roots without a synchronous refresh")
+	}
+	if !hasGit {
+		return
+	}
+	app.openInitialFile(filepath.Join(second, "00.txt"), 0, 0)
+	// Drive the same visible panes synchronously after publishing Git status.
+	app.deferWorkspaceInit = false
+	tt := ui.NewTester(app.view, 1440, 920)
+	tt.Frame()
+	if tab.headLoaded || tab.editor.DiffBase.String() != "disk\n" {
+		t.Fatal("expected a disk baseline until Git status arrives")
+	}
+	app.refreshGitStatusOnly()
+	tt.Frame()
+	if tab.editor.DiffBase.String() != "two\n" || app.splitEditor.DiffBase.String() != "one\n" {
+		t.Fatal("visible panes did not load HEAD from their respective roots")
+	}
+	cold := app.tabs[filepath.Join(second, "01.txt")]
+	if cold.headLoaded {
+		t.Fatal("loaded HEAD for a hidden tab")
+	}
+	app.openFileTab(cold.doc.AbsPath)
+	tt.Frame()
+	if !cold.headLoaded || cold.editor.DiffBase == cold.doc.Original {
+		t.Fatal("missing HEAD after selecting a restored tab")
+	}
+}
+
+// Measures the synchronous work before the desktop window is created.
+func BenchmarkAsyncMultiRootRestore(b *testing.B) {
+	root, _, hasGit := savedMultiRootWorkspace(b)
+	if !hasGit {
+		b.Skip("requires Git repositories")
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		app, closeApp := newRestoredTestApp(b, root)
+		b.StopTimer()
+		if len(app.openOrder) != 30 || !app.splitOpen {
+			closeApp()
+			b.Fatal("incomplete session restore")
+		}
+		closeApp()
+		b.StartTimer()
+	}
+}
+
+func TestRestoreWindowSizeWithoutTabs(t *testing.T) {
+	home, root := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	for _, tc := range []struct {
+		name          string
+		remember      bool
+		width, height float32
+		want          mygo.Size
+	}{
+		{"saved", true, 1300, 750, mygo.Size{Width: 1300, Height: 750}},
+		{"ignore invalid width", true, 800, 750, mygo.Size{Width: 1420, Height: 750}},
+		{"ignore invalid height", true, 1200, 2800, mygo.Size{Width: 1200, Height: 900}},
+		{"disabled", false, 1300, 750, mygo.Size{Width: 1420, Height: 900}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.RememberWindowBounds = tc.remember
+			if err := config.Save(config.DefaultPath(), cfg); err != nil {
+				t.Fatal(err)
+			}
+			if err := config.SaveSession(root, config.WorkspaceSession{WindowWidth: tc.width, WindowHeight: tc.height}); err != nil {
+				t.Fatal(err)
+			}
+			app, closeApp := newRestoredTestApp(t, root)
+			defer closeApp()
+			if app.initialWindowSize != tc.want {
+				t.Errorf("window size = %+v, want %+v", app.initialWindowSize, tc.want)
+			}
+		})
+	}
+}
+
+func TestRestoreSavedAISessionBeforeListingHistory(t *testing.T) {
+	home, root := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	store := ai.NewSessionStore("")
+	save := func(pinned bool) string {
+		s := ai.NewDraftSession(root, "claude_cli", ai.BackendClaudeCLI, "", ai.ModeAsk, ai.ApprovalReadOnly)
+		s.Pinned = pinned
+		s.Messages = []ai.Message{{Role: "user", Text: "hello", Done: true}}
+		if err := store.Save(s); err != nil {
+			t.Fatal(err)
+		}
+		return s.ID
+	}
+	saved, pinned := save(false), save(true)
+	for _, tc := range []struct{ id, want string }{{saved, saved}, {"missing", pinned}} {
+		if err := config.SaveSession(root, config.WorkspaceSession{ActiveAISessionID: tc.id}); err != nil {
+			t.Fatal(err)
+		}
+		app, closeApp := newRestoredTestApp(t, root)
+		defer closeApp()
+		if app.ai.activeID != tc.want {
+			t.Errorf("saved %q: restored %q, want %q", tc.id, app.ai.activeID, tc.want)
+		}
+		if _, _, _, ok := app.ai.mgr.SnapshotSession(pinned); tc.id == saved && ok {
+			t.Error("loaded an unrelated pinned session before restoring the saved session")
+		}
+	}
+}
 
 func TestOpenWindowSnapshotOrderAndQuitProtection(t *testing.T) {
 	wsA := t.TempDir()

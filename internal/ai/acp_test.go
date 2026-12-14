@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -377,6 +378,39 @@ func TestHelperACPServer(t *testing.T) {
 				},
 			})
 		}
+	}
+}
+
+func TestACPCommandsDuringTurnSetup(t *testing.T) {
+	proc := &acpSessionProc{}
+	notify := func(name string) {
+		msg := fmt.Sprintf(`{"update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":%q}]}}`, name)
+		proc.handleNotify("session/update", json.RawMessage(msg))
+	}
+	// RunTurn drains the initial list before applying session configuration.
+	notify("initial")
+	if got := proc.takePendingCommands(); !slices.Equal(got, []string{"initial"}) {
+		t.Fatalf("initial commands = %v", got)
+	}
+	notify("/acp-review")
+	var got []string
+	turn := &acpTurnState{emit: func(ev Event) {
+		if ev.Kind != EventSessionInit {
+			t.Fatalf("unexpected event kind %v", ev.Kind)
+		}
+		got = append(got, ev.SlashCommands...)
+		if len(got) == 1 && got[0] == "acp-review" {
+			notify("during-delivery")
+		}
+	}}
+	proc.setActiveTurn(turn)
+	notify("live")
+	proc.clearActiveTurn(turn)
+	if !slices.Equal(got, []string{"acp-review", "during-delivery", "live"}) {
+		t.Fatalf("current turn got commands %v", got)
+	}
+	if pending := proc.takePendingCommands(); len(pending) != 0 {
+		t.Fatalf("commands leaked into the next turn: %v", pending)
 	}
 }
 

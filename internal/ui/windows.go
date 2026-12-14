@@ -415,24 +415,12 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 	a.bindEngineHooks(eng)
 	eng.StartWatcher(1200 * time.Millisecond)
 
-	winW, winH := 1420, 900
-	if a.cfg.RememberWindowBounds {
-		if sess := config.LoadSession(eng.RootDir()); sess != nil {
-			if sess.WindowWidth >= 900 && sess.WindowWidth <= 3840 {
-				winW = int(sess.WindowWidth)
-			}
-			if sess.WindowHeight >= 600 && sess.WindowHeight <= 2160 {
-				winH = int(sess.WindowHeight)
-			}
-		}
-	}
-
 	syncNativeThemeSource(a.cfg)
 	title := fmt.Sprintf("Gode — %s", filepath.Base(eng.RootDir()))
 	win := mygo.NewWindow(mygo.WindowOptions{
 		Title:                title,
-		Width:                winW,
-		Height:               winH,
+		Width:                a.initialWindowSize.Width,
+		Height:               a.initialWindowSize.Height,
 		Hidden:               isRestoredBg,
 		TitleBarStyle:        mygo.TitleBarHidden,
 		TrafficLightPosition: &mygo.Point{X: 14, Y: 19},
@@ -441,6 +429,8 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 		Content:              ui.View(a.view),
 	})
 	a.win = win
+	a.deferWorkspaceInit = false
+	a.updateWindowWorkspaceTitle()
 	registerWindowApp(win, a)
 	a.startWorkspaceSchedules()
 

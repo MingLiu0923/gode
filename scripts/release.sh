@@ -119,7 +119,7 @@ PY
   git commit --only -m "chore(release): ${TAG}" -- mygo.json internal/buildinfo/buildinfo.go CHANGELOG.md
 
   if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
-    go tool mygo build -skip-dmg
+    python3 scripts/go-macos.py tool mygo build -skip-dmg
   fi
 )
 

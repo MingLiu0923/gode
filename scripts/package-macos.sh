@@ -16,7 +16,7 @@ if [ ! -f "$ASSETS_DIR/Gode.icns" ]; then
   (cd "$ROOT_DIR" && go run ./scripts/gen_icon.go "$ASSETS_DIR/icon_1024.png" "$ASSETS_DIR/Gode.icns")
 fi
 
-(cd "$ROOT_DIR" && go build -ldflags="-s -w" -o "$BIN_DIR/Gode" .)
+(cd "$ROOT_DIR" && python3 scripts/go-macos.py build -ldflags="-s -w" -o "$BIN_DIR/Gode" .)
 cp "$ASSETS_DIR/Gode.icns" "$RES_DIR/Gode.icns"
 
 cat > "$APP_DIR/Contents/Info.plist" <<EOF

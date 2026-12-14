@@ -170,6 +170,7 @@ type App struct {
 	cachedEditorBindings []editor.Binding
 
 	win                    *mygo.Window
+	initialWindowSize      mygo.Size
 	files                  []engine.FileEntry
 	workspaceDirs          []string
 	openOrder              []string // ordered clean absPaths shown in the top tab strip
@@ -622,6 +623,7 @@ type App struct {
 	permTickID         string
 
 	// Phase 3: Full Git engine, Branch Tree, Branch/Worktree Picker, Bezier Diff, Blame & IDEA 3-Way Merge
+	deferWorkspaceInit    bool // desktop startup, until the window can receive background results
 	gitRepo               *git.Repo
 	activeGitRoot         string
 	gitStatusByRoot       map[string]git.StatusSnapshot
@@ -818,6 +820,7 @@ func newAppWithOptions(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit, 
 		mcpLabel:              mcpLabel,
 		cfgPath:               cfgPath,
 		cfg:                   cfg,
+		initialWindowSize:     mygo.Size{Width: 1420, Height: 900},
 		lastSyncedTheme:       cfg.Theme,
 		bindings:              keymap.Resolve(cfg.KeymapPreset, cfg.KeymapOverrides),
 		tabs:                  make(map[string]*editorTab),
@@ -838,7 +841,7 @@ func newAppWithOptions(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit, 
 		mdPreviewMode:         cfg.EffectiveMarkdownMode(),
 		settingsPage:          "general",
 		searchMask:            "",
-		gitRepo:               git.NewRepo(eng.RootDir()),
+		deferWorkspaceInit:    asyncInit,
 		activeGitRoot:         eng.RootDir(),
 		gitStatusByRoot:       make(map[string]git.StatusSnapshot),
 		gitBranchFilter:       "ALL",
@@ -867,6 +870,15 @@ func newAppWithOptions(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit, 
 	a.registerLSPWindowHandlers(eng)
 	a.syncDepsToolchainEnv()
 	a.applyFormatterConfig(eng)
+	// Resolve the saved conversation directly. Only scan history when it
+	// is missing, including workspaces restored without any editor tabs.
+	var sess *config.WorkspaceSession
+	if cfgPath == config.DefaultPath() {
+		sess = config.LoadSession(eng.RootDir())
+		if sess != nil {
+			a.ai.activeID = sess.ActiveAISessionID
+		}
+	}
 	a.initAI()
 	a.initPlugins()
 	config.RecordRecentWorkspace(&a.cfg, eng.RootDir())
@@ -875,15 +887,18 @@ func newAppWithOptions(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit, 
 		a.runConfigs = config.LoadRunConfigs(eng.RootDir())
 	}
 	if !asyncInit {
+		a.gitRepo = git.NewRepo(eng.RootDir())
 		a.refreshFiles()
 		a.refreshGit()
-		if !a.restoreSession() {
-			if initial := pickInitialFile(a.files); initial != "" {
-				a.openFileTab(initial)
-			}
+	}
+	restored := a.restoreSession(sess)
+	if !asyncInit && !restored {
+		if initial := pickInitialFile(a.files); initial != "" {
+			a.openFileTab(initial)
 		}
-	} else {
-		a.restoreSession()
+	}
+	if a.gitRepo == nil {
+		a.gitRepo = git.NewRepo(a.activeGitRoot)
 	}
 	// Run dependency module detection after restoreSession() so secondary
 	// workspace roots restored from sess.ExtraRoots are included at startup.
@@ -891,14 +906,19 @@ func newAppWithOptions(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit, 
 	return a
 }
 
-func (a *App) restoreSession() bool {
-	// Skip persistent session restore when running under temporary test config paths.
-	if a.cfgPath != config.DefaultPath() {
-		return false
-	}
-	sess := config.LoadSession(a.eng.RootDir())
+func (a *App) restoreSession(sess *config.WorkspaceSession) bool {
 	if sess == nil {
 		return false
+	}
+	// Retain only the dimensions so window creation need not decode the
+	// entire Hot Exit session (including unsaved buffers) a second time.
+	if a.cfg.RememberWindowBounds {
+		if sess.WindowWidth >= 900 && sess.WindowWidth <= 3840 {
+			a.initialWindowSize.Width = int(sess.WindowWidth)
+		}
+		if sess.WindowHeight >= 600 && sess.WindowHeight <= 2160 {
+			a.initialWindowSize.Height = int(sess.WindowHeight)
+		}
 	}
 	// Restore any attached multi-root workspace folders first so saved cross-root
 	// open tabs and split tabs resolve cleanly.
@@ -919,7 +939,7 @@ func (a *App) restoreSession() bool {
 		for _, r := range a.eng.WorkspaceRoots() {
 			a.expandedDirs[r.Name] = true
 		}
-		if restoredExtra {
+		if restoredExtra && !a.deferWorkspaceInit {
 			a.refreshFiles()
 			a.refreshGit()
 			a.updateWindowWorkspaceTitle()
@@ -958,12 +978,6 @@ func (a *App) restoreSession() bool {
 	if sess.AIWidth >= aiSidebarMinW && sess.AIWidth <= aiSidebarMaxW {
 		a.ai.width = sess.AIWidth
 	}
-	if sess.ActiveAISessionID != "" && a.ai.mgr != nil {
-		if rt := a.ai.mgr.GetRuntime(a.eng.RootDir(), sess.ActiveAISessionID); rt != nil && rt.Session != nil {
-			a.ai.activeID = rt.Session.ID
-		}
-	}
-
 	resolveSaved := func(rel string) string {
 		if abs, _, err := a.eng.ResolvePath(rel); err == nil && abs != "" {
 			return abs
@@ -1457,6 +1471,9 @@ func (a *App) setActiveGitRoot(rootDir string) {
 	}
 	a.activeGitRoot = rootDir
 	a.gitRepo = git.NewRepo(rootDir)
+	if a.deferWorkspaceInit {
+		return
+	}
 	a.resetGitStateForRepoSwitch(rootDir, true)
 	a.refreshGit()
 	a.scheduleGitAutoFetch()
@@ -1733,51 +1750,77 @@ func (a *App) ensureTabWithMode(path string, deferLSP bool) (*editorTab, error) 
 	}
 	a.bindEditorCallbacks(tab)
 	a.tabs[doc.AbsPath] = tab
-	a.loadHeadDiffBase(tab)
+	// Desktop tabs load HEAD when first displayed, after Git status arrives.
+	// Keep synchronous initialization for headless callers.
+	if a.win == nil && !a.deferWorkspaceInit {
+		a.loadHeadDiffBase(tab)
+	}
 	return tab, nil
 }
 
-// loadHeadDiffBase asynchronously loads the Git HEAD content of tab's file into
-// editor.DiffBase so gutter added/modified/deleted bars persist after ⌘S just like Winc/GoLand.
+// loadHeadDiffBase requests HEAD once a visible tab's repository is known.
+// Until then its gutter compares against the on-disk buffer.
 func (a *App) loadHeadDiffBase(tab *editorTab) {
-	if tab == nil || tab.headLoaded {
+	if tab == nil || tab.headLoaded || a.deferWorkspaceInit {
 		return
 	}
-	repoRoot, rel := a.gitRepoPathFor(tab.doc.AbsPath)
-	if rel == "" || strings.HasPrefix(rel, "..") {
+	if len(a.gitStatusByRoot) == 0 && !a.gitStatus.IsRepo {
 		return
 	}
-	var repo *git.Repo
-	if a.gitRepo != nil && filepath.Clean(a.gitRepo.Root()) == filepath.Clean(repoRoot) {
-		if !a.gitStatus.IsRepo {
-			return
-		}
-		repo = a.gitRepo
+	abs := tab.doc.AbsPath
+	root, rel := a.gitRepoPathFor(abs)
+	if !filepath.IsLocal(rel) {
+		return
+	}
+	repo := a.gitRepo
+	status, known := a.gitStatusByRoot[filepath.Clean(root)]
+	if filepath.Clean(root) == filepath.Clean(a.activeGitRoot) {
+		status = a.gitStatus
 	} else {
-		if st, ok := a.gitStatusByRoot[filepath.Clean(repoRoot)]; ok && !st.IsRepo {
-			return
-		}
-		repo = git.NewRepo(repoRoot)
+		// Resolve secondary repositories off the UI thread too.
+		repo = nil
+	}
+	if !status.IsRepo {
+		// Retry on the next frame only if status is still pending.
+		tab.headLoaded = known
+		return
 	}
 	tab.headLoaded = true
-	if a.win == nil {
+
+	load := func() *editor.Buffer {
+		if repo == nil {
+			repo = git.NewRepo(root)
+		}
+		// A workspace folder may be nested below the Git top-level.
+		if filepath.Clean(repo.Root()) != filepath.Clean(root) {
+			prefix, err := filepath.Rel(git.CanonicalPath(repo.Root()), git.CanonicalPath(root))
+			if err != nil || !filepath.IsLocal(prefix) {
+				return nil
+			}
+			rel = filepath.Join(prefix, rel)
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		if headText, err := repo.ShowHEADFile(ctx, rel); err == nil {
-			tab.editor.DiffBase = editor.NewBuffer(headText)
+		text, err := repo.ShowHEADFile(ctx, rel)
+		if err != nil {
+			return nil
+		}
+		return editor.NewBuffer(text)
+	}
+	if a.win == nil {
+		if base := load(); base != nil {
+			tab.editor.DiffBase = base
 		}
 		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		headText, err := repo.ShowHEADFile(ctx, rel)
-		if err != nil || a.win == nil {
-			return
+		if base := load(); base != nil {
+			a.postUI(func() {
+				if a.tabs[abs] == tab {
+					tab.editor.DiffBase = base
+				}
+			})
 		}
-		a.win.Update(func() {
-			tab.editor.DiffBase = editor.NewBuffer(headText)
-		})
 	}()
 }
 

@@ -138,6 +138,8 @@ type Document struct {
 	Original *editor.Buffer // Baseline on-disk text for gutter diff & DiffView
 	Buffer   *editor.Buffer // Live editable buffer shared by GUI and MCP
 
+	agentDiff *agentDiff // last pending review, protected by Engine.mu
+
 	mu            sync.Mutex
 	lspClient     *lsp.Client
 	lspVersion    int
