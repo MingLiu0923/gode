@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"math"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -77,8 +78,10 @@ func TestMermaidLongInlineExpansionAndScroll(t *testing.T) {
 	tt := ui.NewTester(func(c *ui.Context) { a.markdownPreviewView(c, p, src, "long.md") }, 840, 720)
 	tt.Frame()
 	compact := nativeCanvasBounds(t, tt)
-	tt.Scroll(350, compact.Y+55, 0, 46)
-	if after := nativeCanvasBounds(t, tt); after.Y != compact.Y-46 {
+	const delta = 46
+	tt.Scroll(350, compact.Y+55, 0, delta)
+	// Fractional font metrics can round the two canvas positions differently.
+	if after := nativeCanvasBounds(t, tt); math.Abs(float64(compact.Y)-float64(after.Y)-delta) > 0.01 {
 		t.Fatalf("inline diagram stole the page scroll: %v -> %v", compact, after)
 	}
 	clickDiagramControl(t, tt, tr("展开长图", "Expand"))
