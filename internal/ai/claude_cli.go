@@ -619,22 +619,15 @@ func buildPromptWithAttachments(req TurnRequest) string {
 		}
 		sb.WriteString("</gode_context>\n\n")
 	}
-	// If switching from another backend (no CLISessionID yet) with prior history,
-	// include a compact transcript summary so conversation continuity is preserved.
+	// If starting without a native CLI session (e.g. switching backends, continuing
+	// a scheduled run from another directory/worktree, or resuming an ACP session),
+	// inject a high-fidelity prior conversation transcript so continuity is preserved.
 	if strings.TrimSpace(req.CLISessionID) == "" && len(req.History) > 0 {
-		sb.WriteString("<prior_conversation>\n")
-		start := 0
-		if len(req.History) > 8 {
-			start = len(req.History) - 8
+		if prior := formatPriorConversation(req.History); prior != "" {
+			sb.WriteString("<prior_conversation>\n")
+			sb.WriteString(prior)
+			sb.WriteString("</prior_conversation>\n\n")
 		}
-		for _, m := range req.History[start:] {
-			txt := m.modelHistoryText(1200)
-			if txt == "" {
-				continue
-			}
-			fmt.Fprintf(&sb, "%s: %s\n", strings.ToUpper(m.Role), txt)
-		}
-		sb.WriteString("</prior_conversation>\n\n")
 	}
 	sb.WriteString(strings.TrimSpace(req.Prompt))
 	return sb.String()

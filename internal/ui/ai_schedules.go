@@ -2,9 +2,11 @@ package ui
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/egoist/mygo/plugins/loading"
 	"github.com/egoist/mygo/ui"
 
 	"gode/internal/ai"
@@ -18,39 +20,49 @@ func scheduleErrorText(err error) string {
 const scheduleTimeLayout = "2006-01-02 15:04"
 
 type aiScheduleView struct {
-	answer            string
-	retentionEdit     bool
-	retentionDraft    int
-	page              string // default is the task list
-	retentionDays     int
-	foreignTranscript bool
-	transcriptScroll  aiStreamScroll
-	tasks             []ai.ScheduledTask
-	runs              []ai.ScheduledRun
-	running           []ai.ScheduledRun
-	form              ai.ScheduledTask
-	firstAt           string
-	settingsOpen      bool
-	settingsPicker    string
-	settingsScroll    ui.ScrollState
-	historyID         string // empty includes all tasks, including deleted tasks
-	historyLimit      int
-	transcriptID      string
-	loadingRun        string
-	requestSeq        uint64
-	confirmID         string
-	message           string
-	readError         string
-	scroll            ui.ScrollState
+	answer               string
+	retentionEdit        bool
+	retentionDraft       int
+	page                 string // default is the task list
+	retentionDays        int
+	foreignTranscript    bool
+	transcriptScroll     aiStreamScroll
+	tasks                []ai.ScheduledTask
+	runs                 []ai.ScheduledRun
+	running              []ai.ScheduledRun
+	form                 ai.ScheduledTask
+	firstAt              string
+	settingsOpen         bool
+	settingsPicker       string
+	settingsScroll       ui.ScrollState
+	historyID            string // empty includes all tasks, including deleted tasks
+	historyLimit         int
+	transcriptID         string
+	transcriptRun        ai.ScheduledRun
+	transcriptSourceRoot string
+	transcriptReturnPage string
+	followUpInput        string
+	followUpComposer     ui.Handle
+	loadingRun           string
+	continuingRun        string
+	requestSeq           uint64
+	confirmID            string
+	message              string
+	readError            string
+	scroll               ui.ScrollState
 }
 
 func (a *App) showSchedulePage(page string) {
 	s := &a.ai.schedules
+	if page != "transcript" {
+		s.followUpInput = ""
+	}
 	s.page = page
 	s.retentionEdit = false
 	s.message = ""
 	s.confirmID = ""
 	s.loadingRun = ""
+	s.continuingRun = ""
 	s.requestSeq++
 	s.historyLimit = 50
 	s.scroll = ui.ScrollState{}
@@ -58,10 +70,17 @@ func (a *App) showSchedulePage(page string) {
 
 func (a *App) leaveSchedulePage() {
 	switch a.ai.schedules.page {
-	case "form", "history":
+	case "form", "history", "running":
 		a.showSchedulePage("")
 	case "transcript":
-		a.showSchedulePage("history")
+		switch a.ai.schedules.transcriptReturnPage {
+		case "list":
+			a.showSchedulePage("")
+		case "running":
+			a.showSchedulePage("running")
+		default:
+			a.showSchedulePage("history")
+		}
 	default:
 		a.ai.popover = ""
 	}
@@ -136,7 +155,7 @@ func (a *App) aiScheduleRunningBar(c *ui.Context, p theme.Palette) {
 		}
 		s.historyID = ""
 		a.ai.popover = "schedules"
-		a.showSchedulePage("history")
+		a.showSchedulePage("running")
 	}
 }
 
@@ -170,8 +189,17 @@ func (a *App) aiSchedulePanel(c *ui.Context, p theme.Palette) {
 		case "history":
 			back = a.tr("返回", "Back")
 			title = a.tr("执行历史", "Run history")
+		case "running":
+			back = a.tr("返回", "Back")
+			title = a.tr("运行中的任务", "Running tasks")
 		case "transcript":
 			back = a.tr("返回历史", "Back to history")
+			switch s.transcriptReturnPage {
+			case "running":
+				back = a.tr("返回运行中", "Back to running")
+			case "list":
+				back = a.tr("返回任务", "Back to tasks")
+			}
 			title = a.tr("执行对话", "Run conversation")
 		}
 		pad := float32(8) + c.TitleBar().Right
@@ -181,6 +209,23 @@ func (a *App) aiSchedulePanel(c *ui.Context, p theme.Palette) {
 				a.leaveSchedulePage()
 			}
 			ui.Text(c, title).Grow(1).MinWidth(0).Bold().FontSize(13).TextColor(p.Text).SingleLine().Ellipsis("…")
+			if s.page == "running" {
+				if wincPillBtn(c, p, "ai-sched-running-refresh", a.tr("刷新", "Refresh"), false) {
+					a.refreshScheduleRunningNow()
+				}
+			} else if s.page == "transcript" && a.ai.mgr != nil {
+				if sess, running, _, ok := a.ai.mgr.SnapshotSession(s.transcriptID); ok && len(sess.Messages) > 0 {
+					if !running && s.transcriptRun.Status != ai.RunRunning {
+						if wincPillBtn(c, p, "ai-sched-continue-top", a.tr("继续对话", "Continue"), true) {
+							a.continueScheduleTranscript(c, "")
+						}
+					} else if !running && s.transcriptRun.Source != "" {
+						if wincPillBtn(c, p, "ai-sched-transcript-refresh", a.tr("刷新", "Refresh"), false) {
+							a.reloadActiveScheduleTranscript()
+						}
+					}
+				}
+			}
 		})
 		if s.readError != "" {
 			ui.Row(c).FillWidth().Padding(8).Gap(6).AlignItems(ui.Center).Children(func() {
@@ -197,9 +242,6 @@ func (a *App) aiSchedulePanel(c *ui.Context, p theme.Palette) {
 			a.aiScheduleTranscript(c, p)
 			return
 		}
-		if s.page == "" {
-			a.aiScheduleRunningBar(c, p)
-		}
 		ui.Scroll(c.Key("ai-sched-scroll-" + s.page)).Grow(1).MinHeight(0).FillWidth().TrackScroll(&s.scroll).Children(func() {
 			ui.Column(c).FillWidth().Padding(10).Gap(8).Children(func() {
 				switch s.page {
@@ -209,6 +251,8 @@ func (a *App) aiSchedulePanel(c *ui.Context, p theme.Palette) {
 						ui.Text(c, a.tr("正在保存任务…", "Saving task…")).FontSize(11).TextColor(p.TextMuted)
 					}
 					ui.Column(c).FillWidth().Gap(8).Disabled(saving).Children(func() { a.aiScheduleForm(c, p) })
+				case "running":
+					a.aiScheduleRunningList(c, p)
 				case "history":
 					a.aiScheduleHistory(c, p)
 				default:
@@ -361,6 +405,13 @@ func (a *App) aiScheduleList(c *ui.Context, p theme.Palette) {
 		if wincPillBtn(c, p, "ai-sched-chat", a.tr("用 AI 创建", "Create with AI"), false) {
 			a.startScheduleConversation(c)
 		}
+		runLabel := a.tr("运行中", "Running")
+		if len(s.running) > 0 {
+			runLabel = fmt.Sprintf(a.tr("运行中 (%d)", "Running (%d)"), len(s.running))
+		}
+		if wincPillBtn(c, p, "ai-sched-running-tab", runLabel, len(s.running) > 0) {
+			a.showSchedulePage("running")
+		}
 		if wincPillBtn(c, p, "ai-sched-runs", a.tr("全部执行历史", "All runs"), false) {
 			s.historyID = ""
 			a.showSchedulePage("history")
@@ -369,6 +420,17 @@ func (a *App) aiScheduleList(c *ui.Context, p theme.Palette) {
 			a.openScheduleImport()
 		}
 	})
+	if len(s.running) > 0 {
+		a.aiScheduleRunningSummarySection(c, p)
+	}
+	runningByTask := make(map[string]ai.ScheduledRun, len(s.running))
+	for _, r := range s.running {
+		if r.TaskID != "" {
+			if _, exists := runningByTask[r.TaskID]; !exists {
+				runningByTask[r.TaskID] = r
+			}
+		}
+	}
 	if len(s.tasks) == 0 && s.readError == "" {
 		ui.Text(c, a.tr("当前工作区还没有定时任务。", "No scheduled tasks for this workspace.")).Wrap().FontSize(12).TextColor(p.TextMuted)
 	}
@@ -376,8 +438,22 @@ func (a *App) aiScheduleList(c *ui.Context, p theme.Palette) {
 		ui.Column(c.Key("ai-sched-task-" + task.ID)).FillWidth().Padding(8).Gap(5).Radius(theme.RadiusRow).
 			Background(p.GroupBg).Children(func() {
 			ui.Text(c, task.Name).FillWidth().Wrap().Bold().TextColor(p.Text).FontSize(12)
-			ui.Row(c).FillWidth().Wrap().Children(func() {
+			ui.Row(c).FillWidth().Wrap().Gap(5).AlignItems(ui.Center).Children(func() {
 				scheduleSourceChip(c, p, a.tr("任务来源", "Task source"), task.Source)
+				if activeRun, ok := runningByTask[task.ID]; ok {
+					badge := ui.Row(c.Key("ai-sched-task-running-"+task.ID)).Height(18).Padding(0, 6).Gap(4).
+						AlignItems(ui.Center).Radius(4).Background(p.AIViolet.Alpha(0.16)).Cursor(ui.CursorPointer)
+					if badge.Hovered() {
+						badge.Background(p.AIViolet.Alpha(0.26))
+					}
+					badge.Children(func() {
+						loading.Arc(c, loading.Options{Size: 10, Color: p.AIViolet})
+						ui.Text(c, a.tr("运行中", "Running")).FontSize(10).Bold().TextColor(p.AIViolet).SingleLine()
+					})
+					if badge.Clicked() {
+						a.viewScheduleRun(activeRun)
+					}
+				}
 			})
 			if task.SourceSchedule != "" {
 				ui.Text(c, task.SourceSchedule).Wrap().FontSize(11).TextColor(p.TextMuted)
@@ -529,10 +605,17 @@ func (a *App) aiScheduleHistory(c *ui.Context, p theme.Palette) {
 			}
 			if s.loadingRun == run.ID {
 				ui.Text(c, a.tr("正在读取对话…", "Loading conversation…")).FontSize(11).TextColor(p.TextMuted)
+			} else if s.continuingRun == run.ID {
+				ui.Text(c, a.tr("正在准备后续对话…", "Preparing follow-up chat…")).FontSize(11).TextColor(p.TextMuted)
 			} else if run.SessionID != "" || run.TranscriptID != "" {
-				ui.Row(c).Children(func() {
+				ui.Row(c).FillWidth().Wrap().Gap(5).Children(func() {
 					if wincPillBtn(c, p, "ai-sched-transcript-"+run.ID, a.tr("查看执行对话", "View conversation"), false) {
 						a.viewScheduleRun(run)
+					}
+					if run.Status != ai.RunRunning {
+						if wincPillBtn(c, p, "ai-sched-continue-run-"+run.ID, a.tr("继续对话", "Continue"), false) {
+							a.continueScheduleRunFromList(run)
+						}
 					}
 				})
 			} else if run.Source != "" {
@@ -545,29 +628,208 @@ func (a *App) aiScheduleHistory(c *ui.Context, p theme.Palette) {
 	}
 }
 
-func (a *App) viewScheduleRun(run ai.ScheduledRun) {
-	s := &a.ai.schedules
-	s.requestSeq++
-	s.loadingRun, s.message = run.ID, ""
-	seq, mgr := s.requestSeq, a.ai.mgr
-	done := func(id string, err error) {
-		if a.ai.mgr != mgr || a.ai.popover != "schedules" || s.page != "history" || s.requestSeq != seq {
-			return
-		}
-		s.loadingRun = ""
-		if err != nil {
-			s.message = scheduleErrorText(err)
-			return
-		}
-		s.transcriptID = id
-		s.answer = ""
-		s.foreignTranscript = run.Source != "" || run.ExecutionRoot != ""
-		a.showSchedulePage("transcript")
+func formatScheduleElapsed(d time.Duration) string {
+	if d < 0 {
+		d = 0
 	}
-	if run.SessionID == "" {
-		a.openExternalRun(run, done)
+	sec := int(d.Seconds())
+	if sec < 60 {
+		return fmt.Sprintf("%ds", sec)
+	}
+	min := sec / 60
+	remSec := sec % 60
+	if min < 60 {
+		return fmt.Sprintf("%dm %02ds", min, remSec)
+	}
+	hr := min / 60
+	remMin := min % 60
+	return fmt.Sprintf("%dh %02dm", hr, remMin)
+}
+
+func (a *App) aiScheduleRunningSummarySection(c *ui.Context, p theme.Palette) {
+	s := &a.ai.schedules
+	if len(s.running) == 0 {
 		return
 	}
+	ui.Column(c.Key("ai-sched-running-summary")).FillWidth().Padding(8).Gap(6).Radius(theme.RadiusRow).
+		Background(p.AIViolet.Alpha(0.08)).BorderWidth(1).BorderColor(p.AIViolet.Alpha(0.24)).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+			loading.Arc(c, loading.Options{Size: 12, Color: p.AIViolet})
+			ui.Textf(c, a.tr("运行中 (%d)", "Running (%d)"), len(s.running)).Grow(1).MinWidth(0).Bold().FontSize(11.5).TextColor(p.AIViolet).SingleLine()
+			if wincPillBtn(c, p, "ai-sched-running-open-all", a.tr("查看全部", "View all"), false) {
+				a.showSchedulePage("running")
+			}
+		})
+		for _, run := range s.running {
+			a.aiScheduleRunningCompactRow(c, p, run)
+		}
+	})
+}
+
+func (a *App) aiScheduleRunningCompactRow(c *ui.Context, p theme.Palette, run ai.ScheduledRun) {
+	s := &a.ai.schedules
+	hasApproval := run.SessionID != "" && a.ai.mgr != nil && a.ai.mgr.PendingApproval(run.SessionID) != nil
+	hasQuestion := run.SessionID != "" && a.ai.mgr != nil && a.ai.mgr.PendingQuestion(run.SessionID) != nil
+	localLive := run.SessionID != "" && a.ai.mgr != nil && a.ai.mgr.IsRunning(run.SessionID)
+
+	ui.Column(c.Key("ai-sched-run-compact-"+run.ID)).FillWidth().Padding(6, 8).Gap(4).Radius(theme.RadiusRow).
+		Background(p.CardBg).BorderWidth(1).BorderColor(p.Border).Children(func() {
+		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+			ui.Text(c, run.TaskName).Grow(1).MinWidth(0).Bold().FontSize(11.5).TextColor(p.Text).SingleLine().Ellipsis("…")
+			if !run.StartedAt.IsZero() {
+				ui.Text(c, formatScheduleElapsed(time.Since(run.StartedAt))).FontSize(10.5).TextColor(p.TextDim).SingleLine().Shrink(0)
+			}
+		})
+		statusText := a.tr("运行中", "Running")
+		statusCol := p.AIViolet
+		if hasApproval {
+			statusText = a.tr("等待审批", "Approval needed")
+			statusCol = p.Warning
+		} else if hasQuestion {
+			statusText = a.tr("等待回答", "Input needed")
+			statusCol = p.Warning
+		}
+		ui.Row(c).FillWidth().Wrap().Gap(5).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, statusText).FontSize(10.5).Bold().TextColor(statusCol)
+			if run.Source != "" {
+				scheduleSourceChip(c, p, a.tr("来源", "Source"), run.Source)
+			}
+			ui.Box(c).Grow(1)
+			if s.loadingRun == run.ID {
+				ui.Text(c, a.tr("读取中…", "Loading…")).FontSize(10.5).TextColor(p.TextMuted)
+			} else if run.SessionID != "" || run.TranscriptID != "" {
+				btnLabel := a.tr("查看对话", "View")
+				if hasApproval {
+					btnLabel = a.tr("处理审批", "Review")
+				}
+				if wincPillBtn(c, p, "ai-sched-compact-open-"+run.ID, btnLabel, hasApproval || hasQuestion) {
+					a.viewScheduleRun(run)
+				}
+			}
+			if localLive {
+				if wincPillBtn(c, p, "ai-sched-compact-stop-"+run.ID, a.tr("停止", "Stop"), false) {
+					a.ai.mgr.Cancel(run.SessionID)
+				}
+			}
+		})
+	})
+}
+
+func (a *App) aiScheduleRunningList(c *ui.Context, p theme.Palette) {
+	s := &a.ai.schedules
+	taskSources := make(map[string]string, len(s.tasks))
+	for _, task := range s.tasks {
+		taskSources[task.ID] = task.Source
+	}
+	if len(s.running) == 0 {
+		ui.Column(c.Key("ai-sched-running-empty")).FillWidth().Padding(16, 8).Gap(8).Center().Children(func() {
+			theme.DrawIcon(c, theme.IconHistory, 18, p.TextDim)
+			ui.Text(c, a.tr("当前没有正在运行的定时任务。", "No scheduled tasks are currently running.")).Wrap().FontSize(12).TextColor(p.TextMuted)
+			ui.Row(c).Wrap().Gap(6).Children(func() {
+				if wincPillBtn(c, p, "ai-sched-running-empty-refresh", a.tr("刷新状态", "Refresh"), false) {
+					a.refreshScheduleRunningNow()
+				}
+				if wincPillBtn(c, p, "ai-sched-running-empty-history", a.tr("查看全部执行历史", "All runs"), false) {
+					s.historyID = ""
+					a.showSchedulePage("history")
+				}
+			})
+		})
+		return
+	}
+	ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+		loading.Arc(c, loading.Options{Size: 12, Color: p.AIViolet})
+		ui.Textf(c, a.tr("%d 个任务正在运行", "%d running"), len(s.running)).Grow(1).MinWidth(0).Bold().FontSize(11.5).TextColor(p.AIViolet).SingleLine()
+		if wincPillBtn(c, p, "ai-sched-running-to-history", a.tr("全部执行历史", "All runs"), false) {
+			s.historyID = ""
+			a.showSchedulePage("history")
+		}
+	})
+	for _, run := range s.running {
+		hasApproval := run.SessionID != "" && a.ai.mgr != nil && a.ai.mgr.PendingApproval(run.SessionID) != nil
+		hasQuestion := run.SessionID != "" && a.ai.mgr != nil && a.ai.mgr.PendingQuestion(run.SessionID) != nil
+		localLive := run.SessionID != "" && a.ai.mgr != nil && a.ai.mgr.IsRunning(run.SessionID)
+
+		ui.Column(c.Key("ai-sched-running-card-" + run.ID)).FillWidth().Padding(8).Gap(5).Radius(theme.RadiusRow).
+			Background(p.GroupBg).BorderWidth(1).BorderColor(p.AIViolet.Alpha(0.28)).Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+				loading.Arc(c, loading.Options{Size: 12, Color: p.AIViolet})
+				ui.Text(c, run.TaskName).Grow(1).MinWidth(0).Wrap().Bold().TextColor(p.Text).FontSize(12)
+				if !run.StartedAt.IsZero() {
+					ui.Textf(c, a.tr("已运行 %s", "Elapsed %s"), formatScheduleElapsed(time.Since(run.StartedAt))).
+						FontSize(10.5).TextColor(p.TextDim).SingleLine().Shrink(0)
+				}
+			})
+			statusLabel := scheduleStatusLabel(ai.RunRunning)
+			statusCol := p.AIViolet
+			if hasApproval {
+				statusLabel = a.tr("等待审批", "Approval needed")
+				statusCol = p.Warning
+			} else if hasQuestion {
+				statusLabel = a.tr("等待回答", "Input needed")
+				statusCol = p.Warning
+			}
+			ui.Text(c, statusLabel).FontSize(11).Bold().TextColor(statusCol)
+			ui.Row(c).FillWidth().Wrap().Gap(4).Children(func() {
+				origin, known := taskSources[run.TaskID]
+				if run.TaskSource != "" {
+					origin, known = run.TaskSource, true
+				} else if !known && run.Source != "" {
+					origin, known = run.Source, true
+				}
+				if known {
+					scheduleSourceChip(c, p, a.tr("任务来源", "Task source"), origin)
+				}
+				scheduleSourceChip(c, p, a.tr("执行来源", "Run source"), run.Source)
+			})
+			ui.Textf(c, a.tr("计划 %s\n开始 %s", "Scheduled %s\nStarted %s"),
+				scheduleTimestamp(run.ScheduledAt), scheduleTimestamp(run.StartedAt)).
+				FillWidth().Wrap().FontSize(11).TextColor(p.TextMuted)
+			if run.ExecutionRoot != "" {
+				ui.Row(c).FillWidth().Wrap().Gap(5).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, a.tr("执行工作树", "Run worktree")).FontSize(11).Bold().TextColor(p.TextMuted)
+					if wincPillBtn(c, p, "ai-sched-running-copy-root-"+run.ID, a.tr("复制路径", "Copy path"), false) {
+						c.WriteClipboard(run.ExecutionRoot)
+						a.statusMsg = a.tr("已复制工作树路径", "Worktree path copied")
+					}
+				})
+				ui.Text(c, run.ExecutionRoot).FillWidth().Wrap().FontSize(11).TextColor(p.Text)
+			}
+			if run.Summary != "" {
+				ui.Text(c, run.Summary).FillWidth().Wrap().FontSize(11).TextColor(p.Text)
+			}
+			ui.Row(c).FillWidth().Wrap().Gap(5).Children(func() {
+				if s.loadingRun == run.ID {
+					ui.Text(c, a.tr("正在读取对话…", "Loading conversation…")).FontSize(11).TextColor(p.TextMuted)
+				} else if run.SessionID != "" || run.TranscriptID != "" {
+					openLabel := a.tr("查看执行对话", "View conversation")
+					if hasApproval {
+						openLabel = a.tr("处理审批", "Review approval")
+					} else if hasQuestion {
+						openLabel = a.tr("查看问题", "Answer question")
+					}
+					if wincPillBtn(c, p, "ai-sched-running-transcript-"+run.ID, openLabel, hasApproval || hasQuestion) {
+						a.viewScheduleRun(run)
+					}
+				} else if run.Source != "" {
+					ui.Text(c, a.tr("来源未提供实时对话。", "No live transcript provided by the source.")).Wrap().FontSize(11).TextColor(p.TextDim)
+				}
+				if localLive {
+					if wincPillBtn(c, p, "ai-sched-running-stop-"+run.ID, a.tr("停止执行", "Stop run"), false) {
+						a.ai.mgr.Cancel(run.SessionID)
+					}
+				}
+			})
+		})
+	}
+}
+
+func (a *App) loadScheduleRunTranscript(run ai.ScheduledRun, done func(id, sourceRoot string, err error)) {
+	if run.SessionID == "" {
+		a.openExternalRunWithSource(run, done)
+		return
+	}
+	mgr := a.ai.mgr
 	root := a.eng.RootDir()
 	if run.ExecutionRoot != "" {
 		root = run.ExecutionRoot
@@ -580,7 +842,140 @@ func (a *App) viewScheduleRun(run ai.ScheduledRun) {
 		if mgr.GetRuntime(root, run.SessionID) == nil {
 			err = fmt.Errorf("%s", tr("找不到此次执行的对话，可能尚未保存或已删除。", "This run's conversation could not be found. It may be unsaved or deleted."))
 		}
-	}, func() { done(run.SessionID, err) })
+	}, func() { done(run.SessionID, root, err) })
+}
+
+func (a *App) viewScheduleRun(run ai.ScheduledRun) {
+	s := &a.ai.schedules
+	originPage := s.page
+	s.requestSeq++
+	s.loadingRun, s.message = run.ID, ""
+	seq, mgr := s.requestSeq, a.ai.mgr
+	a.loadScheduleRunTranscript(run, func(id, sourceRoot string, err error) {
+		if a.ai.mgr != mgr || a.ai.popover != "schedules" || s.page != originPage || s.requestSeq != seq {
+			return
+		}
+		s.loadingRun = ""
+		if err != nil {
+			s.message = scheduleErrorText(err)
+			return
+		}
+		s.transcriptID = id
+		s.transcriptRun = run
+		s.transcriptSourceRoot = sourceRoot
+		if originPage == "" {
+			s.transcriptReturnPage = "list"
+		} else {
+			s.transcriptReturnPage = originPage
+		}
+		s.answer = ""
+		s.foreignTranscript = run.Source != "" || run.ExecutionRoot != ""
+		a.showSchedulePage("transcript")
+	})
+}
+
+func (a *App) reloadActiveScheduleTranscript() {
+	s := &a.ai.schedules
+	if s.page != "transcript" || s.transcriptRun.ID == "" {
+		return
+	}
+	run := s.transcriptRun
+	s.requestSeq++
+	seq, mgr := s.requestSeq, a.ai.mgr
+	a.loadScheduleRunTranscript(run, func(id, sourceRoot string, err error) {
+		if a.ai.mgr != mgr || a.ai.popover != "schedules" || s.page != "transcript" || s.requestSeq != seq {
+			return
+		}
+		if err != nil {
+			s.message = scheduleErrorText(err)
+			return
+		}
+		s.transcriptID = id
+		s.transcriptSourceRoot = sourceRoot
+		s.message = ""
+	})
+}
+
+func (a *App) continueScheduleRunFromList(run ai.ScheduledRun) {
+	s := &a.ai.schedules
+	originPage := s.page
+	s.requestSeq++
+	s.continuingRun, s.message = run.ID, ""
+	seq, mgr := s.requestSeq, a.ai.mgr
+	a.loadScheduleRunTranscript(run, func(id, sourceRoot string, err error) {
+		if a.ai.mgr != mgr || a.ai.popover != "schedules" || s.page != originPage || s.requestSeq != seq {
+			return
+		}
+		s.continuingRun = ""
+		if err != nil {
+			s.message = scheduleErrorText(err)
+			return
+		}
+		a.startScheduleFollowUp(nil, id, run, sourceRoot, "")
+	})
+}
+
+func (a *App) continueScheduleTranscript(c *ui.Context, prompt string) {
+	s := &a.ai.schedules
+	a.startScheduleFollowUp(c, s.transcriptID, s.transcriptRun, s.transcriptSourceRoot, prompt)
+}
+
+func (a *App) startScheduleFollowUp(c *ui.Context, transcriptID string, run ai.ScheduledRun, sourceRoot, prompt string) {
+	if a.ai.mgr == nil || a.eng == nil || transcriptID == "" {
+		return
+	}
+	src, running, _, ok := a.ai.mgr.SnapshotSession(transcriptID)
+	if !ok || len(src.Messages) == 0 {
+		a.ai.schedules.message = a.tr("此次执行暂无可继续的对话内容。", "No conversation messages are available to continue.")
+		return
+	}
+	if running {
+		a.ai.schedules.message = a.tr("任务仍在运行中，请等待完成或停止后再继续对话。", "Task is still running; wait for completion or stop it before continuing.")
+		return
+	}
+	fallbackBackend, _, fallbackModel := a.defaultAIBackendAndModel()
+	fallbackMode := ai.ModeAgent
+	if m := ai.AgentMode(strings.TrimSpace(a.cfg.AI.DefaultMode)); m != "" {
+		fallbackMode = m
+	}
+	wsRoot := a.eng.RootDir()
+	followSess, forkCLI, err := a.ai.mgr.ContinueScheduledRun(src, run, ai.ScheduledRunFollowUpOptions{
+		SourceRoot:       sourceRoot,
+		WorkspaceRoot:    wsRoot,
+		FallbackBackend:  fallbackBackend,
+		FallbackModel:    fallbackModel,
+		FallbackMode:     fallbackMode,
+		FallbackApproval: a.defaultAIApproval(),
+	})
+	if err != nil {
+		a.ai.schedules.message = scheduleErrorText(err)
+		return
+	}
+
+	activeRel := ""
+	if tab := a.currentTab(); tab != nil && tab.doc != nil {
+		activeRel = tab.doc.RelPath
+	}
+	runAtt := ai.BuildScheduledRunContextAttachment(run, wsRoot, activeRel)
+
+	a.ai.activeID = followSess.ID
+	a.ai.forkNext = forkCLI
+	a.ai.popover = ""
+	a.ai.sessionsDirty = true
+	a.ai.schedules.followUpInput = ""
+	a.ai.schedules.message = ""
+	a.ai.attachments = []ai.ContextAttachment{runAtt}
+
+	trimmed := strings.TrimSpace(prompt)
+	if trimmed != "" {
+		a.sendRawAIPrompt(followSess, trimmed)
+		return
+	}
+	a.ai.input = ""
+	a.ai.lastObservedInput = ""
+	if c != nil {
+		a.ai.composer.Focus(c)
+	}
 }
 
 func (a *App) foreignSchedulePreview() bool {
@@ -588,7 +983,8 @@ func (a *App) foreignSchedulePreview() bool {
 }
 
 func (a *App) aiScheduleTranscript(c *ui.Context, p theme.Palette) {
-	id := a.ai.schedules.transcriptID
+	s := &a.ai.schedules
+	id := s.transcriptID
 	sess, running, _, ok := a.ai.mgr.SnapshotSession(id)
 	if !ok || len(sess.Messages) == 0 {
 		ui.Text(c, a.tr("此次执行暂无对话内容。", "No messages are available for this run.")).FontSize(12).TextColor(p.TextMuted)
@@ -602,10 +998,71 @@ func (a *App) aiScheduleTranscript(c *ui.Context, p theme.Palette) {
 			}
 		})
 	}
-	if pending := a.ai.mgr.PendingApproval(id); pending != nil {
+	pending := a.ai.mgr.PendingApproval(id)
+	if pending != nil {
 		a.aiStickyApprovalCard(c, p, pending)
 	}
-	if q := a.ai.mgr.PendingQuestion(id); q != nil {
+	q := a.ai.mgr.PendingQuestion(id)
+	if q != nil {
 		a.aiPendingQuestionCard(c, p, q)
 	}
+	isRunActive := running || s.transcriptRun.Status == ai.RunRunning
+	if !isRunActive && pending == nil && q == nil {
+		a.aiScheduleFollowUpComposer(c, p, sess)
+	}
+}
+
+func (a *App) aiScheduleFollowUpComposer(c *ui.Context, p theme.Palette, sess ai.Session) {
+	s := &a.ai.schedules
+	activeFile := ""
+	if tab := a.currentTab(); tab != nil && tab.doc != nil && tab.doc.RelPath != "" {
+		activeFile = filepath.Base(tab.doc.RelPath)
+	}
+	ui.Column(c.Key("ai-sched-followup")).FillWidth().Shrink(0).Padding(8, 10).Gap(6).
+		Background(p.GroupBg).BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
+		ui.Row(c).FillWidth().Gap(5).AlignItems(ui.Center).Children(func() {
+			theme.DrawIcon(c, theme.IconHistory, 11, p.AIViolet)
+			ctxText := fmt.Sprintf(a.tr("携带当前上下文 · %d 条历史消息", "With run context · %d messages"), len(sess.Messages))
+			if activeFile != "" {
+				ctxText += " · " + activeFile
+			}
+			ui.Text(c, ctxText).Grow(1).MinWidth(0).FontSize(10.5).TextColor(p.AIViolet).SingleLine().Ellipsis("…")
+		})
+		ui.Column(c).FillWidth().Radius(theme.RadiusTab).Background(p.CardBg).
+			BorderWidth(1).BorderColor(p.Border).Padding(6, 8).Gap(5).Children(func() {
+			ui.Box(c).FillWidth().Height(52).Children(func() {
+				ph := a.tr("基于此历史会话继续提问（Enter 发送，⇧↵ 换行）…", "Ask a follow-up with this context (Enter to send, ⇧↵ newline)…")
+				ui.TextArea(c.Key("ai-sched-followup-input"), &s.followUpInput).Bind(&s.followUpComposer).Fill().
+					Background(ui.Transparent).BorderWidth(0).Placeholder(ph).
+					OnTextKey(func(k ui.TextKey) bool {
+						if k.Mods == ui.Shift && k.Key == ui.KeyEnter {
+							return false
+						}
+						if k.Key == ui.KeyEnter && (k.Mods == 0 || k.Mods == ui.Cmd) {
+							cur := strings.TrimSpace(k.Text())
+							if cur == "" {
+								return true
+							}
+							s.followUpInput = cur
+							a.continueScheduleTranscript(c, cur)
+							k.SetText(s.followUpInput)
+							return true
+						}
+						return false
+					})
+			})
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+				ui.Text(c, a.tr("原历史记录保持不变", "Original run stays unchanged")).
+					Grow(1).MinWidth(0).FontSize(10).TextColor(p.TextDim).SingleLine().Ellipsis("…")
+				canSend := strings.TrimSpace(s.followUpInput) != ""
+				if wincPillBtn(c, p, "ai-sched-followup-send", a.tr("发送", "Send"), canSend) {
+					if cur := strings.TrimSpace(s.followUpInput); cur != "" {
+						a.continueScheduleTranscript(c, cur)
+					} else {
+						a.continueScheduleTranscript(c, "")
+					}
+				}
+			})
+		})
+	})
 }

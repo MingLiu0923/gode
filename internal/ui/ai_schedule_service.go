@@ -39,6 +39,7 @@ type workspaceSchedules struct {
 	ctx                         context.Context
 	cancel                      context.CancelFunc
 	inspect                     chan struct{}
+	refresh                     chan struct{}
 	active                      map[string]bool // touched on the UI thread only
 }
 
@@ -51,7 +52,7 @@ func (a *App) workspaceScheduleStore() *workspaceSchedules {
 		ctx, cancel := context.WithCancel(context.Background())
 		a.schedules = &workspaceSchedules{
 			store: ai.NewScheduledStore(base, a.eng.RootDir()), sources: ai.LocalScheduleSources(),
-			ctx: ctx, cancel: cancel, inspect: make(chan struct{}, 1),
+			ctx: ctx, cancel: cancel, inspect: make(chan struct{}, 1), refresh: make(chan struct{}, 1),
 		}
 	}
 	return a.schedules
@@ -209,19 +210,26 @@ func (a *App) applyScheduleSnapshot(s *workspaceSchedules, snapshot scheduleSnap
 	view.running = nil
 	active := make(map[string]bool)
 	for _, run := range view.runs {
+		if view.page == "transcript" && view.transcriptRun.ID != "" && run.ID == view.transcriptRun.ID {
+			view.transcriptRun = run
+		}
 		if run.Status == ai.RunRunning {
 			view.running = append(view.running, run)
 			active[run.ID] = true
 			if !s.active[run.ID] {
 				a.notifyToast(a.tr("定时任务运行中", "Scheduled task running"), run.TaskName, "info")
 			}
-		} else if a.ai.popover == "schedules" && view.page == "transcript" && run.SessionID != "" && run.SessionID == view.transcriptID && s.active[run.ID] {
-			root := a.eng.RootDir()
-			if run.ExecutionRoot != "" {
-				root = run.ExecutionRoot
+		} else if a.ai.popover == "schedules" && view.page == "transcript" && s.active[run.ID] {
+			if run.SessionID != "" && run.SessionID == view.transcriptID {
+				root := a.eng.RootDir()
+				if run.ExecutionRoot != "" {
+					root = run.ExecutionRoot
+				}
+				mgr := a.ai.mgr
+				a.scheduleIO(s, func() { mgr.RefreshScheduledTranscript(root, run.SessionID) }, func() {})
+			} else if run.SessionID == "" && run.ID == view.transcriptRun.ID {
+				a.reloadActiveScheduleTranscript()
 			}
-			mgr := a.ai.mgr
-			a.scheduleIO(s, func() { mgr.RefreshScheduledTranscript(root, run.SessionID) }, func() {})
 		}
 	}
 	s.active = active
@@ -288,6 +296,22 @@ func (a *App) setAIScheduleEnabled(id string, enabled bool, done func(error)) {
 		return store.SetEnabledChecked(id, enabled, time.Now(), validate)
 	}, done)
 }
+func (a *App) refreshScheduleRunningNow() {
+	s := a.workspaceScheduleStore()
+	if s.runner == nil {
+		a.scheduleStatusChanged(s)
+		return
+	}
+	if s.refresh != nil {
+		select {
+		case s.refresh <- struct{}{}:
+		default:
+		}
+	} else {
+		a.scheduleStatusChanged(s)
+	}
+}
+
 func (a *App) openScheduleImport() {
 	a.ai.popover = "schedule-import"
 	a.scheduleImport.loading = true
@@ -389,6 +413,8 @@ func (a *App) watchScheduleSources(s *workspaceSchedules) {
 			return
 		case <-ticker.C:
 			inspect = false
+		case <-s.refresh:
+			inspect = false
 		case <-s.inspect:
 			inspect = true
 		}
@@ -477,34 +503,42 @@ func (a *App) importSelectedSchedule(item ai.ExternalSchedule) {
 // External transcripts are contextual previews; opening one leaves the current
 // conversation and composer intact. Use a stable runtime key for repeated views.
 func (a *App) openExternalRun(run ai.ScheduledRun, done func(string, error)) {
+	a.openExternalRunWithSource(run, func(id, _ string, err error) {
+		done(id, err)
+	})
+}
+
+func (a *App) openExternalRunWithSource(run ai.ScheduledRun, done func(id, sourceRoot string, err error)) {
 	s := a.workspaceScheduleStore()
 	mgr := a.ai.mgr
 	root := a.eng.RootDir()
-	load := func() (*ai.Session, error) {
+	load := func() (*ai.Session, string, error) {
 		ext, err := s.sources.Transcript(s.ctx, run)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		session, err := ai.LoadExternalSession(ext)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
+		sourceRoot := session.WorkspaceRoot
 		session.ID = "schedule-preview-" + run.ID
 		session.WorkspaceRoot = root
-		return session, nil
+		return session, sourceRoot, nil
 	}
-	apply := func(session *ai.Session, err error) {
+	apply := func(session *ai.Session, sourceRoot string, err error) {
 		if a.schedules != s || s.ctx.Err() != nil {
 			return
 		}
 		if err != nil {
-			done("", err)
+			done("", "", err)
 			return
 		}
 		mgr.PutSession(session)
-		done(session.ID, nil)
+		done(session.ID, sourceRoot, nil)
 	}
 	var session *ai.Session
+	var sourceRoot string
 	var err error
-	a.scheduleIO(s, func() { session, err = load() }, func() { apply(session, err) })
+	a.scheduleIO(s, func() { session, sourceRoot, err = load() }, func() { apply(session, sourceRoot, err) })
 }
