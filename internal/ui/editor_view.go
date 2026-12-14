@@ -1125,6 +1125,7 @@ type minimapSeg struct {
 }
 
 type minimapCacheEntry struct {
+	buf      weak.Pointer[editor.Buffer]
 	version  uint64
 	langPath string
 	tokens   [][]editor.Token
@@ -1132,9 +1133,10 @@ type minimapCacheEntry struct {
 }
 
 type minimapDiffCacheEntry struct {
-	bufVer  uint64
-	baseVer uint64
-	changed map[int]byte // 'A' added, 'M' modified
+	buf, base weak.Pointer[editor.Buffer]
+	bufVer    uint64
+	baseVer   uint64
+	changed   map[int]byte // 'A' added, 'M' modified
 }
 
 var (
@@ -1146,9 +1148,10 @@ var (
 const minimapFullSourceMaxBytes = 2 * 1024 * 1024
 
 func minimapPrepareEntry(buf *editor.Buffer, absPath, langPath string, ver uint64) *minimapCacheEntry {
+	key := weak.Make(buf)
 	minimapCacheMu.Lock()
 	entry := minimapCacheMap[absPath]
-	if entry != nil && entry.version == ver && entry.langPath == langPath {
+	if entry != nil && entry.buf == key && entry.version == ver && entry.langPath == langPath {
 		minimapCacheMu.Unlock()
 		return entry
 	}
@@ -1160,6 +1163,7 @@ func minimapPrepareEntry(buf *editor.Buffer, absPath, langPath string, ver uint6
 	}
 
 	entry = &minimapCacheEntry{
+		buf:      key,
 		version:  ver,
 		langPath: langPath,
 		tokens:   fullTokens,
@@ -1167,7 +1171,7 @@ func minimapPrepareEntry(buf *editor.Buffer, absPath, langPath string, ver uint6
 	}
 
 	minimapCacheMu.Lock()
-	if cur := minimapCacheMap[absPath]; cur != nil && cur.version == ver && cur.langPath == langPath {
+	if cur := minimapCacheMap[absPath]; cur != nil && cur.buf == key && cur.version == ver && cur.langPath == langPath {
 		minimapCacheMu.Unlock()
 		return cur
 	}
@@ -1299,52 +1303,74 @@ func hashTrimmedLine(s string) uint64 {
 	return h.Sum64()
 }
 
+// Walk the rope once instead of seeking to each line separately. Only lines
+// crossing a chunk boundary need assembling, including the final partial line.
+func walkMinimapLines(s editor.Snapshot, visit func(int, uint64)) {
+	line := 0
+	var tail strings.Builder
+	s.Chunks(0, s.Len(), func(chunk string) bool {
+		for {
+			part, rest, found := strings.Cut(chunk, "\n")
+			if !found {
+				tail.WriteString(part)
+				return true
+			}
+			if tail.Len() > 0 {
+				tail.WriteString(part)
+				part = tail.String()
+				tail.Reset()
+			}
+			visit(line, hashTrimmedLine(part))
+			line++
+			chunk = rest
+		}
+	})
+	visit(line, hashTrimmedLine(tail.String()))
+}
+
 func minimapChangedLines(absPath string, buf, base *editor.Buffer) map[int]byte {
 	if buf == nil || base == nil {
 		return nil
 	}
-	bufVer := buf.Version()
-	baseVer := base.Version()
+	current, original := buf.Snapshot(), base.Snapshot()
+	bufKey, baseKey := weak.Make(buf), weak.Make(base)
 
 	minimapCacheMu.Lock()
-	if cur := minimapDiffMap[absPath]; cur != nil && cur.bufVer == bufVer && cur.baseVer == baseVer {
+	if cur := minimapDiffMap[absPath]; cur != nil && cur.buf == bufKey && cur.base == baseKey &&
+		cur.bufVer == current.Version() && cur.baseVer == original.Version() {
 		res := cur.changed
 		minimapCacheMu.Unlock()
 		return res
 	}
 	minimapCacheMu.Unlock()
 
-	nCur := buf.LineCount()
-	nBase := base.LineCount()
+	nCur := current.LineCount()
+	nBase := original.LineCount()
 	if nCur > 15000 || nBase > 15000 {
 		return nil
 	}
 	baseCounts := make(map[uint64]int, nBase)
-	for i := 0; i < nBase; i++ {
-		baseCounts[hashTrimmedLine(base.Line(i))]++
-	}
+	walkMinimapLines(original, func(_ int, h uint64) { baseCounts[h]++ })
 	changed := make(map[int]byte)
-	sameLen := nCur == nBase
-	for i := 0; i < nCur; i++ {
-		h := hashTrimmedLine(buf.Line(i))
+	walkMinimapLines(current, func(i int, h uint64) {
 		if cnt := baseCounts[h]; cnt > 0 {
 			baseCounts[h] = cnt - 1
-			continue
-		}
-		if sameLen && i < nBase {
+		} else if nCur == nBase {
 			changed[i] = 'M'
 		} else {
 			changed[i] = 'A'
 		}
-	}
+	})
 
 	minimapCacheMu.Lock()
 	if len(minimapDiffMap) > 24 {
 		clear(minimapDiffMap)
 	}
 	minimapDiffMap[absPath] = &minimapDiffCacheEntry{
-		bufVer:  bufVer,
-		baseVer: baseVer,
+		buf:     bufKey,
+		base:    baseKey,
+		bufVer:  current.Version(),
+		baseVer: original.Version(),
 		changed: changed,
 	}
 	minimapCacheMu.Unlock()
