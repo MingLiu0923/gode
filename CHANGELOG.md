@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.7.1 (2026-12-14)
+
+### 中文
+
+- **定时任务历史会话支持后续对话并完整携带上下文**：
+  - 在**执行对话（Run conversation）**底部新增内联追问输入框（`Enter` 发送、`⇧↵` 换行），并在执行对话顶栏与历史执行卡片上新增「**继续对话**」入口；发起后续对话时自动克隆为新的交互式持久化会话，原历史执行记录保持不变。
+  - 自动携带完整执行上下文：包含全部历史对话消息、任务元信息胶囊（任务名、状态、来源、起止时间、摘要/错误、执行 Worktree 路径与当前活动编辑器文件）以及当前 IDE 工作区上下文；同目录 Claude CLI 原生走 `--resume --fork-session` 无损分叉继承，跨目录 / 独立 Worktree / 外部 Codex / 切换后端时自动注入高保真 `<prior_conversation>` 历史上下文（预算升级至 16 条 / 32 KB，超长消息保留头尾，避免中文长报告与代码块被截断）。
+  - 实时监听当前打开的运行中执行对话：任务一旦完成即自动刷新内容并即时解锁续聊入口。
+- **新增 Running（运行中）任务列表**：
+  - 定时任务面板工具栏新增 **`运行中 (N)` / `Running`** 入口，主聊天顶部的运行中提示条点击直达「**运行中的任务**」专页；任务列表顶部同步展示紧凑的运行中汇总区，对应任务卡片附带可点击的实时运行中胶囊。
+  - 运行中任务卡片展示实时加载状态、审批/回答待处理徽标、已运行时长、任务/执行来源与 Worktree 路径，支持一键查看执行对话、处理审批、停止本地运行中任务以及手动刷新外部 Claude / Codex 活跃状态。
+
+### English
+
+- **Follow-Up Conversations on Historical Scheduled Runs with Full Context**:
+  - Added an inline follow-up composer (`Enter` to send, `⇧↵` for newline) at the bottom of **Run conversation** alongside **Continue** actions in both the conversation header and **Run history** cards. Continuing clones the run into a new persisted interactive chat session while keeping the archived run transcript untouched.
+  - Preserves complete context on follow-up: full historical messages, a structured `scheduled_run` context chip (task name, status, source, timestamps, summary/error, execution worktree path, and current active editor file), and live IDE workspace context. Same-directory Claude CLI runs natively fork via `--resume --fork-session`; cross-directory, worktree, external Codex, or switched-backend runs receive an upgraded high-fidelity `<prior_conversation>` handoff (up to 16 messages / 32 KB total with head+tail preservation so long reports and trailing code blocks stay intact).
+  - Automatically syncs live run completion when viewing an active run transcript, unlocking follow-up controls as soon as the run finishes.
+- **Dedicated Running Tasks List**:
+  - Added a **`Running (N)`** tab in the **Scheduled tasks** toolbar, wired the chat running banner directly to the **Running tasks** view, added an inline running summary section at the top of the task list when active runs exist, and added live clickable **Running** badges on active task cards.
+  - Each running card shows live status (`Running`, `Approval needed`, or `Input needed`), elapsed duration, source badges, worktree path copy, one-click **View conversation / Review approval**, **Stop run** for local runs, and manual **Refresh** to rescan live external Claude/Codex sessions immediately.
+
+
 ## v0.7.0 (2026-12-12)
 
 ### 中文
@@ -35,7 +58,6 @@
 - **Pure-Go AST Syntax Highlighter & Editor/Diff Fixes**:
   - Built a pure-Go `go/parser` AST syntax highlighter (custom types, constants, struct fields, generic calls, composite conversions, lexical scope shadowing, and non-blocking async parsing for large files) and wired it alongside stateful multi-line lexing into both the main editor and all **7 secondary code views** (split/unified/inline Git Diff, 3-way Merge Resolver, Hierarchy preview, Breakpoints preview, and Minimap).
   - Fixed Editable Diff hunk revert not immediately refreshing the Git changes sidebar, and fixed Sticky Scroll occasionally duplicating an already-visible top scope header.
-
 
 ## v0.6.14 (2026-12-11)
 
