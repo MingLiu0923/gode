@@ -29,7 +29,7 @@ func (a *App) pluginSidebarBody(c *ui.Context, p theme.Palette, pluginID, viewID
 					for _, tab := range st.Result.Tabs {
 						t := tab
 						active := st.Tab == t.ID || (st.Tab == "" && t.ID == st.Result.ActiveTab)
-						btn := ui.Row(c.Key("psb-tab-"+t.ID)).Grow(1).MinWidth(0).Height(20).Padding(0, 6).
+						btn := ui.Row(c.Key("psb-tab-"+t.ID)).Grow(1).Basis(float32(len([]rune(t.Label)))*6).MinWidth(0).Height(20).Padding(0, 3).
 							Center().Radius(theme.RadiusRow - 1).Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
 						fg := p.TextMuted
 						if active {
@@ -71,8 +71,12 @@ func (a *App) pluginSidebarBody(c *ui.Context, p theme.Palette, pluginID, viewID
 
 		// Search box
 		ui.Row(c).Padding(6, 8, 4, 8).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+			placeholder := a.tr("搜索工单号、关键词或 JQL...", "Search key, keyword, or JQL...")
+			if st.Result != nil && st.Result.SearchPlaceholder != "" {
+				placeholder = st.Result.SearchPlaceholder
+			}
 			sf := ui.SearchField(c.Key("psb-search:"+pluginID), &st.Query).Grow(1).MinWidth(0).
-				Placeholder(a.tr("搜索工单号、关键词或 JQL...", "Search key, keyword, or JQL..."))
+				Placeholder(placeholder)
 			if sf.Submitted() {
 				a.queryPluginSidebar(pluginID, viewID, true)
 			}
@@ -180,7 +184,15 @@ func (a *App) renderPluginTreeItem(c *ui.Context, p theme.Palette, st *pluginSid
 			}
 			theme.DrawIcon(c, chev, 10, p.TextDim)
 		}
-		theme.DrawIcon(c, mapPluginIcon(item.Icon), 13, p.TextMuted)
+		iconColor := p.TextMuted
+		if item.BadgeTone != "" {
+			_, iconColor = pluginToneColors(p, item.BadgeTone)
+		}
+		if item.Icon == "status" {
+			scheduleStatus(c, p, item.BadgeTone)
+		} else {
+			theme.DrawIcon(c, mapPluginIcon(item.Icon), 13, iconColor)
+		}
 		ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
 			titleCol := p.Text
 			if isActive {
