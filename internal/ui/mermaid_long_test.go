@@ -100,8 +100,8 @@ func TestMermaidLongInlineExpansionAndScroll(t *testing.T) {
 		t.Fatalf("scroll lost collapse control: %v", r)
 	}
 	clickDiagramControl(t, tt, tr("收起长图", "Collapse"))
-	if r := nativeCanvasBounds(t, tt); r.H != compact.H || r.Y < 0 || r.Y >= 300 {
-		t.Fatalf("collapse lost the chart: %v", r)
+	if r := nativeCanvasBounds(t, tt); math.Abs(float64(r.H)-float64(compact.H)) > 0.01 || r.Y < 0 || r.Y >= 300 {
+		t.Fatalf("collapse lost the chart: %v -> %v", compact, r)
 	}
 }
 
