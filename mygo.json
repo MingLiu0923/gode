@@ -118,6 +118,8 @@
   "macos": {
     "minimumSystemVersion": "13.0",
     "infoPlist": {
+      "NSMicrophoneUsageDescription": "录制你在 AI 对话中主动发起的语音输入。Record voice input when you tap the microphone in chat.",
+      "NSSpeechRecognitionUsageDescription": "在本机将录音转写为可编辑的对话草稿。Transcribe recordings on this Mac into editable chat drafts.",
       "LSApplicationCategoryType": "public.app-category.developer-tools",
       "CFBundleDocumentTypes": [
         {

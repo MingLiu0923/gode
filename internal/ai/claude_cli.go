@@ -616,11 +616,18 @@ func buildPromptWithAttachments(req TurnRequest) string {
 		sb.WriteString("<gode_context>\n")
 		for _, att := range req.Attachments {
 			fmt.Fprintf(&sb, "[%s: %s]\n", att.Kind, att.Label)
+			if att.PathOnly {
+				fmt.Fprintf(&sb, "Local file %q (contents not embedded)\n", att.Path)
+				continue
+			}
 			if strings.TrimSpace(att.Content) != "" {
 				sb.WriteString(att.Content)
 				if !strings.HasSuffix(att.Content, "\n") {
 					sb.WriteByte('\n')
 				}
+			}
+			if att.Truncated {
+				sb.WriteString("[file contents truncated]\n")
 			}
 		}
 		sb.WriteString("</gode_context>\n\n")

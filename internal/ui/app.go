@@ -293,6 +293,7 @@ type App struct {
 	quickFixLoading        bool
 	quickFixErr            string
 	projectPickerOpen      bool
+	clearRecentsOpen       bool
 	dirtyCloseOpen         bool
 	dirtyCloseAbs          string
 	gotoLineOpen           bool
@@ -2581,6 +2582,8 @@ func (a *App) cleanupPerAppCaches() {
 }
 
 func (a *App) stopAllTimers() {
+	a.cancelAttachmentPick()
+	a.cancelVoice()
 	a.cancelPendingNav()
 	a.resolveLSPMessageRequest("", false)
 	for _, t := range a.tabs {
@@ -3444,6 +3447,7 @@ func (a *App) hasBlockingModal() bool {
 	}
 	gitLogStateMu.Unlock()
 	return a.quickOpen || a.cmdPaletteOpen || a.symbolPickerOpen || a.renameOpen ||
+		a.clearRecentsOpen || a.ai.renamingID != "" || a.ai.images.full != nil ||
 		a.quickFixOpen || a.projectPickerOpen || a.searchDialogOpen || a.usagesOpen || a.navChoicesOpen ||
 		a.branchPickerOpen || a.newBranchOpen || a.branchRenameOpen || a.conflictsModalOpen || a.ideaMergeOpen ||
 		a.hasGitAdvancedModalOpen() || tagOpen || a.inlineAI.open ||
@@ -4666,6 +4670,9 @@ func (a *App) view(c *ui.Context) {
 	if a.projectPickerOpen {
 		a.projectPickerModal(c, p)
 	}
+	if a.clearRecentsOpen {
+		a.clearRecentsDialog(c, p)
+	}
 	if a.searchDialogOpen {
 		a.searchDialogModal(c, p)
 	}
@@ -4753,6 +4760,12 @@ func (a *App) view(c *ui.Context) {
 	}
 	if a.ai.importOpen {
 		a.aiImportHistoryModal(c, p)
+	}
+	if a.ai.renamingID != "" {
+		a.aiRenameDialog(c, p)
+	}
+	if a.ai.images.full != nil {
+		a.chatImageDialog(c, p)
 	}
 	if a.wsSymbolsOpen {
 		a.workspaceSymbolsModal(c, p)

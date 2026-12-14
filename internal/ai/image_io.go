@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -128,41 +129,76 @@ func NewImageAttachmentFromFile(filePath string) (ContextAttachment, error) {
 	}, nil
 }
 
-// LoadImageAttachmentBase64 resolves an image ContextAttachment into its MIME
-// type and base64-encoded payload for Claude, ACP, or OpenAI Vision requests.
-func LoadImageAttachmentBase64(att ContextAttachment) (string, string, error) {
+// ImageAttachmentBytes reads a local attachment for display without a base64
+// round trip. Restored history can also contain an inline image.
+func ImageAttachmentBytes(att ContextAttachment) ([]byte, error) {
 	if att.Kind != "image" {
-		return "", "", errors.New("attachment is not an image")
+		return nil, errors.New("attachment is not an image")
 	}
-	if strings.TrimSpace(att.DataBase64) != "" {
+	if inline := strings.TrimSpace(att.DataBase64); inline != "" {
+		if len(inline) > base64.StdEncoding.EncodedLen(maxImageAttachmentBytes) {
+			return nil, errors.New("image exceeds 10 MB")
+		}
+		data, err := base64.StdEncoding.DecodeString(inline)
+		if err != nil || len(data) == 0 || len(data) > maxImageAttachmentBytes {
+			return nil, errors.New("invalid inline image")
+		}
+		return data, nil
+	}
+	p := firstNonEmptyImagePath(att)
+	if p == "" {
+		return nil, errors.New("图片路径为空")
+	}
+	info, err := os.Stat(p)
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxImageAttachmentBytes {
+		return nil, errors.New("图片大小无效或超过 10MB")
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxImageAttachmentBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) == 0 || len(data) > maxImageAttachmentBytes {
+		return nil, errors.New("图片大小无效或超过 10MB")
+	}
+	return data, nil
+}
+
+// LoadImageAttachmentBase64 resolves the image for multimodal backends.
+func LoadImageAttachmentBase64(att ContextAttachment) (string, string, error) {
+	if inline := strings.TrimSpace(att.DataBase64); att.Kind == "image" && inline != "" {
 		mime := att.MimeType
 		if mime == "" {
 			mime = "image/png"
 		}
-		return mime, strings.TrimSpace(att.DataBase64), nil
+		return mime, inline, nil
 	}
-	p := strings.TrimSpace(att.ImagePath)
-	if p == "" {
-		p = strings.TrimSpace(att.Path)
-	}
-	if p == "" {
-		return "", "", errors.New("图片路径为空")
-	}
-	data, err := os.ReadFile(p)
+	data, err := ImageAttachmentBytes(att)
 	if err != nil {
 		return "", "", err
 	}
-	if len(data) == 0 || len(data) > maxImageAttachmentBytes {
-		return "", "", errors.New("图片大小无效或超过 10MB")
-	}
 	mime := att.MimeType
 	if mime == "" {
-		mime = DetectImageMime(data, p)
+		mime = DetectImageMime(data, firstNonEmptyImagePath(att))
 	}
 	if mime == "" {
 		return "", "", errors.New("无法识别图片 MIME 类型")
 	}
 	return mime, base64.StdEncoding.EncodeToString(data), nil
+}
+
+func firstNonEmptyImagePath(att ContextAttachment) string {
+	if path := strings.TrimSpace(att.ImagePath); path != "" {
+		return path
+	}
+	return strings.TrimSpace(att.Path)
 }
 
 func formatByteSize(n int) string {

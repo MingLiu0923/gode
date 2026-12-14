@@ -24,6 +24,7 @@ import (
 	"gode/internal/engine"
 	"gode/internal/keymap"
 	"gode/internal/theme"
+	"gode/internal/voice"
 )
 
 const (
@@ -42,16 +43,22 @@ type aiStreamScroll struct {
 }
 
 type aiUIState struct {
-	contextLoad *pluginContextLoad
-	show        bool
-	width       float32
-	dragging    bool
-	mgr         *ai.Manager
-	activeID    string
-	forkNext    bool
-	input       string
-	composer    ui.Handle
-	attachments []ai.ContextAttachment
+	contextLoad     *pluginContextLoad
+	show            bool
+	width           float32
+	dragging        bool
+	mgr             *ai.Manager
+	activeID        string
+	forkNext        bool
+	input           string
+	composer        ui.Handle
+	attachments     []ai.ContextAttachment
+	filePick        *attachmentPick
+	fileDialog      attachmentDialog
+	images          chatImageState
+	voice           *chatVoice
+	voiceRunner     voice.Runner
+	focusVoiceDraft bool
 	aiStreamScroll
 
 	// Interactive UI toggles
@@ -71,10 +78,13 @@ type aiUIState struct {
 	sessionsQuery   string
 	sessionsCache   []ai.SessionSummary
 	sessionsWSCount int
-	sessionsDirty   bool
+	sessionsDirty   atomic.Bool
 	sessionsScroll  ui.ScrollState
 	renamingID      string
+	renameRoot      string
 	renameInput     string
+	renameError     string
+	selectTitle     bool
 	deleteConfirmID string
 	schedules       aiScheduleView
 
@@ -148,7 +158,7 @@ func (a *App) initAI() {
 	a.ai.fetchedModelsByID = make(map[string][]string)
 	a.ai.acpProbing = make(map[string]bool)
 	a.ai.editingPresetIdx = -1
-	a.ai.sessionsDirty = true
+	a.ai.sessionsDirty.Store(true)
 	a.ai.slashDirty = true
 
 	storeDir := ""
@@ -162,7 +172,7 @@ func (a *App) initAI() {
 		hasWin := a.win != nil
 		a.winMu.RUnlock()
 		if !hasWin {
-			a.ai.sessionsDirty = true
+			a.ai.sessionsDirty.Store(true)
 			return
 		}
 		// Coalesce high-frequency streaming token notifications (~30fps) so each
@@ -173,7 +183,7 @@ func (a *App) initAI() {
 		time.AfterFunc(33*time.Millisecond, func() {
 			notifyPending.Store(false)
 			a.postUI(func() {
-				a.ai.sessionsDirty = true
+				a.ai.sessionsDirty.Store(true)
 				a.notifyScheduleApproval()
 			})
 		})
@@ -196,6 +206,12 @@ func (a *App) syncAIBackends() {
 }
 
 func (a *App) resetAIForWorkspaceSwitch() {
+	a.cancelAttachmentPick()
+	a.cancelVoice()
+	a.ai.images.thumbs = nil
+	a.ai.images.full = nil
+	a.ai.renamingID = ""
+	a.ai.focusVoiceDraft = false
 	a.ai.contextLoad = nil
 	if a.ai.mgr != nil {
 		if a.ai.activeID != "" {
@@ -214,7 +230,7 @@ func (a *App) resetAIForWorkspaceSwitch() {
 	a.ai.projectRulesRoot = ""
 	a.ai.schedules = aiScheduleView{}
 	a.ai.importOpen = false
-	a.ai.sessionsDirty = true
+	a.ai.sessionsDirty.Store(true)
 	a.ai.acpChecked = false
 	a.initAI()
 }
@@ -412,7 +428,7 @@ func (a *App) importSingleExternalSession(ext ai.ExternalSession, openAfter bool
 		a.notifyToast(a.tr("导入历史对话失败", "History Import Failed"), err.Error(), "error")
 		return
 	}
-	a.ai.sessionsDirty = true
+	a.ai.sessionsDirty.Store(true)
 	// Update cached import status immediately in modal.
 	for i := range a.ai.importItems {
 		if a.ai.importItems[i].Source == ext.Source && a.ai.importItems[i].ExternalID == ext.ExternalID {
@@ -440,7 +456,7 @@ func (a *App) importBatchExternalSessions(exts []ai.ExternalSession, targetWorks
 		return
 	}
 	imported, skipped, last, err := a.ai.mgr.ImportExternalSessionsBatch(exts, targetWorkspace)
-	a.ai.sessionsDirty = true
+	a.ai.sessionsDirty.Store(true)
 	a.refreshAIImportHistoryAsync()
 	if err != nil && imported == 0 {
 		a.notifyToast(a.tr("批量导入失败", "Batch Import Failed"), err.Error(), "error")
@@ -596,6 +612,8 @@ func (a *App) ensureActiveAISession() *ai.Session {
 }
 
 func (a *App) newAIDraftSession() *ai.Session {
+	a.cancelAttachmentPick()
+	a.cancelVoice()
 	if a.ai.mgr == nil || a.eng == nil {
 		return nil
 	}
@@ -644,6 +662,8 @@ func (a *App) currentAISessionSnapshot() *ai.Session {
 func (a *App) toggleAISidebar(c *ui.Context) {
 	a.lastScrolledTabKey = ""
 	if a.ai.show {
+		a.cancelAttachmentPick()
+		a.cancelVoice()
 		a.ai.show = false
 		a.ai.popover = ""
 		return
@@ -696,6 +716,21 @@ func (a *App) openAIWithPrompt(prompt string, attachments []ai.ContextAttachment
 
 func (a *App) addAIAttachment(att ai.ContextAttachment) {
 	for i, existing := range a.ai.attachments {
+		if att.Kind == "file" && existing.Kind == "file" && att.Path != "" && existing.Path != "" {
+			if filepath.Clean(att.Path) == filepath.Clean(existing.Path) {
+				a.ai.attachments[i] = att
+				return
+			}
+			continue
+		}
+		if att.Kind == "image" && existing.Kind == "image" {
+			if chatImageKey(existing) != chatImageKey(att) {
+				continue
+			}
+			delete(a.ai.images.thumbs, chatImageKey(att))
+			a.ai.attachments[i] = att
+			return
+		}
 		if existing.Kind == att.Kind && existing.Label == att.Label {
 			a.ai.attachments[i] = att
 			return
@@ -975,6 +1010,10 @@ func (a *App) pasteAIImageFromClipboard() bool {
 	if strings.HasPrefix(name, "image/") {
 		name = ""
 	}
+	return a.attachAIImage(data, name)
+}
+
+func (a *App) attachAIImage(data []byte, name string) bool {
 	att, err := ai.SaveImageAttachment(data, name)
 	if err != nil {
 		a.notifyToast(a.tr("无法附加图片", "Image Attach Failed"), err.Error(), "error")
@@ -997,7 +1036,7 @@ func (a *App) attachAIImageFile(path string) bool {
 }
 
 func (a *App) submitAIComposer() {
-	if a.ai.contextLoad != nil {
+	if a.ai.contextLoad != nil || a.ai.voice != nil || a.ai.filePick != nil {
 		return
 	}
 	if a.ai.mgr == nil {
@@ -1035,7 +1074,7 @@ func (a *App) submitAIComposer() {
 }
 
 func (a *App) sendRawAIPrompt(sess *ai.Session, prompt string) {
-	if a.ai.mgr == nil || sess == nil {
+	if a.ai.mgr == nil || sess == nil || a.ai.filePick != nil {
 		return
 	}
 	prompt = strings.TrimSpace(prompt)
@@ -1048,9 +1087,10 @@ func (a *App) sendRawAIPrompt(sess *ai.Session, prompt string) {
 		return
 	}
 	if a.ai.mgr.IsRunning(sess.ID) {
-		if a.ai.mgr.QueueFollowUp(sess.ID, prompt) {
+		if a.ai.mgr.QueueFollowUp(sess.ID, prompt, a.ai.attachments...) {
 			a.ai.input = ""
 			a.ai.lastObservedInput = ""
+			a.ai.attachments = nil
 			a.statusMsg = a.tr("已加入 AI 排队补充提示", "Queued follow-up prompt")
 		}
 		return
@@ -1083,7 +1123,7 @@ func (a *App) sendRawAIPrompt(sess *ai.Session, prompt string) {
 	a.ai.lastObservedInput = ""
 	a.ai.attachments = nil
 	a.ai.popover = ""
-	a.ai.sessionsDirty = true
+	a.ai.sessionsDirty.Store(true)
 }
 
 func (a *App) refreshAISlashCommands() []ai.SlashCommand {
@@ -1269,7 +1309,7 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 		if forked, err := a.ai.mgr.ForkSession(sess.WorkspaceRoot, sess.ID); err == nil && forked != nil {
 			a.ai.activeID = forked.ID
 			a.ai.forkNext = forked.CLISessionID != ""
-			a.ai.sessionsDirty = true
+			a.ai.sessionsDirty.Store(true)
 			a.notifyToast(a.tr("已创建对话分支", "Forked Conversation"), forked.Title, "info")
 		}
 		return true
@@ -1830,6 +1870,9 @@ func (a *App) ensureAIMarkdownOptions(c *ui.Context, p theme.Palette) *markdown.
 
 // aiSidebarView renders the right-docked native AI Agent Island (v2 design).
 func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
+	if v := a.ai.voice; v != nil && (v.session != a.ai.activeID || a.ai.popover == "schedules" || a.ai.popover == "schedule-import") {
+		a.cancelVoice()
+	}
 	if a.ai.mgr == nil {
 		a.initAI()
 	}
@@ -1862,7 +1905,11 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 	}
 
 	// Scoped shortcuts for Sticky Approval Card / Question Card when visible!
-	if pending != nil {
+	if a.ai.renamingID != "" || a.ai.images.full != nil {
+		// Modal controls own Enter and Escape.
+	} else if a.ai.voice != nil && c.Shortcut(0, ui.KeyEscape) {
+		a.cancelVoice()
+	} else if pending != nil {
 		if c.Shortcut(ui.Cmd, ui.KeyEnter) {
 			a.ai.mgr.ResolveApproval(sess.ID, ai.DecisionAllowOnce)
 		}
@@ -1976,11 +2023,12 @@ func (a *App) aiHeaderBar(c *ui.Context, p theme.Palette, sess ai.Session, backe
 	if tbRight := c.TitleBar().Right; tbRight > 0 {
 		rightPad += tbRight
 	}
-	ui.Row(c.Key("ai-header")).FillWidth().Height(theme.TopBarHeight).Shrink(0).Padding(0, rightPad, 0, 10).Gap(4).
+	available := a.ai.width - rightPad
+	ui.Row(c.Key("ai-header")).FillWidth().Height(theme.TopBarHeight).Shrink(0).Padding(0, rightPad, 0, 8).Gap(3).
 		AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 		// Left: Clickable Session Title opening Conversation List Popover
-		titleBtn := ui.Row(c.Key("ai-sessions-trigger")).Height(26).Padding(0, 6).Gap(5).
-			AlignItems(ui.Center).Grow(1).MinWidth(0).Radius(theme.RadiusRow).Cursor(ui.CursorPointer)
+		titleBtn := ui.Row(c.Key("ai-sessions-trigger")).Height(26).Padding(0, 4).Gap(4).
+			AlignItems(ui.Center).Grow(1).MinWidth(0).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).Tooltip(sess.Title)
 		if a.ai.popover == "sessions" {
 			titleBtn.Background(p.Selected)
 		} else if titleBtn.Hovered() {
@@ -1989,7 +2037,7 @@ func (a *App) aiHeaderBar(c *ui.Context, p theme.Palette, sess ai.Session, backe
 		titleBtn.Children(func() {
 			if running {
 				loading.Arc(c, loading.Options{Size: 12, Color: p.AIViolet})
-			} else {
+			} else if available >= 340 {
 				theme.DrawIcon(c, theme.IconAI, 13, p.AIViolet)
 			}
 			title := sess.Title
@@ -1999,15 +2047,24 @@ func (a *App) aiHeaderBar(c *ui.Context, p theme.Palette, sess ai.Session, backe
 			ui.Text(c, title).FontSize(12).Bold().TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 			theme.DrawIcon(c, theme.IconChevD, 9.5, p.TextDim)
 		})
+		titleBtn.ContextMenu(func(m *ui.Menu) {
+			if m.Item(a.tr("重命名对话", "Rename conversation")).Chosen() {
+				a.beginAIRename(sess.WorkspaceRoot, sess.ID, sess.Title)
+			}
+		})
 		if titleBtn.Clicked() {
 			if a.ai.popover == "sessions" {
 				a.ai.popover = ""
 			} else {
 				a.ai.popover = "sessions"
-				a.ai.sessionsDirty = true
+				a.ai.sessionsDirty.Store(true)
 				a.ai.renamingID = ""
 				a.ai.deleteConfirmID = ""
 			}
+		}
+
+		if wincIconBtn(c, p, "ai-rename-title", theme.IconRename, 22, false, false, a.tr("重命名对话", "Rename conversation")) {
+			a.beginAIRename(sess.WorkspaceRoot, sess.ID, sess.Title)
 		}
 
 		// Compact Backend Switcher Pill (separate from Model/Effort/Permission so header stays minimal!)
@@ -2026,7 +2083,7 @@ func (a *App) aiHeaderBar(c *ui.Context, p theme.Palette, sess ai.Session, backe
 				dotCol = p.Warning
 			}
 			ui.Box(c).Width(5.5).Height(5.5).Radius(3).Background(dotCol).Shrink(0)
-			ui.Text(c, shortBackendName(backendName)).FontSize(10.5).Bold().TextColor(p.Text).SingleLine()
+			ui.Text(c, shortBackendName(backendName)).FontSize(10.5).Bold().TextColor(p.Text).MaxWidth(60).SingleLine().Ellipsis("…")
 			theme.DrawIcon(c, theme.IconChevD, 8, p.TextDim)
 		})
 		if bBtn.Clicked() {
@@ -2038,7 +2095,14 @@ func (a *App) aiHeaderBar(c *ui.Context, p theme.Palette, sess ai.Session, backe
 			}
 		}
 
-		if wincPillBtn(c, p, "ai-schedules-trigger", a.tr("定时任务", "Tasks"), false) {
+		scheduleLabel := a.tr("定时任务", "Tasks")
+		var schedules bool
+		if available < 410 {
+			schedules = wincIconBtn(c, p, "ai-schedules-trigger", theme.IconSchedule, 24, false, false, scheduleLabel)
+		} else {
+			schedules = wincPillBtn(c, p, "ai-schedules-trigger", scheduleLabel, false)
+		}
+		if schedules {
 			a.showSchedulePage("")
 			a.scheduleStatusChanged(a.workspaceScheduleStore())
 			a.ai.popover = "schedules"
@@ -2269,9 +2333,14 @@ func (a *App) aiUserMessageCard(c *ui.Context, p theme.Palette, msg ai.Message, 
 		if len(msg.Attachments) > 0 {
 			ui.Row(c).FillWidth().Wrap().Gap(4).Children(func() {
 				for aiIdx, att := range msg.Attachments {
+					if att.Kind == "image" {
+						a.chatImageTile(c, p, fmt.Sprintf("sent-image-%d", aiIdx), att, false)
+						continue
+					}
 					ui.Row(c.Key(fmt.Sprintf("um-att-%d", aiIdx))).Height(18).Padding(0, 6).Gap(3).AlignItems(ui.Center).
 						Radius(4).Background(p.AIViolet.Alpha(0.12)).Children(func() {
-						ui.Text(c, "@"+att.Label).FontSize(10).TextColor(p.AIViolet).SingleLine()
+						ui.Text(c, "@"+a.fileAttachmentLabel(att)).FontSize(10).TextColor(p.AIViolet).
+							SingleLine().Ellipsis("…").MaxWidth(232).Tooltip(att.Path)
 					})
 				}
 			})
@@ -2979,40 +3048,53 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 			}
 			// Context chips row (removable)
 			if len(a.ai.attachments) > 0 {
-				ui.Row(c).FillWidth().Wrap().Gap(4).Children(func() {
-					for idx, att := range a.ai.attachments {
-						isImg := att.Kind == "image"
-						tint := p.AIViolet
-						if isImg {
-							tint = p.Accent
+				removed := -1
+				ui.Scroll(c.Key("ai-att-scroll")).FillWidth().MaxHeight(120).Shrink(0).Children(func() {
+					ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
+						for idx, att := range a.ai.attachments {
+							if att.Kind == "image" {
+								if a.chatImageTile(c, p, fmt.Sprintf("draft-image-%d", idx), att, true) {
+									removed = idx
+								}
+								continue
+							}
+							tint := p.AIViolet
+							chip := ui.Row(c.Key(fmt.Sprintf("ai-chip-%d-%s", idx, att.Label))).Height(22).MaxWidth(230).
+								Padding(0, 6).Gap(4).AlignItems(ui.Center).Radius(4).
+								Background(tint.Alpha(0.13)).BorderWidth(1).BorderColor(tint.Alpha(0.28))
+							chip.Children(func() {
+								label := a.fileAttachmentLabel(att)
+								switch att.Kind {
+								case "scheduled_run":
+									theme.DrawIcon(c, theme.IconHistory, 10, tint)
+								case "pr":
+									theme.DrawIcon(c, theme.IconPR, 10, tint)
+								case "file":
+									theme.DrawIcon(c, theme.IconFile, 12, tint)
+								default:
+									label = "@" + label
+								}
+								tip := att.Path
+								if tip == "" {
+									tip = att.Label
+								}
+								ui.Text(c, label).FontSize(10.5).TextColor(tint).MinWidth(0).SingleLine().Ellipsis("…").Tooltip(tip)
+								rm := ui.Row(c.Key(fmt.Sprintf("ai-chip-rm-%d", idx))).Width(16).Height(16).Shrink(0).Center().Radius(3).Cursor(ui.CursorPointer).
+									Role(ui.RoleButton).Label(a.tr("移除附件 ", "Remove attachment ") + att.Label)
+								if rm.Hovered() {
+									rm.Background(tint.Alpha(0.22))
+								}
+								rm.Children(func() { theme.DrawIcon(c, theme.IconClose, 8, tint) })
+								if rm.Clicked() {
+									removed = idx
+								}
+							})
 						}
-						chip := ui.Row(c.Key(fmt.Sprintf("ai-chip-%d-%s", idx, att.Label))).Height(20).
-							Padding(0, 6).Gap(4).AlignItems(ui.Center).Radius(4).
-							Background(tint.Alpha(0.13)).BorderWidth(1).BorderColor(tint.Alpha(0.28))
-						chip.Children(func() {
-							if isImg {
-								theme.DrawIcon(c, theme.IconPhoto, 10, tint)
-								ui.Text(c, att.Label).FontSize(10.5).TextColor(tint).SingleLine()
-							} else if att.Kind == "scheduled_run" {
-								theme.DrawIcon(c, theme.IconHistory, 10, tint)
-								ui.Text(c, att.Label).FontSize(10.5).TextColor(tint).SingleLine()
-							} else if att.Kind == "pr" {
-								theme.DrawIcon(c, theme.IconPR, 10, tint)
-								ui.Text(c, att.Label).FontSize(10.5).TextColor(tint).SingleLine()
-							} else {
-								ui.Text(c, "@"+att.Label).FontSize(10.5).TextColor(tint).SingleLine()
-							}
-							rm := ui.Row(c.Key(fmt.Sprintf("ai-chip-rm-%d", idx))).Width(13).Height(13).Center().Radius(3).Cursor(ui.CursorPointer)
-							if rm.Hovered() {
-								rm.Background(tint.Alpha(0.22))
-							}
-							rm.Children(func() { theme.DrawIcon(c, theme.IconClose, 8, tint) })
-							if rm.Clicked() {
-								a.ai.attachments = slices.Delete(a.ai.attachments, idx, idx+1)
-							}
-						})
-					}
+					})
 				})
+				if removed >= 0 {
+					a.ai.attachments = slices.Delete(a.ai.attachments, removed, removed+1)
+				}
 			}
 
 			// Multi-line prompt input: Enter sends, Shift+Enter inserts a newline.
@@ -3023,9 +3105,15 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 				} else if !hasPending && len(suggestions) > 0 {
 					ph = fmt.Sprintf(a.tr("💡 %s  (Tab 填入)", "💡 %s  (Tab to fill)"), suggestions[0].Prompt)
 				}
+				svc := c.Services()
 				ta := ui.TextArea(c.Key("ai-composer-input"), &a.ai.input).Bind(&a.ai.composer).Fill().
+					Label(a.tr("对话输入框", "Message input")).
+					OnPaste(func(text string) bool { return a.pasteAIContent(svc, text) }).
 					Background(ui.Transparent).BorderWidth(0).Placeholder(ph).
 					OnTextKey(func(k ui.TextKey) bool {
+						if a.ai.voice != nil && k.Key == ui.KeyEnter && k.Mods != ui.Shift {
+							return true
+						}
 						// ⇧Tab toggles orthogonal Plan Mode cleanly.
 						if k.Mods == ui.Shift && k.Key == ui.KeyTab {
 							a.toggleAIPlanMode(sess)
@@ -3091,13 +3179,18 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 						return false
 					})
 
-				// ⌘V / Ctrl+V with empty clipboard text automatically checks for a clipboard screenshot!
-				if ta.Focused() && (a.win != nil || a.ai.clipboardImageReader != nil) &&
-					c.Shortcut(ui.Cmd, ui.KeyV) && strings.TrimSpace(c.ReadClipboard()) == "" {
-					a.pasteAIImageFromClipboard()
+				if a.ai.focusVoiceDraft {
+					a.ai.focusVoiceDraft = false
+					a.ai.composer.Focus(c)
+					end := len([]rune(a.ai.input))
+					ta.SetTextSelection(end, end)
 				}
 			})
 
+			if a.ai.voice != nil {
+				a.voiceControls(c, p, a.ai.voice)
+				return
+			}
 			// Bottom toolbar inside composer card (agent-desk / Codex / Cursor style):
 			// [/] [@] [Model · Effort · Perm ▾] [⚡] [Scope ▾] .... [tok] [Send/Stop]
 			preset := a.activeAIPresetFor(sess.BackendID)
@@ -3109,65 +3202,7 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 			efforts, fastTier := ai.EffortsForModel(models, sess.BackendKind, sess.Model)
 			fastOn := ai.IsFastServiceTier(sess.ServiceTier)
 
-			ui.Row(c).FillWidth().Height(24).Gap(3).AlignItems(ui.Center).Children(func() {
-				// / Slash Commands trigger
-				slashBtn := ui.Row(c.Key("ai-slash-trigger")).Height(22).Padding(0, 5).Center().
-					Radius(5).Cursor(ui.CursorPointer).Tooltip(a.tr("斜杠命令 (输入 / 唤起)", "Slash Commands (type /)"))
-				if a.ai.popover == "slash" {
-					slashBtn.Background(p.Selected)
-				} else if slashBtn.Hovered() {
-					slashBtn.Background(p.Hover)
-				}
-				slashBtn.Children(func() {
-					ui.Text(c, "/").FontSize(11.5).Bold().TextColor(p.TextMuted).SingleLine()
-				})
-				if slashBtn.Clicked() {
-					if a.ai.popover == "slash" {
-						a.ai.popover = ""
-					} else {
-						a.ai.popover = "slash"
-						a.ai.slashIdx = 0
-						a.ai.slashDirty = true
-					}
-				}
-
-				// @ Context Picker trigger
-				atBtn := ui.Row(c.Key("ai-at-trigger")).Height(22).Padding(0, 5).Center().
-					Radius(5).Cursor(ui.CursorPointer).Tooltip(a.tr("附加上下文 (输入 @ 唤起)", "Attach Context (type @)"))
-				if a.ai.popover == "at" {
-					atBtn.Background(p.Selected)
-				} else if atBtn.Hovered() {
-					atBtn.Background(p.Hover)
-				}
-				atBtn.Children(func() {
-					ui.Text(c, "@").FontSize(11.5).Bold().TextColor(p.TextMuted).SingleLine()
-				})
-				if atBtn.Clicked() {
-					if a.ai.popover == "at" {
-						a.ai.popover = ""
-						a.ai.atFromTyping = false
-					} else {
-						a.ai.popover = "at"
-						a.ai.atQuery = ""
-						a.ai.atFromTyping = false
-					}
-				}
-
-				// Image / Screenshot paste trigger
-				imgBtn := ui.Row(c.Key("ai-img-attach")).Height(22).Padding(0, 5).Center().
-					Radius(5).Cursor(ui.CursorPointer).Tooltip(a.tr("粘贴剪贴板截图（也可直接 ⌘V 粘贴或拖入图片）", "Paste Screenshot from Clipboard (or press ⌘V / drop image)"))
-				if imgBtn.Hovered() {
-					imgBtn.Background(p.Hover)
-				}
-				imgBtn.Children(func() {
-					theme.DrawIcon(c, theme.IconPhoto, 11.5, p.TextMuted)
-				})
-				if imgBtn.Clicked() {
-					if !a.pasteAIImageFromClipboard() {
-						a.statusMsg = a.tr("剪贴板中未检测到图片，可截图后重试或通过 @ / 拖入图片文件", "No image in clipboard; capture a screenshot or attach via @ / drag-drop")
-					}
-				}
-
+			modelControls := func() {
 				// Unified Session Settings Pill: [Model · Effort · Permission/Plan ▾]
 				modelDisp := shortModelDisplay(models, sess.Model)
 				effortDisp := ""
@@ -3223,7 +3258,7 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 					if fastOn {
 						fTip = a.tr("⚡ Fast 模式已开启（点击关闭）", "⚡ Fast Mode ON (click to turn off)")
 					}
-					fastBtn := ui.Row(c.Key("ai-fast-toggle")).Height(22).Padding(0, 5).Gap(2).AlignItems(ui.Center).
+					fastBtn := ui.Row(c.Key("ai-fast-toggle")).Height(22).Shrink(0).Padding(0, 5).Gap(2).AlignItems(ui.Center).
 						Radius(5).Cursor(ui.CursorPointer).Tooltip(fTip)
 					if fastOn {
 						fastBtn.Background(p.Warning.Alpha(0.18)).BorderWidth(1).BorderColor(p.Warning.Alpha(0.45))
@@ -3262,7 +3297,7 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 					}
 					scBtn.Children(func() {
 						theme.DrawIcon(c, theme.IconFolder, 9.5, p.TextMuted)
-						ui.Text(c, scopeLabel).FontSize(10).TextColor(p.TextMuted).SingleLine()
+						ui.Text(c, scopeLabel).FontSize(10).TextColor(p.TextMuted).SingleLine().MaxWidth(72).Ellipsis("…").Tooltip(scopeLabel)
 					})
 					if scBtn.Clicked() {
 						if a.ai.popover == "scope" {
@@ -3273,10 +3308,66 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 					}
 				}
 
+			}
+			ctxUsed, ctxWin, ctxPct, ctxEst := aiSessionContextStats(sess)
+			twoRows := a.ai.width < 360 || (a.ai.width < 470 && (running || hasPending || ctxPct >= 75 || a.eng.IsMultiRoot()))
+			if twoRows {
+				ui.Row(c.Key("ai-toolbar-options")).FillWidth().Height(22).Gap(3).AlignItems(ui.Center).Children(modelControls)
+			}
+
+			ui.Row(c).FillWidth().Height(30).Gap(3).AlignItems(ui.Center).Children(func() {
+				// / Slash Commands trigger
+				slashBtn := ui.Row(c.Key("ai-slash-trigger")).Height(22).Shrink(0).Padding(0, 5).Center().
+					Radius(5).Cursor(ui.CursorPointer).Tooltip(a.tr("斜杠命令 (输入 / 唤起)", "Slash Commands (type /)"))
+				if a.ai.popover == "slash" {
+					slashBtn.Background(p.Selected)
+				} else if slashBtn.Hovered() {
+					slashBtn.Background(p.Hover)
+				}
+				slashBtn.Children(func() {
+					ui.Text(c, "/").FontSize(11.5).Bold().TextColor(p.TextMuted).SingleLine()
+				})
+				if slashBtn.Clicked() {
+					if a.ai.popover == "slash" {
+						a.ai.popover = ""
+					} else {
+						a.ai.popover = "slash"
+						a.ai.slashIdx = 0
+						a.ai.slashDirty = true
+					}
+				}
+
+				// @ Context Picker trigger
+				atBtn := ui.Row(c.Key("ai-at-trigger")).Height(22).Shrink(0).Padding(0, 5).Center().
+					Radius(5).Cursor(ui.CursorPointer).Tooltip(a.tr("附加上下文 (输入 @ 唤起)", "Attach Context (type @)"))
+				if a.ai.popover == "at" {
+					atBtn.Background(p.Selected)
+				} else if atBtn.Hovered() {
+					atBtn.Background(p.Hover)
+				}
+				atBtn.Children(func() {
+					ui.Text(c, "@").FontSize(11.5).Bold().TextColor(p.TextMuted).SingleLine()
+				})
+				if atBtn.Clicked() {
+					if a.ai.popover == "at" {
+						a.ai.popover = ""
+						a.ai.atFromTyping = false
+					} else {
+						a.ai.popover = "at"
+						a.ai.atQuery = ""
+						a.ai.atFromTyping = false
+					}
+				}
+
+				a.attachmentPickerButton(c, p)
+
+				if !twoRows {
+					modelControls()
+				}
+
 				ui.Box(c).Grow(1)
 
 				// Context Window Usage Meter (always visible, clickable for details & /compact)
-				ctxUsed, ctxWin, ctxPct, ctxEst := aiSessionContextStats(sess)
 				highCtx := ctxPct >= 75
 				critCtx := ctxPct >= 90
 				ctxLabel := fmt.Sprintf("%d%%", ctxPct)
@@ -3367,7 +3458,7 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 						ui.Text(c, a.tr("先处理确认", "Resolve First")).FontSize(10.5).TextColor(p.TextDim).SingleLine()
 					})
 				} else if running {
-					if strings.TrimSpace(a.ai.input) != "" {
+					if a.ai.filePick == nil && (strings.TrimSpace(a.ai.input) != "" || len(a.ai.attachments) > 0) {
 						qBtn := ui.Row(c.Key("ai-queue-btn")).Height(22).Padding(0, 8).Center().Shrink(0).
 							Radius(5).Background(p.AIViolet.Alpha(0.16)).Cursor(ui.CursorPointer)
 						if qBtn.Hovered() {
@@ -3394,13 +3485,17 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 						a.statusMsg = a.tr("已停止当前 AI 任务", "Stopped AI task")
 					}
 				} else {
-					canSend := a.ai.contextLoad == nil && (strings.TrimSpace(a.ai.input) != "" || len(a.ai.attachments) > 0)
-					sendBtn := ui.Row(c.Key("ai-send-btn")).Height(22).Padding(0, 10).Center().Shrink(0).
-						Radius(5).Cursor(ui.CursorPointer)
+					if (voice.Supported || a.ai.voiceRunner != nil) && wincIconBtn(c, p, "ai-voice", theme.IconMicrophone, 26, false, false, a.tr("语音输入", "Voice input")) {
+						a.startVoice()
+					}
+					canSend := a.ai.contextLoad == nil && a.ai.filePick == nil && (strings.TrimSpace(a.ai.input) != "" || len(a.ai.attachments) > 0)
+					sendBtn := ui.Row(c.Key("ai-send-btn")).Width(28).Height(28).Center().Shrink(0).
+						Radius(14).Role(ui.RoleButton).Label(a.tr("发送消息", "Send message")).
+						Tooltip(a.tr("发送消息 (Enter)", "Send message (Enter)")).Disabled(!canSend)
 					if canSend {
-						sendBtn.Background(p.AIViolet)
+						sendBtn.Background(p.Accent).Cursor(ui.CursorPointer)
 						if sendBtn.Hovered() {
-							sendBtn.Background(p.AIViolet.Alpha(0.86))
+							sendBtn.Background(p.Accent.Alpha(0.86))
 						}
 					} else {
 						sendBtn.Background(p.Hover)
@@ -3410,7 +3505,7 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 						if canSend {
 							fg = p.OnAccent
 						}
-						ui.Text(c, a.tr("发送", "Send")).FontSize(10.5).Bold().TextColor(fg).SingleLine()
+						theme.DrawIcon(c, theme.IconSend, 16, fg)
 					})
 					if canSend && sendBtn.Clicked() {
 						a.submitAIComposer()
@@ -3467,7 +3562,7 @@ func aiSessionContextStats(sess ai.Session) (used int, winSize int, pct int, est
 // -----------------------------------------------------------------------------
 
 func (a *App) aiSessionsPopover(c *ui.Context, p theme.Palette, current ai.Session) {
-	if a.ai.sessionsDirty || a.ai.sessionsCache == nil {
+	if a.ai.sessionsDirty.Swap(false) || a.ai.sessionsCache == nil {
 		wsList := a.ai.mgr.Store().List(a.eng.RootDir(), "")
 		a.ai.sessionsWSCount = len(wsList)
 		if a.ai.sessionsScope == 0 {
@@ -3475,7 +3570,6 @@ func (a *App) aiSessionsPopover(c *ui.Context, p theme.Palette, current ai.Sessi
 		} else {
 			a.ai.sessionsCache = a.ai.mgr.Store().List("", "")
 		}
-		a.ai.sessionsDirty = false
 	}
 
 	wsCount := a.ai.sessionsWSCount
@@ -3514,7 +3608,7 @@ func (a *App) aiSessionsPopover(c *ui.Context, p theme.Palette, current ai.Sessi
 						})
 						if b.Clicked() && a.ai.sessionsScope != idx {
 							a.ai.sessionsScope = idx
-							a.ai.sessionsDirty = true
+							a.ai.sessionsDirty.Store(true)
 						}
 					}
 					tabBtn(0, fmt.Sprintf(a.tr("当前工作区 (%d)", "This Workspace (%d)"), wsCount))
@@ -3600,29 +3694,60 @@ func (a *App) aiSessionsPopover(c *ui.Context, p theme.Palette, current ai.Sessi
 	})
 }
 
+func (a *App) beginAIRename(root, id, title string) {
+	a.ai.popover = ""
+	a.ai.renamingID, a.ai.renameRoot = id, root
+	a.ai.renameInput, a.ai.renameError = title, ""
+	a.ai.selectTitle = true
+}
+
+func (a *App) aiRenameDialog(c *ui.Context, p theme.Palette) {
+	open := true
+	wincDialog(c, p, &open, 380, 0, true, func() {
+		ui.Column(c).FillWidth().Padding(16).Gap(12).Children(func() {
+			ui.Text(c, a.tr("重命名对话", "Rename conversation")).Bold().TextColor(p.Text)
+			inp := ui.TextInput(c.Key("ai-title-"+a.ai.renamingID), &a.ai.renameInput).
+				Label(a.tr("对话标题", "Conversation title")).FillWidth().AutoFocus()
+			if a.ai.selectTitle {
+				inp.SetTextSelection(0, len([]rune(a.ai.renameInput)))
+				a.ai.selectTitle = false
+			}
+			if a.ai.renameError != "" {
+				ui.Text(c, a.ai.renameError).FontSize(11).TextColor(p.Error).Wrap()
+			}
+			ui.Row(c).FillWidth().Gap(8).Children(func() {
+				ui.Box(c).Grow(1)
+				if wincPillBtn(c, p, "ai-rename-cancel", a.tr("取消", "Cancel"), false) {
+					open = false
+				}
+				save := wincPillBtn(c, p, "ai-rename-save", a.tr("保存", "Save"), true)
+				if !open || !(inp.Submitted() || save) {
+					return
+				}
+				if strings.TrimSpace(a.ai.renameInput) == "" {
+					a.ai.renameError = a.tr("请输入对话标题", "Enter a conversation title")
+					return
+				}
+				if err := a.ai.mgr.RenameSession(a.ai.renameRoot, a.ai.renamingID, a.ai.renameInput); err != nil {
+					a.ai.renameError = err.Error()
+					return
+				}
+				a.ai.sessionsDirty.Store(true)
+				open = false
+			})
+		})
+	})
+	if !open {
+		a.ai.renamingID, a.ai.renameRoot, a.ai.renameInput, a.ai.renameError = "", "", "", ""
+	}
+}
+
 func (a *App) aiSessionListRow(c *ui.Context, p theme.Palette, item ai.SessionSummary, isCurrent bool) {
 	isOtherWS := !sameWorkspaceDir(item.WorkspaceRoot, a.eng.RootDir())
 	isRunning := a.ai.mgr.IsRunning(item.ID)
 	hasAppr := a.ai.mgr.PendingApproval(item.ID) != nil
 
-	if a.ai.renamingID == item.ID {
-		ui.Row(c.Key("ai-sren-"+item.ID)).FillWidth().Padding(4, 6).Gap(4).AlignItems(ui.Center).
-			Radius(theme.RadiusRow).Background(p.Selected).Children(func() {
-			inp := ui.TextInput(c.Key("ai-sren-inp-"+item.ID), &a.ai.renameInput).Grow(1).AutoFocus()
-			if inp.Submitted() {
-				_ = a.ai.mgr.RenameSession(item.WorkspaceRoot, item.ID, a.ai.renameInput)
-				a.ai.renamingID = ""
-				a.ai.sessionsDirty = true
-			}
-			if wincIconBtn(c, p, "ai-sren-ok-"+item.ID, theme.IconCheck, 20, true, false, a.tr("确认重命名", "Save title")) {
-				_ = a.ai.mgr.RenameSession(item.WorkspaceRoot, item.ID, a.ai.renameInput)
-				a.ai.renamingID = ""
-				a.ai.sessionsDirty = true
-			}
-		})
-		return
-	}
-
+	actionClicked := false
 	row := ui.Row(c.Key("ai-srow-"+item.ID)).FillWidth().Padding(6, 7).Gap(6).AlignItems(ui.Center).
 		Radius(theme.RadiusRow).Cursor(ui.CursorPointer)
 	if isCurrent {
@@ -3641,18 +3766,17 @@ func (a *App) aiSessionListRow(c *ui.Context, p theme.Palette, item ai.SessionSu
 		}
 		if m.Item(pinLbl).Chosen() {
 			_, _ = a.ai.mgr.TogglePinSession(item.WorkspaceRoot, item.ID)
-			a.ai.sessionsDirty = true
+			a.ai.sessionsDirty.Store(true)
 		}
 		if m.Item(a.tr("重命名", "Rename")).Chosen() {
-			a.ai.renamingID = item.ID
-			a.ai.renameInput = item.Title
+			a.beginAIRename(item.WorkspaceRoot, item.ID, item.Title)
 		}
 		if m.Item(a.tr("从此分支 (Fork)", "Fork Conversation")).Chosen() {
 			if forked, err := a.ai.mgr.ForkSession(item.WorkspaceRoot, item.ID); err == nil && forked != nil {
 				a.ai.activeID = forked.ID
 				a.ai.forkNext = forked.CLISessionID != ""
 				a.ai.popover = ""
-				a.ai.sessionsDirty = true
+				a.ai.sessionsDirty.Store(true)
 				a.notifyToast(a.tr("已创建对话分支", "Conversation Forked"), forked.Title, "info")
 			}
 		}
@@ -3669,7 +3793,7 @@ func (a *App) aiSessionListRow(c *ui.Context, p theme.Palette, item ai.SessionSu
 				a.ai.activeID = ""
 				a.ensureActiveAISession()
 			}
-			a.ai.sessionsDirty = true
+			a.ai.sessionsDirty.Store(true)
 		}
 	})
 
@@ -3701,6 +3825,10 @@ func (a *App) aiSessionListRow(c *ui.Context, p theme.Palette, item ai.SessionSu
 		})
 
 		if row.Hovered() {
+			if wincIconBtn(c, p, "ai-srename-"+item.ID, theme.IconRename, 20, false, false, a.tr("重命名", "Rename")) {
+				actionClicked = true
+				a.beginAIRename(item.WorkspaceRoot, item.ID, item.Title)
+			}
 			pinCol := p.TextDim
 			if item.Pinned {
 				pinCol = p.AIViolet
@@ -3713,8 +3841,9 @@ func (a *App) aiSessionListRow(c *ui.Context, p theme.Palette, item ai.SessionSu
 				ui.Text(c, "★").FontSize(10.5).TextColor(pinCol)
 			})
 			if pinBtn.Clicked() {
+				actionClicked = true
 				_, _ = a.ai.mgr.TogglePinSession(item.WorkspaceRoot, item.ID)
-				a.ai.sessionsDirty = true
+				a.ai.sessionsDirty.Store(true)
 			}
 
 			delBtn := ui.Row(c.Key("ai-sdel-" + item.ID)).Width(20).Height(20).Center().Radius(4).Cursor(ui.CursorPointer)
@@ -3725,22 +3854,25 @@ func (a *App) aiSessionListRow(c *ui.Context, p theme.Palette, item ai.SessionSu
 				theme.DrawIcon(c, theme.IconClose, 9.5, p.TextMuted)
 			})
 			if delBtn.Clicked() {
+				actionClicked = true
 				_ = a.ai.mgr.DeleteSession(item.WorkspaceRoot, item.ID)
 				if a.ai.activeID == item.ID {
 					a.ai.activeID = ""
 					a.ensureActiveAISession()
 				}
-				a.ai.sessionsDirty = true
+				a.ai.sessionsDirty.Store(true)
 			}
 		}
 	})
 
-	if row.Clicked() {
+	if row.Clicked() && !actionClicked {
 		a.openSavedAISession(item)
 	}
 }
 
 func (a *App) openSavedAISession(item ai.SessionSummary) {
+	a.cancelAttachmentPick()
+	a.cancelVoice()
 	if !sameWorkspaceDir(item.WorkspaceRoot, a.eng.RootDir()) {
 		if info, err := os.Stat(item.WorkspaceRoot); err == nil && info.IsDir() {
 			a.switchWorkspace(item.WorkspaceRoot)
@@ -4451,7 +4583,7 @@ func (a *App) aiAtContextPopover(c *ui.Context, p theme.Palette) {
 							})
 						}
 						addItem("clip-img", theme.IconPhoto, p.Accent, a.tr("粘贴剪贴板截图", "Paste Clipboard Screenshot"), a.tr("PNG / JPG / WebP", "PNG / JPG / WebP"), func() {
-							if !a.pasteAIImageFromClipboard() {
+							if !a.pasteAIContent(c.Services(), "") {
 								a.statusMsg = a.tr("剪贴板中未检测到图片", "No image found in clipboard")
 							}
 						})
