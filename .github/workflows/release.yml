@@ -281,6 +281,7 @@ jobs:
           }
           $portable = New-Item -ItemType Directory -Force -Path "dist/portable/gode"
           Copy-Item "build/windows-amd64/gode.exe" -Destination $portable
+          Copy-Item "resources/mermaid-notices.txt" -Destination $portable
           if (Test-Path "build/windows-amd64/ghostty-vt.dll") {
             Copy-Item "build/windows-amd64/ghostty-vt.dll" -Destination $portable
           }

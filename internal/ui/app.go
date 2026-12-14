@@ -1576,6 +1576,7 @@ func (a *App) openFilePreview(path string) {
 				a.openOrder[idx] = abs
 				if oldProv != abs && oldProv != a.splitAbs && !slices.Contains(a.splitOpenOrder, oldProv) {
 					delete(a.tabs, oldProv)
+					a.releaseMarkdownPreview(oldProv)
 					if mIdx := slices.Index(a.tabMRU, oldProv); mIdx >= 0 {
 						a.tabMRU = slices.Delete(a.tabMRU, mIdx, mIdx+1)
 					}
@@ -1682,6 +1683,7 @@ func (a *App) closeTab(absPath string) {
 		a.tabMRU = slices.Delete(a.tabMRU, mIdx, mIdx+1)
 	}
 	delete(a.tabs, absPath)
+	a.releaseMarkdownPreview(absPath)
 	if a.eng != nil {
 		a.eng.CloseDocument(absPath)
 	}

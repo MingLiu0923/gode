@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.7.8 (2026-12-14)
+
+### 中文
+
+- **四种 Mermaid 图默认原生绘制**。打开 Markdown、`.mmd` 或 `.mermaid` 文件时，流程图、时序图、甘特图和思维导图优先使用 Gode 画布。插件文档和 AI 消息也支持原生预览。
+- **逐图自动兼容**。遇到暂不支持的图种、语法或布局，只将这张图切换到内置 Mermaid 的离线 WebView。编辑后恢复支持的语法会自动切回原生。语法错误、超时和资源超限会显示诊断和源码。
+- **长图阅读和源码定位**。行内长图可展开，独立文件可滚动浏览。大图视图支持适宽、原始大小和全图。长时序图和甘特图可固定表头。点击图形可跳到本地源码行，只读内容会显示对应源码。
+
+### English
+
+- **Four Mermaid diagram types now render natively by default.** Gode draws supported flowcharts, sequence diagrams, Gantt charts and mind maps in Markdown, `.mmd` and `.mermaid` files, plugin documents and AI messages.
+- **Automatic fallback works per diagram.** Unsupported diagram types, syntax and layouts use the bundled Mermaid engine in an offline WebView. Editing a diagram back to supported syntax restores native rendering. Invalid input, timeouts and resource limits show a diagnostic and the source.
+- **Explore long diagrams and jump to source.** Expand inline diagrams, scroll standalone files or open a larger viewer with fit-width, actual-size and fit-all controls. Long sequence and Gantt diagrams can keep their headers visible. Click an element to jump to its source line or see the corresponding source in a read-only view.
+
 ## v0.7.7 (2026-12-14)
 
 ### 中文

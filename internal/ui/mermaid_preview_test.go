@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
+
+	"gode/internal/theme"
 )
 
 func TestLocalMermaidPreview(t *testing.T) {
@@ -23,12 +26,16 @@ func TestLocalMermaidPreview(t *testing.T) {
 			app.mdPreviewMode = mode
 			tt.Frame()
 			tt.Frame()
-			// Headless UI has no system web view. The source must stay readable.
-			if !tt.HasText("Mermaid") || !tt.HasText(tr("预览", "Preview")) {
+			if !tt.HasText(tr("Mermaid 原生图表", "Native Mermaid diagram")) || !tt.HasText(tr("预览", "Preview")) {
 				t.Fatalf("missing preview for %s", name)
 			}
-			if name == "plan.md" && (!tt.HasText("Roadmap") || !tt.HasText("var unchanged") || !tt.HasText("设计评审") || !tt.HasText("flowchart LR")) {
-				t.Fatal("lost Markdown or fallback source")
+			if name == "plan.md" {
+				entries := app.mediaState().diagrams.recent
+				if !tt.HasText("Roadmap") || !tt.HasText("var unchanged") ||
+					!slices.ContainsFunc(entries, func(r diagramResult) bool { return strings.Contains(r.key.source, "设计评审") }) ||
+					!slices.ContainsFunc(entries, func(r diagramResult) bool { return strings.Contains(r.key.source, "flowchart LR") }) {
+					t.Fatal("lost Markdown or one of the two native diagrams")
+				}
 			}
 		}
 	}
@@ -51,9 +58,12 @@ func TestMermaidAssetsAreLocal(t *testing.T) {
 
 func TestMermaidPreservesRawFile(t *testing.T) {
 	src := "sequenceDiagram\nA->>B: hello\n```\n![image](https://example.org)\n"
-	fenced := mermaidMarkdown(src)
-	if !strings.HasPrefix(fenced, "````mermaid\n") || !strings.Contains(fenced, src) || !strings.HasSuffix(strings.TrimSpace(fenced), "````") {
-		t.Fatalf("file content escaped the fence: %q", fenced)
+	app := &App{}
+	tt := ui.NewTester(func(c *ui.Context) {
+		app.markdownPreviewView(c, theme.Resolve(theme.Light, false), src, "diagram.mmd")
+	}, 850, 500)
+	if err := tt.Click(tr("复制", "Copy")); err != nil || tt.Clipboard() != src || !tt.HasText("![image](https://example.org)") {
+		t.Fatalf("standalone source was altered or interpreted as Markdown: %q (%v)", tt.Clipboard(), err)
 	}
 	data := mermaidRenderRequest(src+"</script>\u2028", true, 4)
 	var parsed struct {
