@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.7.6 (2026-12-14)
+
+### 中文
+
+- **原生 GitHub Pull Requests 模块与 Git / Worktree 深度联动**：
+  - 在 Git 侧栏顶部新增 **`变更 | PR`** 分段切换，内置 PR 收件箱（支持按 Open / Merged / Closed、分配给我、我创建的与关键词筛选，当前分支对应 PR 置顶高亮）；支持自动复用本机 `gh auth token`、SSH Host 别名映射，以及在 **设置 → Git → Pull Requests 与 GitHub 认证** 中按 Host/组织配置独立 PAT（统一存入系统钥匙串）。
+  - 新增独立 **PR 编辑器标签页**，包含 **Overview**（原生 Markdown 渲染、评论对话、审查者与合并状态）、**Files**（Split / Unified Diff 视图、行内评论线程、Pending 草稿队列、回复与 Resolve，以及代码 `suggestion` 块一键应用到本地分支）、**Commits** 与 **Checks**（实时查看各检查项日志与状态）。
+  - 打通全 IDE 联动：支持底部状态栏 `#PR` 状态胶囊、分支选择器 PR 徽标、Git Log 提交记录 `#PR` 直达、推送无 PR 分支后的快捷创建横幅（支持 AI 一键生成 PR 标题与正文）、隔离引用拉取（`refs/gode-pr/...`，不污染当前工作区）、一键在独立 **Git Worktree** 新窗口打开 PR，以及合并后一键切回主分支并清理分支。
+- **AI PR Review（`Plan` 模式只读起草 + 人工一键确认）**：
+  - 点击 `✦ AI Review` 自动在右侧 AI 侧栏以原生 **`Plan` 只读模式**（继承当前默认权限档位，`⇧Tab` 可切出）开启实时流式代码审查对话，并同步风险摘要与 `file:line` 热点到 PR Overview 卡片。
+  - 支持 **AI 起草 + 人工确认发出**：在 Overview 卡片可直接一键 **`填入 Review 总结`**、**`+ 一键加入待提交 Review`**（存入个人私密 Pending 草稿队列，绝不自动公开）或 **`填入评论框`** 跳至对应行微调。
+  - 新增 PR MCP 工具集：只读工具 `pr_list` / `pr_get`（Plan 模式可用），写入工具 `pr_add_comment` / `pr_add_inline_comment`（默认 `as_pending=true`）与 `pr_submit_review`（Plan 模式硬拦截；Agent 模式下无论内置 AI 或 `Auto` 权限均强制弹出 **PR 审批与评论** 预览确认框，逐次人工确认才发送）。
+- **状态栏 `gopls` 加载失败状态提示优化**：
+  - 当 `gopls` 通过 `$/progress` 或 `window/showMessage` 报告工作区加载失败（如 `Error loading workspace`）时，状态栏明确显示红点与「加载失败」提示并在悬停中透出原始错误信息，恢复正常后自动切回常规就绪状态。
+
+### English
+
+- **Native GitHub Pull Requests & Deep Git / Worktree Linkages**:
+  - Added a **`Changes | PR`** switcher in the Git sidebar with a PR inbox (state filters, author/assignee views, search, and current-branch PR spotlight). Automatically reuses `gh auth token` and SSH host aliases, with per-host/owner PAT overrides stored in the OS Keychain under **Settings → Git → Pull Requests & GitHub Auth**.
+  - Added a dedicated **PR Editor Tab** featuring **Overview** (native Markdown, timeline comments, reviewers, and merge status), **Files** (Split & Unified Diff with inline review threads, Pending draft queue, replies, resolve toggles, and 1-click local apply for GitHub `suggestion` blocks), **Commits**, and **Checks** (live check run logs and status).
+  - Connected PR workflows across the IDE: status bar `#PR` chip, Branch Picker PR badges, clickable `#PR` pills in Git Log, post-push Create PR quick banner (with AI title/body drafting), isolated ref fetching (`refs/gode-pr/...`), 1-click **Git Worktree** checkout in a new window, and post-merge branch cleanup.
+- **AI PR Review (`Plan` Mode Read-Only Drafting + Human 1-Click Confirmation)**:
+  - Clicking `✦ AI Review` launches a streaming review session in the AI sidebar using native read-only **`Plan` mode** (inheriting your default approval policy, toggleable via `⇧Tab`) and syncs summary and `file:line` risk hotspots back to the PR Overview card.
+  - Supports **AI drafting + mandatory human confirmation**: prefill the Review dialog with **`Prefill Review`**, queue hotspots into your private GitHub Pending review draft via **`+ Queue All as Pending`** (never auto-published), or prefill the local inline diff composer.
+  - Exposed PR MCP tools: read-only `pr_list` / `pr_get` (available in Plan mode) and mutating `pr_add_comment` / `pr_add_inline_comment` (defaulting to `as_pending=true`) / `pr_submit_review` (blocked in Plan mode; in Agent mode always gated by a dedicated **PR Review & Comment** human-readable confirmation dialog regardless of built-in AI or `Auto` MCP mode).
+- **Clearer `gopls` Workspace Load Failure Indicator**:
+  - Updated the bottom status bar to display a red error dot and **Load failed** label (with the underlying error in the tooltip) whenever `gopls` reports a persistent workspace load failure via `$/progress` or `window/showMessage`, recovering cleanly once indexing succeeds.
+
 ## v0.7.5 (2026-12-14)
 
 ### 中文
@@ -61,7 +89,6 @@
   - Unified OS Keychain credential storage in `internal/secrets` with scoped plugin `host/persistState` writeback for OAuth token rotation (never writing plaintext secrets to `settings.json`), plus `enum` segmented controls, `showWhen` conditional visibility, and declarative `settingsActions` in plugin configuration forms.
 - **One-Click Plugin Task & Auto-Test Workflow (`internal/workflow`)**:
   - Added a confirmation modal and local workflow runner for plugin-launched tasks: pre-attaches issue/doc context, defaults to creating a new branch in the current workspace (with dirty-tree guard and 1-click switch to an isolated Git Worktree or stash), deterministically runs the built-in AI sidebar turn, and runs automated `go vet` + `go test` verification with auto-fix retries.
-
 
 ## v0.7.1 (2026-12-14)
 
