@@ -194,6 +194,61 @@ func (e *Engine) GitCommit(ctx context.Context, message, root string) error {
 	return err
 }
 
+// GitCreateBranch creates (and optionally checks out) a new Git branch in root.
+func (e *Engine) GitCreateBranch(ctx context.Context, name, base string, checkout bool, root string) error {
+	target, err := e.ResolveWorkspaceRoot(root)
+	if err != nil {
+		return err
+	}
+	err = git.NewRepo(target.Dir).CreateBranch(ctx, name, base, checkout)
+	if err == nil {
+		e.notifyChange()
+	}
+	return err
+}
+
+// GitCreateWorktree creates a linked Git worktree for isolated task execution.
+func (e *Engine) GitCreateWorktree(ctx context.Context, opts git.CreateWorktreeOptions, root string) (string, error) {
+	target, err := e.ResolveWorkspaceRoot(root)
+	if err != nil {
+		return "", err
+	}
+	p, err := git.NewRepo(target.Dir).CreateWorktreeWithOptions(ctx, opts)
+	if err == nil {
+		e.notifyChange()
+	}
+	return p, err
+}
+
+// GitPushBranch pushes a local branch to its remote tracking branch.
+func (e *Engine) GitPushBranch(ctx context.Context, branch, root string) error {
+	target, err := e.ResolveWorkspaceRoot(root)
+	if err != nil {
+		return err
+	}
+	err = git.NewRepo(target.Dir).PushBranch(ctx, branch)
+	if err == nil {
+		e.notifyChange()
+	}
+	return err
+}
+
+// GitStashSave stashes uncommitted working tree changes before switching branches.
+func (e *Engine) GitStashSave(ctx context.Context, message string, includeUntracked bool, root string) error {
+	target, err := e.ResolveWorkspaceRoot(root)
+	if err != nil {
+		return err
+	}
+	err = git.NewRepo(target.Dir).StashSaveWithOptions(ctx, git.StashSaveOptions{
+		Message:          message,
+		IncludeUntracked: includeUntracked,
+	})
+	if err == nil {
+		e.notifyChange()
+	}
+	return err
+}
+
 // RunGoCheck runs `go build` or `go vet` inside the selected workspace root
 // (automatically applying `-mod=readonly` when inconsistent vendor/ was detected).
 func (e *Engine) RunGoCheck(ctx context.Context, kind, pkg, root string) (*GoCheckResult, error) {

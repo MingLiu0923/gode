@@ -14,6 +14,7 @@ import (
 	"gode/internal/git"
 	"gode/internal/keymap"
 	"gode/internal/lsp"
+	"gode/internal/plugins"
 	"gode/internal/theme"
 )
 
@@ -614,6 +615,46 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 							a.openSettings("lsp")
 						}
 					})
+				}
+			}
+
+			// Plugin status bar pills (e.g. Atlassian Cloud connection status)
+			if a.plugins.mgr != nil {
+				for _, sb := range a.plugins.mgr.StatusBarEntries() {
+					sbItem := sb
+					pBtn := ui.Row(c.Key("sb-plugin-"+sbItem.PluginID+"-"+sbItem.ID)).Height(24).Padding(0, 7).Gap(4).
+						AlignItems(ui.Center).Shrink(0).Radius(5).Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+					if pBtn.Hovered() {
+						pBtn.Background(p.Hover)
+					}
+					dotCol := p.TextDim
+					if sbItem.Connected {
+						dotCol = p.Success
+					} else if sbItem.State == plugins.StateFaulted {
+						dotCol = p.Error
+					}
+					pBtn.Children(func() {
+						ui.Box(c).Width(6).Height(6).Radius(3).Background(dotCol)
+						txt := sbItem.Label
+						if sbItem.StatusText != "" {
+							txt += " · " + sbItem.StatusText
+						}
+						ui.Text(c, txt).FontSize(11).TextColor(p.TextMuted).SingleLine()
+					})
+					if pBtn.Clicked() {
+						matched := false
+						for _, sc := range a.plugins.mgr.SidebarContributions() {
+							if sc.PluginID == sbItem.PluginID {
+								a.showSidebar = true
+								a.plugins.activeSidebarKey = sc.PluginID + ":" + sc.View.ID
+								matched = true
+								break
+							}
+						}
+						if !matched {
+							a.openPluginSettings(sbItem.PluginID)
+						}
+					}
 				}
 			}
 

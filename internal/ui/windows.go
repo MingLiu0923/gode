@@ -14,6 +14,7 @@ import (
 
 	"gode/internal/config"
 	"gode/internal/engine"
+	"gode/internal/plugins"
 	"gode/internal/theme"
 )
 
@@ -401,6 +402,7 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 	a := newAppWithOptions(eng, mcpLabel, config.DefaultPath(), true, isRestoredBg)
 	a.mcpGateway = opts.MCPGateway
 	a.syncAIBackends()
+	a.syncPluginMCPBridge()
 	a.onWorkspaceSwitch = opts.OnWorkspaceSwitch
 	a.onOpenNewWindow = opts.OnOpenNewWindow
 	a.onWindowClosed = opts.OnWindowClosed
@@ -446,6 +448,7 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 		markWindowFocused(win)
 		if a.mcpGateway != nil && a.eng != nil {
 			a.mcpGateway.Registry().MarkFocused(a.eng)
+			a.syncPluginMCPBridge()
 		}
 		a.onWindowFocus()
 		a.refreshGitOnWindowFocus()
@@ -461,19 +464,44 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 		a.saveSession()
 		terms := a.detachAllTerminals()
 		aiMgr := a.ai.mgr
+		pluginMgr := a.plugins.mgr
+		wfCancel := a.plugins.wfRun.cancel
+		a.plugins.wfRun.cancel = nil
+		mcpGW := a.mcpGateway
 		schedules := a.detachWorkspaceSchedules()
 		onClosed := a.onWindowClosed
 		unregisterWindowApp(win)
+		if mcpGW != nil {
+			// Rebind global MCP gateway plugin bridge to another live window (or nil if none remain).
+			var nextBridge *plugins.Manager
+			for _, other := range snapshotWindowApps() {
+				if other != nil && other != a && other.plugins.mgr != nil {
+					nextBridge = other.plugins.mgr
+					break
+				}
+			}
+			if nextBridge != nil {
+				mcpGW.SetPluginTools(nextBridge)
+			} else {
+				mcpGW.SetPluginTools(nil)
+			}
+		}
 		a.winMu.Lock()
 		a.win = nil
 		a.winMu.Unlock()
 		a.cleanupPerAppCaches()
-		if len(terms) > 0 || aiMgr != nil || schedules != nil {
+		if len(terms) > 0 || aiMgr != nil || schedules != nil || pluginMgr != nil || wfCancel != nil {
 			go func() {
+				if wfCancel != nil {
+					wfCancel()
+				}
 				schedules.close()
 				closeTerminalSessions(terms)
 				if aiMgr != nil {
 					aiMgr.Close()
+				}
+				if pluginMgr != nil {
+					pluginMgr.Close()
 				}
 			}()
 		}

@@ -348,3 +348,12 @@ type DepsController interface {
 	DepsSync(ctx context.Context, root, providerID, actionID string) (string, error)
 	DepsVulnCheck(ctx context.Context, root, providerID string) ([]deps.VulnAlert, error)
 }
+
+// GitBranchController is an optional extension interface implemented by Engine
+// for branch/worktree/stash/push operations used by plugin task workflows.
+type GitBranchController interface {
+	GitCreateBranch(ctx context.Context, name, base string, checkout bool, root string) error
+	GitCreateWorktree(ctx context.Context, opts git.CreateWorktreeOptions, root string) (string, error)
+	GitPushBranch(ctx context.Context, branch, root string) error
+	GitStashSave(ctx context.Context, message string, includeUntracked bool, root string) error
+}

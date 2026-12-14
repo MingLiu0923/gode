@@ -40,6 +40,7 @@ var settingsNavItems = []settingsNavItem{
 	{id: "keymap", zhLabel: "快捷键", enLabel: "Keymap", icon: theme.IconKeyboard, keywords: "keymap shortcut idea goland vscode winc xml"},
 	{id: "modules", zhLabel: "模块", enLabel: "Modules", icon: theme.IconPanel, keywords: "modules git terminal lsp debug dap mcp enable disable"},
 	{id: "mcp", zhLabel: "AI 与 MCP", enLabel: "AI & MCP", icon: theme.IconAI, keywords: "ai mcp agent claude cli openai ollama deepseek gemini keychain preset passenger permission ask auto deny follow"},
+	{id: "plugins", zhLabel: "插件市场", enLabel: "Plugins", icon: theme.IconCube, keywords: "plugins marketplace atlassian jira confluence extension registry 市场 插件"},
 	{id: "about", zhLabel: "关于 Gode", enLabel: "About", icon: theme.IconInfo, keywords: "about version update changelog github"},
 }
 
@@ -93,6 +94,7 @@ func (a *App) persistSettings() {
 			}
 		})
 	}
+	a.syncPluginConfigSnapshot()
 	_ = config.Save(a.cfgPath, a.cfg)
 }
 
@@ -210,6 +212,8 @@ func (a *App) settingsModal(c *ui.Context, p theme.Palette) {
 							a.settingsModulesPage(c, p)
 						case "mcp":
 							a.settingsMCPPage(c, p)
+						case "plugins":
+							a.settingsPluginsPage(c, p)
 						case "about":
 							a.settingsAboutPage(c, p)
 						}

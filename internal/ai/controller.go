@@ -545,13 +545,32 @@ func (m *Manager) QueueFollowUp(sessionID, prompt string) bool {
 // SendPrompt appends the user turn + streaming assistant placeholder to session,
 // begins an Engine Pre-Turn Checkpoint, and executes backend.RunTurn asynchronously.
 func (m *Manager) SendPrompt(session *Session, backendID, prompt string, attachments []ContextAttachment, forkCLI bool) error {
-	return m.sendPrompt(context.Background(), session, backendID, prompt, attachments, forkCLI, nil, nil)
+	return m.sendPromptInternal(context.Background(), session, backendID, prompt, attachments, forkCLI, nil, nil, false)
+}
+
+// SendPromptWait executes one interactive AI turn bound to ctx and blocks until
+// the turn finishes (or ctx is canceled, which cancels the running backend turn).
+func (m *Manager) SendPromptWait(ctx context.Context, session *Session, backendID, prompt string, attachments []ContextAttachment) error {
+	done := make(chan error, 1)
+	if err := m.sendPromptInternal(ctx, session, backendID, prompt, attachments, false, done, nil, true); err != nil {
+		return err
+	}
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // A scheduled turn receives its terminal result after its transcript has been saved.
 // Interactive calls keep their existing queue and notification behavior.
 func (m *Manager) sendPrompt(parent context.Context, session *Session, backendID, prompt string, attachments []ContextAttachment, forkCLI bool, finished chan<- error, env *scheduledEnvironment) error {
-	if finished != nil && (env == nil || env.service == nil || env.permission == "") {
+	return m.sendPromptInternal(parent, session, backendID, prompt, attachments, forkCLI, finished, env, false)
+}
+
+func (m *Manager) sendPromptInternal(parent context.Context, session *Session, backendID, prompt string, attachments []ContextAttachment, forkCLI bool, finished chan<- error, env *scheduledEnvironment, allowUnscopedWait bool) error {
+	if finished != nil && !allowUnscopedWait && (env == nil || env.service == nil || env.permission == "") {
 		return errors.New("scheduled turn requires a guarded task environment")
 	}
 	prompt = strings.TrimSpace(prompt)

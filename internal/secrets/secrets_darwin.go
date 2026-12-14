@@ -1,6 +1,6 @@
 //go:build darwin
 
-package ai
+package secrets
 
 import (
 	"bytes"
@@ -10,11 +10,13 @@ import (
 	"strings"
 )
 
-func saveKeychainSecret(account, secret string) error {
+type platformBackend struct{}
+
+func (platformBackend) Save(service, account, secret string) error {
 	cmd := exec.Command("/usr/bin/security",
 		"add-generic-password",
 		"-U",
-		"-s", keychainServiceName,
+		"-s", service,
 		"-a", account,
 		"-w", secret,
 	)
@@ -30,10 +32,10 @@ func saveKeychainSecret(account, secret string) error {
 	return nil
 }
 
-func loadKeychainSecret(account string) (string, error) {
+func (platformBackend) Load(service, account string) (string, error) {
 	cmd := exec.Command("/usr/bin/security",
 		"find-generic-password",
-		"-s", keychainServiceName,
+		"-s", service,
 		"-a", account,
 		"-w",
 	)
@@ -41,15 +43,15 @@ func loadKeychainSecret(account string) (string, error) {
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return "", errors.New("钥匙串中未找到对应 API Key")
+		return "", errors.New("钥匙串中未找到对应凭据")
 	}
 	return strings.TrimSpace(stdout.String()), nil
 }
 
-func deleteKeychainSecret(account string) error {
+func (platformBackend) Delete(service, account string) error {
 	cmd := exec.Command("/usr/bin/security",
 		"delete-generic-password",
-		"-s", keychainServiceName,
+		"-s", service,
 		"-a", account,
 	)
 	_ = cmd.Run()

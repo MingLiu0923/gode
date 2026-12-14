@@ -1,0 +1,1081 @@
+package ui
+
+import (
+	"context"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/egoist/mygo/ui/markdown"
+
+	"gode/internal/ai"
+	"gode/internal/buildinfo"
+	"gode/internal/git"
+	"gode/internal/plugins"
+	"gode/internal/secrets"
+	"gode/internal/theme"
+	"gode/internal/workflow"
+	"gode/pkg/godeplugin"
+)
+
+type pluginDocTab struct {
+	Key        string
+	URI        string
+	PluginID   string
+	Title      string
+	View       *godeplugin.DocumentView
+	Loading    bool
+	Err        string
+	TOCOpen    bool
+	loadSeq    uint64
+	mdOpts     *markdown.Options
+	cmOpts     *markdown.Options
+	mdPalette  string
+	mdDark     bool
+	mdFontSize float32
+}
+
+type pluginSidebarViewState struct {
+	PluginID   string
+	ViewID     string
+	Tab        string
+	FilterID   string
+	Query      string
+	Result     *godeplugin.ViewQueryResult
+	Expanded   map[string]bool
+	Children   map[string][]godeplugin.ViewItem
+	ChildLoad  map[string]bool
+	Loading    bool
+	Err        string
+	LoadedOnce bool
+	querySeq   uint64
+}
+
+type pluginPromptFormState struct {
+	Open       bool
+	PluginID   string
+	Spec       *godeplugin.PromptFormSpec
+	Values     map[string]string
+	Submitting bool
+	Err        string
+}
+
+type pluginWorkflowModalState struct {
+	Open              bool
+	PluginID          string
+	Spec              *godeplugin.WorkflowLaunchSpec
+	SelectedAtt       []bool
+	AttachCurrentFile bool
+	Mode              workflow.ExecutionMode // default workflow.ModeNewBranch
+	BranchName        string
+	DirtyPolicy       workflow.DirtyTreePolicy
+	RunVet            bool
+	RunTests          bool
+	Race              bool
+	TestPackage       string
+	MaxFixRounds      int
+	DirtyCount        int
+}
+
+type pluginWorkflowRunState struct {
+	Active       bool
+	PluginID     string
+	IssueKey     string
+	PostActionID string
+	Stage        workflow.Stage
+	Message      string
+	Branch       string
+	WorktreePath string
+	CheckOK      bool
+	HasCheck     bool
+	Done         bool
+	Err          string
+	cancel       context.CancelFunc
+}
+
+type pluginPermConfirmState struct {
+	Open        bool
+	Title       string
+	Subtitle    string
+	Permissions []string
+	IsUpgrade   bool
+	OnConfirm   func()
+}
+
+type pluginMarketplaceUIState struct {
+	SubTab          string // "discover", "installed", "registries"
+	Search          string
+	Category        string // "", "collaboration", "ai", "git", "productivity"
+	Entries         []plugins.MarketplaceEntry
+	FetchErrs       []plugins.RegistryFetchError
+	Loading         bool
+	LoadedOnce      bool
+	SelectedID      string
+	ReadmeCache     map[string]string
+	ReadmeLoading   map[string]bool
+	ReadmeAttempted map[string]bool
+	ReadmeMdOpts    *markdown.Options
+	ReadmeMdPalette string
+	ReadmeMdDark    bool
+	Installing      bool
+	InstallProgress plugins.InstallProgress
+	InstallErr      string
+
+	// Per-plugin config editing state in Installed sub-tab
+	ConfigPluginID   string
+	ConfigDraft      map[string]string
+	SecretDraft      map[string]string
+	ConnTestRunning  bool
+	ConnTestPluginID string
+	ConnTestMsg      string
+	ConnTestOK       bool
+	ShowLogsPluginID string
+
+	// Private registry add form & direct URL / local dev install
+	NewRegName    string
+	NewRegURL     string
+	NewRegToken   string
+	NewRegErr     string
+	DirectArchive string
+	DirectSHA256  string
+	DirectErr     string
+	DevDirInput   string
+	DevDirErr     string
+}
+
+// pluginConfigSnapshot is a deep-copied, RWMutex-guarded snapshot of plugin settings
+// and workspace roots so background plugin/MCP goroutines never read App.cfg or App.eng unsynchronized.
+type pluginConfigSnapshot struct {
+	locale     string
+	roots      []string
+	disabled   map[string]bool
+	configs    map[string]map[string]string
+	secretRefs map[string]map[string]string
+}
+
+type pluginUIState struct {
+	cfgMu   sync.RWMutex
+	cfgSnap pluginConfigSnapshot
+
+	mgr       *plugins.Manager
+	registry  *plugins.RegistryClient
+	installer *plugins.Installer
+
+	activeSidebarKey string // "" for built-in tabs, or "<pluginID>:<viewID>"
+	sidebars         map[string]*pluginSidebarViewState
+
+	tabs         []*pluginDocTab
+	activeTabKey string
+
+	promptForm      pluginPromptFormState
+	wfModal         pluginWorkflowModalState
+	wfRun           pluginWorkflowRunState
+	permConfirm     pluginPermConfirmState
+	market          pluginMarketplaceUIState
+	pendingCopyText string
+	pendingOpenURL  string
+}
+
+type appPluginConfigProvider struct {
+	st *pluginUIState
+}
+
+func (p appPluginConfigProvider) GodeVersion() string { return buildinfo.Current().Version }
+func (p appPluginConfigProvider) Locale() string {
+	p.st.cfgMu.RLock()
+	defer p.st.cfgMu.RUnlock()
+	return p.st.cfgSnap.locale
+}
+func (p appPluginConfigProvider) WorkspaceRoots() []string {
+	p.st.cfgMu.RLock()
+	defer p.st.cfgMu.RUnlock()
+	return append([]string(nil), p.st.cfgSnap.roots...)
+}
+func (p appPluginConfigProvider) PluginEnabled(pluginID string) bool {
+	p.st.cfgMu.RLock()
+	defer p.st.cfgMu.RUnlock()
+	return !p.st.cfgSnap.disabled[pluginID]
+}
+func (p appPluginConfigProvider) PluginConfig(pluginID string) map[string]string {
+	p.st.cfgMu.RLock()
+	defer p.st.cfgMu.RUnlock()
+	out := map[string]string{}
+	for k, v := range p.st.cfgSnap.configs[pluginID] {
+		out[k] = v
+	}
+	return out
+}
+func (p appPluginConfigProvider) PluginSecretRefs(pluginID string) map[string]string {
+	p.st.cfgMu.RLock()
+	defer p.st.cfgMu.RUnlock()
+	out := map[string]string{}
+	for k, v := range p.st.cfgSnap.secretRefs[pluginID] {
+		out[k] = v
+	}
+	return out
+}
+
+// syncPluginConfigSnapshot copies current App.cfg.Plugins + workspace roots under
+// cfgMu so background RPC/MCP goroutines never race with UI thread mutations.
+func (a *App) syncPluginConfigSnapshot() {
+	var roots []string
+	if a.eng != nil {
+		for _, r := range a.eng.WorkspaceRoots() {
+			roots = append(roots, r.Dir)
+		}
+	}
+	disabled := make(map[string]bool, len(a.cfg.Plugins.Disabled))
+	for k, v := range a.cfg.Plugins.Disabled {
+		disabled[k] = v
+	}
+	configs := make(map[string]map[string]string, len(a.cfg.Plugins.Configs))
+	for pid, m := range a.cfg.Plugins.Configs {
+		cp := make(map[string]string, len(m))
+		for k, v := range m {
+			cp[k] = v
+		}
+		configs[pid] = cp
+	}
+	secretRefs := make(map[string]map[string]string, len(a.cfg.Plugins.SecretRefs))
+	for pid, m := range a.cfg.Plugins.SecretRefs {
+		cp := make(map[string]string, len(m))
+		for k, v := range m {
+			cp[k] = v
+		}
+		secretRefs[pid] = cp
+	}
+	a.plugins.cfgMu.Lock()
+	a.plugins.cfgSnap = pluginConfigSnapshot{
+		locale:     a.cfg.Locale,
+		roots:      roots,
+		disabled:   disabled,
+		configs:    configs,
+		secretRefs: secretRefs,
+	}
+	a.plugins.cfgMu.Unlock()
+}
+
+func (a *App) initPlugins() {
+	if a.plugins.sidebars == nil {
+		a.plugins.sidebars = make(map[string]*pluginSidebarViewState)
+	}
+	if a.plugins.market.ReadmeCache == nil {
+		a.plugins.market.ReadmeCache = make(map[string]string)
+	}
+	if a.plugins.market.ReadmeLoading == nil {
+		a.plugins.market.ReadmeLoading = make(map[string]bool)
+	}
+	if a.plugins.market.ReadmeAttempted == nil {
+		a.plugins.market.ReadmeAttempted = make(map[string]bool)
+	}
+	if a.plugins.market.SubTab == "" {
+		a.plugins.market.SubTab = "discover"
+	}
+	a.syncPluginConfigSnapshot()
+
+	userDir := plugins.DefaultUserPluginsDir()
+	a.plugins.mgr = plugins.NewManager(plugins.ManagerOptions{
+		UserPluginsDir: userDir,
+		DevDirs:        a.cfg.Plugins.DevPluginDirs,
+		BundledDirs:    plugins.DefaultBundledPluginDirs(),
+		AssetCacheDir:  plugins.DefaultAssetCacheDir(),
+		ConfigProvider: appPluginConfigProvider{st: &a.plugins},
+		OnNotify: func(pluginID string, n godeplugin.HostNotifyParams) {
+			a.postUI(func() {
+				tone := n.Level
+				if tone == "" {
+					tone = "info"
+				}
+				a.notifyToast(pluginID, n.Message, tone)
+			})
+		},
+		OnPersistState: func(pluginID string, st godeplugin.HostPersistStateParams) {
+			a.postUI(func() {
+				a.applyPluginPersistedState(pluginID, st)
+			})
+		},
+		OnChange: func() {
+			a.postUI(func() {
+				a.syncPluginMCPBridge()
+			})
+		},
+	})
+	a.plugins.registry = plugins.NewRegistryClient(filepath.Join(userDir, "cache"))
+	a.plugins.installer = plugins.NewInstaller(userDir, a.plugins.mgr)
+	a.syncPluginMCPBridge()
+}
+
+func (a *App) syncPluginMCPBridge() {
+	if a.mcpGateway != nil && a.plugins.mgr != nil {
+		a.mcpGateway.SetPluginTools(a.plugins.mgr)
+	}
+}
+
+func (a *App) closePlugins() {
+	if a.plugins.wfRun.cancel != nil {
+		a.plugins.wfRun.cancel()
+		a.plugins.wfRun.cancel = nil
+	}
+	if a.plugins.mgr != nil {
+		a.plugins.mgr.Close()
+	}
+}
+
+func (a *App) hasBlockingPluginModal() bool {
+	return a.plugins.promptForm.Open || a.plugins.wfModal.Open || a.plugins.permConfirm.Open
+}
+
+func (a *App) activePluginTab() *pluginDocTab {
+	if a.plugins.activeTabKey == "" {
+		return nil
+	}
+	for _, pt := range a.plugins.tabs {
+		if pt.Key == a.plugins.activeTabKey {
+			return pt
+		}
+	}
+	return nil
+}
+
+func (a *App) activatePluginTab(key string) {
+	a.plugins.activeTabKey = key
+	a.activeDiffKey = ""
+	a.page = 0
+}
+
+func (a *App) closePluginTab(key string) {
+	idx := -1
+	for i, pt := range a.plugins.tabs {
+		if pt.Key == key {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return
+	}
+	a.plugins.tabs = append(a.plugins.tabs[:idx], a.plugins.tabs[idx+1:]...)
+	if a.plugins.activeTabKey == key {
+		if idx < len(a.plugins.tabs) {
+			a.plugins.activeTabKey = a.plugins.tabs[idx].Key
+		} else if len(a.plugins.tabs) > 0 {
+			a.plugins.activeTabKey = a.plugins.tabs[len(a.plugins.tabs)-1].Key
+		} else {
+			a.plugins.activeTabKey = ""
+		}
+	}
+}
+
+func (a *App) openPluginDocument(uri string, refresh bool) {
+	uri = strings.TrimSpace(uri)
+	if uri == "" || a.plugins.mgr == nil {
+		return
+	}
+	pluginID, ok := plugins.ResolvePluginURI(uri)
+	if !ok {
+		if pid, matched := a.plugins.mgr.MatchExternalURL(uri); matched {
+			pluginID = pid
+		} else {
+			return
+		}
+	}
+
+	var pt *pluginDocTab
+	for _, existing := range a.plugins.tabs {
+		if existing.URI == uri {
+			pt = existing
+			break
+		}
+	}
+	if pt == nil {
+		pt = &pluginDocTab{
+			Key:      "pdoc:" + uri,
+			URI:      uri,
+			PluginID: pluginID,
+			Title:    shortPluginDocTitle(uri),
+			TOCOpen:  true,
+		}
+		a.plugins.tabs = append(a.plugins.tabs, pt)
+	}
+	a.activatePluginTab(pt.Key)
+
+	if pt.View != nil && !refresh && !pt.Loading {
+		return
+	}
+	if refresh {
+		// Clear cached markdown.Options so failed image fetches retry cleanly.
+		pt.mdOpts = nil
+		pt.cmOpts = nil
+	}
+
+	pt.Loading = true
+	pt.Err = ""
+	pt.loadSeq++
+	seq := pt.loadSeq
+	mgr := a.plugins.mgr
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		var doc godeplugin.DocumentView
+		var err error
+		if _, isPluginURI := plugins.ResolvePluginURI(uri); isPluginURI {
+			doc, err = mgr.OpenDocument(ctx, uri, refresh)
+		} else if inst, ok := mgr.Instance(pluginID); ok {
+			doc, err = inst.OpenDocument(ctx, godeplugin.DocumentOpenParams{URI: uri, Refresh: refresh})
+		} else {
+			err = fmt.Errorf("plugin %s not found", pluginID)
+		}
+		a.postUI(func() {
+			if pt.loadSeq != seq {
+				return
+			}
+			pt.Loading = false
+			if err != nil {
+				pt.Err = err.Error()
+				return
+			}
+			pt.View = &doc
+			if doc.TabTitle != "" {
+				pt.Title = doc.TabTitle
+			} else if doc.Title != "" {
+				pt.Title = doc.Title
+			}
+			if doc.URI != "" && doc.URI != pt.URI {
+				canonicalKey := "pdoc:" + doc.URI
+				// Deduplicate if an existing tab already has the canonical URI.
+				var dup *pluginDocTab
+				for _, other := range a.plugins.tabs {
+					if other != pt && other.Key == canonicalKey {
+						dup = other
+						break
+					}
+				}
+				if dup != nil {
+					dup.View = &doc
+					dup.Title = pt.Title
+					dup.Err = ""
+					dup.Loading = false
+					if refresh {
+						dup.mdOpts = nil
+						dup.cmOpts = nil
+					}
+					wasActive := a.plugins.activeTabKey == pt.Key
+					a.closePluginTab(pt.Key)
+					if wasActive {
+						a.activatePluginTab(dup.Key)
+					}
+				} else {
+					oldKey := pt.Key
+					pt.URI = doc.URI
+					pt.Key = canonicalKey
+					if a.plugins.activeTabKey == oldKey {
+						a.plugins.activeTabKey = canonicalKey
+					}
+				}
+			}
+		})
+	}()
+}
+
+// clearPluginUIOnDisableOrUninstall cleans up stale sidebar, tab, and config UI
+// state when a plugin is disabled or uninstalled.
+func (a *App) clearPluginUIOnDisableOrUninstall(pluginID string, closeTabs bool) {
+	if strings.HasPrefix(a.plugins.activeSidebarKey, pluginID+":") {
+		a.plugins.activeSidebarKey = ""
+	}
+	if a.plugins.market.ShowLogsPluginID == pluginID {
+		a.plugins.market.ShowLogsPluginID = ""
+	}
+	if closeTabs {
+		if a.plugins.market.ConfigPluginID == pluginID {
+			a.plugins.market.ConfigPluginID = ""
+		}
+		kept := a.plugins.tabs[:0]
+		for _, pt := range a.plugins.tabs {
+			if pt.PluginID == pluginID {
+				if a.plugins.activeTabKey == pt.Key {
+					a.plugins.activeTabKey = ""
+				}
+				continue
+			}
+			kept = append(kept, pt)
+		}
+		a.plugins.tabs = kept
+	}
+}
+
+func shortPluginDocTitle(uri string) string {
+	parts := strings.Split(strings.TrimRight(uri, "/"), "/")
+	if len(parts) > 0 && parts[len(parts)-1] != "" {
+		return parts[len(parts)-1]
+	}
+	return "Document"
+}
+
+func (a *App) ensurePluginSidebarState(pluginID, viewID string) *pluginSidebarViewState {
+	key := pluginID + ":" + viewID
+	if a.plugins.sidebars == nil {
+		a.plugins.sidebars = make(map[string]*pluginSidebarViewState)
+	}
+	st := a.plugins.sidebars[key]
+	if st == nil {
+		st = &pluginSidebarViewState{
+			PluginID:  pluginID,
+			ViewID:    viewID,
+			Expanded:  make(map[string]bool),
+			Children:  make(map[string][]godeplugin.ViewItem),
+			ChildLoad: make(map[string]bool),
+		}
+		a.plugins.sidebars[key] = st
+	}
+	return st
+}
+
+func (a *App) queryPluginSidebar(pluginID, viewID string, refresh bool) {
+	if a.plugins.mgr == nil {
+		return
+	}
+	st := a.ensurePluginSidebarState(pluginID, viewID)
+	st.Loading = true
+	st.Err = ""
+	st.LoadedOnce = true
+	st.querySeq++
+	if refresh {
+		st.Children = make(map[string][]godeplugin.ViewItem)
+		st.ChildLoad = make(map[string]bool)
+	}
+	seq := st.querySeq
+	params := godeplugin.ViewQueryParams{
+		ViewID:   viewID,
+		Tab:      st.Tab,
+		Query:    st.Query,
+		FilterID: st.FilterID,
+		Refresh:  refresh,
+	}
+	mgr := a.plugins.mgr
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		res, err := mgr.QueryView(ctx, pluginID, params)
+		a.postUI(func() {
+			if st.querySeq != seq {
+				return
+			}
+			st.Loading = false
+			if err != nil {
+				st.Err = err.Error()
+				return
+			}
+			st.Result = &res
+			if res.ActiveTab != "" {
+				st.Tab = res.ActiveTab
+			}
+			if res.ActiveFilt != "" {
+				st.FilterID = res.ActiveFilt
+			}
+		})
+	}()
+}
+
+func (a *App) togglePluginTreeNode(st *pluginSidebarViewState, item godeplugin.ViewItem) {
+	if st == nil || !item.HasChildren || a.plugins.mgr == nil {
+		return
+	}
+	if st.Expanded[item.ID] {
+		st.Expanded[item.ID] = false
+		return
+	}
+	st.Expanded[item.ID] = true
+	if len(st.Children[item.ID]) > 0 || st.ChildLoad[item.ID] {
+		return
+	}
+	st.ChildLoad[item.ID] = true
+	mgr := a.plugins.mgr
+	tabSnap := st.Tab
+	seqSnap := st.querySeq
+	params := godeplugin.ViewQueryParams{
+		ViewID:   st.ViewID,
+		Tab:      st.Tab,
+		FilterID: st.FilterID,
+		ParentID: item.ID,
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		res, err := mgr.QueryView(ctx, st.PluginID, params)
+		a.postUI(func() {
+			if st.Tab != tabSnap || st.querySeq != seqSnap {
+				return
+			}
+			st.ChildLoad[item.ID] = false
+			if err != nil {
+				a.notifyToast(st.PluginID, err.Error(), "error")
+				return
+			}
+			st.Children[item.ID] = res.Items
+		})
+	}()
+}
+
+func (a *App) executePluginAction(pluginID string, params godeplugin.ActionExecuteParams) {
+	if a.plugins.mgr == nil {
+		return
+	}
+	mgr := a.plugins.mgr
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		res, err := mgr.ExecuteAction(ctx, pluginID, params)
+		a.postUI(func() {
+			a.plugins.promptForm.Submitting = false
+			if err != nil {
+				if a.plugins.promptForm.Open {
+					a.plugins.promptForm.Err = err.Error()
+				}
+				a.notifyToast(pluginID, err.Error(), "error")
+				return
+			}
+			a.plugins.promptForm.Open = false
+			a.handlePluginActionResult(pluginID, params.DocumentURI, res)
+		})
+	}()
+}
+
+func (a *App) handlePluginActionResult(pluginID, docURI string, res godeplugin.ActionExecuteResult) {
+	if res.CopyText != "" {
+		a.plugins.pendingCopyText = res.CopyText
+	}
+	if res.Toast != "" {
+		tone := res.ToastTone
+		if tone == "" {
+			tone = "info"
+		}
+		a.notifyToast(pluginID, res.Toast, tone)
+	}
+	if res.OpenURL != "" {
+		a.plugins.pendingOpenURL = res.OpenURL
+	}
+	if res.OpenSettings {
+		a.openPluginSettings(pluginID)
+	}
+	if res.OpenDocumentURI != "" {
+		a.openPluginDocument(res.OpenDocumentURI, false)
+	}
+	if res.RefreshDocument && docURI != "" {
+		a.openPluginDocument(docURI, true)
+	}
+	if res.RefreshView && a.plugins.activeSidebarKey != "" {
+		if st := a.plugins.sidebars[a.plugins.activeSidebarKey]; st != nil && st.PluginID == pluginID {
+			a.queryPluginSidebar(st.PluginID, st.ViewID, true)
+		}
+	}
+	if res.InvokeAI != nil {
+		atts := make([]ai.ContextAttachment, 0, len(res.InvokeAI.Attachments))
+		for _, wa := range res.InvokeAI.Attachments {
+			atts = append(atts, ai.ContextAttachment{
+				Kind:    wa.Kind,
+				Label:   wa.Label,
+				Content: wa.Content,
+			})
+		}
+		a.openAIWithPrompt(res.InvokeAI.Prompt, atts, res.InvokeAI.AutoSend)
+	}
+	if res.OpenWorkflowDialog != nil {
+		a.openPluginWorkflowModal(pluginID, res.OpenWorkflowDialog)
+	}
+	if res.OpenPromptForm != nil {
+		vals := make(map[string]string, len(res.OpenPromptForm.Fields))
+		for _, f := range res.OpenPromptForm.Fields {
+			vals[f.Key] = f.Default
+		}
+		a.plugins.promptForm = pluginPromptFormState{
+			Open:     true,
+			PluginID: pluginID,
+			Spec:     res.OpenPromptForm,
+			Values:   vals,
+		}
+	}
+}
+
+func (a *App) openPluginSettings(pluginID string) {
+	a.openSettings("plugins")
+	a.plugins.market.SubTab = "installed"
+	a.selectPluginForConfig(pluginID)
+}
+
+func (a *App) selectPluginForConfig(pluginID string) {
+	a.plugins.market.ConfigPluginID = pluginID
+	a.plugins.market.ConfigDraft = map[string]string{}
+	a.plugins.market.SecretDraft = map[string]string{}
+	a.plugins.market.ConnTestMsg = ""
+	a.plugins.market.ConnTestOK = false
+	if a.plugins.mgr == nil {
+		return
+	}
+	inst, ok := a.plugins.mgr.Instance(pluginID)
+	if !ok {
+		return
+	}
+	savedCfg := a.cfg.Plugins.Configs[pluginID]
+	savedSec := a.cfg.Plugins.SecretRefs[pluginID]
+	for _, f := range inst.Manifest.Contributes.SettingsSchema {
+		if f.Type == "secret" {
+			ref := savedSec[f.Key]
+			if strings.HasPrefix(ref, "$") {
+				a.plugins.market.SecretDraft[f.Key] = ref
+			} else {
+				a.plugins.market.SecretDraft[f.Key] = ""
+			}
+		} else {
+			v := savedCfg[f.Key]
+			if v == "" {
+				v = f.Default
+			}
+			a.plugins.market.ConfigDraft[f.Key] = v
+		}
+	}
+}
+
+func (a *App) savePluginConfigForm(pluginID string) error {
+	if a.plugins.mgr == nil {
+		return nil
+	}
+	inst, ok := a.plugins.mgr.Instance(pluginID)
+	if !ok {
+		return fmt.Errorf("plugin %s not found", pluginID)
+	}
+	if a.cfg.Plugins.Configs == nil {
+		a.cfg.Plugins.Configs = map[string]map[string]string{}
+	}
+	if a.cfg.Plugins.SecretRefs == nil {
+		a.cfg.Plugins.SecretRefs = map[string]map[string]string{}
+	}
+	if a.cfg.Plugins.Configs[pluginID] == nil {
+		a.cfg.Plugins.Configs[pluginID] = map[string]string{}
+	}
+	if a.cfg.Plugins.SecretRefs[pluginID] == nil {
+		a.cfg.Plugins.SecretRefs[pluginID] = map[string]string{}
+	}
+
+	for _, f := range inst.Manifest.Contributes.SettingsSchema {
+		if !pluginSettingFieldVisible(f, a.plugins.market.ConfigDraft) {
+			continue
+		}
+		if f.Type == "secret" {
+			val := strings.TrimSpace(a.plugins.market.SecretDraft[f.Key])
+			if val == "" {
+				continue
+			}
+			if strings.HasPrefix(val, "$") {
+				a.cfg.Plugins.SecretRefs[pluginID][f.Key] = val
+			} else {
+				ref, err := secrets.Save(secrets.ServicePlugins, secrets.PluginAccount(pluginID, f.Key), val)
+				if err != nil {
+					return err
+				}
+				a.cfg.Plugins.SecretRefs[pluginID][f.Key] = ref
+				a.plugins.market.SecretDraft[f.Key] = ""
+			}
+		} else {
+			a.cfg.Plugins.Configs[pluginID][f.Key] = strings.TrimSpace(a.plugins.market.ConfigDraft[f.Key])
+		}
+	}
+	a.persistSettings()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = a.plugins.mgr.PushConfig(ctx, pluginID)
+	}()
+	return nil
+}
+
+// applyPluginPersistedState persists plugin-owned config and OS-keychain secrets
+// sent via host/persistState (e.g., OAuth 2.0 login & rotated refresh tokens).
+func (a *App) applyPluginPersistedState(pluginID string, st godeplugin.HostPersistStateParams) {
+	if a.cfg.Plugins.Configs == nil {
+		a.cfg.Plugins.Configs = map[string]map[string]string{}
+	}
+	if a.cfg.Plugins.SecretRefs == nil {
+		a.cfg.Plugins.SecretRefs = map[string]map[string]string{}
+	}
+	if a.cfg.Plugins.Configs[pluginID] == nil {
+		a.cfg.Plugins.Configs[pluginID] = map[string]string{}
+	}
+	if a.cfg.Plugins.SecretRefs[pluginID] == nil {
+		a.cfg.Plugins.SecretRefs[pluginID] = map[string]string{}
+	}
+
+	dirty := false
+	for k, v := range st.Config {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			if _, ok := a.cfg.Plugins.Configs[pluginID][k]; ok {
+				delete(a.cfg.Plugins.Configs[pluginID], k)
+				dirty = true
+			}
+		} else {
+			a.cfg.Plugins.Configs[pluginID][k] = v
+			dirty = true
+		}
+		if a.plugins.market.ConfigPluginID == pluginID && a.plugins.market.ConfigDraft != nil {
+			a.plugins.market.ConfigDraft[k] = v
+		}
+	}
+	for k, val := range st.Secrets {
+		if strings.TrimSpace(val) == "" {
+			continue
+		}
+		ref, err := secrets.Save(secrets.ServicePlugins, secrets.PluginAccount(pluginID, k), val)
+		if err == nil && ref != "" {
+			a.cfg.Plugins.SecretRefs[pluginID][k] = ref
+			dirty = true
+		}
+	}
+	for _, k := range st.DeleteSecrets {
+		_ = secrets.Delete(secrets.ServicePlugins, secrets.PluginAccount(pluginID, k))
+		if _, ok := a.cfg.Plugins.SecretRefs[pluginID][k]; ok {
+			delete(a.cfg.Plugins.SecretRefs[pluginID], k)
+			dirty = true
+		}
+	}
+	if dirty {
+		a.persistSettings()
+	}
+	if st.RefreshViews {
+		for _, sb := range a.plugins.sidebars {
+			if sb.PluginID == pluginID {
+				a.queryPluginSidebar(sb.PluginID, sb.ViewID, true)
+			}
+		}
+	}
+}
+
+func pluginSettingFieldVisible(f godeplugin.SettingField, draft map[string]string) bool {
+	if len(f.ShowWhen) == 0 {
+		return true
+	}
+	for k, want := range f.ShowWhen {
+		got := strings.TrimSpace(draft[k])
+		if got == "" && k == "authMode" {
+			got = "oauth2"
+		}
+		if !strings.EqualFold(got, strings.TrimSpace(want)) {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *App) openPluginWorkflowModal(pluginID string, spec *godeplugin.WorkflowLaunchSpec) {
+	if spec == nil {
+		return
+	}
+	sel := make([]bool, len(spec.Attachments))
+	for i, att := range spec.Attachments {
+		sel[i] = att.Selected
+	}
+	mode := workflow.ExecutionMode(a.cfg.Plugins.DefaultWorkflowMode)
+	if mode != workflow.ModeWorktree && mode != workflow.ModeCurrentBranch {
+		mode = workflow.ModeNewBranch
+	}
+	dirtyCount := 0
+	if a.gitStatus.IsRepo {
+		dirtyCount = len(a.gitStatus.Staged) + len(a.gitStatus.Unstaged) + len(a.gitStatus.Conflicts)
+	}
+	branch := spec.SuggestedBranch
+	if branch == "" {
+		branch = workflow.SuggestBranchName(spec.IssueKey, spec.Title)
+	}
+	testPkg := spec.DefaultTestPkg
+	if testPkg == "" {
+		testPkg = "./..."
+	}
+	a.plugins.wfModal = pluginWorkflowModalState{
+		Open:         true,
+		PluginID:     pluginID,
+		Spec:         spec,
+		SelectedAtt:  sel,
+		Mode:         mode,
+		BranchName:   branch,
+		RunVet:       true,
+		RunTests:     true,
+		Race:         false,
+		TestPackage:  testPkg,
+		MaxFixRounds: 2,
+		DirtyCount:   dirtyCount,
+	}
+}
+
+func (a *App) launchPluginWorkflow() {
+	m := &a.plugins.wfModal
+	if m.Spec == nil || a.eng == nil {
+		return
+	}
+	if a.plugins.wfRun.cancel != nil {
+		a.plugins.wfRun.cancel()
+	}
+
+	var atts []ai.ContextAttachment
+	for i, wa := range m.Spec.Attachments {
+		if i < len(m.SelectedAtt) && !m.SelectedAtt[i] {
+			continue
+		}
+		atts = append(atts, ai.ContextAttachment{
+			Kind:    wa.Kind,
+			Label:   wa.Label,
+			Content: wa.Content,
+		})
+	}
+	if m.AttachCurrentFile {
+		if tab := a.currentTab(); tab != nil && tab.doc != nil {
+			atts = append(atts, ai.ContextAttachment{
+				Kind:    "file",
+				Label:   tab.doc.RelPath,
+				Path:    tab.doc.AbsPath,
+				Content: tab.doc.Buffer.String(),
+			})
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	a.plugins.wfRun = pluginWorkflowRunState{
+		Active:       true,
+		PluginID:     m.PluginID,
+		IssueKey:     m.Spec.IssueKey,
+		PostActionID: m.Spec.PostActionID,
+		Stage:        workflow.StagePreparingGit,
+		Message:      a.tr("正在启动任务流水线...", "Starting task workflow..."),
+		cancel:       cancel,
+	}
+	m.Open = false
+
+	eng := a.eng
+	aiMgr := a.ai.mgr
+	pinnedSess := a.ensureActiveAISession()
+	pinnedBackend := a.cfg.AI.EffectiveBackend()
+	if pinnedSess != nil && strings.TrimSpace(pinnedSess.BackendID) != "" {
+		pinnedBackend = pinnedSess.BackendID
+	}
+
+	spec := workflow.RunSpec{
+		Title:       m.Spec.Title,
+		IssueKey:    m.Spec.IssueKey,
+		Prompt:      m.Spec.Prompt,
+		Attachments: atts,
+		Git: workflow.GitPrepOptions{
+			Mode:        m.Mode,
+			BranchName:  strings.TrimSpace(m.BranchName),
+			DirtyPolicy: m.DirtyPolicy,
+			Root:        a.activeGitRootDir(),
+		},
+		RunVet:       m.RunVet,
+		RunTests:     m.RunTests,
+		Race:         m.Race,
+		TestPackage:  strings.TrimSpace(m.TestPackage),
+		MaxFixRounds: m.MaxFixRounds,
+		ChangedFiles: func(workdir string) []string {
+			if strings.TrimSpace(workdir) != "" {
+				st := git.NewRepo(workdir).Status(context.Background())
+				var files []string
+				for _, f := range st.Staged {
+					files = append(files, f.RelPath)
+				}
+				for _, f := range st.Unstaged {
+					files = append(files, f.RelPath)
+				}
+				return files
+			}
+			if eng == nil {
+				return nil
+			}
+			return eng.AgentEditedFiles()
+		},
+		RunAITurn: func(tctx context.Context, prompt string, turnAtts []ai.ContextAttachment, workdir string) error {
+			return a.runBlockingAIWorkflowTurn(tctx, aiMgr, pinnedSess, pinnedBackend, prompt, turnAtts, workdir)
+		},
+		OnProgress: func(ev workflow.ProgressEvent) {
+			a.postUI(func() {
+				a.plugins.wfRun.Stage = ev.Stage
+				a.plugins.wfRun.Message = ev.Message
+				if ev.Branch != "" {
+					a.plugins.wfRun.Branch = ev.Branch
+				}
+				if ev.WorktreePath != "" {
+					a.plugins.wfRun.WorktreePath = ev.WorktreePath
+				}
+				if ev.CheckResult != nil {
+					a.plugins.wfRun.HasCheck = true
+					a.plugins.wfRun.CheckOK = ev.CheckResult.OK
+					if ev.CheckResult.TestReport != nil && a.eng != nil {
+						a.eng.SetLastTestReport(ev.CheckResult.TestReport)
+						a.showBottom = true
+						a.bottomTab = bottomTests
+					}
+				}
+				if ev.Stage == workflow.StagePreparingGit || ev.Stage == workflow.StageReviewReady {
+					a.refreshGit()
+				}
+			})
+		},
+	}
+
+	go func() {
+		res := workflow.Run(ctx, eng, spec)
+		a.postUI(func() {
+			a.plugins.wfRun.Stage = res.Stage
+			a.plugins.wfRun.Message = res.Summary
+			a.plugins.wfRun.Done = true
+			if res.Err != nil {
+				a.plugins.wfRun.Err = res.Err.Error()
+				a.notifyToast(a.tr("任务执行失败", "Workflow Failed"), res.Err.Error(), "error")
+			} else if a.plugins.wfRun.HasCheck && !a.plugins.wfRun.CheckOK {
+				a.notifyToast(a.tr("测试校验未通过", "Checks Failed"), res.Summary, "warning")
+			} else {
+				a.notifyToast(a.tr("任务流水线完成", "Workflow Ready for Review"), res.Summary, "ok")
+			}
+			a.refreshGit()
+		})
+	}()
+}
+
+// runBlockingAIWorkflowTurn runs one AI turn deterministically through ai.Manager.SendPromptWait
+// pinned to a single session across retries, cleanly canceling the AI backend on ctx.Done().
+func (a *App) runBlockingAIWorkflowTurn(ctx context.Context, aiMgr *ai.Manager, sess *ai.Session, backendID, prompt string, atts []ai.ContextAttachment, workdir string) error {
+	if aiMgr == nil || sess == nil {
+		return fmt.Errorf("AI 侧栏未初始化，无法执行任务")
+	}
+	if workdir != "" {
+		prompt = fmt.Sprintf("[独立工作树目录: %s — 请直接在该工作树目录下完成所有文件修改与检查]\n\n%s", workdir, prompt)
+	}
+	a.postUI(func() {
+		a.ai.show = true
+		a.ai.activeID = sess.ID
+		a.ai.popover = ""
+	})
+	return aiMgr.SendPromptWait(ctx, sess, backendID, prompt, atts)
+}
+
+func mapPluginIcon(name string) theme.IconSpec {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "book", "doc", "docs", "page":
+		return theme.IconFile
+	case "issue", "checklist", "task":
+		return theme.IconCheck
+	case "folder", "space":
+		return theme.IconFolder
+	case "play", "run", "sparkles":
+		return theme.IconAI
+	case "chat":
+		return theme.IconAI
+	case "git", "branch":
+		return theme.IconGit
+	case "search":
+		return theme.IconSearch
+	case "refresh":
+		return theme.IconRefresh
+	default:
+		return theme.IconCube
+	}
+}

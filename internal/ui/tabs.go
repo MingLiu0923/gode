@@ -105,6 +105,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 	}
 
 	diffActive := a.activeDiffKey != ""
+	pluginActive := !diffActive && a.plugins.activeTabKey != ""
 	rightPad := float32(8)
 	if !a.ai.show {
 		if tbRight := c.TitleBar().Right; tbRight > 0 {
@@ -121,10 +122,13 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 	var reorderSrc, reorderDst string
 	var pendingCloseAbs string
 	var pendingCloseDiffKey string
+	var pendingClosePluginKey string
 	var listBtn ui.Element
 	activeTabKey := ""
 	if diffActive {
 		activeTabKey = "dtab:" + a.activeDiffKey
+	} else if pluginActive {
+		activeTabKey = "ptab:" + a.plugins.activeTabKey
 	} else if a.activeAbs != "" {
 		activeTabKey = "tab:" + a.activeAbs
 	}
@@ -173,7 +177,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				if !ok {
 					continue
 				}
-				active := !diffActive && abs == a.activeAbs
+				active := !diffActive && !pluginActive && abs == a.activeAbs
 				if renderedAny && !active && !lastWasActive {
 					ui.Box(c).Width(1).Height(theme.TabDividerHeight).Shrink(0).Background(p.TabDivider)
 				}
@@ -356,6 +360,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 						a.provisionalAbs = ""
 					}
 					a.activeDiffKey = ""
+					a.plugins.activeTabKey = ""
 					a.page = 0
 					a.activeAbs = abs
 					a.suppressAutoFocusAbs = ""
@@ -477,6 +482,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					pendingCloseDiffKey = dtCur.Key
 				} else if pill.Clicked() {
 					a.activeDiffKey = dtCur.Key
+					a.plugins.activeTabKey = ""
 					a.page = 1
 					a.lastScrolledTabKey = ""
 					pill.ScrollIntoView(ui.ScrollIntoViewOptions{
@@ -489,6 +495,74 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 							a.gitDiffResult = dtCur.Result
 						}
 					}
+				}
+			}
+
+			// Independent Plugin Virtual Document Tabs (Confluence docs, Jira tickets, etc.)
+			for _, pt := range a.plugins.tabs {
+				ptCur := pt
+				active := pluginActive && a.plugins.activeTabKey == ptCur.Key
+				if renderedAny && !active && !lastWasActive {
+					ui.Box(c).Width(1).Height(theme.TabDividerHeight).Shrink(0).Background(p.TabDivider)
+				}
+				renderedAny = true
+				lastWasActive = active
+
+				closed := false
+				pill := ui.Row(c.Key("ptab:"+ptCur.Key)).Height(theme.TabHeight).Shrink(0).
+					Padding(0, 6, 0, 9).Gap(6).AlignItems(ui.Center).Radius(theme.RadiusTab).
+					Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+				if active && shouldRevealActive {
+					pill.ScrollIntoView(ui.ScrollIntoViewOptions{
+						Inline: ui.ScrollNearest,
+					})
+					a.lastScrolledTabKey = activeTabKey
+				}
+				hovered := pill.Hovered()
+				if active {
+					pill.Background(p.TabFill).BorderWidth(1).BorderColor(p.TabEdge)
+				} else if hovered {
+					pill.Background(p.Hover)
+				}
+				pill.Children(func() {
+					theme.DrawIcon(c, theme.IconFile, 12, p.Accent)
+					lblCol := p.TextMuted
+					if active {
+						lblCol = p.Text
+					}
+					lbl := ui.Text(c, ptCur.Title).FontSize(12).TextColor(lblCol).SingleLine()
+					if active {
+						lbl.Bold()
+					}
+					closeBox := ui.Row(c.Key("ptab-close:" + ptCur.Key)).Width(16).Height(16).Shrink(0).Center().Radius(4)
+					if closeBox.Hovered() {
+						closeBox.Background(p.Hover)
+					}
+					closeBox.Children(func() {
+						if active || hovered || closeBox.Hovered() {
+							col := p.TextMuted
+							if closeBox.Hovered() {
+								col = p.Text
+							}
+							theme.DrawIcon(c, theme.IconClose, 9.5, col)
+						}
+					})
+					if closeBox.Clicked() {
+						closed = true
+					}
+				})
+				pill.ContextMenu(func(m *ui.Menu) {
+					if m.Item(a.tr("关闭插件标签", "Close Plugin Tab")).Chosen() {
+						closed = true
+					}
+					if m.Item(a.tr("刷新文档", "Refresh Document")).Chosen() {
+						a.openPluginDocument(ptCur.URI, true)
+					}
+				})
+				if closed {
+					pendingClosePluginKey = ptCur.Key
+				} else if pill.Clicked() {
+					a.activatePluginTab(ptCur.Key)
 				}
 			}
 		})
@@ -561,7 +635,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 			}
 
 			// Minimalist Code Navigation Map toggle (when viewing a code/text file)
-			if !diffActive && tab != nil && tab.doc != nil && !tab.doc.BinaryFile {
+			if !diffActive && !pluginActive && tab != nil && tab.doc != nil && !tab.doc.BinaryFile {
 				if wincIconBtn(c, p, "tab-codemap", theme.IconMap, 24, a.cfg.Minimap, false, a.tr("切换代码导航地图 (Code Navigation Map)", "Toggle Code Navigation Map")) {
 					a.cfg.Minimap = !a.cfg.Minimap
 					a.persistSettings()
@@ -609,6 +683,9 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 	if pendingCloseDiffKey != "" {
 		a.closeDiffTab(pendingCloseDiffKey)
 	}
+	if pendingClosePluginKey != "" {
+		a.closePluginTab(pendingClosePluginKey)
+	}
 	if reorderSrc != "" && reorderDst != "" {
 		a.reorderTab(reorderSrc, reorderDst)
 		a.lastScrolledTabKey = ""
@@ -636,7 +713,7 @@ func (a *App) renderTabListPopover(c *ui.Context, p theme.Palette, anchor ui.Ele
 
 		ui.Column(c).FillWidth().Gap(2).Children(func() {
 			ui.Row(c).Height(24).Padding(0, 8).AlignItems(ui.Center).Children(func() {
-				ui.Textf(c, "%s (%d)", a.tr("已打开标签", "Open Tabs"), len(a.openOrder)+len(a.diffTabs)).
+				ui.Textf(c, "%s (%d)", a.tr("已打开标签", "Open Tabs"), len(a.openOrder)+len(a.diffTabs)+len(a.plugins.tabs)).
 					FontSize(10.5).Bold().TextColor(p.TextDim).Grow(1)
 			})
 
@@ -664,7 +741,7 @@ func (a *App) renderTabListPopover(c *ui.Context, p theme.Palette, anchor ui.Ele
 						if dir == "." {
 							dir = ""
 						}
-						active := a.activeDiffKey == "" && targetAbs == a.activeAbs
+						active := a.activeDiffKey == "" && a.plugins.activeTabKey == "" && targetAbs == a.activeAbs
 
 						row := ui.Row(c.Key("tpop:"+targetAbs)).Height(28).FillWidth().Padding(0, 8).Gap(6).
 							AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer)
@@ -708,6 +785,7 @@ func (a *App) renderTabListPopover(c *ui.Context, p theme.Palette, anchor ui.Ele
 						}
 						if row.Clicked() {
 							a.activeDiffKey = ""
+							a.plugins.activeTabKey = ""
 							a.page = 0
 							a.activeAbs = targetAbs
 							a.recordTabVisit(targetAbs)
@@ -757,7 +835,52 @@ func (a *App) renderTabListPopover(c *ui.Context, p theme.Palette, anchor ui.Ele
 							}
 							if row.Clicked() {
 								a.activeDiffKey = dtCur.Key
+								a.plugins.activeTabKey = ""
 								a.page = 1
+								a.tabListMenuOpen = false
+							}
+						}
+					}
+
+					// Plugin virtual document tabs
+					if len(a.plugins.tabs) > 0 {
+						if len(a.openOrder) > 0 || len(a.diffTabs) > 0 {
+							ui.Box(c).FillWidth().Height(1).Margin(3, 6).Background(p.Border)
+						}
+						for _, pt := range a.plugins.tabs {
+							ptCur := pt
+							active := a.activeDiffKey == "" && a.plugins.activeTabKey == ptCur.Key
+							row := ui.Row(c.Key("tpop-p:"+ptCur.Key)).Height(28).FillWidth().Padding(0, 8).Gap(6).
+								AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer)
+							if active {
+								row.Background(p.CurrentFile)
+							} else if row.Hovered() {
+								row.Background(p.Hover)
+							}
+							var closed bool
+							row.Children(func() {
+								theme.DrawIcon(c, theme.IconFile, 11.5, p.Accent)
+								lbl := ui.Text(c, ptCur.Title).FontSize(11.5).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+								if active {
+									lbl.Bold()
+								}
+								cBtn := ui.Row(c.Key("tpop-px:" + ptCur.Key)).Width(16).Height(16).Center().Radius(4)
+								if cBtn.Hovered() {
+									cBtn.Background(p.Hover)
+								}
+								cBtn.Children(func() {
+									theme.DrawIcon(c, theme.IconClose, 9, p.TextDim)
+								})
+								if cBtn.Clicked() {
+									closed = true
+								}
+							})
+							if closed {
+								a.closePluginTab(ptCur.Key)
+								return
+							}
+							if row.Clicked() {
+								a.activatePluginTab(ptCur.Key)
 								a.tabListMenuOpen = false
 							}
 						}
@@ -1069,6 +1192,7 @@ func (a *App) tabSwitcherModal(c *ui.Context, p theme.Palette) {
 				})
 				if row.Clicked() {
 					a.activeDiffKey = ""
+					a.plugins.activeTabKey = ""
 					a.page = 0
 					a.activeAbs = abs
 					a.suppressAutoFocusAbs = ""

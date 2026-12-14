@@ -14,6 +14,7 @@ import (
 	"gode/internal/git"
 	"gode/internal/keymap"
 	"gode/internal/theme"
+	"gode/pkg/godeplugin"
 )
 
 // aiEditReviewBanner renders the calm violet per-file & per-hunk review strip
@@ -449,7 +450,7 @@ func (a *App) openCommandPalette() {
 
 func (a *App) buildPaletteCommands() []paletteCommand {
 	tab := a.currentTab()
-	return []paletteCommand{
+	cmds := []paletteCommand{
 		{
 			ID: "quick-open", Category: "导航", Title: "快速打开文件 (Quick Open)",
 			Shortcut: a.shortcutHint(keymap.ActionSearchEverywhere),
@@ -903,11 +904,36 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 			},
 		},
 		{
+			ID: "plugins-marketplace", Category: "插件", Title: "打开插件市场与扩展管理 (Plugin Marketplace)",
+			Shortcut: "",
+			Run:      func() { a.openSettings("plugins") },
+		},
+		{
 			ID: "about-gode", Category: "关于", Title: "关于 Gode 与版本信息 (About & Updates)",
 			Shortcut: "",
 			Run:      func() { a.openSettings("about") },
 		},
 	}
+	if a.plugins.mgr != nil {
+		for _, ce := range a.plugins.mgr.CommandEntries() {
+			entry := ce
+			cat := entry.Command.Category
+			if cat == "" {
+				cat = "插件"
+			}
+			cmds = append(cmds, paletteCommand{
+				ID:       "plugin:" + entry.PluginID + ":" + entry.Command.ID,
+				Category: cat,
+				Title:    entry.Command.Title,
+				Run: func() {
+					a.executePluginAction(entry.PluginID, godeplugin.ActionExecuteParams{
+						ActionID: entry.Command.ID,
+					})
+				},
+			})
+		}
+	}
+	return cmds
 }
 
 // commandPaletteModal renders Winc/GoLand's unified Command Palette (`⇧⌘P`).

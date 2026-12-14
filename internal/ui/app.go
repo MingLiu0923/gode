@@ -778,6 +778,7 @@ type App struct {
 
 	syncMu                sync.Mutex
 	winMu                 sync.RWMutex
+	testPostUIHook        func(func())
 	startupUpdateTimer    *time.Timer
 	syncTimers            map[string]*time.Timer
 	autoSaveTimers        map[string]*time.Timer
@@ -792,6 +793,7 @@ type App struct {
 	ai                    aiUIState
 	schedules             *workspaceSchedules
 	scheduleImport        scheduleImportState
+	plugins               pluginUIState
 }
 
 // NewApp constructs a configured App ready for either live execution via Run or
@@ -866,6 +868,7 @@ func newAppWithOptions(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit, 
 	a.syncDepsToolchainEnv()
 	a.applyFormatterConfig(eng)
 	a.initAI()
+	a.initPlugins()
 	config.RecordRecentWorkspace(&a.cfg, eng.RootDir())
 	_ = config.Save(cfgPath, a.cfg)
 	if cfgPath == config.DefaultPath() {
@@ -1491,7 +1494,10 @@ func (a *App) openFileTab(path string) {
 		a.maybeAutoSaveOnFocusLeave(prevAbs)
 	}
 	a.activeDiffKey = ""
+	a.plugins.activeTabKey = ""
 	a.page = 0
+	a.activeDiffKey = ""
+	a.plugins.activeTabKey = ""
 	a.activeAbs = tab.doc.AbsPath
 	a.suppressAutoFocusAbs = ""
 	if a.provisionalAbs == tab.doc.AbsPath {
@@ -1526,6 +1532,7 @@ func (a *App) openFilePreview(path string) {
 		a.maybeAutoSaveOnFocusLeave(prevAbs)
 	}
 	a.activeDiffKey = ""
+	a.plugins.activeTabKey = ""
 	a.page = 0
 	// If already open, activate it (and pin if clicking the current preview tab again).
 	if slices.Contains(a.openOrder, abs) {
@@ -1591,6 +1598,7 @@ func (a *App) openInSplit(path string) {
 	}
 	a.splitOpen = true
 	a.activeDiffKey = ""
+	a.plugins.activeTabKey = ""
 	a.page = 0
 	a.syncLSPHotTabs()
 }
@@ -1681,6 +1689,8 @@ func (a *App) openFileTabDeferredLSP(path string) {
 	if !slices.Contains(a.openOrder, tab.doc.AbsPath) {
 		a.openOrder = append(a.openOrder, tab.doc.AbsPath)
 	}
+	a.activeDiffKey = ""
+	a.plugins.activeTabKey = ""
 	a.activeAbs = tab.doc.AbsPath
 	a.syncGitRootForAbsPath(tab.doc.AbsPath)
 	a.recordTabVisit(tab.doc.AbsPath)
@@ -2451,6 +2461,8 @@ func (a *App) postUI(fn func()) {
 	a.winMu.RUnlock()
 	if w != nil {
 		w.Update(fn)
+	} else if a.testPostUIHook != nil {
+		a.testPostUIHook(fn)
 	}
 }
 
@@ -2992,6 +3004,7 @@ func (a *App) openDiffTabInternal(relPath string, staged, pinned bool) {
 		a.pinPreviewDiffTab(target)
 	}
 	a.activeDiffKey = target.Key
+	a.plugins.activeTabKey = ""
 	a.gitDiffRelPath = rel
 	a.gitDiffStaged = staged
 	a.page = 1
@@ -3025,6 +3038,7 @@ func (a *App) openAllChangesDiffTab(staged bool) {
 		a.diffTabs = append(a.diffTabs, target)
 	}
 	a.activeDiffKey = target.Key
+	a.plugins.activeTabKey = ""
 	a.page = 1
 	a.loadGitDiffIntoTab(target)
 }
@@ -3054,6 +3068,7 @@ func (a *App) openStashDiffTab(stashRef string) {
 		a.diffTabs = append(a.diffTabs, target)
 	}
 	a.activeDiffKey = target.Key
+	a.plugins.activeTabKey = ""
 	a.page = 1
 	a.loadGitDiffIntoTab(target)
 }
@@ -3089,6 +3104,7 @@ func (a *App) openCompareRefsDiffTab(baseRef, targetRef string) {
 		a.diffTabs = append(a.diffTabs, target)
 	}
 	a.activeDiffKey = target.Key
+	a.plugins.activeTabKey = ""
 	a.page = 1
 	a.loadGitDiffIntoTab(target)
 }
@@ -3196,6 +3212,7 @@ func (a *App) openCommitFileDiffTabInternal(sha, shortSHA, parentSHA, subject, r
 		}
 	}
 	a.activeDiffKey = target.Key
+	a.plugins.activeTabKey = ""
 	a.page = 1
 	a.loadGitDiffIntoTab(target)
 }
@@ -3238,6 +3255,7 @@ func (a *App) openCommitDiffTab(sha, shortSHA, parentSHA, subject string) {
 		a.diffTabs = append(a.diffTabs, target)
 	}
 	a.activeDiffKey = target.Key
+	a.plugins.activeTabKey = ""
 	a.page = 1
 	a.loadGitDiffIntoTab(target)
 }
@@ -3376,7 +3394,7 @@ func (a *App) hasBlockingModal() bool {
 		a.tabSwitcherOpen || a.settingsOpen || a.dirtyCloseOpen || a.gotoLineOpen ||
 		a.smartStepOpen || a.breakpointsOpen || a.aiReviewOpen || a.ai.importOpen || a.wsSymbolsOpen || a.bookmarksOpen ||
 		a.runConfigOpen || a.recentFilesOpen || a.peekDefOpen || a.treeDeleteConfirm || a.lspMsgReqOpen ||
-		a.genModalOpen || a.procPickerOpen || a.remoteAttachOpen || a.dbgDumpOpen
+		a.genModalOpen || a.procPickerOpen || a.remoteAttachOpen || a.dbgDumpOpen || a.hasBlockingPluginModal()
 }
 
 func (a *App) jumpLastEditLocation() {
@@ -3883,10 +3901,11 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 		a.reopenLastClosedTab()
 	}
 	// Move active tab left / right (⇧⌘[ / ⇧⌘])
-	if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyBracketLeft) && tab != nil {
+	pluginTabFocused := a.activeDiffKey == "" && a.plugins.activeTabKey != ""
+	if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyBracketLeft) && !pluginTabFocused && tab != nil {
 		a.moveTab(tab.doc.AbsPath, -1)
 	}
-	if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyBracketRight) && tab != nil {
+	if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyBracketRight) && !pluginTabFocused && tab != nil {
 		a.moveTab(tab.doc.AbsPath, 1)
 	}
 	// Split Editor toggle (⌘\) & Go to Line (⌘L)
@@ -3903,7 +3922,7 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	if triggered(keymap.ActionInlineAIEdit) {
 		a.openInlineAIEdit(c)
 	}
-	if triggered(keymap.ActionGotoLine) && tab != nil {
+	if triggered(keymap.ActionGotoLine) && !pluginTabFocused && tab != nil {
 		a.gotoLineOpen = true
 		pos := tab.editor.CursorPos()
 		a.gotoLineInput = fmt.Sprintf("%d", pos.Line+1)
@@ -3911,6 +3930,8 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	if c.Shortcut(ui.Cmd, ui.KeyW) {
 		if a.activeDiffKey != "" {
 			a.closeDiffTab(a.activeDiffKey)
+		} else if a.plugins.activeTabKey != "" {
+			a.closePluginTab(a.plugins.activeTabKey)
 		} else if tab != nil {
 			a.requestCloseTab(tab.doc.AbsPath)
 			tab = a.currentTab()
@@ -3919,7 +3940,7 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	if c.Shortcut(ui.Cmd, ui.KeyS) {
 		if dt := a.activeDiffTab(); a.isDiffTabEditableActive(dt) {
 			a.saveEditableDiffTab(dt)
-		} else if tab != nil {
+		} else if !pluginTabFocused && tab != nil {
 			saveTab := tab
 			if a.splitOpen && a.splitEditor != nil && a.splitEditor.Focused() {
 				if stTab, ok := a.tabs[a.splitAbs]; ok && stTab != nil {
@@ -3939,7 +3960,7 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 			}
 		}
 	}
-	if tab != nil {
+	if !pluginTabFocused && tab != nil {
 		if triggered(keymap.ActionReformatCode) || triggered(keymap.ActionOptimizeImports) {
 			go a.formatTab(tab)
 		}
@@ -4612,6 +4633,23 @@ func (a *App) view(c *ui.Context) {
 	}
 	if a.settingsOpen {
 		a.settingsModal(c, p)
+	}
+	if a.plugins.pendingCopyText != "" {
+		c.WriteClipboard(a.plugins.pendingCopyText)
+		a.plugins.pendingCopyText = ""
+	}
+	if a.plugins.pendingOpenURL != "" {
+		c.Services().OpenURL(a.plugins.pendingOpenURL)
+		a.plugins.pendingOpenURL = ""
+	}
+	if a.plugins.wfModal.Open {
+		a.pluginWorkflowModal(c, p)
+	}
+	if a.plugins.promptForm.Open {
+		a.pluginPromptFormModal(c, p)
+	}
+	if a.plugins.permConfirm.Open {
+		a.pluginPermConfirmModal(c, p)
 	}
 	if a.lspScopeOpen {
 		a.lspScopeModal(c, p)

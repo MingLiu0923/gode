@@ -15,15 +15,23 @@ import (
 	"gode/internal/deps"
 	"gode/internal/engine"
 	"gode/internal/gotools"
+	"gode/pkg/godeplugin"
 )
+
+// PluginToolProvider dynamically supplies MCP tools exposed by installed Gode plugins.
+type PluginToolProvider interface {
+	ListAllMCPTools(ctx context.Context) []godeplugin.MCPToolDef
+	CallPluginMCPTool(ctx context.Context, toolName string, rawArgs json.RawMessage) (godeplugin.MCPToolCallResult, error)
+}
 
 // ServerOptions configures an MCP server's caller identity, permission policy,
 // and optional multi-window registry for dynamic project routing.
 type ServerOptions struct {
-	Source                 string          // "external", "builtin", "builtin-claude", "builtin-acp", etc.
-	SkipExternalPermission bool            // true only for authenticated internal Gode AI sidebar callers
-	Windows                *WindowRegistry // when non-nil, registers workspace_windows & workspace_select
-	SessionRouter          *RoutingService // session-scoped multi-window router for workspace_select
+	Source                 string             // "external", "builtin", "builtin-claude", "builtin-acp", etc.
+	SkipExternalPermission bool               // true only for authenticated internal Gode AI sidebar callers
+	Windows                *WindowRegistry    // when non-nil, registers workspace_windows & workspace_select
+	SessionRouter          *RoutingService    // session-scoped multi-window router for workspace_select
+	PluginTools            PluginToolProvider // optional dynamic plugin MCP tool bridge
 }
 
 type policyWrappedService struct {
@@ -82,6 +90,9 @@ func NewWithOptions(svc engine.Service, opts ServerOptions) *mcp.Server {
 	registerGoTools(srv, wrapped)
 	registerDepsTools(srv, wrapped)
 	registerGitTools(srv, wrapped)
+	if opts.PluginTools != nil {
+		registerPluginTools(srv, wrapped, opts.PluginTools)
+	}
 	return srv
 }
 

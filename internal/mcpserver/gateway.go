@@ -1065,9 +1065,32 @@ type Gateway struct {
 	port          int
 	internalToken string
 
+	pluginMu      sync.RWMutex
+	pluginTools   PluginToolProvider
 	discoveryMu   sync.Mutex
 	discoveryPath string
 	closeOnce     sync.Once
+}
+
+// SetPluginTools attaches a live PluginToolProvider so newly negotiated MCP
+// sessions automatically expose enabled plugin tools alongside built-in IDE tools.
+func (g *Gateway) SetPluginTools(p PluginToolProvider) {
+	if g == nil {
+		return
+	}
+	g.pluginMu.Lock()
+	g.pluginTools = p
+	g.pluginMu.Unlock()
+}
+
+func (g *Gateway) getPluginTools() PluginToolProvider {
+	if g == nil {
+		return nil
+	}
+	g.pluginMu.RLock()
+	p := g.pluginTools
+	g.pluginMu.RUnlock()
+	return p
 }
 
 // GatewayDiscovery is persisted to ~/.config/gode/mcp_gateway.json while Gode is
@@ -1190,6 +1213,7 @@ func (g *Gateway) serverForRequest(r *http.Request) *mcp.Server {
 		SkipExternalPermission: internal,
 		Windows:                g.reg,
 		SessionRouter:          router,
+		PluginTools:            g.getPluginTools(),
 	})
 }
 

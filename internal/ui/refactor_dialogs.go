@@ -1099,6 +1099,11 @@ func (a *App) switchWorkspace(dir string) {
 	}
 
 	a.stopAllTimers()
+	if a.plugins.wfRun.cancel != nil {
+		a.plugins.wfRun.cancel()
+		a.plugins.wfRun.cancel = nil
+		a.plugins.wfRun.Active = false
+	}
 	a.saveSession()
 	oldEng := a.eng
 	oldMgr := a.ai.mgr
@@ -1106,6 +1111,7 @@ func (a *App) switchWorkspace(dir string) {
 	a.closeAllTerminals()
 
 	a.eng = newEng
+	a.syncPluginConfigSnapshot()
 	newEng.SetGUIAttached(true)
 	newEng.SetMCPPolicy(a.cfg.MCPMode, false)
 	a.bindEngineHooks(newEng)

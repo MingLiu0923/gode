@@ -1421,14 +1421,15 @@ func (a *App) sidebarView(c *ui.Context, p theme.Palette) {
 					btn := ui.Row(c.Key(key)).Width(30).Height(24).Shrink(0).Center().Radius(theme.RadiusRow).
 						Label(tip).Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
 					fg := p.TextMuted
-					if a.sidebarTab == idx {
+					builtInActive := a.plugins.activeSidebarKey == "" && a.sidebarTab == idx
+					if builtInActive {
 						fg = p.Text
 					} else if btn.Hovered() {
 						btn.Background(p.Hover)
 						fg = p.Text
 					}
 					btn.Children(func() {
-						if a.sidebarTab == idx {
+						if a.plugins.activeSidebarKey == "" && a.sidebarTab == idx {
 							pill := ui.Box(c.Key("sb-seg-pill")).Absolute().Fill().ZIndex(-1).Radius(theme.RadiusRow).
 								Background(p.CardBg).BorderWidth(1).BorderColor(p.Border).
 								Transition(theme.PillMatchTransition(segPillMatch{Key: "sb-seg"}))
@@ -1449,6 +1450,7 @@ func (a *App) sidebarView(c *ui.Context, p theme.Palette) {
 					})
 					if btn.Clicked() {
 						a.sidebarTab = idx
+						a.plugins.activeSidebarKey = ""
 						if idx == 3 && len(a.depsGraphs) == 0 {
 							a.refreshDepsModules(true)
 						}
@@ -1460,8 +1462,48 @@ func (a *App) sidebarView(c *ui.Context, p theme.Palette) {
 				if len(a.depsModules) > 0 || a.sidebarTab == 3 {
 					segBtn(3, "sb-seg-deps", theme.IconCode, a.tr("依赖与构建 (Dependencies)", "Dependencies & Build"))
 				}
+				if a.plugins.mgr != nil {
+					for _, sc := range a.plugins.mgr.SidebarContributions() {
+						scCopy := sc
+						sbKey := scCopy.PluginID + ":" + scCopy.View.ID
+						pbtn := ui.Row(c.Key("sb-seg-plugin-" + sbKey)).Width(28).Height(24).Shrink(0).Center().Radius(theme.RadiusRow).
+							Label(scCopy.View.Title).Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+						isAct := a.plugins.activeSidebarKey == sbKey
+						fg := p.TextMuted
+						if isAct {
+							fg = p.Text
+						} else if pbtn.Hovered() {
+							pbtn.Background(p.Hover)
+							fg = p.Text
+						}
+						pbtn.Children(func() {
+							if isAct {
+								pill := ui.Box(c.Key("sb-seg-pill")).Absolute().Fill().ZIndex(-1).Radius(theme.RadiusRow).
+									Background(p.CardBg).BorderWidth(1).BorderColor(p.Border).
+									Transition(theme.PillMatchTransition(segPillMatch{Key: "sb-seg"}))
+								if p.Dark {
+									pill.Background(p.CurrentFile).BorderColor(p.PopupBorder)
+								} else {
+									pill.Shadow(0, 1, 2, 0, ui.RGBA(0, 0, 0, 0.08))
+								}
+							}
+							theme.DrawIcon(c, mapPluginIcon(scCopy.View.Icon), 14.5, fg)
+						})
+						if pbtn.Clicked() {
+							a.plugins.activeSidebarKey = sbKey
+						}
+					}
+				}
 			})
 		})
+
+		if a.plugins.activeSidebarKey != "" {
+			if idx := strings.IndexByte(a.plugins.activeSidebarKey, ':'); idx > 0 {
+				a.pluginSidebarBody(c, p, a.plugins.activeSidebarKey[:idx], a.plugins.activeSidebarKey[idx+1:])
+				return
+			}
+			a.plugins.activeSidebarKey = ""
+		}
 
 		// Winc Context Bar: `HA harbor ⌄` (or `HA harbor +N ⌄` in multi-root mode) + 5 toolbar icons
 		wsRoots := a.eng.WorkspaceRoots()

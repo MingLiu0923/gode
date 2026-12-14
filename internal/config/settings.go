@@ -119,6 +119,9 @@ type Settings struct {
 	// Built-in AI Agent Sidebar (native Coding Agent)
 	AI AIAgentSettings `json:"ai,omitempty"`
 
+	// Plugin System & Marketplace (subprocesses, per-plugin config, registries)
+	Plugins PluginSettings `json:"plugins,omitempty"`
+
 	// Modules (all enabled when key is absent or false)
 	DisabledModules map[string]bool `json:"disabled_modules,omitempty"`
 
@@ -167,6 +170,48 @@ type AIAgentSettings struct {
 	CustomACPs              []CustomACPConfig  `json:"custom_acps,omitempty"`   // user-added ACP CLI commands
 	FIMEnabled              bool               `json:"fim_enabled,omitempty"`   // editor AI ghost-text inline completion (uses direct API/Ollama preset)
 	FIMPresetID             string             `json:"fim_preset_id,omitempty"` // optional preset ID for FIM (empty = first available direct preset)
+}
+
+// PluginRegistryConfig describes one official or private plugin marketplace index URL.
+type PluginRegistryConfig struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	URL      string `json:"url"`
+	Enabled  bool   `json:"enabled"`
+	TokenRef string `json:"token_ref,omitempty"` // optional private registry Bearer token ("keychain:..." or "$ENV_VAR")
+}
+
+// PluginSettings stores non-secret plugin configuration, enabled state,
+// local development plugin directories, and marketplace registry sources.
+type PluginSettings struct {
+	Disabled            map[string]bool              `json:"disabled,omitempty"`
+	Configs             map[string]map[string]string `json:"configs,omitempty"`
+	SecretRefs          map[string]map[string]string `json:"secret_refs,omitempty"`
+	DevPluginDirs       []string                     `json:"dev_plugin_dirs,omitempty"`
+	Registries          []PluginRegistryConfig       `json:"registries,omitempty"`
+	DefaultWorkflowMode string                       `json:"default_workflow_mode,omitempty"` // "branch" (default) or "worktree"
+}
+
+// DefaultOfficialRegistryURL is Gode's official Git-backed static plugin registry index.
+const DefaultOfficialRegistryURL = "https://raw.githubusercontent.com/banmashushu/gode-plugins/main/index.json"
+
+// DefaultPluginSettings returns default plugin marketplace settings with the
+// official registry configured and current-workspace new-branch workflow default.
+func DefaultPluginSettings() PluginSettings {
+	return PluginSettings{
+		Disabled:            map[string]bool{},
+		Configs:             map[string]map[string]string{},
+		SecretRefs:          map[string]map[string]string{},
+		DefaultWorkflowMode: "branch",
+		Registries: []PluginRegistryConfig{
+			{
+				ID:      "official",
+				Name:    "Gode 官方插件市场",
+				URL:     DefaultOfficialRegistryURL,
+				Enabled: true,
+			},
+		},
+	}
 }
 
 // DefaultAISettings returns sensible defaults for the built-in AI Agent sidebar:
@@ -298,6 +343,7 @@ func Default() Settings {
 		UsagesGroupByDir:           true,
 		MCPMode:                    "Ask",
 		AI:                         DefaultAISettings(),
+		Plugins:                    DefaultPluginSettings(),
 		FollowAgent:                true,
 		DisabledModules:            map[string]bool{},
 		KeymapPreset:               "idea",
@@ -587,6 +633,21 @@ func Load(path string) Settings {
 	}
 	if cfg.DisabledModules == nil {
 		cfg.DisabledModules = map[string]bool{}
+	}
+	if cfg.Plugins.Disabled == nil {
+		cfg.Plugins.Disabled = map[string]bool{}
+	}
+	if cfg.Plugins.Configs == nil {
+		cfg.Plugins.Configs = map[string]map[string]string{}
+	}
+	if cfg.Plugins.SecretRefs == nil {
+		cfg.Plugins.SecretRefs = map[string]map[string]string{}
+	}
+	if cfg.Plugins.DefaultWorkflowMode == "" {
+		cfg.Plugins.DefaultWorkflowMode = "branch"
+	}
+	if len(cfg.Plugins.Registries) == 0 {
+		cfg.Plugins.Registries = DefaultPluginSettings().Registries
 	}
 	if len(cfg.RecentWorkspaces) > 0 {
 		filtered := cfg.RecentWorkspaces[:0]

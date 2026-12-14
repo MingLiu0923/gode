@@ -169,7 +169,7 @@ func wincPillBtn(c *ui.Context, p theme.Palette, key, label string, primary bool
 		}
 	}
 	btn.Children(func() {
-		txt := ui.Text(c, label).FontSize(11.5).TextColor(fg)
+		txt := ui.Text(c, label).FontSize(11.5).TextColor(fg).SingleLine()
 		if primary {
 			txt.Bold()
 		}
