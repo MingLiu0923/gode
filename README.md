@@ -13,6 +13,10 @@ Pure-Go AI-Native Go IDE built on [MyGo](https://github.com/egoist/mygo), unitin
   - Unified local Unix Socket IPC (`gode --mcp <dir>`) with transparent Late-Attach when the GUI opens later.
   - Permission Broker with 120s approval modal, red/green Diff preview for `editor_edit`, per-tool session approval, Multi-File AI Review Queue, and 1-click Claude Code / Cursor registration.
 
+## Mermaid previews
+
+Open a Markdown file with a `mermaid` code fence, or a standalone `.mmd` or `.mermaid` file, and choose **Preview** or **Split**. Gode renders diagrams locally using the [bundled Mermaid engine](internal/ui/mermaid/README.md) and the system WebView. No Atlassian account or plugin is required. Use the diagram toolbar to zoom, fit, or show the source. If a WebView is unavailable, the source remains visible.
+
 ## Quick Start
 
 ```bash

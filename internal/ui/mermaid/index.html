@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' gode-mermaid:; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'; object-src 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+* { box-sizing: border-box }
+body { margin:0; color:#20232a; font:13px system-ui,sans-serif }
+body.dark { color:#e7e9ef; color-scheme:dark }
+#stage { padding:12px; min-width:100%; width:max-content; margin:auto }
+#stage > svg { display:block; overflow:visible }
+#message { white-space:pre-wrap; word-break:break-word; padding:12px; margin:0; color:inherit }
+#message:empty { display:none }
+#stage:empty { display:none }
+#scratch { visibility:hidden; position:absolute; inset:0; pointer-events:none; overflow:hidden }
+</style>
+</head>
+<body>
+<main id="stage"></main>
+<pre id="message" role="alert"></pre>
+<div id="scratch"></div>
+<script src="mermaid.min.js"></script>
+<script src="render.js"></script>
+</body>
+</html>

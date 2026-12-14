@@ -330,8 +330,10 @@ func (a *App) ensurePluginMarkdownOptions(services ui.Services, p theme.Palette,
 	if pt.mdOpts.Theme == nil || pt.mdPalette != string(p.ID) || pt.mdDark != p.Dark || pt.mdFontSize != bodySize {
 		th := buildMarkdownTheme(p, bodySize)
 		pt.mdOpts.Theme = th
+		a.enableMermaid(pt.mdOpts, p)
 		if pt.cmOpts != nil {
 			pt.cmOpts.Theme = buildMarkdownTheme(p, max(11.5, bodySize-1))
+			a.enableMermaid(pt.cmOpts, p)
 		}
 		pt.mdPalette = string(p.ID)
 		pt.mdDark = p.Dark

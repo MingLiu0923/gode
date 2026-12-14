@@ -1822,6 +1822,7 @@ func (a *App) ensureAIMarkdownOptions(c *ui.Context, p theme.Palette) *markdown.
 	}
 	if a.ai.mdThemeSig != sig {
 		a.ai.mdOpts.Theme = buildMarkdownTheme(p, 12.5)
+		a.enableMermaid(a.ai.mdOpts, p)
 		a.ai.mdThemeSig = sig
 	}
 	return a.ai.mdOpts
