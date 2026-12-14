@@ -1,5 +1,33 @@
 # Changelog
 
+## v0.7.7 (2026-12-14)
+
+### 中文
+
+- **修复副屏全屏 / 宽屏下 PR 面板布局与溢出问题**：
+  - 重构 PR Overview 双栏布局：移除写死的 820px 宽度上限，左侧主内容自适应铺满可用宽度，右侧元信息栏固定贴右（`296px` + 独立滚动区与分隔线），彻底消除 2K/4K 副屏全屏下右侧大片空白及滚动后右栏消失的问题；Commits 页签同步移除左对齐宽度上限。
+  - 修复「分支与 Worktree」卡片内超长下划线分支名冲出卡片边框的问题，改为带裁剪省略的双行展示并提供一键复制分支名；同步优化 PR 顶栏操作区宽度适配，防止窄宽下按钮被右侧截断。
+- **PR 标签与标题在线编辑**：
+  - 新增 GitHub PR 标签读写支持（`ListRepoLabels` / `SetPRLabels`）：右栏「标签」卡片改为常驻显示并新增 **`编辑`** / **`+ 添加标签`** 入口，弹出交互式标签选择器（支持实时搜索、勾选仓库标签、移除已选标签与回车添加自定义标签），保存后即时同步刷新 PR 详情与列表。
+  - 新增原地修改 PR 标题（`PATCH /repos/{owner}/{repo}/pulls/{number}`）：点击顶栏标题旁 **`改标题`** 或双击标题即可直接编辑，`Enter` 保存、`Esc` 取消。
+- **PR 评论 Markdown 渲染、HTML 注释清洗、复制与一键带入 AI**：
+  - 新增 `pr.SanitizeMarkdown`：在保留围栏代码块与行内反引号的前提下，自动隐藏代码块外的 HTML 元数据注释（如 `<!-- codex-ocr-finding:... -->`），并规范 `<br>` 与 `<details>/<summary>` 标签。
+  - 行内评审线程评论与 `suggestion` 前后文全面改用原生 `markdown.View`（支持鼠标划词、`⌘C`、`⇧⌘C` 复制为 Markdown 及代码路径点击跳转），并在 PR 描述、Timeline 评论、Overview/Diff 评审线程及单条回复上新增一键 **`复制`** 按钮。
+  - 新增一键 **`✦ 带入 AI`**（单条评论/评审线程连同附近 Diff 片段）与 **`+ 带入 AI`**（整个 PR 的描述、变更文件、未解决评论、Checks 状态与 Diff 节选；支持 PR 顶栏与侧栏右键菜单），自动打开右侧 AI 侧栏并注入上下文胶囊（不自动发送）。
+
+### English
+
+- **Fixed Wide / Secondary-Display Fullscreen PR Layout & Overflows**:
+  - Rebuilt the PR Overview two-column layout: removed the fixed 820px cap so main content expands smoothly across wide/2K/4K fullscreen monitors, and docked the right metadata rail (`296px`) with its own independent scroll container and divider so it never leaves a right-side void or scrolls out of view. Removed the left-aligned `960px` cap on the PR Commits tab as well.
+  - Fixed long underscore branch names overflowing the **Branch & Worktree** card by clipping/truncating cleanly across two lines with a full tooltip and a 1-click Copy button; auto-hides the duplicate header branch pill on tighter widths so action buttons never clip.
+- **Inline PR Title & Labels Editing**:
+  - Added GitHub repository label listing and atomic PR label updates (`ListRepoLabels` / `SetPRLabels`) with an always-visible **Labels** card and interactive **Edit PR Labels** modal (search filter, color-coded repo checkboxes, removable chips, and custom label entry).
+  - Added inline PR title renaming (`PATCH /repos/{owner}/{repo}/pulls/{number}`) via the **Rename** button or double-clicking the title (`Enter` to save, `Esc` to cancel), syncing immediately across the tab and PR inbox cache.
+- **PR Comment Markdown Rendering, Sanitization, Copy & Send-to-AI**:
+  - Added `pr.SanitizeMarkdown` to strip hidden HTML metadata comments (e.g. `<!-- codex-ocr-finding:... -->`) and normalize `<br>` / `<details>/<summary>` outside fenced and inline code spans.
+  - Switched all inline review thread comments and suggestion prose to native selectable `markdown.View` (supporting drag-select, `⌘C`, `⇧⌘C` Copy as Markdown, and clickable file paths), and added 1-click **Copy** buttons across PR descriptions, timeline comments, review threads, and individual replies.
+  - Added **`✦ To AI`** on review threads and timeline comments (attaching sanitized thread text plus surrounding diff context) and **`+ Send to AI`** on the PR header and sidebar context menu (attaching full PR metadata, description, changed files, open comments, checks, and diff excerpt as a non-auto-sending AI context chip).
+
 ## v0.7.6 (2026-12-14)
 
 ### 中文
