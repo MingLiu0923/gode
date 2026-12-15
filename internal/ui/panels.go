@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"weak"
 
@@ -49,6 +50,7 @@ type evalHistoryItem struct {
 type termSession struct {
 	id                 int
 	name               string
+	liveTitle          atomic.Value // string, published by the PTY reader
 	shellPath          string
 	scripted           bool
 	venvName           string
@@ -539,6 +541,9 @@ func (a *App) spawnTerminalSessionOpts(name, dir string, opts terminalLaunch) *t
 		NoBlink:          !curBlink,
 		OpenLink: func(link string) bool {
 			return a.openTerminalLink(link, dir)
+		},
+		OnTitle: func(title string) {
+			sess.liveTitle.Store(strings.TrimSpace(title))
 		},
 		OnSearch: func(terminal.SearchStatus) {
 			if a.win != nil {
@@ -1095,11 +1100,9 @@ func (a *App) terminalSessionStripView(c *ui.Context, p theme.Palette, primary, 
 					Gap(4).AlignItems(ui.Center).Radius(5).
 					Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
 
-				tip := sess.name
-				if sess.term != nil {
-					if liveTitle := strings.TrimSpace(sess.term.Title()); liveTitle != "" {
-						tip = liveTitle
-					}
+				tip, _ := sess.liveTitle.Load().(string)
+				if tip == "" {
+					tip = sess.name
 				}
 				if sess.venvName != "" {
 					tip += " (" + sess.venvName + ")"
@@ -1466,7 +1469,12 @@ func (a *App) terminalPanelView(c *ui.Context, p theme.Palette) {
 	}
 	searchTarget := a.terminalSearchTarget(c, primary, secondary, isSplit)
 
-	ui.Column(c.Key("term-body")).Grow(1).FillWidth().MinHeight(0).Children(func() {
+	body := ui.Column(c.Key("term-body")).Grow(1).FillWidth().MinHeight(0)
+	refresh := ui.Local(body, "terminal-refresh", func() terminalRefresh {
+		return terminalRefresh{invalidate: c.Services().Invalidate}
+	})
+	refresh.frame(c.WindowActive(), c.WindowHidden())
+	body.Children(func() {
 		// Sleek 28px In-Terminal Find Strip (⌘F / 🔍)
 		if a.termSearchOpen {
 			a.terminalSearchStrip(c, p, searchTarget, isSplit)
@@ -1474,10 +1482,10 @@ func (a *App) terminalPanelView(c *ui.Context, p theme.Palette) {
 
 		// Live Ghostty Terminal Stage (single pane or horizontal split side-by-side)
 		ui.Row(c.Key("term-stage")).Grow(1).FillWidth().MinHeight(0).AlignItems(ui.Stretch).Children(func() {
-			a.renderTerminalPane(c, p, primary, "term-pane-primary", isSplit)
+			a.renderTerminalPane(c, p, primary, "term-pane-primary", isSplit, refresh)
 			if isSplit {
 				ui.Box(c.Key("term-split-div")).Width(1).Shrink(0).FillHeight().Background(p.Border)
-				a.renderTerminalPane(c, p, secondary, "term-pane-split", true)
+				a.renderTerminalPane(c, p, secondary, "term-pane-split", true, refresh)
 			}
 		})
 	})
@@ -1550,7 +1558,7 @@ func (a *App) terminalSearchStrip(c *ui.Context, p theme.Palette, target *termSe
 	})
 }
 
-func (a *App) renderTerminalPane(c *ui.Context, p theme.Palette, sess *termSession, keyPrefix string, isSplit bool) {
+func (a *App) renderTerminalPane(c *ui.Context, p theme.Palette, sess *termSession, keyPrefix string, isSplit bool, refresh *terminalRefresh) {
 	pane := ui.Box(c.Key(keyPrefix)).Grow(1).MinWidth(0).FillHeight().Background(p.CardBg)
 	hovered := pane.Hovered()
 	focused := sess != nil && sess.viewHandle.FocusWithin(c)
@@ -1569,8 +1577,9 @@ func (a *App) renderTerminalPane(c *ui.Context, p theme.Palette, sess *termSessi
 			})
 		} else if sess.term != nil {
 			ui.Box(c.Key(keyPrefix+":inner")).Fill().Padding(4, 10, 8, 10).Children(func() {
-				terminal.View(c.Key(fmt.Sprintf("term-view-%d", sess.id)), sess.term).
+				view := terminal.View(c.Key(fmt.Sprintf("term-view-%d", sess.id)), sess.term).
 					Bind(&sess.viewHandle).Fill()
+				bindTerminalDraw(view, sess.term, refresh)
 			})
 		}
 
