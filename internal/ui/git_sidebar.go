@@ -960,6 +960,7 @@ func (a *App) refreshGitStatusOnly() {
 // runGitStageOp runs lightweight stage/unstage commands without noisy success toasts or
 // full branch/log/worktree rescans, giving instant checkbox responsiveness.
 func (a *App) runGitStageOp(label string, fn func(ctx context.Context) error) {
+	repo := a.gitRepo
 	if a.gitRepo == nil {
 		return
 	}
@@ -982,6 +983,12 @@ func (a *App) runGitStageOp(label string, fn func(ctx context.Context) error) {
 	go func() {
 		err := execFn()
 		win.Update(func() {
+			if a.gitRepo != repo {
+				if err != nil {
+					a.notifyToast(label+" · "+filepath.Base(repo.Root()), err.Error(), "error")
+				}
+				return
+			}
 			if err != nil {
 				a.statusMsg = label + a.tr("失败: ", " failed: ") + err.Error()
 				a.notifyGitOpError(label, err, func() { a.runGitStageOp(label, fn) })
@@ -999,6 +1006,7 @@ func (a *App) runGitStageOp(label string, fn func(ctx context.Context) error) {
 // notifyGitOpError surfaces a failed Git operation toast; when the failure is a
 // stale .git/index.lock conflict, it attaches a 1-click "Unlock & Retry" action.
 func (a *App) notifyGitOpError(label string, err error, retry func()) {
+	repo := a.gitRepo
 	title := label + a.tr(" 失败", " Failed")
 	if !git.IsIndexLockError(err) || a.gitRepo == nil || retry == nil {
 		a.notifyToast(title, err.Error(), "error")
@@ -1014,6 +1022,10 @@ func (a *App) notifyGitOpError(label string, err error, retry func()) {
 		Timeout:     9 * time.Second,
 		Action:      a.tr("清理锁并重试", "Unlock & Retry"),
 		OnAction: func() {
+			if a.gitRepo != repo {
+				a.notifyToast(title, a.tr("Git 仓库已切换，请在原仓库中重试。", "Repository changed. Retry in the original repository."), "warning")
+				return
+			}
 			a.unlockGitIndexAndRetry(label, retry)
 		},
 	})
@@ -1030,6 +1042,9 @@ func (a *App) unlockGitIndexAndRetry(retryLabel string, retry func()) {
 		return repo.RemoveIndexLock(ctx)
 	}
 	onDone := func(err error) {
+		if repo != a.gitRepo {
+			return
+		}
 		if err != nil {
 			a.statusMsg = a.tr("清理 .git/index.lock 失败: ", "Failed to remove .git/index.lock: ") + err.Error()
 			a.notifyToast(a.tr("清理锁文件失败", "Remove Lock Failed"), err.Error(), "error")
@@ -1134,6 +1149,7 @@ func (a *App) formatGitOpElapsed(d time.Duration) string {
 // progress for the status bar & Git sidebar spinner, emits a completion/error
 // toast, and refreshes Git state.
 func (a *App) runGitOp(label string, fn func(ctx context.Context) error) {
+	repo := a.gitRepo
 	if a.gitRepo == nil {
 		return
 	}
@@ -1162,6 +1178,12 @@ func (a *App) runGitOp(label string, fn func(ctx context.Context) error) {
 		err := execFn()
 		win.Update(func() {
 			elapsed := a.endGitOp(opID)
+			if a.gitRepo != repo {
+				if err != nil {
+					a.notifyToast(label+" · "+filepath.Base(repo.Root()), err.Error(), "error")
+				}
+				return
+			}
 			if err != nil {
 				a.statusMsg = label + a.tr("失败: ", " failed: ") + err.Error()
 				a.notifyGitOpError(label, err, func() { a.runGitOp(label, fn) })
@@ -1549,22 +1571,12 @@ func (a *App) renderGitRepoSwitcherBar(c *ui.Context, p theme.Palette) {
 			ui.Text(c, activeName).FontSize(11).Bold().TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 			theme.DrawIcon(c, theme.IconChevD, 8.5, p.TextDim)
 		})
-		chip.Menu(func(m *ui.Menu) {
-			for _, r := range roots {
-				rc := r
-				lbl := rc.Name
-				if st, ok := a.gitStatusByRoot[filepath.Clean(rc.Dir)]; ok && st.IsRepo && st.Branch != "" {
-					lbl += "  (" + st.Branch + ")"
-				}
-				if m.Item(lbl).Checked(filepath.Clean(rc.Dir) == activeDir).Chosen() {
-					a.setActiveGitRoot(rc.Dir)
-				}
-			}
-		})
+		chip.Menu(a.gitRepositoryMenu)
 	})
 }
 
 func (a *App) changesSidebarBody(c *ui.Context, p theme.Palette) {
+	targetRepo := a.gitRepo
 	if !a.gitStatus.IsRepo {
 		ui.Column(c).Grow(1).FillWidth().MinHeight(0).Children(func() {
 			a.renderGitRepoSwitcherBar(c, p)
@@ -1759,7 +1771,7 @@ func (a *App) changesSidebarBody(c *ui.Context, p theme.Palette) {
 				}
 
 				if wincIconBtn(c, p, "git-fetch", theme.IconDownload, 21, false, false, a.tr("获取远程更新 (Fetch)", "Git Fetch")) {
-					a.runGitOp("Git Fetch", func(ctx context.Context) error { return a.gitRepo.Fetch(ctx) })
+					a.runGitOp("Git Fetch", func(ctx context.Context) error { return targetRepo.Fetch(ctx) })
 				}
 				if wincIconBtn(c, p, "git-all-diff", theme.IconDiff, 21, a.activeDiffKey == "diff:all", false, a.tr("查看所有未提交更改 Diff", "View All Changes Diff")) {
 					a.openAllChangesDiffTab(false)
@@ -1849,13 +1861,13 @@ func (a *App) changesSidebarBody(c *ui.Context, p theme.Palette) {
 						a.gitSidebarCheckSection(c, p, "_sb_staged", a.tr("已暂存", "Staged"), true, len(stagedFiltered), add, del,
 							func() {
 								a.runGitStageOp(a.tr("取消全部暂存", "Unstage All"), func(ctx context.Context) error {
-									return a.gitRepo.UnstageAll(ctx)
+									return targetRepo.UnstageAll(ctx)
 								})
 							},
 							func() bool {
 								if wincIconBtn(c, p, "git-unstage-all", theme.IconMinus, 18, false, false, a.tr("取消全部暂存", "Unstage All")) {
 									a.runGitStageOp(a.tr("取消全部暂存", "Unstage All"), func(ctx context.Context) error {
-										return a.gitRepo.UnstageAll(ctx)
+										return targetRepo.UnstageAll(ctx)
 									})
 									return true
 								}
@@ -1878,14 +1890,14 @@ func (a *App) changesSidebarBody(c *ui.Context, p theme.Palette) {
 							func() {
 								ps := append([]string(nil), paths...)
 								a.runGitStageOp(a.tr("暂存全部更改", "Stage Changes"), func(ctx context.Context) error {
-									return a.gitRepo.Stage(ctx, ps...)
+									return targetRepo.Stage(ctx, ps...)
 								})
 							},
 							func() bool {
 								if wincIconBtn(c, p, "git-stage-tracked", theme.IconPlus, 18, false, false, a.tr("暂存全部更改", "Stage All Changes")) {
 									ps := append([]string(nil), paths...)
 									a.runGitStageOp(a.tr("暂存全部更改", "Stage Changes"), func(ctx context.Context) error {
-										return a.gitRepo.Stage(ctx, ps...)
+										return targetRepo.Stage(ctx, ps...)
 									})
 									return true
 								}
@@ -1908,14 +1920,14 @@ func (a *App) changesSidebarBody(c *ui.Context, p theme.Palette) {
 							func() {
 								ps := append([]string(nil), paths...)
 								a.runGitStageOp(a.tr("暂存未跟踪文件", "Stage Untracked"), func(ctx context.Context) error {
-									return a.gitRepo.Stage(ctx, ps...)
+									return targetRepo.Stage(ctx, ps...)
 								})
 							},
 							func() bool {
 								if wincIconBtn(c, p, "git-stage-untracked", theme.IconPlus, 18, false, false, a.tr("暂存全部未跟踪文件", "Stage All Untracked")) {
 									ps := append([]string(nil), paths...)
 									a.runGitStageOp(a.tr("暂存未跟踪文件", "Stage Untracked"), func(ctx context.Context) error {
-										return a.gitRepo.Stage(ctx, ps...)
+										return targetRepo.Stage(ctx, ps...)
 									})
 									return true
 								}
@@ -1968,6 +1980,7 @@ func (a *App) gitIndexLockBanner(c *ui.Context, p theme.Palette, st git.StatusSn
 }
 
 func (a *App) gitRepoOpBanner(c *ui.Context, p theme.Palette, st git.StatusSnapshot) {
+	targetRepo := a.gitRepo
 	op := st.OpState
 	var title string
 	switch {
@@ -2022,17 +2035,17 @@ func (a *App) gitRepoOpBanner(c *ui.Context, p theme.Palette, st git.StatusSnaps
 				}
 				if pill("op-rebase-cont", a.tr("继续", "Continue"), false) {
 					a.runGitConflictAwareOp(a.tr("继续变基", "Rebase Continue"), func(ctx context.Context) error {
-						return a.gitRepo.RebaseContinue(ctx)
+						return targetRepo.RebaseContinue(ctx)
 					})
 				}
 				if pill("op-rebase-skip", a.tr("跳过", "Skip"), false) {
 					a.runGitConflictAwareOp(a.tr("跳过提交", "Rebase Skip"), func(ctx context.Context) error {
-						return a.gitRepo.RebaseSkip(ctx)
+						return targetRepo.RebaseSkip(ctx)
 					})
 				}
 				if pill("op-rebase-abort", a.tr("中止", "Abort"), true) {
 					a.runGitOp(a.tr("中止变基", "Rebase Abort"), func(ctx context.Context) error {
-						return a.gitRepo.RebaseAbort(ctx)
+						return targetRepo.RebaseAbort(ctx)
 					})
 				}
 			} else if op.Merging {
@@ -2043,13 +2056,13 @@ func (a *App) gitRepoOpBanner(c *ui.Context, p theme.Palette, st git.StatusSnaps
 				} else {
 					if pill("op-merge-cont", a.tr("继续合并", "Continue"), false) {
 						a.runGitConflictAwareOp(a.tr("继续合并", "Merge Continue"), func(ctx context.Context) error {
-							return a.gitRepo.MergeContinue(ctx)
+							return targetRepo.MergeContinue(ctx)
 						})
 					}
 				}
 				if pill("op-merge-abort", a.tr("中止", "Abort"), true) {
 					a.runGitOp(a.tr("中止合并", "Merge Abort"), func(ctx context.Context) error {
-						return a.gitRepo.MergeAbort(ctx)
+						return targetRepo.MergeAbort(ctx)
 					})
 				}
 			} else if op.CherryPicking {
@@ -2060,12 +2073,12 @@ func (a *App) gitRepoOpBanner(c *ui.Context, p theme.Palette, st git.StatusSnaps
 				}
 				if pill("op-cp-cont", a.tr("继续", "Continue"), false) {
 					a.runGitConflictAwareOp(a.tr("继续拣选", "Cherry-Pick Continue"), func(ctx context.Context) error {
-						return a.gitRepo.CherryPickContinue(ctx)
+						return targetRepo.CherryPickContinue(ctx)
 					})
 				}
 				if pill("op-cp-abort", a.tr("中止", "Abort"), true) {
 					a.runGitOp(a.tr("中止拣选", "Cherry-Pick Abort"), func(ctx context.Context) error {
-						return a.gitRepo.CherryPickAbort(ctx)
+						return targetRepo.CherryPickAbort(ctx)
 					})
 				}
 			} else if op.Reverting {
@@ -2076,12 +2089,12 @@ func (a *App) gitRepoOpBanner(c *ui.Context, p theme.Palette, st git.StatusSnaps
 				}
 				if pill("op-rev-cont", a.tr("继续", "Continue"), false) {
 					a.runGitConflictAwareOp(a.tr("继续还原", "Revert Continue"), func(ctx context.Context) error {
-						return a.gitRepo.RevertContinue(ctx)
+						return targetRepo.RevertContinue(ctx)
 					})
 				}
 				if pill("op-rev-abort", a.tr("中止", "Abort"), true) {
 					a.runGitOp(a.tr("中止还原", "Revert Abort"), func(ctx context.Context) error {
-						return a.gitRepo.RevertAbort(ctx)
+						return targetRepo.RevertAbort(ctx)
 					})
 				}
 			}
@@ -2090,6 +2103,7 @@ func (a *App) gitRepoOpBanner(c *ui.Context, p theme.Palette, st git.StatusSnaps
 }
 
 func (a *App) gitConflictsSection(c *ui.Context, p theme.Palette, st git.StatusSnapshot) {
+	targetRepo := a.gitRepo
 	ui.Row(c).Height(24).Padding(0, 6).Gap(5).AlignItems(ui.Center).
 		Radius(theme.RadiusRow).Background(p.Error.Alpha(0.10)).Children(func() {
 		theme.DrawIcon(c, theme.IconAlert, 11, p.Error)
@@ -2136,13 +2150,13 @@ func (a *App) gitConflictsSection(c *ui.Context, p theme.Palette, st git.StatusS
 			if m.Item(a.tr("采用本地版本 (Accept Yours)", "Accept Yours")).Chosen() {
 				rel := cf.RelPath
 				a.runGitOp(a.tr("保留本地 ", "Accept Yours ")+filepath.Base(rel), func(ctx context.Context) error {
-					return a.gitRepo.ResolveSideQuickly(ctx, rel, "ours")
+					return targetRepo.ResolveSideQuickly(ctx, rel, "ours")
 				})
 			}
 			if m.Item(a.tr("采用远程版本 (Accept Theirs)", "Accept Theirs")).Chosen() {
 				rel := cf.RelPath
 				a.runGitOp(a.tr("保留远程 ", "Accept Theirs ")+filepath.Base(rel), func(ctx context.Context) error {
-					return a.gitRepo.ResolveSideQuickly(ctx, rel, "theirs")
+					return targetRepo.ResolveSideQuickly(ctx, rel, "theirs")
 				})
 			}
 			m.Separator()
@@ -2268,6 +2282,7 @@ func (a *App) gitSidebarCheckSection(
 // gitRenderFileList renders a section's changed files either as a flat list or
 // as an IDEA-style compacted directory tree with per-directory staging/unstaging.
 func (a *App) gitRenderFileList(c *ui.Context, p theme.Palette, sectionKey string, files []git.FileStatus, staged bool) {
+	targetRepo := a.gitRepo
 	if !a.cfg.GitGroupByDir {
 		for _, f := range files {
 			a.gitFileRow(c, p, f, staged)
@@ -2309,11 +2324,11 @@ func (a *App) gitRenderFileList(c *ui.Context, p theme.Palette, sectionKey strin
 				dirLbl := dirNode.Name
 				if staged {
 					a.runGitStageOp(a.tr("取消暂存 ", "Unstage ")+dirLbl, func(ctx context.Context) error {
-						return a.gitRepo.Unstage(ctx, ps...)
+						return targetRepo.Unstage(ctx, ps...)
 					})
 				} else {
 					a.runGitStageOp(a.tr("暂存 ", "Stage ")+dirLbl, func(ctx context.Context) error {
-						return a.gitRepo.Stage(ctx, ps...)
+						return targetRepo.Stage(ctx, ps...)
 					})
 				}
 			}
@@ -2328,7 +2343,7 @@ func (a *App) gitRenderFileList(c *ui.Context, p theme.Palette, sectionKey strin
 					func() {
 						a.runGitOp(a.tr("放弃目录 ", "Discard ")+dirNode.Name, func(ctx context.Context) error {
 							for _, rp := range ps {
-								if err := a.gitRepo.DiscardFileExact(ctx, rp); err != nil {
+								if err := targetRepo.DiscardFileExact(ctx, rp); err != nil {
 									return err
 								}
 							}
@@ -2437,6 +2452,7 @@ func (a *App) gitFileRow(c *ui.Context, p theme.Palette, f git.FileStatus, stage
 }
 
 func (a *App) gitFileRowWithIndent(c *ui.Context, p theme.Palette, f git.FileStatus, staged bool, leftPad float32, hideDir bool) {
+	targetRepo := a.gitRepo
 	prefix := "u:"
 	diffKey := "diff:" + f.RelPath
 	if staged {
@@ -2483,11 +2499,11 @@ func (a *App) gitFileRowWithIndent(c *ui.Context, p theme.Palette, f git.FileSta
 			rel := f.RelPath
 			if staged {
 				a.runGitStageOp(a.tr("取消暂存 ", "Unstage ")+base, func(ctx context.Context) error {
-					return a.gitRepo.Unstage(ctx, rel)
+					return targetRepo.Unstage(ctx, rel)
 				})
 			} else {
 				a.runGitStageOp(a.tr("暂存 ", "Stage ")+base, func(ctx context.Context) error {
-					return a.gitRepo.Stage(ctx, rel)
+					return targetRepo.Stage(ctx, rel)
 				})
 			}
 		}
@@ -2528,7 +2544,7 @@ func (a *App) gitFileRowWithIndent(c *ui.Context, p theme.Palette, f git.FileSta
 				true,
 				func() {
 					a.runDiffGitOp(nil, relPath, a.tr("放弃更改 ", "Discard ")+fileName, func(ctx context.Context) error {
-						return a.gitRepo.DiscardFileExact(ctx, relPath)
+						return targetRepo.DiscardFileExact(ctx, relPath)
 					})
 				},
 			)
@@ -2546,7 +2562,7 @@ func (a *App) gitFileRowWithIndent(c *ui.Context, p theme.Palette, f git.FileSta
 						acted = true
 						rel := f.RelPath
 						a.runGitStageOp(a.tr("暂存 ", "Stage ")+base, func(ctx context.Context) error {
-							return a.gitRepo.Stage(ctx, rel)
+							return targetRepo.Stage(ctx, rel)
 						})
 					}
 				} else {
@@ -2554,7 +2570,7 @@ func (a *App) gitFileRowWithIndent(c *ui.Context, p theme.Palette, f git.FileSta
 						acted = true
 						rel := f.RelPath
 						a.runGitStageOp(a.tr("取消暂存 ", "Unstage ")+base, func(ctx context.Context) error {
-							return a.gitRepo.Unstage(ctx, rel)
+							return targetRepo.Unstage(ctx, rel)
 						})
 					}
 				}
@@ -2590,29 +2606,29 @@ func (a *App) gitFileRowWithIndent(c *ui.Context, p theme.Palette, f git.FileSta
 		if staged {
 			if m.Item(a.tr("取消暂存 (Unstage)", "Unstage")).Chosen() {
 				a.runGitStageOp(a.tr("取消暂存 ", "Unstage ")+filepath.Base(rel), func(ctx context.Context) error {
-					return a.gitRepo.Unstage(ctx, rel)
+					return targetRepo.Unstage(ctx, rel)
 				})
 			}
 		} else {
 			if m.Item(a.tr("暂存文件 (Stage)", "Stage")).Chosen() {
 				a.runGitStageOp(a.tr("暂存 ", "Stage ")+filepath.Base(rel), func(ctx context.Context) error {
-					return a.gitRepo.Stage(ctx, rel)
+					return targetRepo.Stage(ctx, rel)
 				})
 			}
 			if m.Item(a.tr("放弃更改 (Discard)", "Discard Changes")).Danger().Chosen() {
 				a.runDiffGitOp(nil, rel, a.tr("放弃更改 ", "Discard ")+filepath.Base(rel), func(ctx context.Context) error {
-					return a.gitRepo.DiscardFileExact(ctx, rel)
+					return targetRepo.DiscardFileExact(ctx, rel)
 				})
 			}
 		}
 		m.Separator()
 		if m.Item(a.tr("添加到 .gitignore", "Add to .gitignore")).Chosen() {
 			a.runGitOp(a.tr("添加到 .gitignore", "Add to .gitignore"), func(ctx context.Context) error {
-				return a.gitRepo.AddToGitIgnore(rel)
+				return targetRepo.AddToGitIgnore(rel)
 			})
 		}
 		if m.Item(a.tr("查看文件提交历史", "View File History")).Chosen() {
-			a.openFileHistory(rel)
+			a.openRepoHistory(rel)
 		}
 		if m.Item(a.tr("在文件树中定位", "Reveal in File Tree")).Chosen() {
 			a.focusSidebar(sidebarFiles)
@@ -2633,6 +2649,7 @@ func (a *App) gitFileRowWithIndent(c *ui.Context, p theme.Palette, f git.FileSta
 }
 
 func (a *App) gitSidebarWorktreesSection(c *ui.Context, p theme.Palette) {
+	targetRepo := a.gitRepo
 	ui.Column(c.Key("git-sb-wt-sec")).FillWidth().Shrink(0).BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
 		var addClicked bool
 		head := ui.Row(c.Key("git-sb-wt-hdr")).Height(24).Padding(0, 8, 0, 8).Gap(5).
@@ -2755,7 +2772,7 @@ func (a *App) gitSidebarWorktreesSection(c *ui.Context, p theme.Palette) {
 									if wincIconBtn(c, p, "sbwt-prune:"+w.Path, theme.IconClear, 18, false, false, a.tr("清理无效工作树 (Prune)", "Prune Worktrees")) {
 										acted = true
 										a.runGitOp(a.tr("清理无效工作树", "Prune Worktrees"), func(ctx context.Context) error {
-											return a.gitRepo.PruneWorktrees(ctx)
+											return targetRepo.PruneWorktrees(ctx)
 										})
 									}
 								} else if !isCurrent {
@@ -2785,7 +2802,7 @@ func (a *App) gitSidebarWorktreesSection(c *ui.Context, p theme.Palette) {
 					if r.Clicked() && !acted {
 						if w.Prunable {
 							a.runGitOp(a.tr("清理无效工作树", "Prune Worktrees"), func(ctx context.Context) error {
-								return a.gitRepo.PruneWorktrees(ctx)
+								return targetRepo.PruneWorktrees(ctx)
 							})
 						} else if !isCurrent {
 							a.openWorkspaceInNewWindow(w.Path)
@@ -2807,6 +2824,7 @@ func (a *App) gitSidebarWorktreesSection(c *ui.Context, p theme.Palette) {
 }
 
 func (a *App) gitSidebarStashesSection(c *ui.Context, p theme.Palette, st git.StatusSnapshot) {
+	targetRepo := a.gitRepo
 	ui.Column(c.Key("git-sb-stash-sec")).FillWidth().Shrink(0).BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
 		var addClicked bool
 		head := ui.Row(c.Key("git-sb-stash-hdr")).Height(24).Padding(0, 8, 0, 8).Gap(5).
@@ -2864,14 +2882,14 @@ func (a *App) gitSidebarStashesSection(c *ui.Context, p theme.Palette, st git.St
 								acted = true
 								id := stItem.ID
 								a.runGitConflictAwareOp(a.tr("应用储藏 ", "Apply ")+id, func(ctx context.Context) error {
-									return a.gitRepo.StashApply(ctx, id)
+									return targetRepo.StashApply(ctx, id)
 								})
 							}
 							if wincIconBtn(c, p, "pop:"+stItem.ID, theme.IconUndo, 18, false, false, a.tr("弹出并删除 (Pop)", "Pop Stash")) {
 								acted = true
 								id := stItem.ID
 								a.runGitConflictAwareOp(a.tr("弹出储藏 ", "Pop ")+id, func(ctx context.Context) error {
-									return a.gitRepo.StashPop(ctx, id)
+									return targetRepo.StashPop(ctx, id)
 								})
 							}
 						} else {
@@ -2886,12 +2904,12 @@ func (a *App) gitSidebarStashesSection(c *ui.Context, p theme.Palette, st git.St
 						m.Separator()
 						if m.Item(a.tr("应用 (Apply)", "Apply")).Chosen() {
 							a.runGitConflictAwareOp(a.tr("应用储藏 ", "Apply ")+id, func(ctx context.Context) error {
-								return a.gitRepo.StashApply(ctx, id)
+								return targetRepo.StashApply(ctx, id)
 							})
 						}
 						if m.Item(a.tr("弹出 (Pop)", "Pop")).Chosen() {
 							a.runGitConflictAwareOp(a.tr("弹出储藏 ", "Pop ")+id, func(ctx context.Context) error {
-								return a.gitRepo.StashPop(ctx, id)
+								return targetRepo.StashPop(ctx, id)
 							})
 						}
 						if m.Item(a.tr("从此储藏新建分支...", "Create Branch from Stash...")).Chosen() {
@@ -2900,7 +2918,7 @@ func (a *App) gitSidebarStashesSection(c *ui.Context, p theme.Palette, st git.St
 						m.Separator()
 						if m.Item(a.tr("删除 (Drop)", "Drop")).Danger().Chosen() {
 							a.runGitOp(a.tr("删除储藏 ", "Drop ")+id, func(ctx context.Context) error {
-								return a.gitRepo.StashDrop(ctx, id)
+								return targetRepo.StashDrop(ctx, id)
 							})
 						}
 					})
@@ -2954,6 +2972,7 @@ func (a *App) prefillAmendCommitMessage() {
 }
 
 func (a *App) gitSidebarCommitComposer(c *ui.Context, p theme.Palette, st git.StatusSnapshot) {
+	targetRepo := a.gitRepo
 	doCommit := func(andPush bool, stageAllFirst bool) {
 		msg := strings.TrimSpace(a.gitCommitMsg)
 		if msg == "" {
@@ -2973,32 +2992,49 @@ func (a *App) gitSidebarCommitComposer(c *ui.Context, p theme.Palette, st git.St
 		}
 		repo := a.gitRepo
 		win := a.win
-		a.runGitOp(label, func(ctx context.Context) error {
-			if stageAllFirst {
-				if err := repo.StageAll(ctx); err != nil {
-					return err
-				}
-			}
-			var err error
-			if andPush {
-				err = repo.CommitAndPush(ctx, msg, amend)
-			} else {
-				err = repo.Commit(ctx, msg, amend)
-			}
-			if err == nil {
-				clearDraft := func() {
-					if strings.TrimSpace(a.gitCommitMsg) == msg {
-						a.gitCommitMsg = ""
-						a.gitAmend = false
+		dir := a.activeGitRoot
+		detail := label
+		if stageAllFirst {
+			detail += a.tr(" · 暂存全部文件", " · Stage all files")
+		}
+		if amend {
+			detail += a.tr(" · 修改上次提交", " · Amend last commit")
+		}
+		a.confirmGitTarget(label, detail+"\n"+msg, func() {
+			a.runGitOp(label, func(ctx context.Context) error {
+				if stageAllFirst {
+					if err := repo.StageAll(ctx); err != nil {
+						return err
 					}
 				}
-				if win != nil {
-					win.Update(clearDraft)
+				var err error
+				if andPush {
+					err = repo.CommitAndPush(ctx, msg, amend)
 				} else {
-					clearDraft()
+					err = repo.Commit(ctx, msg, amend)
 				}
-			}
-			return err
+				if err == nil {
+					clearDraft := func() {
+						if a.activeGitRoot != dir {
+							if state := a.gitStatesByRoot[dir]; strings.TrimSpace(state.message) == msg {
+								state.message, state.amend = "", false
+								a.gitStatesByRoot[dir] = state
+							}
+							return
+						}
+						if strings.TrimSpace(a.gitCommitMsg) == msg {
+							a.gitCommitMsg = ""
+							a.gitAmend = false
+						}
+					}
+					if win != nil {
+						win.Update(clearDraft)
+					} else {
+						clearDraft()
+					}
+				}
+				return err
+			})
 		})
 	}
 
@@ -3171,7 +3207,7 @@ func (a *App) gitSidebarCommitComposer(c *ui.Context, p theme.Palette, st git.St
 						a.openGitStashDialog()
 					}
 					if m.Item(a.tr("快速储藏 (Quick Stash)", "Quick Stash")).Chosen() {
-						a.runGitOp("Git Stash", func(ctx context.Context) error { return a.gitRepo.StashSave(ctx, "") })
+						a.runGitOp("Git Stash", func(ctx context.Context) error { return targetRepo.StashSave(ctx, "") })
 					}
 					m.Separator()
 					if m.Item(a.tr("放弃全部未暂存更改...", "Discard All Unstaged Changes...")).Disabled(!hasTrackedUnstaged).Danger().Chosen() {
@@ -3182,7 +3218,7 @@ func (a *App) gitSidebarCommitComposer(c *ui.Context, p theme.Palette, st git.St
 							true,
 							func() {
 								a.runGitOp(a.tr("放弃全部未暂存更改", "Discard All Unstaged"), func(ctx context.Context) error {
-									return a.gitRepo.DiscardAllUnstaged(ctx)
+									return targetRepo.DiscardAllUnstaged(ctx)
 								})
 							},
 						)
@@ -3195,7 +3231,7 @@ func (a *App) gitSidebarCommitComposer(c *ui.Context, p theme.Palette, st git.St
 							true,
 							func() {
 								a.runGitOp(a.tr("清理未跟踪文件", "Clean Untracked"), func(ctx context.Context) error {
-									return a.gitRepo.CleanUntracked(ctx)
+									return targetRepo.CleanUntracked(ctx)
 								})
 							},
 						)
@@ -3245,6 +3281,9 @@ func (a *App) generateGitAICommitMessage() {
 
 	apply := func(msg string, err error) {
 		a.gitAIGenRunning = false
+		if a.gitRepo != repo {
+			return
+		}
 		if err != nil {
 			a.notifyToast(a.tr("AI 生成提交说明失败", "AI Commit Message Failed"), err.Error(), "error")
 			a.statusMsg = err.Error()

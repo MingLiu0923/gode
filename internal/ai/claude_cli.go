@@ -87,6 +87,7 @@ func resolveClaudeBinary(customPath string) string {
 // `claude` CLI process using `-p --output-format stream-json` with Gode's
 // multi-root MCP server injected via `--mcp-config`.
 type ClaudeCLIBackend struct {
+	Broker           *ApprovalBroker
 	BinaryPath       string // optional override; auto-detected when empty
 	GodeBinaryPath   string // optional override for `gode --mcp`; defaults to os.Executable()
 	GatewayURL       string // live local HTTP MCP gateway URL (e.g. "http://127.0.0.1:64345/mcp")
@@ -1047,6 +1048,9 @@ func (b *ClaudeCLIBackend) ensurePersistentProc(ctx context.Context, bin string,
 	}
 
 	args := buildClaudePersistentArgs(req, mcpCfgPath, defaultModel)
+	if b.Broker != nil && req.claudeInteractivePermissions() {
+		args = append(args, "--permission-prompt-tool", "stdio")
+	}
 	args = b.withPromptRefresh(ctx, bin, req, args)
 	if err := ctx.Err(); err != nil {
 		_ = os.Remove(mcpCfgPath)
@@ -1180,7 +1184,10 @@ func (b *ClaudeCLIBackend) runPersistentTurn(ctx context.Context, bin string, re
 		}
 	}
 
+	permissions := &claudePermissions{ctx: ctx, req: req, broker: b.Broker, requests: make(map[string]context.CancelFunc), seen: make(map[string]bool), answers: make(chan claudePermissionAnswer)}
+	defer permissions.cancelAll()
 	parser := newClaudeStreamParser(emit)
+	parser.permissions = permissions
 	parser.observeModel(b.ResolveContextModel(req.Model))
 	for {
 		select {
@@ -1196,6 +1203,11 @@ func (b *ClaudeCLIBackend) runPersistentTurn(ctx context.Context, bin string, re
 			emit(Event{Kind: EventDone, StopReason: "cancelled"})
 			return ctx.Err()
 
+		case answer := <-permissions.answers:
+			if err := permissions.reply(proc, answer); err != nil {
+				b.dropSessionProc(req.SessionID, proc)
+				return err
+			}
 		case line, ok := <-proc.linesCh:
 			if !ok {
 				<-proc.doneCh
@@ -1339,9 +1351,10 @@ func (b *ClaudeCLIBackend) runOneShotTurn(ctx context.Context, bin string, req T
 // --- Claude Code stream-json NDJSON parser ---
 
 type claudeStreamParser struct {
-	emit     func(Event)
-	progress claudeProgress
-	answer   claudeAnswer
+	permissions *claudePermissions
+	emit        func(Event)
+	progress    claudeProgress
+	answer      claudeAnswer
 
 	streamedThinkingThisMsg bool
 
@@ -1454,6 +1467,12 @@ func (p *claudeStreamParser) FeedLine(line string) {
 		ModelUsage    map[string]claudeModelUsagePayload `json:"modelUsage"`
 	}
 	if err := json.Unmarshal([]byte(line), &env); err != nil {
+		return
+	}
+	if env.Type == "control_request" || env.Type == "control_cancel_request" {
+		if p.permissions != nil {
+			p.permissions.control(line)
+		}
 		return
 	}
 	// Nested content is a separate conversation. Never apply its tool calls,
@@ -1793,16 +1812,18 @@ func (p *claudeStreamParser) handleUserToolResults(raw, result json.RawMessage) 
 		}
 		meta := ClassifyTool(st.name, st.inputJSON)
 		p.emit(Event{
-			Kind:        EventToolDone,
-			ToolCallID:  blk.ToolUseID,
-			ToolName:    meta.CanonicalName,
-			DisplayVerb: meta.Verb,
-			Target:      meta.Target,
-			Output:      outText,
-			ReadOnly:    meta.ReadOnly,
-			IsError:     blk.IsError,
-			DurationMs:  durMs,
-			FilePath:    meta.FilePath,
+			Kind:              EventToolDone,
+			ToolCallID:        blk.ToolUseID,
+			permissionHandled: p.permissions != nil && p.permissions.seen[blk.ToolUseID],
+			InputJSON:         st.inputJSON,
+			ToolName:          meta.CanonicalName,
+			DisplayVerb:       meta.Verb,
+			Target:            meta.Target,
+			Output:            outText,
+			ReadOnly:          meta.ReadOnly,
+			IsError:           blk.IsError,
+			DurationMs:        durMs,
+			FilePath:          meta.FilePath,
 		})
 	}
 }

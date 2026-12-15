@@ -929,8 +929,9 @@ func (a *App) editorPaneWithDebug(c *ui.Context, p theme.Palette, tab *editorTab
 
 	var blames []git.BlameLine
 	if (a.cfg.InlineBlame || a.cfg.GutterBlame) && a.gitStatus.IsRepo {
-		_, rel := a.gitRepoPathFor(tab.doc.AbsPath)
-		blames = a.ensureBlameForFile(rel)
+		if root, rel := a.gitRepoPathFor(tab.doc.AbsPath); root == a.activeGitRootDir() {
+			blames = a.ensureBlameForFile(rel)
+		}
 	}
 
 	// Inline end-of-line blame is strictly controlled by a.cfg.InlineBlame (never conflated with GutterBlame).
@@ -1063,7 +1064,12 @@ func (a *App) editorPaneWithDebug(c *ui.Context, p theme.Palette, tab *editorTab
 	}
 
 	pos = st.CursorPos()
-	a.eng.SetActiveCursor(tab.doc.AbsPath, pos.Line+1, pos.Col+1)
+	if st.Focused() {
+		a.setEditingSplit(false)
+	}
+	if !a.editingSplit || !a.splitOpen {
+		a.eng.SetActiveCursor(tab.doc.AbsPath, pos.Line+1, pos.Col+1)
+	}
 	a.scheduleDocumentHighlight(tab, st)
 	a.scheduleInterfaceGutterMarksForPane(tab, st, "main")
 }
@@ -3813,8 +3819,10 @@ func (a *App) splitEditorPane(c *ui.Context, p theme.Palette) {
 						a.closeSplitTab(abs)
 						return
 					}
-					if pill.Clicked() && abs != a.splitAbs {
+					if pill.Clicked() {
 						a.openInSplit(abs)
+						a.editingSplit = true
+						a.syncEditingTarget()
 						return
 					}
 				}
@@ -3829,7 +3837,7 @@ func (a *App) splitEditorPane(c *ui.Context, p theme.Palette) {
 				a.openFileTab(splitTab.doc.AbsPath)
 			}
 			if wincIconBtn(c, p, "split-close", theme.IconClose, 20, false, false, fmt.Sprintf(a.tr("关闭右侧分屏 (%s)", "Close split pane (%s)"), keymap.DisplayStroke("⌘\\"))) {
-				a.splitOpen = false
+				a.toggleSplitPane()
 			}
 		})
 
@@ -3874,6 +3882,13 @@ func (a *App) splitEditorPane(c *ui.Context, p theme.Palette) {
 	} else if splitTab.doc.AbsPath != a.activeAbs && !splitTab.compSeenThisTick && splitTab.compOpen {
 		splitTab.compOpen = false
 	}
+	if st.Focused() && a.splitOpen {
+		a.setEditingSplit(true)
+	}
+	if a.editingSplit && a.splitOpen {
+		pos := st.CursorPos()
+		a.eng.SetActiveCursor(splitTab.doc.AbsPath, pos.Line+1, pos.Col+1)
+	}
 	a.scheduleInterfaceGutterMarksForPane(splitTab, st, "split")
 }
 
@@ -3892,8 +3907,10 @@ func (a *App) closeSplitTab(absPath string) {
 			a.splitAbs = ""
 			a.splitEditor = nil
 			a.openInSplit(next)
+			a.syncEditingTarget()
 		} else {
 			a.splitOpen = false
+			a.setEditingSplit(false)
 			a.splitAbs = ""
 			a.splitEditor = nil
 		}

@@ -48,7 +48,7 @@ func (a *App) chatScheduleTask(sess ai.Session, msg ai.Message) ai.ScheduledTask
 	task := ai.ScheduledTask{
 		ChatProposalID: sess.ID + "/" + msg.ID, Name: p.Name, Prompt: p.Prompt, Frequency: p.Frequency, FirstAt: first,
 		BackendID: a.proposalBackendID(p.Backend), Model: p.Model, Mode: p.Mode, ExecutionTarget: p.ExecutionTarget,
-		ScopeRoot: sess.ScopeRoot, Enabled: true, Approval: ai.ApprovalReview,
+		ScopeRoot: a.aiEffectiveScope(sess), Enabled: true, Approval: ai.ApprovalReview,
 	}
 	if task.BackendID == "" {
 		task.BackendID = sess.BackendID

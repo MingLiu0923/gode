@@ -1049,15 +1049,16 @@ func (a *App) loadGitDiff(relPath string, staged bool) {
 	a.gitDiffStaged = staged
 	a.gitDiffFocusHunk = 0
 	ignoreWS := a.cfg.DiffIgnoreWhitespace
-	invalidateDiffFileLines(a.gitRepo.Root(), rel)
+	repo := a.gitRepo
+	invalidateDiffFileLines(repo.Root(), rel)
 
 	fetch := func() (*git.FileDiffResult, []git.BlameLine, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
-		res, err := a.gitRepo.FileDiffWithOptions(ctx, rel, staged, git.DiffOptions{
+		res, err := repo.FileDiffWithOptions(ctx, rel, staged, git.DiffOptions{
 			IgnoreWhitespace: ignoreWS,
 		})
-		blames, _ := a.gitRepo.BlameFile(ctx, rel)
+		blames, _ := repo.BlameFile(ctx, rel)
 		return res, blames, err
 	}
 	syncMatchingTabs := func(res *git.FileDiffResult) {
@@ -1084,6 +1085,9 @@ func (a *App) loadGitDiff(relPath string, staged bool) {
 			return
 		}
 		a.win.Update(func() {
+			if a.gitRepo != repo || rel != a.gitDiffRelPath || staged != a.gitDiffStaged {
+				return
+			}
 			if err != nil {
 				a.statusMsg = a.tr("Diff 加载失败: ", "Diff load failed: ") + err.Error()
 				return
@@ -1106,6 +1110,7 @@ func (a *App) ensureBlameForFile(relPath string) []git.BlameLine {
 	if a.gitBlameLoading[relPath] {
 		return nil
 	}
+	repo := a.gitRepo
 	a.gitBlameLoading[relPath] = true
 	if a.win == nil {
 		blames, _ := a.gitRepo.BlameFile(context.Background(), relPath)
@@ -1116,11 +1121,14 @@ func (a *App) ensureBlameForFile(relPath string) []git.BlameLine {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
-		blames, _ := a.gitRepo.BlameFile(ctx, relPath)
+		blames, _ := repo.BlameFile(ctx, relPath)
 		if a.win == nil {
 			return
 		}
 		a.win.Update(func() {
+			if a.gitRepo != repo {
+				return
+			}
 			a.gitBlameByFile[relPath] = blames
 			a.gitBlameLoading[relPath] = false
 		})
@@ -1461,11 +1469,12 @@ func (a *App) applyDiffHistory(dt *diffTab, undo bool) {
 	if undo {
 		expect, target = entry.After, entry.Before
 	}
-	repoRoot := a.gitRepo.Root()
+	repo := a.gitRepo
+	repoRoot := repo.Root()
 	execFn := func() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		cur, err := a.gitRepo.CaptureFileState(ctx, entry.RelPath)
+		cur, err := repo.CaptureFileState(ctx, entry.RelPath)
 		if err != nil {
 			return err
 		}
@@ -1473,12 +1482,12 @@ func (a *App) applyDiffHistory(dt *diffTab, undo bool) {
 			if !cur.IndexEqual(expect) {
 				return errDiffStateChanged
 			}
-			return a.gitRepo.RestoreIndexState(ctx, target)
+			return repo.RestoreIndexState(ctx, target)
 		}
 		if !cur.Equal(expect) {
 			return errDiffStateChanged
 		}
-		return a.gitRepo.RestoreFileState(ctx, target)
+		return repo.RestoreFileState(ctx, target)
 	}
 	afterDone := func(err error) {
 		a.endDiffOp()
@@ -1501,6 +1510,9 @@ func (a *App) applyDiffHistory(dt *diffTab, undo bool) {
 }
 
 func (a *App) finishDiffHistory(dt *diffTab, entry diffUndoEntry, undo bool, repoRoot string, err error) {
+	if a.gitRepo == nil || a.gitRepo.Root() != repoRoot {
+		return
+	}
 	switch {
 	case errors.Is(err, errDiffStateChanged) && undo:
 		a.refuseDiffOp(a.tr("无法撤回", "Cannot Undo"),
@@ -1577,7 +1589,8 @@ func (a *App) startDiffGitOp(dt *diffTab, relSlash string, label string, fn func
 		return
 	}
 	a.statusMsg = label + "..."
-	repoRoot := a.gitRepo.Root()
+	repo := a.gitRepo
+	repoRoot := repo.Root()
 	execFn := func() (*diffUndoEntry, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -1585,7 +1598,7 @@ func (a *App) startDiffGitOp(dt *diffTab, relSlash string, label string, fn func
 		var before git.FileStateSnapshot
 		canUndo := false
 		if relSlash != "" {
-			snap, err := a.gitRepo.CaptureFileState(ctx, relSlash)
+			snap, err := repo.CaptureFileState(ctx, relSlash)
 			before, canUndo = snap, err == nil
 		}
 		if err := fn(ctx); err != nil {
@@ -1594,7 +1607,7 @@ func (a *App) startDiffGitOp(dt *diffTab, relSlash string, label string, fn func
 		if !canUndo {
 			return nil, nil
 		}
-		after, err := a.gitRepo.CaptureFileState(ctx, relSlash)
+		after, err := repo.CaptureFileState(ctx, relSlash)
 		if err != nil || after.Equal(before) {
 			return nil, nil
 		}
@@ -1630,6 +1643,9 @@ func (a *App) startDiffGitOp(dt *diffTab, relSlash string, label string, fn func
 }
 
 func (a *App) finishDiffGitOp(dt *diffTab, relSlash, label, repoRoot string, undoRec *diffUndoEntry, err error) {
+	if a.gitRepo == nil || a.gitRepo.Root() != repoRoot {
+		return
+	}
 	if err != nil {
 		a.statusMsg = label + a.tr("失败: ", " failed: ") + err.Error()
 		a.notifyToast(label+a.tr("失败", " failed"), err.Error(), "error")
@@ -2110,6 +2126,7 @@ func (a *App) renderDiffSubHeader(
 	editEligible bool,
 	editActive bool,
 ) {
+	targetRepo := a.gitRepo
 	rel := dt.RelPath
 	if rel == "" && res != nil {
 		rel = res.RelPath
@@ -2450,7 +2467,7 @@ func (a *App) renderDiffSubHeader(
 							opTab = dt
 						}
 						a.runDiffGitOp(opTab, targetRel, a.tr("取消暂存 ", "Unstage ")+filepath.Base(targetRel), func(ctx context.Context) error {
-							return a.gitRepo.UnstageFileExact(ctx, targetRel)
+							return targetRepo.UnstageFileExact(ctx, targetRel)
 						})
 					}
 				} else {
@@ -2466,7 +2483,7 @@ func (a *App) renderDiffSubHeader(
 							opTab = dt
 						}
 						a.runDiffGitOp(opTab, targetRel, a.tr("暂存 ", "Stage ")+filepath.Base(targetRel), func(ctx context.Context) error {
-							return a.gitRepo.StageFileExact(ctx, targetRel)
+							return targetRepo.StageFileExact(ctx, targetRel)
 						})
 					}
 				}
@@ -2478,6 +2495,7 @@ func (a *App) renderDiffSubHeader(
 // --- Multi-File Diff View (All Changes & Stash) ---
 
 func (a *App) renderMultiFileDiffTab(c *ui.Context, p theme.Palette, dt *diffTab) {
+	targetRepo := a.gitRepo
 	files := dt.MultiFiles
 	totalAdded, totalDeleted, totalHunks := 0, 0, 0
 	for i := range files {
@@ -2571,13 +2589,13 @@ func (a *App) renderMultiFileDiffTab(c *ui.Context, p theme.Palette, dt *diffTab
 				if dt.Staged {
 					if diffMicroTextBtn(c, p, "dm-unstage-all:"+dt.Key, a.tr("全部取消暂存", "Unstage All"), false, a.tr("取消暂存所有文件", "Unstage all files")) {
 						a.runDiffGitOp(dt, "", a.tr("全部取消暂存", "Unstage all"), func(ctx context.Context) error {
-							return a.gitRepo.UnstageAll(ctx)
+							return targetRepo.UnstageAll(ctx)
 						})
 					}
 				} else {
 					if diffMicroAccentBtn(c, p, "dm-stage-all:"+dt.Key, a.tr("全部暂存", "Stage All"), a.tr("暂存所有更改", "Stage all changes")) {
 						a.runDiffGitOp(dt, "", a.tr("全部暂存", "Stage all"), func(ctx context.Context) error {
-							return a.gitRepo.StageAll(ctx)
+							return targetRepo.StageAll(ctx)
 						})
 					}
 				}
@@ -2737,14 +2755,14 @@ func (a *App) renderMultiFileDiffTab(c *ui.Context, p theme.Palette, dt *diffTab
 								if diffMicroTextBtn(c, p, fmt.Sprintf("mf-unstg-%d:%s", fi, f.RelPath), a.tr("取消暂存", "Unstage"), false, a.tr("取消暂存此文件", "Unstage file")) {
 									actClicked = true
 									a.runDiffGitOp(dt, relCopy, a.tr("取消暂存 ", "Unstage ")+filepath.Base(relCopy), func(ctx context.Context) error {
-										return a.gitRepo.UnstageFileExact(ctx, relCopy)
+										return targetRepo.UnstageFileExact(ctx, relCopy)
 									})
 								}
 							} else {
 								if diffMicroAccentBtn(c, p, fmt.Sprintf("mf-stg-%d:%s", fi, f.RelPath), a.tr("暂存", "Stage"), a.tr("暂存此文件", "Stage file")) {
 									actClicked = true
 									a.runDiffGitOp(dt, relCopy, a.tr("暂存 ", "Stage ")+filepath.Base(relCopy), func(ctx context.Context) error {
-										return a.gitRepo.StageFileExact(ctx, relCopy)
+										return targetRepo.StageFileExact(ctx, relCopy)
 									})
 								}
 							}
@@ -2998,6 +3016,7 @@ func (a *App) renderFileSplitBezierDiff(
 	visTop float32,
 	visBottom float32,
 ) {
+	targetRepo := a.gitRepo
 	const lh = theme.CodeLineHeight
 	rel := res.RelPath
 	langName, tok := tokenizerForPath(rel)
@@ -3472,7 +3491,7 @@ func (a *App) renderFileSplitBezierDiff(
 							if revBtn.Clicked() {
 								hCopy := h
 								a.runDiffGitOp(opTab, rel, a.tr("还原改动块", "Revert hunk"), func(ctx context.Context) error {
-									return a.gitRepo.RevertHunk(ctx, rel, hCopy)
+									return targetRepo.RevertHunk(ctx, rel, hCopy)
 								})
 							}
 
@@ -3489,7 +3508,7 @@ func (a *App) renderFileSplitBezierDiff(
 							if stgBtn.Clicked() {
 								hCopy := h
 								a.runDiffGitOp(opTab, rel, a.tr("暂存改动块", "Stage hunk"), func(ctx context.Context) error {
-									return a.gitRepo.StageHunk(ctx, rel, hCopy)
+									return targetRepo.StageHunk(ctx, rel, hCopy)
 								})
 							}
 						} else {
@@ -3505,7 +3524,7 @@ func (a *App) renderFileSplitBezierDiff(
 							})
 							if unstgBtn.Clicked() {
 								a.runDiffGitOp(opTab, rel, a.tr("取消暂存改动块", "Unstage hunk"), func(ctx context.Context) error {
-									return a.gitRepo.UnstageHunk(ctx, rel, hIdx)
+									return targetRepo.UnstageHunk(ctx, rel, hIdx)
 								})
 							}
 						}
@@ -3789,6 +3808,7 @@ func (a *App) renderDiffSelectionBarRight(
 	selectedSorted func(string) []int,
 	minW float32,
 ) {
+	targetRepo := a.gitRepo
 	var opTab *diffTab
 	if dt != nil && dt.Key != "__legacy__" {
 		opTab = dt
@@ -3799,20 +3819,20 @@ func (a *App) renderDiffSelectionBarRight(
 			if diffMicroAccentBtn(c, p, key+"-unstg", fmt.Sprintf("%s (%d)", a.tr("取消暂存选中", "Unstage Selected"), selCount), "") {
 				idxs := selectedSorted(selKey)
 				a.runDiffGitOp(opTab, rel, a.tr("取消暂存选中行", "Unstage selected lines"), func(ctx context.Context) error {
-					return a.gitRepo.UnstageLines(ctx, rel, hunkIdx, idxs)
+					return targetRepo.UnstageLines(ctx, rel, hunkIdx, idxs)
 				})
 			}
 		} else {
 			if diffMicroAccentBtn(c, p, key+"-stg", fmt.Sprintf("%s (%d)", a.tr("暂存选中", "Stage Selected"), selCount), "") {
 				idxs := selectedSorted(selKey)
 				a.runDiffGitOp(opTab, rel, a.tr("暂存选中行", "Stage selected lines"), func(ctx context.Context) error {
-					return a.gitRepo.StageLines(ctx, rel, hunkIdx, idxs)
+					return targetRepo.StageLines(ctx, rel, hunkIdx, idxs)
 				})
 			}
 			if diffMicroDangerBtn(c, p, key+"-rev", a.tr("回退选中", "Revert Selected")) {
 				idxs := selectedSorted(selKey)
 				a.runDiffGitOp(opTab, rel, a.tr("回退选中行", "Revert selected lines"), func(ctx context.Context) error {
-					return a.gitRepo.RevertLines(ctx, rel, hunkIdx, idxs)
+					return targetRepo.RevertLines(ctx, rel, hunkIdx, idxs)
 				})
 			}
 		}
@@ -3833,6 +3853,7 @@ func (a *App) renderFileInlineDiff(
 	visTop float32,
 	visBottom float32,
 ) {
+	targetRepo := a.gitRepo
 	const lh = theme.CodeLineHeight
 	const inlineHdrH float32 = 24
 	rel := res.RelPath
@@ -4070,20 +4091,20 @@ func (a *App) renderFileInlineDiff(
 								if diffMicroAccentBtn(c, p, fmt.Sprintf("%sustgsel-%d", prefix, hIdx), fmt.Sprintf("%s (%d)", a.tr("取消暂存选中", "Unstage Selected"), pl.selCount), "") {
 									idxs := selectedSorted(pl.selKey)
 									a.runDiffGitOp(opTab, rel, a.tr("取消暂存选中行", "Unstage selected lines"), func(ctx context.Context) error {
-										return a.gitRepo.UnstageLines(ctx, rel, hIdx, idxs)
+										return targetRepo.UnstageLines(ctx, rel, hIdx, idxs)
 									})
 								}
 							} else {
 								if diffMicroAccentBtn(c, p, fmt.Sprintf("%sstgsel-%d", prefix, hIdx), fmt.Sprintf("%s (%d)", a.tr("暂存选中", "Stage Selected"), pl.selCount), "") {
 									idxs := selectedSorted(pl.selKey)
 									a.runDiffGitOp(opTab, rel, a.tr("暂存选中行", "Stage selected lines"), func(ctx context.Context) error {
-										return a.gitRepo.StageLines(ctx, rel, hIdx, idxs)
+										return targetRepo.StageLines(ctx, rel, hIdx, idxs)
 									})
 								}
 								if diffMicroDangerBtn(c, p, fmt.Sprintf("%srevsel-%d", prefix, hIdx), a.tr("回退选中", "Revert Selected")) {
 									idxs := selectedSorted(pl.selKey)
 									a.runDiffGitOp(opTab, rel, a.tr("回退选中行", "Revert selected lines"), func(ctx context.Context) error {
-										return a.gitRepo.RevertLines(ctx, rel, hIdx, idxs)
+										return targetRepo.RevertLines(ctx, rel, hIdx, idxs)
 									})
 								}
 							}
@@ -4091,18 +4112,18 @@ func (a *App) renderFileInlineDiff(
 						if res.Staged {
 							if diffMicroTextBtn(c, p, fmt.Sprintf("%suh-%d", prefix, hIdx), a.tr("取消暂存块", "Unstage Hunk"), false, "") {
 								a.runDiffGitOp(opTab, rel, a.tr("取消暂存改动块", "Unstage hunk"), func(ctx context.Context) error {
-									return a.gitRepo.UnstageHunk(ctx, rel, hIdx)
+									return targetRepo.UnstageHunk(ctx, rel, hIdx)
 								})
 							}
 						} else {
 							if diffMicroTextBtn(c, p, fmt.Sprintf("%srh-%d", prefix, hIdx), "» "+a.tr("还原块", "Revert"), false, "") {
 								a.runDiffGitOp(opTab, rel, a.tr("还原改动块", "Revert hunk"), func(ctx context.Context) error {
-									return a.gitRepo.RevertHunk(ctx, rel, hCopy)
+									return targetRepo.RevertHunk(ctx, rel, hCopy)
 								})
 							}
 							if diffMicroTextBtn(c, p, fmt.Sprintf("%ssh-%d", prefix, hIdx), "+ "+a.tr("暂存块", "Stage"), false, "") {
 								a.runDiffGitOp(opTab, rel, a.tr("暂存改动块", "Stage hunk"), func(ctx context.Context) error {
-									return a.gitRepo.StageHunk(ctx, rel, hCopy)
+									return targetRepo.StageHunk(ctx, rel, hCopy)
 								})
 							}
 						}
@@ -4327,7 +4348,11 @@ func (a *App) legacyDiffTabState(rel string, staged bool) *diffTab {
 func (a *App) wincBezierDiffView(c *ui.Context, p theme.Palette, tab *editorTab) {
 	rel := a.gitDiffRelPath
 	if tab != nil {
-		tabRel := filepath.ToSlash(tab.doc.RelPath)
+		root, tabRel := a.gitRepoPathFor(tab.doc.AbsPath)
+		if root != a.activeGitRootDir() {
+			a.page = 0
+			return
+		}
 		if rel != tabRel {
 			rel = tabRel
 			a.loadGitDiff(rel, false)

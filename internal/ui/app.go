@@ -630,6 +630,12 @@ type App struct {
 	deferWorkspaceInit    bool // desktop startup, until the window can receive background results
 	gitRepo               *git.Repo
 	activeGitRoot         string
+	pinnedGitRoot         string
+	editingSplit          bool
+	emptyProjectRoot      string
+	gitRepoPickerOpen     bool
+	gitOverviewCollapsed  bool
+	gitStatesByRoot       map[string]gitRootState
 	gitStatusByRoot       map[string]git.StatusSnapshot
 	gitStatus             git.StatusSnapshot
 	gitLocalBranches      []git.BranchInfo
@@ -950,6 +956,10 @@ func (a *App) restoreSession(sess *config.WorkspaceSession) bool {
 	if a.eng.IsMultiRoot() {
 		for _, r := range a.eng.WorkspaceRoots() {
 			a.expandedDirs[r.Name] = true
+			if sess.PinnedGitRoot != "" && r.Dir == sess.PinnedGitRoot {
+				a.pinnedGitRoot = r.Dir
+				a.setActiveGitRoot(r.Dir)
+			}
 		}
 		if restoredExtra && !a.deferWorkspaceInit {
 			a.refreshFiles()
@@ -1060,7 +1070,6 @@ func (a *App) restoreSession(sess *config.WorkspaceSession) bool {
 		a.activeAbs = a.openOrder[0]
 	}
 	if a.activeAbs != "" {
-		a.syncGitRootForAbsPath(a.activeAbs)
 		a.recordTabVisit(a.activeAbs)
 	} else {
 		a.syncLSPHotTabs()
@@ -1078,6 +1087,7 @@ func (a *App) saveSession() {
 	dbgWatches, _ := a.eng.DebugWatches(context.Background())
 	sess := config.WorkspaceSession{
 		ExtraRoots:            a.eng.ExtraRootDirs(),
+		PinnedGitRoot:         a.pinnedGitRoot,
 		Cursors:               make(map[string]config.CursorPos, len(a.openOrder)),
 		SidebarWidth:          a.sidebarWidth,
 		SidebarPins:           append([]config.PluginShortcut{}, a.navigation.pins...),
@@ -1369,8 +1379,11 @@ func (a *App) activeProjectRoot() string {
 	if a.eng == nil {
 		return ""
 	}
-	if a.activeAbs != "" {
-		return a.eng.RootDirForPath(a.activeAbs)
+	if file := a.editingFile(); file != "" {
+		return a.eng.RootDirForPath(file)
+	}
+	if a.emptyProjectRoot != "" {
+		return a.emptyProjectRoot
 	}
 	return a.eng.RootDir()
 }
@@ -1495,24 +1508,52 @@ func (a *App) setActiveGitRoot(rootDir string) {
 	if git.SamePath(a.activeGitRoot, rootDir) && a.gitRepo != nil {
 		return
 	}
+	a.switchGitRootState(rootDir)
 	a.activeGitRoot = rootDir
 	a.gitRepo = git.NewRepo(rootDir)
 	if a.deferWorkspaceInit {
 		return
 	}
 	a.resetGitStateForRepoSwitch(rootDir, true)
+	for _, dt := range a.diffTabs {
+		if dt.Loading && dt.Kind != diffTabCompare {
+			a.loadGitDiffIntoTab(dt)
+		}
+	}
 	a.refreshGit()
 	a.onGitStateRefreshedForPR()
 	a.scheduleGitAutoFetch()
 }
 
-func (a *App) syncGitRootForAbsPath(absPath string) {
-	if a.eng == nil || !a.eng.IsMultiRoot() || absPath == "" {
+func (a *App) syncPrimaryTab() {
+	a.editingSplit = false
+	a.emptyProjectRoot = ""
+	a.syncEditingTarget()
+}
+
+func (a *App) syncEditingTarget() {
+	if a.eng == nil {
 		return
 	}
-	if r, _, ok := a.eng.RootForAbsPath(absPath); ok {
-		if filepath.Clean(a.activeGitRoot) != filepath.Clean(r.Dir) {
-			a.setActiveGitRoot(r.Dir)
+	path := a.editingFile()
+	line, col := 0, 0
+	if tab := a.tabs[path]; tab != nil {
+		st := tab.editor
+		if a.editingSplit && a.splitOpen && a.splitEditor != nil {
+			st = a.splitEditor
+		}
+		if st != nil {
+			pos := st.CursorPos()
+			line, col = pos.Line+1, pos.Col+1
+		}
+	}
+	a.eng.SetActiveCursor(path, line, col)
+	if a.ai.mgr != nil {
+		a.ai.mgr.SetSelectedFolder(a.emptyProjectRoot)
+	}
+	if a.eng.IsMultiRoot() && a.pinnedGitRoot == "" {
+		if dir := a.activeProjectRoot(); dir != "" && dir != a.activeGitRoot {
+			a.setActiveGitRoot(dir)
 		}
 	}
 }
@@ -1553,7 +1594,6 @@ func (a *App) openFileTab(path string) {
 		a.openOrder = append(a.openOrder, tab.doc.AbsPath)
 	}
 	a.recordTabVisit(tab.doc.AbsPath)
-	a.syncGitRootForAbsPath(tab.doc.AbsPath)
 	if a.cfg.AutoFollowTree {
 		a.revealFileInTree(tab.doc.RelPath)
 	} else {
@@ -1588,7 +1628,6 @@ func (a *App) openFilePreview(path string) {
 		}
 		a.activeAbs = abs
 		a.recordTabVisit(abs)
-		a.syncGitRootForAbsPath(abs)
 		return
 	}
 	// Replace existing unmodified provisional tab in-place if present, closing the
@@ -1611,7 +1650,6 @@ func (a *App) openFilePreview(path string) {
 				a.provisionalAbs = abs
 				a.activeAbs = abs
 				a.recordTabVisit(abs)
-				a.syncGitRootForAbsPath(abs)
 				return
 			}
 		}
@@ -1620,7 +1658,6 @@ func (a *App) openFilePreview(path string) {
 	a.provisionalAbs = abs
 	a.activeAbs = abs
 	a.recordTabVisit(abs)
-	a.syncGitRootForAbsPath(abs)
 }
 
 // openInSplit opens path in the right Split Editor pane with an independent
@@ -1655,6 +1692,7 @@ func (a *App) openInSplit(path string) {
 func (a *App) toggleSplitPane() {
 	if a.splitOpen {
 		a.splitOpen = false
+		a.setEditingSplit(false)
 		a.syncLSPHotTabs()
 		return
 	}
@@ -1679,6 +1717,12 @@ func (a *App) toggleSplitPane() {
 }
 
 func (a *App) closeTab(absPath string) {
+	wasActive := a.editingFile()
+	defer func() {
+		if wasActive != a.editingFile() {
+			a.syncEditingTarget()
+		}
+	}()
 	if a.provisionalAbs == absPath {
 		a.provisionalAbs = ""
 	}
@@ -1696,6 +1740,9 @@ func (a *App) closeTab(absPath string) {
 			a.splitAbs = ""
 			a.splitEditor = nil
 		}
+	}
+	if !a.splitOpen {
+		a.editingSplit = false
 	}
 	idx := slices.Index(a.openOrder, absPath)
 	if idx < 0 {
@@ -1743,7 +1790,6 @@ func (a *App) openFileTabDeferredLSP(path string) {
 	a.plugins.activeTabKey = ""
 	a.pr.activeTabKey = ""
 	a.activeAbs = tab.doc.AbsPath
-	a.syncGitRootForAbsPath(tab.doc.AbsPath)
 	a.recordTabVisit(tab.doc.AbsPath)
 }
 
@@ -2037,10 +2083,7 @@ func (a *App) bindEditorCallbacksForState(tab *editorTab, st *editor.State) {
 		}
 		m.Separator()
 		if m.Item("审阅当前文件 Diff").Trailing(a.shortcutHint(keymap.ActionToggleDiff)).Chosen() {
-			a.page = 1
-			if a.gitStatus.IsRepo {
-				a.loadGitDiff(filepath.ToSlash(doc.RelPath), false)
-			}
+			a.reviewWorkspaceFile(doc.AbsPath)
 		}
 		if m.Item("行内 Git Blame 提示").Checked(a.cfg.InlineBlame).Chosen() {
 			a.cfg.InlineBlame = !a.cfg.InlineBlame
@@ -2908,14 +2951,14 @@ func (a *App) openGitLogPanel() {
 }
 
 func (a *App) openFileHistory(relPath string) {
-	rel := filepath.ToSlash(relPath)
 	if a.eng != nil && a.eng.IsMultiRoot() {
-		repoRoot, localRel := a.gitRepoPathFor(rel)
-		if filepath.Clean(a.activeGitRoot) != filepath.Clean(repoRoot) {
-			a.setActiveGitRoot(repoRoot)
-		}
-		rel = localRel
+		a.withFileRepository(relPath, a.openRepoHistory)
+		return
 	}
+	a.openRepoHistory(filepath.ToSlash(relPath))
+}
+
+func (a *App) openRepoHistory(rel string) {
 	a.gitCompareTarget = ""
 	a.gitCompareSide = ""
 	a.gitCompareResult = nil
@@ -3447,7 +3490,7 @@ func (a *App) loadGitDiffIntoTab(dt *diffTab) {
 	go func() {
 		res, multi, blames, parent, baseText, baseSrc, hasBase, err := run()
 		win.Update(func() {
-			if dt.loadSeq != seq {
+			if a.gitRepo != repo || dt.loadSeq != seq {
 				return
 			}
 			applyResult(res, multi, blames, parent, baseText, baseSrc, hasBase, err)
@@ -3478,9 +3521,9 @@ func (a *App) hasBlockingModal() bool {
 		tagOpen = st.tagOpen
 	}
 	gitLogStateMu.Unlock()
-	return a.quickOpen || a.cmdPaletteOpen || a.symbolPickerOpen || a.renameOpen ||
+	return a.quickOpen || a.cmdPaletteOpen || a.symbolPickerOpen || a.renameOpen || a.gitRepoPickerOpen ||
 		a.clearRecentsOpen || a.ai.renamingID != "" || a.ai.images.full != nil ||
-		a.ai.terminalCommand != nil || a.toastDetail != nil ||
+		a.ai.terminalCommand != nil || a.ai.commands.addDir != "" || a.toastDetail != nil ||
 		a.quickFixOpen || a.projectPickerOpen || a.searchDialogOpen || a.usagesOpen || a.navChoicesOpen ||
 		a.branchPickerOpen || a.newBranchOpen || a.branchRenameOpen || a.conflictsModalOpen || a.ideaMergeOpen ||
 		a.hasGitAdvancedModalOpen() || tagOpen || a.inlineAI.open ||
@@ -4061,11 +4104,14 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 			if a.activeDiffKey != "" {
 				a.activeDiffKey = ""
 				a.page = 0
-			} else if a.gitStatus.IsRepo {
-				_, localRel := a.gitRepoPathFor(tab.doc.AbsPath)
-				a.openDiffTab(localRel, false)
 			} else {
-				a.page = 1 - a.page
+				a.withFileRepository(a.editingFile(), func(rel string) {
+					if a.gitStatus.IsRepo {
+						a.openDiffTab(rel, false)
+					} else {
+						a.page = 1 - a.page
+					}
+				})
 			}
 		}
 		if triggered(keymap.ActionGotoDeclaration) {
@@ -4540,26 +4586,29 @@ func (a *App) view(c *ui.Context) {
 						// Main Island Stage (Sidebar + Workspace/Editor/Terminal Island)
 						ui.Row(c.Key("main-stage")).Grow(1).FillWidth().MinHeight(0).
 							Padding(0, theme.IslandMargin, 0, theme.IslandMargin).Children(func() {
-							sbTrans := theme.SidebarTransition()
-							if a.draggingSidebar || winHidden {
-								sbTrans = theme.NoTransition()
-							}
-							if a.showSidebar {
-								ui.Box(c.Key("sidebar-island")).Width(a.sidebarWidth).Shrink(0).FillHeight().
-									Transition(sbTrans).Children(func() {
-									a.sidebarView(c, p)
+							a.workspaceStage(c, p, func() {
+								sbTrans := theme.SidebarTransition()
+								if a.draggingSidebar || winHidden {
+									sbTrans = theme.NoTransition()
+								}
+								if a.showSidebar {
+									ui.Box(c.Key("sidebar-island")).Width(a.sidebarWidth).Shrink(0).FillHeight().
+										Transition(sbTrans).Children(func() {
+										a.sidebarView(c, p)
+									})
+									a.draggingSidebar = wincVerticalSash(c, p, "sidebar-sash", &a.sidebarWidth,
+										theme.SidebarMinW, theme.SidebarMaxW, theme.SidebarDefaultW, false)
+								} else {
+									a.draggingSidebar = false
+								}
+								// Grow(1) flex container intentionally omits width/position Transition so
+								// it always takes exact flex geometry immediately (no overlap, no 60fps
+								// editor relayout, and no stuck blank void on occluded/background windows).
+								ui.Box(c.Key("workspace-col")).Grow(1).MinWidth(0).FillHeight().Children(func() {
+									tab = a.currentTab()
+									a.workspaceColumn(c, p, tab, effBottomH, bottomMaxSash, winHidden)
 								})
-								a.draggingSidebar = wincVerticalSash(c, p, "sidebar-sash", &a.sidebarWidth,
-									theme.SidebarMinW, theme.SidebarMaxW, theme.SidebarDefaultW, false)
-							} else {
-								a.draggingSidebar = false
-							}
-							// Grow(1) flex container intentionally omits width/position Transition so
-							// it always takes exact flex geometry immediately (no overlap, no 60fps
-							// editor relayout, and no stuck blank void on occluded/background windows).
-							ui.Box(c.Key("workspace-col")).Grow(1).MinWidth(0).FillHeight().Children(func() {
-								tab = a.currentTab()
-								a.workspaceColumn(c, p, tab, effBottomH, bottomMaxSash, winHidden)
+
 							})
 
 							// Right-docked Native AI Agent Island (v2)
@@ -4739,6 +4788,9 @@ func (a *App) view(c *ui.Context) {
 	if a.projectPickerOpen {
 		a.projectPickerModal(c, p)
 	}
+	if a.gitRepoPickerOpen {
+		a.gitRepoPicker(c, p)
+	}
 	if a.clearRecentsOpen {
 		a.clearRecentsDialog(c, p)
 	}
@@ -4835,6 +4887,9 @@ func (a *App) view(c *ui.Context) {
 	}
 	if a.ai.images.full != nil {
 		a.chatImageDialog(c, p)
+	}
+	if a.ai.commands.addDir != "" {
+		a.commandAddDialog(c, p)
 	}
 	if a.ai.terminalCommand != nil {
 		a.chatTerminalDialog(c, p)

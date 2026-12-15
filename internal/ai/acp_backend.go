@@ -300,8 +300,13 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 	})
 	promptBlocks = append(promptBlocks, imageBlocks...)
 
+	turnCtx, endTurn := context.WithCancel(ctx)
+	defer endTurn()
 	turn := &acpTurnState{
-		ctx:                ctx,
+		ctx:                turnCtx,
+		request:            req,
+		acpSessionID:       proc.acpSessionID,
+		provider:           "ACP · " + b.Info.Name,
 		sessionID:          req.SessionID,
 		mode:               req.Mode,
 		approval:           req.Approval,
@@ -345,6 +350,8 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 		return fmt.Errorf("%s 执行失败: %w", b.Info.Name, callErr)
 	}
 
+	// No request may outlive its prompt, even on an orderly end_turn.
+	endTurn()
 	// Mark any still-running tool blocks completed when the turn finishes cleanly.
 	turn.finalizePendingTools()
 
@@ -437,7 +444,7 @@ func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*ac
 		mcpRoot:          req.mcpToolRoot(),
 	}
 
-	client, err := startACPStdioClient(b.Info.Path, b.Info.Args, b.Info.Env, req.PrimaryRoot, proc.handleNotify, proc.handleRequest)
+	client, err := startACPStdioClient(b.Info.Path, b.Info.Args, b.Info.Env, req.PrimaryRoot, proc.handleNotify, proc.bindRequest)
 	if err != nil {
 		return nil, fmt.Errorf("启动 %s 失败: %w", b.Info.Name, err)
 	}
@@ -1125,48 +1132,54 @@ func (p *acpSessionProc) handleNotify(method string, params json.RawMessage) {
 	p.mu.Lock()
 	turn := p.activeTurn
 	p.mu.Unlock()
-	if turn == nil {
+	if turn == nil || (env.SessionID != "" && turn.acpSessionID != env.SessionID) {
 		return
 	}
 	turn.handleUpdate(head.SessionUpdate, env.Update)
 }
 
-func (p *acpSessionProc) handleRequest(ctx context.Context, method string, params json.RawMessage) (any, *acpRPCError) {
-	if method != "session/request_permission" {
-		return nil, &acpRPCError{Code: -32601, Message: "method not supported by gode client: " + method}
-	}
-	if p.backend != nil && p.backend.suggestionsOnly {
-		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
-	}
+type acpRequestHandler func(context.Context, string, json.RawMessage) (any, *acpRPCError)
+
+// Bind on the reader goroutine, before dispatching a potentially blocking
+// approval. A late goroutine must never pick up a newer turn's permissions.
+func (p *acpSessionProc) bindRequest() acpRequestHandler {
 	p.mu.Lock()
 	turn := p.activeTurn
 	p.mu.Unlock()
-	if turn == nil {
-		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}, nil
+	return func(ctx context.Context, method string, params json.RawMessage) (any, *acpRPCError) {
+		if method != "session/request_permission" {
+			return nil, &acpRPCError{Code: -32601, Message: "method not supported by gode client: " + method}
+		}
+		if turn == nil || p.backend != nil && p.backend.suggestionsOnly {
+			return acpCancelledOutcome(), nil
+		}
+		return turn.handlePermissionRequest(ctx, params), nil
 	}
-	res := turn.handlePermissionRequest(ctx, params)
-	return res, nil
 }
 
 type acpToolTracker struct {
-	subagent, spawn bool
-	name            string
-	title           string
-	kind            string
-	inputJSON       string
-	startedAt       time.Time
-	started         bool
-	done            bool
+	cancelPermission context.CancelFunc
+	permissionSeen   bool
+	subagent, spawn  bool
+	name             string
+	title            string
+	kind             string
+	inputJSON        string
+	startedAt        time.Time
+	started          bool
+	done             bool
 }
 
 type acpTurnState struct {
-	schedulePermission SchedulePermission
-	ctx                context.Context
-	sessionID          string
-	mode               AgentMode
-	approval           ApprovalPolicy
-	emit               func(Event)
-	broker             *ApprovalBroker
+	request                TurnRequest
+	acpSessionID, provider string
+	schedulePermission     SchedulePermission
+	ctx                    context.Context
+	sessionID              string
+	mode                   AgentMode
+	approval               ApprovalPolicy
+	emit                   func(Event)
+	broker                 *ApprovalBroker
 
 	mu         sync.Mutex
 	tools      map[string]*acpToolTracker
@@ -1255,7 +1268,12 @@ func (t *acpTurnState) handleToolUpdate(raw json.RawMessage) {
 		tr.kind = p.Kind
 	}
 	if len(p.RawInput) > 0 && string(p.RawInput) != "null" {
-		tr.inputJSON = string(p.RawInput)
+		input := mergeACPInput(tr.inputJSON, string(p.RawInput))
+		if tr.cancelPermission != nil && input != tr.inputJSON {
+			// The displayed request applies only to its original arguments.
+			tr.cancelPermission()
+		}
+		tr.inputJSON = input
 	}
 
 	toolName := tr.name
@@ -1298,20 +1316,26 @@ func (t *acpTurnState) handleToolUpdate(raw json.RawMessage) {
 		startEv = &ev
 	}
 
-	if !tr.done && (statusLow == "completed" || statusLow == "failed" || statusLow == "error" || statusLow == "cancelled") {
+	if !tr.done && (statusLow == "completed" || statusLow == "failed" || statusLow == "error" || statusLow == "cancelled" || statusLow == "canceled") {
 		tr.done = true
+		if tr.cancelPermission != nil {
+			tr.cancelPermission()
+		}
 		outText := extractACPToolOutput(p.RawOutput, p.Content)
 		ev := Event{
-			Kind:        EventToolDone,
-			ToolCallID:  p.ToolCallID,
-			ToolName:    meta.CanonicalName,
-			DisplayVerb: meta.Verb,
-			Target:      meta.Target,
-			Output:      outText,
-			ReadOnly:    meta.ReadOnly,
-			IsError:     statusLow != "completed",
-			DurationMs:  time.Since(tr.startedAt).Milliseconds(),
-			FilePath:    meta.FilePath,
+			Kind:              EventToolDone,
+			ToolCallID:        p.ToolCallID,
+			ToolName:          meta.CanonicalName,
+			DisplayVerb:       meta.Verb,
+			Target:            meta.Target,
+			Output:            outText,
+			InputJSON:         tr.inputJSON,
+			toolKind:          tr.kind,
+			permissionHandled: tr.permissionSeen || statusLow == "cancelled" || statusLow == "canceled",
+			ReadOnly:          meta.ReadOnly,
+			IsError:           statusLow != "completed",
+			DurationMs:        time.Since(tr.startedAt).Milliseconds(),
+			FilePath:          meta.FilePath,
 		}
 		doneEv = &ev
 	}
@@ -1363,6 +1387,52 @@ func (t *acpTurnState) finalizePendingTools() {
 	}
 }
 
+// ACP tool updates, including the ToolCallUpdate inside request_permission,
+// can provide only the newly available fields. Keep the command and cwd of
+// this tool ID together, letting the latest spelling of either field win.
+func mergeACPInput(previous, next string) string {
+	if next == "" || next == "null" || next == "{}" {
+		return previous
+	}
+	if previous == "" || previous == next {
+		return next
+	}
+	var old, fields map[string]json.RawMessage
+	if json.Unmarshal([]byte(previous), &old) != nil || json.Unmarshal([]byte(next), &fields) != nil || old == nil || fields == nil {
+		return next
+	}
+	// Repeating the same fields in a status update must not invalidate a
+	// live request just because the provider serialized keys in a new order.
+	changed := false
+	for key, v := range fields {
+		if !bytes.Equal(v, old[key]) {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return previous
+	}
+	for _, keys := range [][]string{commandInputKeys, commandDirectoryKeys} {
+		for _, key := range keys {
+			if _, ok := fields[key]; ok {
+				for _, alias := range keys {
+					delete(old, alias)
+				}
+				break
+			}
+		}
+	}
+	for key, value := range fields {
+		old[key] = value
+	}
+	data, err := json.Marshal(old)
+	if err != nil {
+		return next
+	}
+	return string(data)
+}
+
 type acpPermissionOption struct {
 	OptionID string `json:"optionId"`
 	Name     string `json:"name"`
@@ -1381,8 +1451,9 @@ func (t *acpTurnState) handlePermissionRequest(reqCtx context.Context, raw json.
 		} `json:"toolCall"`
 		Options []acpPermissionOption `json:"options"`
 	}
-	if json.Unmarshal(raw, &p) != nil {
-		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
+	if json.Unmarshal(raw, &p) != nil || reqCtx.Err() != nil || t.ctx != nil && t.ctx.Err() != nil ||
+		t.acpSessionID != "" && t.acpSessionID != p.SessionID || t.request.DisableTools {
+		return acpCancelledOutcome()
 	}
 	if t.schedulePermission != "" {
 		// Only the bound Gode server can ask the user and enforce the policy
@@ -1403,102 +1474,107 @@ func (t *acpTurnState) handlePermissionRequest(reqCtx context.Context, raw json.
 		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
 	}
 
-	toolName := p.ToolCall.Name
-	if toolName == "" {
-		toolName = p.ToolCall.Title
+	tc := p.ToolCall
+	if tc.ToolCallID == "" {
+		return acpCancelledOutcome()
 	}
-	if toolName == "" {
-		toolName = p.ToolCall.Kind
+	input := string(tc.RawInput)
+	t.mu.Lock()
+	if t.tools == nil {
+		t.tools = make(map[string]*acpToolTracker)
 	}
-	inputJSON := ""
-	if len(p.ToolCall.RawInput) > 0 && string(p.ToolCall.RawInput) != "null" {
-		inputJSON = string(p.ToolCall.RawInput)
+	tr := t.tools[tc.ToolCallID]
+	if tr == nil {
+		tr = &acpToolTracker{startedAt: time.Now(), name: tc.Name, kind: tc.Kind, title: tc.Title, inputJSON: input}
+		t.tools[tc.ToolCallID] = tr
 	}
-	meta := ClassifyTool(toolName, inputJSON)
-	kindLow := strings.ToLower(strings.TrimSpace(p.ToolCall.Kind))
-	isReadOnly := meta.ReadOnly || kindLow == "read" || kindLow == "search" || kindLow == "fetch"
-
-	// Fast path 1: Read-only tools are always safe to allow immediately.
-	if isReadOnly {
-		if optID := pickACPOption(p.Options, true, false); optID != "" {
-			return acpSelectedOutcome(optID)
+	if tr.done {
+		t.mu.Unlock()
+		return acpCancelledOutcome()
+	}
+	tr.permissionSeen = true
+	if tc.Name == "" {
+		tc.Name = tr.name
+	}
+	if tc.Title == "" {
+		tc.Title = tr.title
+	}
+	if tc.Kind == "" || tr.kind == "execute" {
+		tc.Kind = tr.kind
+	}
+	input = mergeACPInput(tr.inputJSON, input)
+	if tr.cancelPermission != nil {
+		if input != tr.inputJSON {
+			tr.cancelPermission()
 		}
+		t.mu.Unlock()
+		return acpCancelledOutcome()
 	}
-
-	// Fast path 2: Auto / Bypass policies auto-approve in Agent mode.
-	if (t.approval == ApprovalAuto || t.approval == ApprovalBypass) && t.mode != ModePlan && t.mode != ModeAsk {
-		if optID := pickACPOption(p.Options, true, true); optID != "" {
-			return acpSelectedOutcome(optID)
+	tr.inputJSON = input
+	t.mu.Unlock()
+	name := tc.Name
+	if name == "" {
+		name = tc.Title
+	}
+	if name == "" {
+		name = tc.Kind
+	}
+	kind := strings.ToLower(strings.TrimSpace(tc.Kind))
+	pending := t.request.nativeApproval(t.provider, name, kind, input, tc.Title)
+	pending.SessionID = t.sessionID
+	choose := func(allow, always bool) map[string]any {
+		if id := pickACPOption(p.Options, allow, always); id != "" {
+			return acpSelectedOutcome(id)
 		}
+		return acpCancelledOutcome()
 	}
-
-	// Fast path 3: Read-only modes (Plan/Ask) and dontAsk policy auto-deny mutating
-	// tool requests without consulting prior Agent-mode session grants.
+	// Permission titles are untrusted. In particular, do not treat an
+	// executable input as a read just because a provider labelled it so.
+	readOnly := pending.Command == nil && kind != "execute" && kind != "edit" && kind != "delete" &&
+		(ClassifyTool(tc.Name, input).ReadOnly || tc.Name == "" && (kind == "read" || kind == "search" || kind == "fetch"))
+	if readOnly {
+		return choose(true, false)
+	}
 	if t.approval == ApprovalReadOnly || t.mode == ModePlan || t.mode == ModeAsk {
-		if optID := pickACPOption(p.Options, false, false); optID != "" {
-			return acpSelectedOutcome(optID)
-		}
-		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
+		return choose(false, false)
 	}
-
-	// Interactive approval via Gode's Sticky Approval Card (fail-closed if broker missing).
-	if t.broker == nil {
-		if optID := pickACPOption(p.Options, false, false); optID != "" {
-			return acpSelectedOutcome(optID)
-		}
-		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
+	if t.approval == ApprovalBypass || t.approval == ApprovalAuto && !pending.Command.needsReview() {
+		return choose(true, true)
 	}
-
-	waitCtx := t.ctx
-	if waitCtx == nil {
-		waitCtx = reqCtx
+	if t.broker == nil || pickACPOption(p.Options, true, false) == "" {
+		return choose(false, false)
 	}
-	target := meta.Target
-	if target == "" {
-		target = p.ToolCall.Title
+	// A tool may be withdrawn while its permission card is displayed.
+	// Register under the same lock as tool completion and reject duplicates.
+	t.mu.Lock()
+	if tr.done || tr.cancelPermission != nil || tr.inputJSON != input {
+		t.mu.Unlock()
+		return acpCancelledOutcome()
 	}
-	if target == "" {
-		target = toolName
+	waitCtx, cancel := context.WithCancel(reqCtx)
+	tr.cancelPermission = cancel
+	t.mu.Unlock()
+	defer func() {
+		cancel()
+		t.mu.Lock()
+		tr.cancelPermission = nil
+		t.mu.Unlock()
+	}()
+	if t.ctx != nil {
+		stop := context.AfterFunc(t.ctx, cancel)
+		defer stop()
 	}
-	cat := "tool"
-	switch kindLow {
-	case "edit", "delete":
-		cat = "edit"
-	case "execute":
-		cat = "exec"
-	default:
-		if strings.Contains(strings.ToLower(toolName), "bash") || strings.Contains(strings.ToLower(toolName), "command") || strings.Contains(strings.ToLower(toolName), "terminal") {
-			cat = "exec"
-		}
-	}
-	reason := "ACP Agent 请求执行此操作"
-	if t.mode == ModePlan || t.mode == ModeAsk {
-		reason = "当前为只读模式，ACP Agent 请求执行变更操作"
-	}
-
-	dec, err := t.broker.RequestDecision(waitCtx, PendingApproval{
-		SessionID: t.sessionID,
-		ToolName:  meta.CanonicalName,
-		Category:  cat,
-		Verb:      meta.Verb,
-		Target:    target,
-		Reason:    reason,
-		InputJSON: inputJSON,
-		Preview:   truncateApprovalPreview(inputJSON),
-	})
-	if waitCtx.Err() != nil {
-		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
+	dec, err := t.broker.RequestDecision(waitCtx, pending)
+	if waitCtx.Err() != nil || t.ctx != nil && t.ctx.Err() != nil {
+		return acpCancelledOutcome()
 	}
 	if err != nil || dec == DecisionDeny {
-		if optID := pickACPOption(p.Options, false, false); optID != "" {
-			return acpSelectedOutcome(optID)
-		}
-		return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
+		return choose(false, false)
 	}
-	allowAlways := dec == DecisionAllowSession
-	if optID := pickACPOption(p.Options, true, allowAlways); optID != "" {
-		return acpSelectedOutcome(optID)
-	}
+	return choose(true, dec == DecisionAllowSession)
+}
+
+func acpCancelledOutcome() map[string]any {
 	return map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}
 }
 
@@ -1520,36 +1596,17 @@ func pickACPOption(opts []acpPermissionOption, allow, preferAlways bool) string 
 		}
 		return ""
 	}
-	if allow {
-		if preferAlways {
-			if id := findKind("allow_always"); id != "" {
-				return id
-			}
-			if id := findKind("allow_once"); id != "" {
-				return id
-			}
-		} else {
-			if id := findKind("allow_once"); id != "" {
-				return id
-			}
-			if id := findKind("allow_always"); id != "" {
-				return id
-			}
+	if !allow {
+		return findKind("reject_once")
+	}
+	if preferAlways {
+		if id := findKind("allow_always"); id != "" {
+			return id
 		}
-		for _, o := range opts {
-			if !strings.HasPrefix(strings.ToLower(o.Kind), "reject") && o.OptionID != "" {
-				return o.OptionID
-			}
-		}
-		return ""
 	}
-	if id := findKind("reject_once"); id != "" {
-		return id
-	}
-	if id := findKind("reject_always"); id != "" {
-		return id
-	}
-	return ""
+	// Never turn a one-time decision into a permanent grant or select an
+	// option with unknown semantics.
+	return findKind("allow_once")
 }
 
 func truncateApprovalPreview(s string) string {
@@ -1624,10 +1681,10 @@ type acpRPCResult struct {
 }
 
 type acpStdioClient struct {
-	cmd       *exec.Cmd
-	stdin     io.WriteCloser
-	onNotify  func(method string, params json.RawMessage)
-	onRequest func(ctx context.Context, method string, params json.RawMessage) (any, *acpRPCError)
+	cmd         *exec.Cmd
+	stdin       io.WriteCloser
+	onNotify    func(method string, params json.RawMessage)
+	bindRequest func() acpRequestHandler
 
 	writeMu sync.Mutex
 	mu      sync.Mutex
@@ -1647,7 +1704,7 @@ func startACPStdioClient(
 	extraEnv map[string]string,
 	workDir string,
 	onNotify func(string, json.RawMessage),
-	onRequest func(context.Context, string, json.RawMessage) (any, *acpRPCError),
+	bindRequest func() acpRequestHandler,
 ) (*acpStdioClient, error) {
 	cmd := exec.Command(binPath, args...)
 	if strings.TrimSpace(workDir) != "" {
@@ -1681,16 +1738,16 @@ func startACPStdioClient(
 
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &acpStdioClient{
-		cmd:       cmd,
-		stdin:     stdin,
-		onNotify:  onNotify,
-		onRequest: onRequest,
-		pending:   make(map[int64]chan acpRPCResult),
-		closeCh:   make(chan struct{}),
-		doneCh:    make(chan struct{}),
-		stderr:    stderrBuf,
-		ctx:       ctx,
-		cancel:    cancel,
+		cmd:         cmd,
+		stdin:       stdin,
+		onNotify:    onNotify,
+		bindRequest: bindRequest,
+		pending:     make(map[int64]chan acpRPCResult),
+		closeCh:     make(chan struct{}),
+		doneCh:      make(chan struct{}),
+		stderr:      stderrBuf,
+		ctx:         ctx,
+		cancel:      cancel,
 	}
 
 	go c.readLoop(stdout)
@@ -1808,13 +1865,17 @@ func (c *acpStdioClient) dispatchLine(line []byte) {
 	if msg.Method != "" && hasID {
 		idCopy := append(json.RawMessage(nil), msg.ID...)
 		paramsCopy := append(json.RawMessage(nil), msg.Params...)
+		var handle acpRequestHandler
+		if c.bindRequest != nil {
+			handle = c.bindRequest()
+		}
 		go func() {
 			var (
 				res    any
 				rpcErr *acpRPCError
 			)
-			if c.onRequest != nil {
-				res, rpcErr = c.onRequest(c.ctx, msg.Method, paramsCopy)
+			if handle != nil {
+				res, rpcErr = handle(c.ctx, msg.Method, paramsCopy)
 			} else {
 				rpcErr = &acpRPCError{Code: -32601, Message: "method not found"}
 			}

@@ -67,6 +67,7 @@ type aiUIState struct {
 	fileDialog       attachmentDialog
 	images           chatImageState
 	terminalCommand  *chatTerminalCommand
+	commands         commandApprovalUI
 	voice            *chatVoice
 	voiceRunner      voice.Runner
 	focusComposerEnd bool
@@ -201,6 +202,7 @@ func (a *App) initAI() {
 			a.postUI(func() {
 				a.ai.sessionsDirty.Store(true)
 				a.notifyScheduleApproval()
+				a.notifyCommandApproval()
 			})
 		})
 	})
@@ -227,6 +229,7 @@ func (a *App) resetAIForWorkspaceSwitch() {
 	a.ai.images.thumbs = nil
 	a.ai.images.full = nil
 	a.ai.terminalCommand = nil
+	a.ai.commands = commandApprovalUI{}
 	a.ai.renamingID = ""
 	a.ai.focusComposerEnd = false
 	a.ai.contextLoad = nil
@@ -670,6 +673,7 @@ func (a *App) newAIDraftSession() *ai.Session {
 	mode := ai.AgentMode(a.cfg.AI.EffectiveMode())
 	approval := a.defaultAIApproval()
 	scope := ""
+	follow := false
 	effort, tier := "", ""
 	if cur := a.currentAISessionSnapshot(); cur != nil {
 		if cur.BackendID != "" {
@@ -686,10 +690,12 @@ func (a *App) newAIDraftSession() *ai.Session {
 			approval = cur.Approval
 		}
 		scope = cur.ScopeRoot
+		follow = cur.FollowActiveFile
 		effort, tier = cur.Effort, cur.ServiceTier
 	}
 	s := ai.NewDraftSession(a.eng.RootDir(), bID, bKind, model, mode, approval)
 	s.ScopeRoot = scope
+	s.FollowActiveFile = follow
 	s.Effort, s.ServiceTier = effort, tier
 	a.ai.mgr.PutSession(s)
 	a.selectAIConversation(s.ID)
@@ -1133,6 +1139,11 @@ func (a *App) sendRawAIPrompt(sess *ai.Session, prompt string) {
 	if prompt == "" {
 		return
 	}
+	if sess.ScopeRoot != "" && !sess.FollowActiveFile && a.eng != nil && !slices.ContainsFunc(a.eng.WorkspaceRoots(), func(root engine.WorkspaceRoot) bool { return root.Name == sess.ScopeRoot }) {
+		a.statusMsg = fmt.Sprintf(a.tr("项目 %s 已从工作区移除，请重新选择 AI 范围。", "Project %s was removed. Select a new AI scope."), sess.ScopeRoot)
+		a.notifyToast(a.tr("AI 范围已失效", "AI scope unavailable"), a.statusMsg, "warning")
+		return
+	}
 	// Block new sends while a Sticky Approval Card or AskUserQuestion Card is waiting for user decision.
 	if a.ai.mgr.PendingApproval(sess.ID) != nil || a.ai.mgr.PendingQuestion(sess.ID) != nil {
 		a.statusMsg = a.tr("请先处理 AI 面板中待确认的操作或问题", "Resolve pending AI approval or question first")
@@ -1202,7 +1213,7 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 	// A complete command may be pasted without ever opening the palette.
 	// Retry a cache miss once so a newly created skill takes effect immediately.
 	find := func() *ai.SlashCommand {
-		all := a.refreshAISlashCommands(sess.ScopeRoot)
+		all := a.refreshAISlashCommands(a.aiEffectiveScope(*sess))
 		for i := range all {
 			cmd := &all[i]
 			if strings.EqualFold(cmd.Name, cmdName) || slices.ContainsFunc(cmd.Aliases, func(alias string) bool { return strings.EqualFold(alias, cmdName) }) {
@@ -2073,6 +2084,7 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 	queuedItems := a.ai.mgr.QueuedPrompts(sess.ID)
 	pending := a.ai.mgr.PendingApproval(sess.ID)
 	pendingQ := a.ai.mgr.PendingQuestion(sess.ID)
+	failure := a.latestCommandFailure(sess)
 	backend := a.ai.mgr.Backend(sess.BackendID)
 	if sess.BackendKind == ai.BackendClaudeCLI {
 		a.probeClaudeCLIAsync(false)
@@ -2086,22 +2098,22 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 	reviews := a.eng.AgentEditedReviews()
 	var suggestions []ai.FollowUpSuggestion
 	var generatingSuggestions bool
-	if !running && pending == nil && pendingQ == nil && a.ai.input == "" && len(a.ai.attachments) == 0 &&
+	if !running && failure == nil && pending == nil && pendingQ == nil && a.ai.input == "" && len(a.ai.attachments) == 0 &&
 		a.ai.filePick == nil && a.ai.voice == nil && a.ai.contextLoad == nil && a.ai.renamingID == "" {
 		suggestions, generatingSuggestions = a.aiFollowUpSuggestions(sess, reviews)
 	}
 
 	// Scoped shortcuts for Sticky Approval Card / Question Card when visible!
-	if a.ai.renamingID != "" || a.ai.images.full != nil {
+	if a.hasBlockingModal() || pending != nil && a.ai.popover != "" {
 		// Modal controls own Enter and Escape.
 	} else if a.ai.voice != nil && c.Shortcut(0, ui.KeyEscape) {
 		a.cancelVoice()
 	} else if pending != nil {
-		if c.Shortcut(ui.Cmd, ui.KeyEnter) {
-			a.ai.mgr.ResolveApproval(sess.ID, ai.DecisionAllowOnce)
+		if c.Shortcut(ui.Cmd, ui.KeyEnter) && (pending.Command == nil || pending.Command.Complete()) {
+			a.ai.mgr.ResolveApprovalRequest(pending, ai.DecisionAllowOnce)
 		}
 		if c.Shortcut(0, ui.KeyEscape) {
-			a.ai.mgr.ResolveApproval(sess.ID, ai.DecisionDeny)
+			a.ai.mgr.ResolveApprovalRequest(pending, ai.DecisionDeny)
 		}
 	} else if pendingQ != nil {
 		if c.Shortcut(0, ui.KeyEscape) {
@@ -2129,6 +2141,8 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 			// 3. Sticky Pending Approval Card (pinned above Review Tray & Composer!)
 			if pending != nil {
 				a.aiStickyApprovalCard(c, p, pending)
+			} else if pendingQ == nil && failure != nil {
+				a.aiCommandFailure(c, p, sess, failure, running)
 			}
 
 			// 4. Interactive AskUserQuestion Card (pinned above Composer!)
@@ -2931,11 +2945,15 @@ func (a *App) aiSideEffectToolCard(c *ui.Context, p theme.Palette, key string, t
 // aiStickyApprovalCard pins high-impact tool confirmations directly above the
 // Review Tray & Composer (NEVER scrolls out of view; supports ⌘↵ / Esc).
 func (a *App) aiStickyApprovalCard(c *ui.Context, p theme.Palette, req *ai.PendingApproval) {
+	if req.Command != nil {
+		a.aiCommandRequest(c, p, req)
+		return
+	}
 	verb, reason := req.Verb, req.Reason
 	if UILocale() == "en" && req.ReasonEN != "" {
 		verb, reason = req.ToolName, req.ReasonEN
 	}
-	ui.Column(c.Key("ai-sticky-approval")).FillWidth().Padding(9, 10).Gap(6).
+	ui.Column(c.Key("ai-sticky-approval-"+req.ID)).FillWidth().Padding(9, 10).Gap(6).
 		Background(p.Warning.Alpha(0.11)).BorderWidth(1.5, 0, 0, 0).BorderColor(p.Warning).Children(func() {
 		ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
 			theme.DrawIcon(c, theme.IconAlert, 13, p.Warning)
@@ -2968,7 +2986,7 @@ func (a *App) aiStickyApprovalCard(c *ui.Context, p theme.Palette, req *ai.Pendi
 				ui.Text(c, a.tr("拒绝 (Esc)", "Deny (Esc)")).FontSize(11).TextColor(p.TextMuted).SingleLine()
 			})
 			if denyBtn.Clicked() {
-				a.ai.mgr.ResolveApproval(req.SessionID, ai.DecisionDeny)
+				a.ai.mgr.ResolveApprovalRequest(req, ai.DecisionDeny)
 			}
 
 			ui.Box(c).Grow(1)
@@ -2982,7 +3000,7 @@ func (a *App) aiStickyApprovalCard(c *ui.Context, p theme.Palette, req *ai.Pendi
 				ui.Text(c, a.tr("本会话允许", "Allow Session")).FontSize(10.5).TextColor(p.Text).SingleLine()
 			})
 			if sessBtn.Clicked() {
-				a.ai.mgr.ResolveApproval(req.SessionID, ai.DecisionAllowSession)
+				a.ai.mgr.ResolveApprovalRequest(req, ai.DecisionAllowSession)
 			}
 
 			allowBtn := ui.Row(c.Key("ai-appr-allow")).Height(24).Padding(0, 10).Center().
@@ -2995,7 +3013,7 @@ func (a *App) aiStickyApprovalCard(c *ui.Context, p theme.Palette, req *ai.Pendi
 					FontSize(11).Bold().TextColor(p.OnAccent).SingleLine()
 			})
 			if allowBtn.Clicked() {
-				a.ai.mgr.ResolveApproval(req.SessionID, ai.DecisionAllowOnce)
+				a.ai.mgr.ResolveApprovalRequest(req, ai.DecisionAllowOnce)
 			}
 		})
 	})
@@ -3492,7 +3510,7 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 						}
 						// Slash command palette navigation & execution.
 						if a.ai.popover == "slash" && (k.Mods == 0 || (k.Mods == ui.Cmd && k.Key == ui.KeyEnter)) {
-							allCmds := a.refreshAISlashCommands(sess.ScopeRoot)
+							allCmds := a.refreshAISlashCommands(a.aiEffectiveScope(sess))
 							q := strings.TrimPrefix(strings.TrimSpace(cur), "/")
 							filtered := ai.FilterSlashCommands(allCmds, q)
 							if len(filtered) > 0 {
@@ -3651,19 +3669,17 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 				}
 
 				// Multi-root Scope selector (only when multi-root workspace is active!)
-				if a.eng != nil && a.eng.IsMultiRoot() {
-					scopeLabel := a.tr("全部", "All")
-					if sess.ScopeRoot != "" {
-						scopeLabel = sess.ScopeRoot
-					}
+				if a.eng != nil && (a.eng.IsMultiRoot() || sess.ScopeRoot != "" || sess.FollowActiveFile) {
+					scopeLabel := a.aiScopeLabel(sess)
 					scBtn := ui.Row(c.Key("ai-scope-trigger")).Height(22).Padding(0, 5).Gap(3).AlignItems(ui.Center).
-						Radius(5).Background(p.CardBg.Alpha(0.7)).BorderWidth(1).BorderColor(p.Border).Cursor(ui.CursorPointer)
+						Radius(5).Background(p.AIViolet.Alpha(.12)).Cursor(ui.CursorPointer).Tooltip(scopeLabel)
 					if scBtn.Hovered() {
 						scBtn.Background(p.Hover)
 					}
 					scBtn.Children(func() {
-						theme.DrawIcon(c, theme.IconFolder, 9.5, p.TextMuted)
-						ui.Text(c, scopeLabel).FontSize(10).TextColor(p.TextMuted).SingleLine().MaxWidth(72).Ellipsis("…").Tooltip(scopeLabel)
+						theme.DrawIcon(c, theme.IconFolder, 10, p.AIViolet)
+						ui.Text(c, scopeLabel).FontSize(10.5).TextColor(p.AIViolet).SingleLine().MinWidth(0).MaxWidth(min(178, a.ai.width*.37)).Ellipsis("…")
+						theme.DrawIcon(c, theme.IconChevD, 8, p.AIViolet)
 					})
 					if scBtn.Clicked() {
 						if a.ai.popover == "scope" {
@@ -4791,7 +4807,7 @@ func (a *App) aiSessionSettingsPopover(c *ui.Context, p theme.Palette, sess ai.S
 }
 
 func (a *App) aiSlashPopover(c *ui.Context, p theme.Palette, sess ai.Session) {
-	allCmds := a.refreshAISlashCommands(sess.ScopeRoot)
+	allCmds := a.refreshAISlashCommands(a.aiEffectiveScope(sess))
 	q := ""
 	if strings.HasPrefix(a.ai.input, "/") {
 		q = strings.TrimPrefix(strings.TrimSpace(a.ai.input), "/")
@@ -4988,20 +5004,40 @@ func (a *App) aiAtContextPopover(c *ui.Context, p theme.Palette) {
 	})
 }
 
+func (a *App) aiEffectiveScope(sess ai.Session) string {
+	if sess.FollowActiveFile && a.eng != nil && a.eng.IsMultiRoot() {
+		return a.projectName(a.activeProjectRoot())
+	}
+	return sess.ScopeRoot
+}
+
+func (a *App) aiScopeLabel(sess ai.Session) string {
+	scope := a.aiEffectiveScope(sess)
+	if scope == "" {
+		scope = a.tr("全部项目", "All projects")
+	} else if sess.FollowActiveFile {
+		return a.tr("跟随文件 · ", "Follow file · ") + scope
+	}
+	return a.tr("AI 范围 · ", "AI scope · ") + scope
+}
+
 func (a *App) aiScopePopover(c *ui.Context, p theme.Palette, sess ai.Session) {
 	ui.Box(c.Key("ai-scope-backdrop")).Absolute().Fill().Children(func() {
 		dim := ui.Box(c.Key("ai-scope-dismiss")).Absolute().Fill().Background(ui.RGBA(0, 0, 0, 0.12))
 		if dim.Clicked() {
 			a.ai.popover = ""
 		}
-		ui.Column(c.Key("ai-scope-pop")).Absolute().Bottom(42).Left(8).Width(220).
+		ui.Column(c.Key("ai-scope-pop")).Absolute().Bottom(42).Left(8).Width(258).
 			Radius(theme.RadiusPopup).Material(glass.Glass{Tint: p.PopupBg.Alpha(0.96), Clarity: 0.25}).
 			BorderWidth(1).BorderColor(p.PopupBorder).Shadow(0, 8, 22, 0, ui.RGBA(0, 0, 0, 0.24)).Padding(6).Gap(2).Children(func() {
-			ui.Text(c, a.tr("限定多根目录作用域", "MULTI-ROOT SCOPE")).FontSize(10).Bold().TextColor(p.TextDim).Padding(2, 6)
-			opt := func(alias, label string) {
-				active := sess.ScopeRoot == alias
-				r := ui.Row(c.Key("ai-sc-"+alias)).FillWidth().Height(24).Padding(0, 8).Gap(6).
+			ui.Text(c, a.tr("AI 对话范围", "AI conversation scope")).FontSize(11).Bold().TextColor(p.Text).Padding(2, 6)
+			opt := func(alias, label string, follow bool) {
+				active := sess.FollowActiveFile == follow && (follow || sess.ScopeRoot == alias)
+				r := ui.Row(c.Key(fmt.Sprintf("ai-sc-%t-%s", follow, alias))).FillWidth().Height(26).Padding(0, 8).Gap(6).
 					AlignItems(ui.Center).Radius(4).Cursor(ui.CursorPointer)
+				if follow {
+					r.Label(a.tr("AI 跟随当前文件", "AI follows current file"))
+				}
 				if active {
 					r.Background(p.AIViolet.Alpha(0.14))
 				} else if r.Hovered() {
@@ -5009,7 +5045,7 @@ func (a *App) aiScopePopover(c *ui.Context, p theme.Palette, sess ai.Session) {
 				}
 				r.Children(func() {
 					theme.DrawIcon(c, theme.IconFolder, 11, p.TextMuted)
-					ui.Text(c, label).FontSize(11).TextColor(p.Text).Grow(1).SingleLine()
+					ui.Text(c, label).FontSize(11).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Tooltip(label)
 					if active {
 						theme.DrawIcon(c, theme.IconCheck, 10.5, p.AIViolet)
 					}
@@ -5017,14 +5053,22 @@ func (a *App) aiScopePopover(c *ui.Context, p theme.Palette, sess ai.Session) {
 				if r.Clicked() {
 					a.ai.mgr.UpdateSession(sess.ID, func(s *ai.Session) {
 						s.ScopeRoot = alias
+						s.FollowActiveFile = follow
 					})
 					a.ai.popover = ""
 				}
 			}
-			opt("", a.tr("全部挂载根目录", "All Mounted Roots"))
-			for _, rt := range a.eng.WorkspaceRoots() {
-				opt(rt.Name, rt.Name)
-			}
+			opt("", a.tr("全部项目", "All projects"), false)
+			opt("", a.tr("跟随当前文件 · ", "Follow current file · ")+a.projectName(a.activeProjectRoot()), true)
+			ui.Scroll(c.Key("ai-scope-projects")).FillWidth().MaxHeight(156).Children(func() {
+				ui.Column(c).FillWidth().Children(func() {
+					for _, rt := range a.eng.WorkspaceRoots() {
+						opt(rt.Name, rt.Name, false)
+					}
+				})
+			})
+			ui.Text(c, a.tr("下轮对话优先参考所选项目。命令权限单独确认。", "Prioritize this project on the next turn. Command permissions are separate.")).
+				FillWidth().Wrap().FontSize(10.5).TextColor(p.TextMuted).Padding(4, 6)
 		})
 	})
 }
@@ -5130,7 +5174,7 @@ func (a *App) aiContextPopover(c *ui.Context, p theme.Palette, sess ai.Session, 
 				})
 
 				// 2. Auto-loaded project rules (AGENTS.md / CLAUDE.md)
-				rules := a.projectRuleFiles(sess.ScopeRoot)
+				rules := a.projectRuleFiles(a.aiEffectiveScope(sess))
 				if len(rules) > 0 {
 					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 						theme.DrawIcon(c, theme.IconInfo, 11, p.TextMuted)
@@ -5142,7 +5186,7 @@ func (a *App) aiContextPopover(c *ui.Context, p theme.Palette, sess ai.Session, 
 				}
 
 				var skills []string
-				for _, cmd := range a.refreshAISlashCommands(sess.ScopeRoot) {
+				for _, cmd := range a.refreshAISlashCommands(a.aiEffectiveScope(sess)) {
 					if cmd.Source == "skill" {
 						skills = append(skills, "/"+cmd.Name)
 					}

@@ -143,6 +143,7 @@ func (m *Manager) ContinueScheduledRun(src Session, run ScheduledRun, opts Sched
 	cp.ID = NewSessionID()
 	cp.WorkspaceRoot = wsRoot
 	cp.ScopeRoot = ""
+	cp.FollowActiveFile = false
 	cp.CreatedAt = now
 	cp.UpdatedAt = now
 	cp.Pinned = false

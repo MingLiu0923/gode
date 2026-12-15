@@ -110,10 +110,7 @@ func (a *App) aiEditReviewBanner(c *ui.Context, p theme.Palette, tab *editorTab)
 			revertLbl = "撤销"
 		}
 		if wincPillBtn(c, p, "ai-rev-diff", diffLbl, false) {
-			a.page = 1
-			if a.gitStatus.IsRepo {
-				a.loadGitDiff(filepath.ToSlash(tab.doc.RelPath), false)
-			}
+			a.reviewWorkspaceFile(tab.doc.AbsPath)
 		}
 		if wincPillBtn(c, p, "ai-rev-accept", acceptLbl, true) {
 			a.eng.ClearAgentEdited(tab.doc.AbsPath)
@@ -168,13 +165,7 @@ func (a *App) aiReviewModal(c *ui.Context, p theme.Palette) {
 							theme.DrawFileIcon(c, filepath.Base(rel), p)
 							ui.Text(c, rel).FontSize(12).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 							if wincPillBtn(c, p, fmt.Sprintf("airev-diff-%d", i), "差异", false) {
-								a.openFileTab(fAbs)
-								a.page = 1
-								repoDir, localRel := a.gitRepoPathFor(fAbs)
-								a.setActiveGitRoot(repoDir)
-								if a.gitStatus.IsRepo {
-									a.loadGitDiff(localRel, false)
-								}
+								a.reviewWorkspaceFile(fAbs)
 								a.aiReviewOpen = false
 							}
 							if wincPillBtn(c, p, fmt.Sprintf("airev-acc-%d", i), "接受", false) {
@@ -480,6 +471,7 @@ func (a *App) openCommandPalette() {
 }
 
 func (a *App) buildPaletteCommands() []paletteCommand {
+	targetRepo := a.gitRepo
 	tab := a.currentTab()
 	cmds := []paletteCommand{
 		{
@@ -595,9 +587,10 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 			ID: "toggle-diff", Category: "Git", Title: "切换代码 / 并排贝塞尔 Diff 视图",
 			Shortcut: a.shortcutHint(keymap.ActionToggleDiff),
 			Run: func() {
-				a.page = 1 - a.page
-				if a.page == 1 && tab != nil && a.gitStatus.IsRepo {
-					a.loadGitDiff(filepath.ToSlash(tab.doc.RelPath), false)
+				if a.page == 1 {
+					a.page = 0
+				} else if tab != nil {
+					a.reviewWorkspaceFile(tab.doc.AbsPath)
 				}
 			},
 		},
@@ -665,7 +658,7 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 			Shortcut: "",
 			Run: func() {
 				if a.gitStatus.IsRepo {
-					a.runGitOp("Git Fetch", func(ctx context.Context) error { return a.gitRepo.Fetch(ctx) })
+					a.runGitOp("Git Fetch", func(ctx context.Context) error { return targetRepo.Fetch(ctx) })
 				}
 			},
 		},

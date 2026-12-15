@@ -1435,6 +1435,7 @@ func (a *App) projectSwitcherButton(c *ui.Context, p theme.Palette, maxW float32
 	mono := projectMonogram(projName)
 	projTip := a.eng.RootDir()
 	if len(wsRoots) > 1 {
+		projName = a.tr("工作区", "Workspace")
 		names := make([]string, 0, len(wsRoots))
 		for _, r := range wsRoots {
 			names = append(names, r.Name)
@@ -1459,13 +1460,17 @@ func (a *App) projectSwitcherButton(c *ui.Context, p theme.Palette, maxW float32
 	}
 	projBtn.Children(func() {
 		// Winc circular 20x20 project monogram avatar (e.g. `HA harbor ⌄`)
-		ui.Row(c).Width(20).Height(20).Shrink(0).Center().Radius(10).Background(badgeBg).Children(func() {
-			ui.Text(c, mono).FontSize(9).Bold().TextColor(badgeFg).SingleLine()
-		})
+		if len(wsRoots) > 1 {
+			theme.DrawIcon(c, theme.IconFolder, 14, p.Accent)
+		} else {
+			ui.Row(c).Width(20).Height(20).Shrink(0).Center().Radius(10).Background(badgeBg).Children(func() {
+				ui.Text(c, mono).FontSize(9).Bold().TextColor(badgeFg).SingleLine()
+			})
+		}
 		ui.Text(c, projName).FontSize(12.5).Bold().TextColor(p.Text).MinWidth(0).SingleLine().Ellipsis("…")
 		if len(wsRoots) > 1 {
 			ui.Row(c).Height(16).Padding(0, 4).Shrink(0).Center().Radius(8).Background(p.Accent.Alpha(0.16)).Children(func() {
-				ui.Textf(c, "+%d", len(wsRoots)-1).FontSize(9.5).Bold().TextColor(p.Accent).SingleLine()
+				ui.Textf(c, a.tr("%d 个项目", "%d projects"), len(wsRoots)).FontSize(10.5).Bold().TextColor(p.Accent).SingleLine()
 			})
 		}
 		theme.DrawIcon(c, theme.IconChevD, 11, p.TextDim)
@@ -2135,7 +2140,9 @@ func (a *App) renderTreeDirRow(c *ui.Context, p theme.Palette, n *treeNode, dept
 		nameCol := a.treeGitColor(p, n.gitCode, n.ignored)
 		if n.isWorkspaceRoot {
 			ui.Text(c, n.name).FontSize(12.5).Bold().TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-			if st, ok := a.gitStatusByRoot[filepath.Clean(n.workspaceRootDir)]; ok && st.IsRepo && st.Branch != "" {
+			if a.sidebarWidth < 260 && n.isPrimaryRoot {
+				ui.Text(c, a.tr("主目录", "Primary")).FontSize(10).TextColor(p.TextMuted).SingleLine()
+			} else if st, ok := a.gitStatusByRoot[filepath.Clean(n.workspaceRootDir)]; a.sidebarWidth >= 260 && ok && st.IsRepo && st.Branch != "" {
 				ui.Text(c, st.Branch).FontSize(10).TextColor(p.TextDim).MaxWidth(72).SingleLine().Ellipsis("…")
 			}
 		} else if len(n.segments) > 1 {
@@ -2194,7 +2201,7 @@ func (a *App) renderTreeDirRow(c *ui.Context, p theme.Palette, n *treeNode, dept
 		} else {
 			if st, ok := a.gitStatusByRoot[filepath.Clean(absDir)]; ok && st.IsRepo {
 				if m.Item(a.tr("在 Git 面板查看此仓库", "Inspect Repo in Git Sidebar")).Chosen() {
-					a.setActiveGitRoot(absDir)
+					a.chooseGitRoot(absDir)
 					a.focusSidebar(sidebarGit)
 				}
 			}
@@ -2377,15 +2384,7 @@ func (a *App) renderTreeFileRow(c *ui.Context, p theme.Palette, n *treeNode, dep
 		}
 		m.Separator()
 		if m.Item("审阅文件 Diff").Chosen() {
-			a.openFileTab(n.entry.AbsPath)
-			repoRoot, localRel := a.gitRepoPathFor(n.entry.AbsPath)
-			if filepath.Clean(a.activeGitRootDir()) != filepath.Clean(repoRoot) {
-				a.setActiveGitRoot(repoRoot)
-			}
-			a.page = 1
-			if a.gitStatus.IsRepo {
-				a.loadGitDiff(localRel, false)
-			}
+			a.reviewWorkspaceFile(n.entry.AbsPath)
 		}
 		repoRoot, localRel := a.gitRepoPathFor(n.entry.AbsPath)
 		fileHasGit := a.gitStatus.IsRepo
@@ -2394,10 +2393,7 @@ func (a *App) renderTreeFileRow(c *ui.Context, p theme.Palette, n *treeNode, dep
 		}
 		if fileHasGit {
 			if m.Item(a.tr("查看提交历史", "View File History")).Chosen() {
-				if filepath.Clean(a.activeGitRootDir()) != filepath.Clean(repoRoot) {
-					a.setActiveGitRoot(repoRoot)
-				}
-				a.openFileHistory(localRel)
+				a.openFileHistory(n.entry.AbsPath)
 			}
 		}
 		if filepath.Ext(n.name) == ".go" {

@@ -43,6 +43,7 @@ type WorkspaceSession struct {
 	SidebarPins           []PluginShortcut     `json:"sidebar_pins"`
 	RecentPluginTools     []PluginShortcut     `json:"recent_plugin_tools,omitempty"`
 	ExtraRoots            []string             `json:"extra_roots,omitempty"`
+	PinnedGitRoot         string               `json:"pinned_git_root,omitempty"`
 	OpenFiles             []string             `json:"open_files,omitempty"`
 	RecentFiles           []string             `json:"recent_files,omitempty"`
 	ActiveFile            string               `json:"active_file,omitempty"`

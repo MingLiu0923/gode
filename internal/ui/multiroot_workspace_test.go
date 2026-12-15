@@ -102,8 +102,8 @@ func TestMultiRootWorkspaceAttachSplitGitAndDetach(t *testing.T) {
 	if !app.eng.IsMultiRoot() {
 		t.Fatalf("expected multi-root mode after addFolderToWorkspace")
 	}
-	if !tt.HasText("proj-a") || !tt.HasText("proj-b") || !tt.HasText("+1") {
-		t.Fatalf("expected sidebar header +1 and both project roots rendered; texts=%q", tt.Texts())
+	if !tt.HasText("proj-a") || !tt.HasText("proj-b") || !tt.HasText("2 个项目") || !tt.HasText("工作区") {
+		t.Fatalf("expected workspace count and both projects; texts=%q", tt.Texts())
 	}
 
 	// Open main.go from proj-a in primary pane and main.go from proj-b in right split pane.
@@ -179,7 +179,7 @@ func TestMultiRootWorkspaceAttachSplitGitAndDetach(t *testing.T) {
 	// Project Picker modal shows attached roots & Add Folder action.
 	app.openProjectPicker()
 	tt.Frame()
-	if !tt.HasText("当前窗口已挂载 (2 个项目)") || !tt.HasText("+ 添加目录") || !tt.HasText("主目录") {
+	if !tt.HasText("切换到项目 proj-a") || !tt.HasText("切换到项目 proj-b") || !tt.HasText("+ 添加目录") || !tt.HasText("主目录") {
 		t.Fatalf("expected multi-root sections in Project Picker modal, texts=%q", tt.Texts())
 	}
 	app.projectPickerOpen = false

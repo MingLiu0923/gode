@@ -315,6 +315,7 @@ func (a *App) worktreeTooltip(w git.WorktreeInfo) string {
 }
 
 func (a *App) worktreeContextMenu(c *ui.Context, m *ui.Menu, w git.WorktreeInfo, isCur, closePicker bool) {
+	targetRepo := a.gitRepo
 	done := func() {
 		if closePicker {
 			a.branchPickerOpen = false
@@ -351,7 +352,7 @@ func (a *App) worktreeContextMenu(c *ui.Context, m *ui.Menu, w git.WorktreeInfo,
 		if m.Item(a.tr("解锁工作树 (Unlock)", "Unlock Worktree")).Disabled(wt.Main).Chosen() {
 			done()
 			a.runGitOp(a.tr("解锁工作树 ", "Unlock Worktree ")+wt.Name, func(ctx context.Context) error {
-				return a.gitRepo.UnlockWorktree(ctx, wt.Path)
+				return targetRepo.UnlockWorktree(ctx, wt.Path)
 			})
 		}
 	} else {
@@ -367,7 +368,7 @@ func (a *App) worktreeContextMenu(c *ui.Context, m *ui.Menu, w git.WorktreeInfo,
 	if m.Item(a.tr("清理无效工作树 (Prune)", "Prune Worktrees")).Chosen() {
 		done()
 		a.runGitOp(a.tr("清理无效工作树", "Prune Worktrees"), func(ctx context.Context) error {
-			return a.gitRepo.PruneWorktrees(ctx)
+			return targetRepo.PruneWorktrees(ctx)
 		})
 	}
 	m.Separator()
@@ -421,32 +422,39 @@ func (a *App) checkoutBranch(target string, isRemote bool) {
 	if target == "" || a.gitRepo == nil {
 		return
 	}
-	if isRemote {
-		_, localName, ok := git.SplitRemoteBranch(target)
-		label := a.tr("检出远程分支 ", "Checkout ") + target
-		if ok {
-			label = a.tr("检出远程分支 ", "Checkout ") + localName
-			a.expandBranchPrefixFolders(localName)
+	a.confirmGitTarget(a.tr("切换分支", "Checkout"), a.gitStatus.Branch+"  →  "+target, func() {
+		repo := a.gitRepo
+		if isRemote {
+			_, localName, ok := git.SplitRemoteBranch(target)
+			label := a.tr("检出远程分支 ", "Checkout ") + target
+			if ok {
+				label = a.tr("检出远程分支 ", "Checkout ") + localName
+				a.expandBranchPrefixFolders(localName)
+			}
+			a.runGitOp(label, func(ctx context.Context) error {
+				return repo.CheckoutRemote(ctx, target)
+			})
+			return
 		}
-		a.runGitOp(label, func(ctx context.Context) error {
-			return a.gitRepo.CheckoutRemote(ctx, target)
+		a.expandBranchPrefixFolders(target)
+		a.runGitOp(a.tr("切换分支 ", "Checkout ")+target, func(ctx context.Context) error {
+			return repo.Checkout(ctx, target)
 		})
-		return
-	}
-	a.expandBranchPrefixFolders(target)
-	a.runGitOp(a.tr("切换分支 ", "Checkout ")+target, func(ctx context.Context) error {
-		return a.gitRepo.Checkout(ctx, target)
 	})
 }
 
 func (a *App) runGitConflictAwareOp(label string, fn func(ctx context.Context) error) {
+	repo := a.gitRepo
 	a.runGitOp(label, func(ctx context.Context) error {
 		err := fn(ctx)
-		if err != nil && a.gitRepo != nil {
-			st := a.gitRepo.Status(ctx)
+		if err != nil && repo != nil {
+			st := repo.Status(ctx)
 			if len(st.Conflicts) > 0 {
 				if a.win != nil {
 					a.win.Update(func() {
+						if a.gitRepo != repo {
+							return
+						}
 						a.gitStatus = st
 						a.openConflictsDialog()
 					})
@@ -462,13 +470,7 @@ func (a *App) runGitConflictAwareOp(label string, fn func(ctx context.Context) e
 }
 
 func (a *App) mergeBranchIntoCurrent(target string) {
-	target = strings.TrimSpace(target)
-	if target == "" || a.gitRepo == nil {
-		return
-	}
-	a.runGitConflictAwareOp(a.tr("合并 ", "Merge ")+target, func(ctx context.Context) error {
-		return a.gitRepo.Merge(ctx, target)
-	})
+	a.mergeBranchWithOptions(target, false, false)
 }
 
 func (a *App) mergeBranchWithOptions(target string, noFF, squash bool) {
@@ -482,29 +484,37 @@ func (a *App) mergeBranchWithOptions(target string, noFF, squash bool) {
 	} else if noFF {
 		label = a.tr("非快进合并 ", "Merge --no-ff ") + target
 	}
-	a.runGitConflictAwareOp(label, func(ctx context.Context) error {
-		return a.gitRepo.MergeWithOptions(ctx, target, noFF, squash)
+	a.confirmGitTarget(a.tr("合并", "Merge"), label+"  →  "+a.gitStatus.Branch, func() {
+		repo := a.gitRepo
+		a.runGitConflictAwareOp(label, func(ctx context.Context) error {
+			if !noFF && !squash {
+				return repo.Merge(ctx, target)
+			}
+			return repo.MergeWithOptions(ctx, target, noFF, squash)
+		})
 	})
 }
 
 func (a *App) rebaseCurrentOnto(target string) {
+	targetRepo := a.gitRepo
 	target = strings.TrimSpace(target)
 	if target == "" || a.gitRepo == nil {
 		return
 	}
 	a.runGitConflictAwareOp(a.tr("变基到 ", "Rebase onto ")+target, func(ctx context.Context) error {
-		return a.gitRepo.Rebase(ctx, target)
+		return targetRepo.Rebase(ctx, target)
 	})
 }
 
 func (a *App) checkoutAndRebaseBranchOntoCurrent(target string) {
+	targetRepo := a.gitRepo
 	target = strings.TrimSpace(target)
 	onto := strings.TrimSpace(a.gitStatus.Branch)
 	if target == "" || onto == "" || target == onto || a.gitRepo == nil {
 		return
 	}
 	a.runGitConflictAwareOp(fmt.Sprintf(a.tr("检出 %s 并变基到 %s", "Checkout %s & Rebase onto %s"), target, onto), func(ctx context.Context) error {
-		return a.gitRepo.CheckoutAndRebaseOnto(ctx, target, onto)
+		return targetRepo.CheckoutAndRebaseOnto(ctx, target, onto)
 	})
 }
 
@@ -551,6 +561,7 @@ func (a *App) showBranchInGitLog(target string) {
 }
 
 func (a *App) deleteLocalBranch(target string, force bool) {
+	targetRepo := a.gitRepo
 	target = strings.TrimSpace(target)
 	if target == "" || a.gitRepo == nil {
 		return
@@ -572,7 +583,7 @@ func (a *App) deleteLocalBranch(target string, force bool) {
 	}
 	if force {
 		a.runGitOp(a.tr("强制删除分支 ", "Force Delete ")+target, func(ctx context.Context) error {
-			err := a.gitRepo.ForceDeleteBranch(ctx, target)
+			err := targetRepo.ForceDeleteBranch(ctx, target)
 			if err == nil {
 				cleanupFav()
 			}
@@ -616,13 +627,14 @@ func (a *App) deleteLocalBranch(target string, force bool) {
 }
 
 func (a *App) deleteRemoteBranch(remoteRef string) {
+	targetRepo := a.gitRepo
 	remoteRef = strings.TrimSpace(remoteRef)
 	if remoteRef == "" || a.gitRepo == nil {
 		return
 	}
 	repoKey := a.favoriteBranchRepoKey()
 	a.runGitOp(a.tr("删除远程分支 ", "Delete Remote ")+remoteRef, func(ctx context.Context) error {
-		err := a.gitRepo.DeleteRemoteBranch(ctx, remoteRef)
+		err := targetRepo.DeleteRemoteBranch(ctx, remoteRef)
 		if err == nil {
 			fn := func() {
 				if a.cfg.IsFavoriteBranch(repoKey, remoteRef, true) {
@@ -883,6 +895,7 @@ func countPrefixLeaves(node *git.PrefixNode) int {
 //   - Clicking a branch opens its IDEA-style contextual Action Pane instead of switching directly
 //   - Right-clicking any branch opens the full IDEA/Winc Git context menu
 func (a *App) branchPickerModal(c *ui.Context, p theme.Palette) {
+	targetRepo := a.gitRepo
 	if !a.branchPickerOpen {
 		return
 	}
@@ -1177,7 +1190,7 @@ func (a *App) branchPickerModal(c *ui.Context, p theme.Palette) {
 					a.toggleBranchSortMode()
 				}
 				if wincIconBtn(c, p, "bp-fetch-top", theme.IconRefresh, 24, false, false, a.tr("获取远程更新 (Fetch)", "Fetch from Remote")) {
-					a.runGitOp("Git Fetch", func(ctx context.Context) error { return a.gitRepo.Fetch(ctx) })
+					a.runGitOp("Git Fetch", func(ctx context.Context) error { return targetRepo.Fetch(ctx) })
 				}
 				if wincIconBtn(c, p, "bp-close", theme.IconClose, 22, false, false, a.tr("关闭 (Esc)", "Close (Esc)")) {
 					a.branchPickerOpen = false
@@ -1311,7 +1324,7 @@ func (a *App) branchPickerModal(c *ui.Context, p theme.Palette) {
 											if w.Prunable {
 												a.branchPickerOpen = false
 												a.runGitOp(a.tr("清理无效工作树", "Prune Worktrees"), func(ctx context.Context) error {
-													return a.gitRepo.PruneWorktrees(ctx)
+													return targetRepo.PruneWorktrees(ctx)
 												})
 											} else if !isCur {
 												a.branchPickerOpen = false
@@ -1342,9 +1355,7 @@ func (a *App) branchPickerModal(c *ui.Context, p theme.Palette) {
 											t := tag
 											if m.Item(a.tr("检出此标签 (Checkout)", "Checkout Tag")).Chosen() {
 												a.branchPickerOpen = false
-												a.runGitOp(a.tr("检出标签 ", "Checkout ")+t, func(ctx context.Context) error {
-													return a.gitRepo.Checkout(ctx, t)
-												})
+												a.checkoutBranch(t, false)
 											}
 											if m.Item(a.tr("基于此标签新建分支...", "New Branch from Tag...")).Chosen() {
 												a.openNewBranchFormFrom(t, false, "")
@@ -1360,7 +1371,7 @@ func (a *App) branchPickerModal(c *ui.Context, p theme.Palette) {
 											if m.Item(a.tr("删除标签 (Delete Tag)", "Delete Tag")).Danger().Chosen() {
 												a.branchPickerOpen = false
 												a.runGitOp(a.tr("删除标签 ", "Delete Tag ")+t, func(ctx context.Context) error {
-													return a.gitRepo.DeleteTag(ctx, t)
+													return targetRepo.DeleteTag(ctx, t)
 												})
 											}
 										})
@@ -1385,6 +1396,9 @@ func (a *App) branchPickerModal(c *ui.Context, p theme.Palette) {
 					cur = "HEAD"
 				}
 				theme.DrawIcon(c, theme.IconGit, 10.5, p.Accent)
+				if a.eng != nil && a.eng.IsMultiRoot() {
+					cur = a.gitTargetName() + " · " + cur
+				}
 				ui.Text(c, cur).FontSize(10.5).Bold().TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 				ui.Text(c, a.tr("↑↓ 选择 · ↵ 操作 · Esc 返回 · 右键菜单", "↑↓ Select · ↵ Actions · Esc Back · Right-click")).
 					FontSize(10).TextColor(p.TextDim).Shrink(0).SingleLine()
@@ -1394,6 +1408,7 @@ func (a *App) branchPickerModal(c *ui.Context, p theme.Palette) {
 }
 
 func (a *App) branchPickerQuickActions(c *ui.Context, p theme.Palette) {
+	targetRepo := a.gitRepo
 	ui.Column(c).Padding(8, 8, 6, 8).Gap(6).FillWidth().
 		BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 		// Row 1: Pull / Push / Fetch compact pill bar
@@ -1464,7 +1479,7 @@ func (a *App) branchPickerQuickActions(c *ui.Context, p theme.Palette) {
 				a.tr("获取所有远程分支更新 (git fetch --all --prune)", "Fetch all remotes (git fetch --all --prune)"),
 				p.TextMuted, p.TextDim,
 				func() {
-					a.runGitOp("Git Fetch", func(ctx context.Context) error { return a.gitRepo.Fetch(ctx) })
+					a.runGitOp("Git Fetch", func(ctx context.Context) error { return targetRepo.Fetch(ctx) })
 				},
 				nil,
 			)
@@ -2121,6 +2136,7 @@ func (a *App) branchPickerActionPane(c *ui.Context, p theme.Palette, info git.Br
 // branchRenameModal renders the global Rename Branch dialog reachable from both
 // the Branch Picker popup and the Git Log branch tree.
 func (a *App) branchRenameModal(c *ui.Context, p theme.Palette) {
+	targetRepo := a.gitRepo
 	if !a.branchRenameOpen {
 		return
 	}
@@ -2145,7 +2161,7 @@ func (a *App) branchRenameModal(c *ui.Context, p theme.Palette) {
 				a.branchRenameOpen = false
 				repoKey := a.favoriteBranchRepoKey()
 				a.runGitOp(a.tr("重命名分支 ", "Rename ")+oldName, func(ctx context.Context) error {
-					err := a.gitRepo.RenameBranch(ctx, oldName, newName)
+					err := targetRepo.RenameBranch(ctx, oldName, newName)
 					if err == nil {
 						fn := func() {
 							if a.cfg.IsFavoriteBranch(repoKey, oldName, false) {
@@ -2180,6 +2196,7 @@ func (a *App) branchRenameModal(c *ui.Context, p theme.Palette) {
 
 // newBranchModal renders Winc's New Branch / New Worktree creation form dialog.
 func (a *App) newBranchModal(c *ui.Context, p theme.Palette) {
+	targetRepo := a.gitRepo
 	if !a.newBranchOpen {
 		return
 	}
@@ -2493,7 +2510,7 @@ func (a *App) newBranchModal(c *ui.Context, p theme.Palette) {
 						} else {
 							a.expandBranchPrefixFolders(name)
 							a.runGitOp(a.tr("创建分支 ", "Create Branch ")+name, func(ctx context.Context) error {
-								return a.gitRepo.CreateBranch(ctx, name, base, doCo)
+								return targetRepo.CreateBranch(ctx, name, base, doCo)
 							})
 						}
 					}

@@ -488,12 +488,13 @@ func (a *App) stepGitCommitSelection(delta int) {
 // gitLogSyncButtons renders IDEA-style compact Fetch / Pull / Push / Reflog
 // sync pills shared by the Git Log island header, standalone toolbar, and bottom drawer header.
 func (a *App) gitLogSyncButtons(c *ui.Context, p theme.Palette, keyPrefix string) {
+	targetRepo := a.gitRepo
 	ui.Row(c.Key(keyPrefix + "-sync")).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
 		// 1. Fetch
 		if wincIconBtn(c, p, keyPrefix+"-fetch", theme.IconDownload, 22, false, false,
 			a.tr("获取全部远程更新 (Fetch · f)", "Fetch All Remotes (Fetch · f)")) {
 			if a.gitRepo != nil {
-				a.runGitOp("Git Fetch", func(ctx context.Context) error { return a.gitRepo.Fetch(ctx) })
+				a.runGitOp("Git Fetch", func(ctx context.Context) error { return targetRepo.Fetch(ctx) })
 			}
 		}
 
@@ -742,18 +743,7 @@ func (a *App) gitLogFilterControls(c *ui.Context, p theme.Palette, uiSt *gitLogU
 				break
 			}
 		}
-		filterChip("gl-flt-repo", a.tr("仓库", "Repo"), repoVal, true, func(m *ui.Menu) {
-			for _, r := range roots {
-				rc := r
-				lbl := rc.Name
-				if st, ok := a.gitStatusByRoot[filepath.Clean(rc.Dir)]; ok && st.IsRepo && st.Branch != "" {
-					lbl += "  (" + st.Branch + ")"
-				}
-				if m.Item(lbl).Checked(filepath.Clean(rc.Dir) == activeDir).Chosen() {
-					a.setActiveGitRoot(rc.Dir)
-				}
-			}
-		})
+		filterChip("gl-flt-repo", a.tr("仓库", "Repo"), repoVal, true, a.gitRepositoryMenu)
 	}
 
 	// 1. Branch Filter Chip
@@ -1036,6 +1026,7 @@ func (a *App) gitLogFilterControls(c *ui.Context, p theme.Palette, uiSt *gitLogU
 }
 
 func (a *App) gitLogBodyView(c *ui.Context, p theme.Palette, standaloneToolbar bool) {
+	targetRepo := a.gitRepo
 	if !a.gitStatus.IsRepo {
 		ui.Column(c).Grow(1).FillWidth().Center().Gap(6).Children(func() {
 			theme.DrawIcon(c, theme.IconGit, 18, p.TextDim)
@@ -1089,7 +1080,7 @@ func (a *App) gitLogBodyView(c *ui.Context, p theme.Palette, standaloneToolbar b
 		if !canRunLogKeys() || a.gitRepo == nil {
 			return
 		}
-		a.runGitOp("Git Fetch", func(ctx context.Context) error { return a.gitRepo.Fetch(ctx) })
+		a.runGitOp("Git Fetch", func(ctx context.Context) error { return targetRepo.Fetch(ctx) })
 	})
 	uiSt.listHandle.OnShortcut(c, 0, ui.KeyP, func() {
 		if !canRunLogKeys() {
@@ -1172,6 +1163,7 @@ func (a *App) gitLogBodyView(c *ui.Context, p theme.Palette, standaloneToolbar b
 }
 
 func (a *App) gitLogBranchTreeCol(c *ui.Context, p theme.Palette, uiSt *gitLogUIState) {
+	targetRepo := a.gitRepo
 	btW := a.gitLogBranchW
 	if btW < 150 {
 		btW = 212
@@ -1386,9 +1378,7 @@ func (a *App) gitLogBranchTreeCol(c *ui.Context, p theme.Palette, uiSt *gitLogUI
 									a.refreshGitLogOnly()
 								}
 								if m.Item(a.tr("检出此标签 (Checkout)", "Checkout Tag")).Chosen() {
-									a.runGitOp(a.tr("检出标签 ", "Checkout ")+t, func(ctx context.Context) error {
-										return a.gitRepo.Checkout(ctx, t)
-									})
+									a.checkoutBranch(t, false)
 								}
 								if m.Item(a.tr("新建标签...", "Create Tag...")).Chosen() {
 									uiSt.tagOpen = true
@@ -1399,7 +1389,7 @@ func (a *App) gitLogBranchTreeCol(c *ui.Context, p theme.Palette, uiSt *gitLogUI
 								m.Separator()
 								if m.Item(a.tr("推送此标签到远程 (Push Tag)", "Push Tag to Remote")).Chosen() {
 									a.runGitOp("Push Tag "+t, func(ctx context.Context) error {
-										return a.gitRepo.PushTag(ctx, "", t)
+										return targetRepo.PushTag(ctx, "", t)
 									})
 								}
 								if m.Item(a.tr("复制标签名", "Copy Tag Name")).Chosen() {
@@ -1409,7 +1399,7 @@ func (a *App) gitLogBranchTreeCol(c *ui.Context, p theme.Palette, uiSt *gitLogUI
 								m.Separator()
 								if m.Item(a.tr("删除标签 (Delete Tag)", "Delete Tag")).Danger().Chosen() {
 									a.runGitOp(a.tr("删除标签 ", "Delete Tag ")+t, func(ctx context.Context) error {
-										return a.gitRepo.DeleteTag(ctx, t)
+										return targetRepo.DeleteTag(ctx, t)
 									})
 								}
 								if m.Item(a.tr("删除远程标签 (Delete Remote Tag)", "Delete Remote Tag")).Danger().Chosen() {
@@ -1420,7 +1410,7 @@ func (a *App) gitLogBranchTreeCol(c *ui.Context, p theme.Palette, uiSt *gitLogUI
 										true,
 										func() {
 											a.runGitOp("Delete Remote Tag "+t, func(ctx context.Context) error {
-												return a.gitRepo.DeleteRemoteTag(ctx, "", t)
+												return targetRepo.DeleteRemoteTag(ctx, "", t)
 											})
 										},
 									)
@@ -1567,7 +1557,7 @@ func (a *App) gitLogBranchTreeCol(c *ui.Context, p theme.Palette, uiSt *gitLogUI
 										false,
 										func() {
 											a.runGitOp(a.tr("清理无效工作树", "Prune Worktrees"), func(ctx context.Context) error {
-												return a.gitRepo.PruneWorktrees(ctx)
+												return targetRepo.PruneWorktrees(ctx)
 											})
 										},
 									)
@@ -2195,6 +2185,7 @@ func (a *App) gitLogTopBanner(c *ui.Context, p theme.Palette) {
 }
 
 func (a *App) gitLogGraphCol(c *ui.Context, p theme.Palette, uiSt *gitLogUIState) {
+	targetRepo := a.gitRepo
 	maxLanes := 1
 	if len(a.gitCommits) > 0 {
 		if a.gitCommits[0].Graph.MaxLanes > 0 {
@@ -2443,35 +2434,33 @@ func (a *App) gitLogGraphCol(c *ui.Context, p theme.Palette, uiSt *gitLogUIState
 						}
 						m.Separator()
 						if m.Item(a.tr("检出此提交 (Checkout)", "Checkout Commit")).Chosen() {
-							a.runGitOp(a.tr("检出提交 ", "Checkout ")+short, func(ctx context.Context) error {
-								return a.gitRepo.Checkout(ctx, sha)
-							})
+							a.checkoutBranch(sha, false)
 						}
 						if m.Item(a.tr("拣选此提交 (Cherry-Pick)", "Cherry-Pick Commit")).Chosen() {
 							a.runGitConflictAwareOp("Cherry-Pick "+short, func(ctx context.Context) error {
-								return a.gitRepo.CherryPick(ctx, sha)
+								return targetRepo.CherryPick(ctx, sha)
 							})
 						}
 						if m.Item(a.tr("还原此提交 (Revert)", "Revert Commit")).Chosen() {
 							a.runGitConflictAwareOp(a.tr("还原提交 ", "Revert ")+short, func(ctx context.Context) error {
-								return a.gitRepo.RevertCommit(ctx, sha)
+								return targetRepo.RevertCommit(ctx, sha)
 							})
 						}
 						m.Submenu(a.tr("重置到此提交 (Reset)", "Reset Current Branch to Here"), func(sub *ui.Menu) {
 							if sub.Item(a.tr("软重置 (--soft)", "Soft (--soft)")).Chosen() {
 								a.runGitOp("Reset --soft "+short, func(ctx context.Context) error {
-									return a.gitRepo.Reset(ctx, sha, "soft")
+									return targetRepo.Reset(ctx, sha, "soft")
 								})
 							}
 							if sub.Item(a.tr("混合重置 (--mixed)", "Mixed (--mixed)")).Chosen() {
 								a.runGitOp("Reset --mixed "+short, func(ctx context.Context) error {
-									return a.gitRepo.Reset(ctx, sha, "mixed")
+									return targetRepo.Reset(ctx, sha, "mixed")
 								})
 							}
 							sub.Separator()
 							if sub.Item(a.tr("硬重置 (--hard，丢弃更改)", "Hard (--hard, discard changes)")).Danger().Chosen() {
 								a.runGitOp("Reset --hard "+short, func(ctx context.Context) error {
-									return a.gitRepo.Reset(ctx, sha, "hard")
+									return targetRepo.Reset(ctx, sha, "hard")
 								})
 							}
 						})
@@ -2580,6 +2569,7 @@ func (a *App) gitLogGraphCol(c *ui.Context, p theme.Palette, uiSt *gitLogUIState
 }
 
 func (a *App) gitLogDetailCol(c *ui.Context, p theme.Palette, uiSt *gitLogUIState) {
+	targetRepo := a.gitRepo
 	detailW := a.gitLogDetailW
 	if detailW < 220 {
 		detailW = 320
@@ -2729,13 +2719,13 @@ func (a *App) gitLogDetailCol(c *ui.Context, p theme.Palette, uiSt *gitLogUIStat
 										return
 									}
 									a.runGitOp(a.tr("恢复文件 ", "Restore ")+filepath.Base(rel), func(ctx context.Context) error {
-										return a.gitRepo.RestoreFileFromCommit(ctx, sha, rel)
+										return targetRepo.RestoreFileFromCommit(ctx, sha, rel)
 									})
 								},
 							)
 						}
 						if m.Item(a.tr("查看此文件提交历史", "Filter Log by This File")).Chosen() {
-							a.openFileHistory(rel)
+							a.openRepoHistory(rel)
 						}
 						m.Separator()
 						if m.Item(a.tr("复制相对路径", "Copy Relative Path")).Chosen() {
@@ -2837,7 +2827,7 @@ func (a *App) gitLogDetailCol(c *ui.Context, p theme.Palette, uiSt *gitLogUIStat
 						body := selected.Body
 						if wincIconBtn(c, p, "cm-cp:"+short, theme.IconGit, 20, false, false, "Cherry-Pick "+short) {
 							a.runGitConflictAwareOp("Cherry-Pick "+short, func(ctx context.Context) error {
-								return a.gitRepo.CherryPick(ctx, sha)
+								return targetRepo.CherryPick(ctx, sha)
 							})
 						}
 						if wincIconBtn(c, p, "cm-br:"+short, theme.IconPlus, 20, false, false, a.tr("在此提交新建分支", "New Branch Here")) {
@@ -2856,7 +2846,7 @@ func (a *App) gitLogDetailCol(c *ui.Context, p theme.Palette, uiSt *gitLogUIStat
 						moreBtn.Menu(func(m *ui.Menu) {
 							if m.Item("Cherry-Pick").Chosen() {
 								a.runGitConflictAwareOp("Cherry-Pick "+short, func(ctx context.Context) error {
-									return a.gitRepo.CherryPick(ctx, sha)
+									return targetRepo.CherryPick(ctx, sha)
 								})
 							}
 							if m.Item(a.tr("在此提交新建分支...", "Create Branch Here...")).Chosen() {
@@ -3309,11 +3299,7 @@ func (a *App) renderBranchTreeLeafRow(
 				})
 				if coBtn.Clicked() {
 					coClicked = true
-					target := info.Name
-					a.expandBranchPrefixFolders(target)
-					a.runGitOp(a.tr("切换分支 ", "Checkout ")+target, func(ctx context.Context) error {
-						return a.gitRepo.Checkout(ctx, target)
-					})
+					a.checkoutBranch(info.Name, false)
 				}
 			}
 		} else {
@@ -3350,6 +3336,7 @@ func (a *App) renderBranchTreeLeafRow(
 }
 
 func (a *App) gitLogModals(c *ui.Context, p theme.Palette, uiSt *gitLogUIState) {
+	targetRepo := a.gitRepo
 	// Create Tag dialog
 	if uiSt.tagOpen {
 		wincFloatingCard(c, p, &uiSt.tagOpen, 380, func() {
@@ -3375,7 +3362,7 @@ func (a *App) gitLogModals(c *ui.Context, p theme.Palette, uiSt *gitLogUIState) 
 					}
 					uiSt.tagOpen = false
 					a.runGitOp(a.tr("创建标签 ", "Create Tag ")+name, func(ctx context.Context) error {
-						return a.gitRepo.CreateTag(ctx, name, ref, msg)
+						return targetRepo.CreateTag(ctx, name, ref, msg)
 					})
 				}
 				if nameInp.Submitted() {

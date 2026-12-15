@@ -161,11 +161,11 @@ func (a *App) aiScheduleRunningBar(c *ui.Context, p theme.Palette) {
 
 func (a *App) aiSchedulePanel(c *ui.Context, p theme.Palette) {
 	s := &a.ai.schedules
-	if s.page == "transcript" && a.ai.mgr.PendingApproval(s.transcriptID) != nil {
+	if pending := a.ai.mgr.PendingApproval(s.transcriptID); s.page == "transcript" && pending != nil {
 		if c.Shortcut(ui.Cmd, ui.KeyEnter) {
-			a.ai.mgr.ResolveApproval(s.transcriptID, ai.DecisionAllowOnce)
+			a.ai.mgr.ResolveApprovalRequest(pending, ai.DecisionAllowOnce)
 		} else if c.Shortcut(0, ui.KeyEscape) {
-			a.ai.mgr.ResolveApproval(s.transcriptID, ai.DecisionDeny)
+			a.ai.mgr.ResolveApprovalRequest(pending, ai.DecisionDeny)
 		}
 	} else if s.page == "transcript" && a.ai.mgr.PendingQuestion(s.transcriptID) != nil {
 		if c.Shortcut(0, ui.KeyEscape) {

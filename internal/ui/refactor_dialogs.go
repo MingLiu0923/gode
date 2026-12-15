@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -839,7 +840,7 @@ func (a *App) updateWindowWorkspaceTitle() {
 	roots := a.eng.WorkspaceRoots()
 	base := filepath.Base(a.eng.RootDir())
 	if len(roots) > 1 {
-		a.win.SetTitle(fmt.Sprintf("Gode — %s (+%d)", base, len(roots)-1))
+		a.win.SetTitle(fmt.Sprintf(a.tr("Gode — %s · 工作区含 %d 个项目", "Gode — %s · Workspace with %d projects"), base, len(roots)))
 	} else {
 		a.win.SetTitle(fmt.Sprintf("Gode — %s", base))
 	}
@@ -923,6 +924,13 @@ func (a *App) removeFolderFromWorkspace(dir string) {
 		primaryAlias = roots[0].Name
 	}
 
+	if file := a.eng.UnsavedFileInDirectory(cleanDir); file != "" {
+		a.projectPickerOpen = false
+		a.openFileTab(file)
+		a.statusMsg = a.tr("请先保存或放弃未保存的修改，再移除项目。", "Save or discard unsaved changes before removing this project.")
+		a.notifyToast(a.tr("项目有未保存的修改", "Project has unsaved changes"), a.statusMsg, "warning")
+		return
+	}
 	if err := a.eng.RemoveWorkspaceRoot(cleanDir); err != nil {
 		a.statusMsg = a.tr("移除目录失败: ", "Remove folder failed: ") + err.Error()
 		a.notifyToast(a.tr("移除目录失败", "Remove Folder Failed"), err.Error(), "warning")
@@ -984,9 +992,16 @@ func (a *App) removeFolderFromWorkspace(dir string) {
 	}
 	a.clearTreeSelection()
 	delete(a.gitStatusByRoot, cleanDir)
-	if filepath.Clean(a.activeGitRoot) == cleanDir {
-		a.setActiveGitRoot(a.eng.RootDir())
+	if a.emptyProjectRoot == cleanDir {
+		a.emptyProjectRoot = ""
 	}
+	if a.pinnedGitRoot == cleanDir || !a.eng.IsMultiRoot() {
+		a.pinnedGitRoot = ""
+	}
+	if filepath.Clean(a.activeGitRoot) == cleanDir || a.pinnedGitRoot == "" {
+		a.setActiveGitRoot(a.activeProjectRoot())
+	}
+	delete(a.gitStatesByRoot, cleanDir)
 
 	a.saveSession()
 	a.updateWindowWorkspaceTitle()
@@ -1119,7 +1134,10 @@ func (a *App) switchWorkspace(dir string) {
 	if a.cfgPath == config.DefaultPath() {
 		navigationSession = config.LoadSession(newEng.RootDir())
 	}
-	a.restorePluginNavigation(navigationSession)
+	restoreWorkspace := navigationSession != nil && len(navigationSession.ExtraRoots) > 0
+	if !restoreWorkspace {
+		a.restorePluginNavigation(navigationSession)
+	}
 	a.syncPluginConfigSnapshot()
 	newEng.SetGUIAttached(true)
 	newEng.SetMCPPolicy(a.cfg.MCPMode, false)
@@ -1135,6 +1153,10 @@ func (a *App) switchWorkspace(dir string) {
 	a.openOrder = nil
 	a.tabMRU = nil
 	a.activeAbs = ""
+	a.editingSplit, a.gitRepoPickerOpen, a.gitOverviewCollapsed = false, false, false
+	a.emptyProjectRoot, a.pinnedGitRoot = "", ""
+	a.gitStatesByRoot = nil
+	a.diffUndoStack, a.diffRedoStack = nil, nil
 	a.provisionalAbs = ""
 	a.diffTabs = nil
 	a.activeDiffKey = ""
@@ -1256,7 +1278,7 @@ func (a *App) switchWorkspace(dir string) {
 	a.discoveredMainsRoot = ""
 
 	a.gitRepo = git.NewRepo(dir)
-	a.activeGitRoot = a.gitRepo.Root()
+	a.activeGitRoot = newEng.RootDir()
 	a.resetGitStateForRepoSwitch(a.activeGitRoot, false)
 	a.resetAIForWorkspaceSwitch()
 	if a.win != nil {
@@ -1280,6 +1302,17 @@ func (a *App) switchWorkspace(dir string) {
 	a.applyFormatterConfig(newEng)
 	newEng.SetAutoStartLSP(true)
 
+	// Reopening a multi-project workspace in the current window must use
+	// the same aliases, tabs and repository pin as a cold start. Refresh
+	// once below after all the roots have been mounted.
+	if restoreWorkspace {
+		deferred := a.deferWorkspaceInit
+		a.deferWorkspaceInit = true
+		a.restoreSession(navigationSession)
+		a.deferWorkspaceInit = deferred
+		a.updateWindowWorkspaceTitle()
+	}
+
 	// Re-detect dependency modules (and refresh External Libraries if expanded) for the new workspace.
 	a.refreshDepsModules(false)
 	if a.extLibsExpanded {
@@ -1294,7 +1327,7 @@ func (a *App) switchWorkspace(dir string) {
 	// projects switch instantaneously without blocking rendering or Git updates.
 	if a.win == nil {
 		a.refreshFiles()
-		if initial := pickInitialFile(a.files); initial != "" {
+		if initial := pickInitialFile(a.files); len(a.openOrder) == 0 && initial != "" {
 			a.openFileTab(initial)
 		}
 		if activeTab := a.currentTab(); activeTab != nil && activeTab.doc != nil && !activeTab.doc.LargeFile && !activeTab.doc.BinaryFile {
@@ -1353,16 +1386,26 @@ func (a *App) projectPickerModal(c *ui.Context, p theme.Palette) {
 		attachedSet[filepath.Clean(r.Dir)] = true
 	}
 	recents := a.cfg.RecentWorkspaces
-	if len(recents) == 0 {
+	if len(roots) > 1 {
+		// Attached projects are switched in-place. Only other entries below
+		// replace the current window, so never offer both actions for a root.
+		recents = slices.DeleteFunc(slices.Clone(recents), func(dir string) bool { return attachedSet[filepath.Clean(dir)] })
+	} else if len(recents) == 0 {
 		recents = []string{curRoot}
 	}
+	_, vh := a.viewportSize(c)
+	maxHeight := min(float32(560), vh-44)
 
 	wincFloatingCard(c, p, &a.projectPickerOpen, 500, func() {
-		ui.Column(c).FillWidth().MaxHeight(500).Children(func() {
+		ui.Column(c).FillWidth().MaxHeight(maxHeight).Children(func() {
 			// Header
 			ui.Row(c).Height(42).Padding(0, 12).Gap(6).AlignItems(ui.Center).Background(p.GroupBg).
 				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-				ui.Text(c, a.tr("项目与多根目录工作区", "Projects & Multi-Root Workspace")).FontSize(12).Bold().TextColor(p.Text).Grow(1)
+				title := a.tr("项目与多根目录工作区", "Projects & Multi-Root Workspace")
+				if len(roots) > 1 {
+					title = a.tr("工作区项目", "Workspace projects")
+				}
+				ui.Text(c, title).FontSize(12).Bold().TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 				if wincPillBtn(c, p, "proj-add-folder", a.tr("+ 添加目录", "+ Add Folder"), true) {
 					a.pickFolderAndAddToWorkspace()
 				}
@@ -1378,32 +1421,59 @@ func (a *App) projectPickerModal(c *ui.Context, p theme.Palette) {
 			if len(roots) > 1 {
 				ui.Column(c).FillWidth().Padding(8, 10, 6, 10).Gap(3).Background(p.GroupBg.Alpha(0.45)).
 					BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-					ui.Textf(c, a.tr("当前窗口已挂载 (%d 个项目)", "Attached in This Window (%d)"), len(roots)).
+					ui.Textf(c, a.tr("切换项目 · 当前窗口有 %d 个项目", "Switch project · %d in this window"), len(roots)).
 						FontSize(10.5).Bold().TextColor(p.TextMuted).Padding(0, 4, 2, 4)
-					for ri, r := range roots {
-						rc := r
-						isPrimary := ri == 0
-						rRow := ui.Row(c.Key("wsroot-row:"+rc.Dir)).Height(30).Padding(0, 8).Gap(8).
-							AlignItems(ui.Center).Radius(theme.RadiusRow)
-						if rRow.Hovered() {
-							rRow.Background(p.Hover)
-						}
-						rRow.Children(func() {
-							ui.Row(c).Width(20).Height(20).Center().Radius(5).Background(p.Accent.Alpha(0.16)).Children(func() {
-								ui.Text(c, projectMonogram(rc.Name)).FontSize(8.5).Bold().TextColor(p.Accent)
-							})
-							ui.Text(c, rc.Name).FontSize(11.5).Bold().TextColor(p.Text).SingleLine()
-							ui.Text(c, rc.Dir).FontSize(10).TextColor(p.TextDim).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-							if isPrimary {
-								ui.Text(c, a.tr("主目录", "Primary")).FontSize(10).TextColor(p.Accent)
-							} else {
-								if wincIconBtn(c, p, "wsroot-rm:"+rc.Dir, theme.IconClose, 20, false, false, a.tr("从工作区移除", "Remove from Workspace")) {
+					ui.Scroll(c.Key("attached-projects")).FillWidth().MaxHeight(max(90, maxHeight*.37)).Children(func() {
+						ui.Column(c).FillWidth().Gap(3).Children(func() {
+							for ri, r := range roots {
+								rc := r
+								isPrimary := ri == 0
+								remove := false
+								rRow := ui.Row(c.Key("wsroot-row:"+rc.Dir)).Height(46).FillWidth().Padding(0, 8).Gap(8).
+									AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+									Label(a.tr("切换到项目 ", "Switch to project ") + rc.Name).Tooltip(rc.Dir)
+								if rRow.Hovered() {
+									rRow.Background(p.Hover)
+								}
+								rRow.Children(func() {
+									ui.Row(c).Width(20).Height(20).Center().Radius(5).Background(p.Accent.Alpha(0.16)).Children(func() {
+										ui.Text(c, projectMonogram(rc.Name)).FontSize(8.5).Bold().TextColor(p.Accent)
+									})
+									ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+										ui.Text(c, rc.Name).FontSize(12).Bold().TextColor(p.Text).FillWidth().SingleLine().Ellipsis("…")
+										sub := rc.Dir
+										if a.cfg.ModuleEnabled("git") {
+											sub = a.gitRootBranch(rc)
+										}
+										ui.Text(c, sub).FontSize(10.5).TextColor(p.TextMuted).FillWidth().SingleLine().Ellipsis("…").Tooltip(sub)
+									})
+									if a.activeProjectRoot() == rc.Dir {
+										ui.Text(c, a.tr("当前编辑", "Editing")).FontSize(10.5).TextColor(p.Success)
+									}
+									if a.pinnedGitRoot == rc.Dir {
+										theme.DrawIcon(c, theme.IconPin, 12, p.Warning)
+										ui.Text(c, a.tr("Git 已固定", "Git pinned")).FontSize(10.5).TextColor(p.Warning).SingleLine()
+									}
+									if isPrimary {
+										ui.Text(c, a.tr("主目录", "Primary")).FontSize(10).TextColor(p.Accent)
+									} else {
+										if wincIconBtn(c, p, "wsroot-rm:"+rc.Dir, theme.IconClose, 20, false, false, a.tr("从工作区移除", "Remove from Workspace")) {
+											remove = true
+										}
+									}
+								})
+								if remove {
 									a.removeFolderFromWorkspace(rc.Dir)
+								} else if rRow.Clicked() {
+									a.selectWorkspaceProject(rc)
 								}
 							}
 						})
-					}
+					})
 				})
+				if len(recents) > 0 {
+					ui.Text(c, a.tr("最近的其他工作区", "Other recent workspaces")).FontSize(10.5).Bold().TextColor(p.TextMuted).Padding(8, 14, 2, 14)
+				}
 			}
 
 			// Recent Workspaces List

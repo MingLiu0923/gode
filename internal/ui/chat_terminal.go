@@ -11,9 +11,10 @@ import (
 // Keep the exact command and project the user is reviewing, independent of
 // further chat updates or editor tab changes.
 type chatTerminalCommand struct {
-	shell string
-	code  string
-	dir   string
+	shell                string
+	code                 string
+	dir                  string
+	sessionID, failureID string // set for recovery from a blocked provider command
 }
 
 func chatBlockShell(language string) string {
@@ -47,6 +48,9 @@ func (a *App) chatTerminalDialog(c *ui.Context, p theme.Palette) {
 			})
 			ui.Scroll(c.Key("chat-terminal-preview")).FillWidth().MaxHeight(min(400, h-160)).Children(func() {
 				ui.Column(c).FillWidth().Gap(8).Children(func() {
+					if cmd.failureID != "" {
+						ui.Text(c, a.tr("此命令只在本地终端运行一次，不会向 AI 授权。", "This runs once in a local terminal without granting permission to the agent.")).FillWidth().Wrap().FontSize(11.5).TextColor(p.Warning)
+					}
 					ui.Text(c, a.tr("工作目录", "Working directory")).FontSize(11).TextColor(p.TextMuted)
 					ui.Text(c, cmd.dir).FillWidth().Wrap().Selectable().FontSize(12).TextColor(p.Text)
 					ui.Column(c).FillWidth().Padding(12).Radius(theme.RadiusCard).Background(p.FrameBg).
@@ -71,6 +75,8 @@ func (a *App) chatTerminalDialog(c *ui.Context, p theme.Palette) {
 		sess := a.spawnTerminalSessionOpts("", cmd.dir, terminalLaunch{shellPath: cmd.shell, script: cmd.code})
 		if sess.err != "" {
 			a.notifyToast(a.tr("无法启动终端", "Could not start terminal"), sess.err, "error")
+		} else if cmd.failureID != "" {
+			a.dismissCommandFailure(cmd.sessionID, cmd.failureID)
 		}
 	}
 }

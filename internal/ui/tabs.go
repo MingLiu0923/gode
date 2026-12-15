@@ -330,19 +330,17 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 						a.revealFileInTree(relSlash)
 					}
 					if m.Item(a.tr("审阅文件 Diff", "Open File Diff")).Chosen() {
-						repoRoot, localRel := a.gitRepoPathFor(abs)
-						if filepath.Clean(a.activeGitRootDir()) != filepath.Clean(repoRoot) {
-							a.setActiveGitRoot(repoRoot)
-						}
-						if a.gitStatus.IsRepo {
-							a.openDiffTab(localRel, false)
-						} else {
-							a.activeDiffKey = ""
-							a.plugins.activeTabKey = ""
-							a.pr.activeTabKey = ""
-							a.activeAbs = abs
-							a.page = 1
-						}
+						a.withFileRepository(abs, func(localRel string) {
+							if a.gitStatus.IsRepo {
+								a.openDiffTab(localRel, false)
+							} else {
+								a.activeDiffKey = ""
+								a.plugins.activeTabKey = ""
+								a.pr.activeTabKey = ""
+								a.activeAbs = abs
+								a.page = 1
+							}
+						})
 					}
 					if m.Item(a.tr("在右侧分屏打开", "Open in Split Right")).Trailing(keymap.DisplayStroke("⌘\\")).Chosen() {
 						a.openInSplit(abs)
@@ -389,7 +387,6 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 					a.page = 0
 					a.activeAbs = abs
 					a.suppressAutoFocusAbs = ""
-					a.syncGitRootForAbsPath(abs)
 					a.lastScrolledTabKey = ""
 					pill.ScrollIntoView(ui.ScrollIntoViewOptions{
 						Inline: ui.ScrollNearest,
@@ -1181,6 +1178,7 @@ func (a *App) closeTabBatch(targets []string, closeDiffs bool, preferredActive s
 			a.activeAbs = ""
 		}
 	}
+	a.syncPrimaryTab()
 	if len(skippedDirty) > 0 {
 		a.statusMsg = fmt.Sprintf(
 			a.tr("已保留 %d 个未保存修改的标签页", "Kept %d tab(s) with unsaved changes"),
@@ -1399,7 +1397,6 @@ func (a *App) tabSwitcherModal(c *ui.Context, p theme.Palette) {
 					a.page = 0
 					a.activeAbs = abs
 					a.suppressAutoFocusAbs = ""
-					a.syncGitRootForAbsPath(abs)
 					a.recordTabVisit(abs)
 					if a.cfg.AutoFollowTree {
 						a.revealFileInTree(t.doc.RelPath)
@@ -1412,6 +1409,9 @@ func (a *App) tabSwitcherModal(c *ui.Context, p theme.Palette) {
 }
 
 func (a *App) recordTabVisit(abs string) {
+	if abs == a.activeAbs {
+		a.syncPrimaryTab()
+	}
 	out := make([]string, 0, len(a.tabMRU)+1)
 	out = append(out, abs)
 	for _, x := range a.tabMRU {

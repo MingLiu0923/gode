@@ -27,7 +27,7 @@ func (a *App) fillScheduleSettings(task *ai.ScheduledTask) {
 				}
 			}
 			if task.ScopeRoot == "" {
-				task.ScopeRoot = session.ScopeRoot
+				task.ScopeRoot = a.aiEffectiveScope(*session)
 			}
 			if task.Mode == "" {
 				task.Mode = session.Mode

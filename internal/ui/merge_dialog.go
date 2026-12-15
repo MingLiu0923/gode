@@ -102,6 +102,7 @@ func (a *App) openConflictsDialog() {
 
 // openIdeaMergeModal loads Base/Ours/Theirs for relPath and opens IDEA's 3-Way Merge Revisions modal.
 func (a *App) openIdeaMergeModal(relPath string) {
+	targetRepo := a.gitRepo
 	if a.gitRepo == nil || relPath == "" {
 		return
 	}
@@ -130,7 +131,7 @@ func (a *App) openIdeaMergeModal(relPath string) {
 	load := func() (*git.MergeFile, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
-		return a.gitRepo.LoadMergeFile(ctx, relPath)
+		return targetRepo.LoadMergeFile(ctx, relPath)
 	}
 	if a.win == nil {
 		mf, err := load()
@@ -142,11 +143,10 @@ func (a *App) openIdeaMergeModal(relPath string) {
 		}
 		return
 	}
-	repo := a.gitRepo
 	go func() {
 		mf, err := load()
 		a.postUI(func() {
-			if st.loadSeq != loadSeq || !a.ideaMergeOpen || a.ideaMergeRelPath != relPath || a.gitRepo != repo {
+			if st.loadSeq != loadSeq || !a.ideaMergeOpen || a.ideaMergeRelPath != relPath || a.gitRepo != targetRepo {
 				return
 			}
 			if err != nil {
@@ -351,6 +351,7 @@ func (a *App) ideaAcceptAll(side string) {
 
 // conflictsDialogModal renders IntelliJ IDEA's multi-file Conflicts dialog.
 func (a *App) conflictsDialogModal(c *ui.Context, p theme.Palette) {
+	targetRepo := a.gitRepo
 	if !a.conflictsModalOpen {
 		return
 	}
@@ -430,13 +431,13 @@ func (a *App) conflictsDialogModal(c *ui.Context, p theme.Palette) {
 					if wincPillBtn(c, p, "cfd-ours", a.tr("采用己方 (Yours)", "Accept Yours"), false) && selRel != "" {
 						rel := selRel
 						a.runGitOp(a.tr("采用己方 ", "Accept Yours ")+filepath.Base(rel), func(ctx context.Context) error {
-							return a.gitRepo.ResolveSideQuickly(ctx, rel, "ours")
+							return targetRepo.ResolveSideQuickly(ctx, rel, "ours")
 						})
 					}
 					if wincPillBtn(c, p, "cfd-theirs", a.tr("采用对方 (Theirs)", "Accept Theirs"), false) && selRel != "" {
 						rel := selRel
 						a.runGitOp(a.tr("采用对方 ", "Accept Theirs ")+filepath.Base(rel), func(ctx context.Context) error {
-							return a.gitRepo.ResolveSideQuickly(ctx, rel, "theirs")
+							return targetRepo.ResolveSideQuickly(ctx, rel, "theirs")
 						})
 					}
 					if wincPillBtn(c, p, "cfd-merge", a.tr("合并... (Merge)", "Merge..."), true) && selRel != "" {
@@ -615,6 +616,7 @@ func buildMergeLayoutPlan(mf *git.MergeFile, st *ideaMergeUIState, lh, charW flo
 // ideaMergeModal renders IntelliJ IDEA's iconic 3-Way Merge Revisions modal:
 // Local (Yours) | GPU Left Bezier Ribbon (» ×) | Result (Syntax-highlighted + Click-to-Edit) | GPU Right Bezier Ribbon (× «) | Remote (Theirs)
 func (a *App) ideaMergeModal(c *ui.Context, p theme.Palette) {
+	targetRepo := a.gitRepo
 	if !a.ideaMergeOpen {
 		return
 	}
@@ -712,7 +714,7 @@ func (a *App) ideaMergeModal(c *ui.Context, p theme.Palette) {
 		content := mf.RenderResult()
 		a.ideaMergeOpen = false
 		a.runGitOp(a.tr("标记已解决 ", "Resolve ")+filepath.Base(rel), func(ctx context.Context) error {
-			return a.gitRepo.SaveResolved(ctx, rel, content)
+			return targetRepo.SaveResolved(ctx, rel, content)
 		})
 	}
 

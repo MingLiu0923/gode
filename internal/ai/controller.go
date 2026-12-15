@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -83,6 +84,7 @@ type Manager struct {
 
 	mu               sync.RWMutex
 	sessions         map[string]*SessionRuntime
+	selectedFolder   string // project selected without an active document
 	backends         map[string]Backend
 	backendOrder     []string
 	cliSlashCommands []string
@@ -110,6 +112,14 @@ func NewManager(eng *engine.Engine, store *SessionStore, onChange func()) *Manag
 	return m
 }
 
+// SetSelectedFolder supplies a fallback for follow-file conversations
+// when the user has explicitly switched to a project with no file to open.
+func (m *Manager) SetSelectedFolder(dir string) {
+	m.mu.Lock()
+	m.selectedFolder = dir
+	m.mu.Unlock()
+}
+
 // Broker returns the Manager's independent built-in ApprovalBroker.
 func (m *Manager) Broker() *ApprovalBroker { return m.broker }
 
@@ -134,7 +144,31 @@ func (m *Manager) ResolveApproval(sessionID string, dec ApprovalDecision) bool {
 	if m == nil || m.broker == nil {
 		return false
 	}
-	return m.broker.Resolve(sessionID, dec)
+	return m.ResolveApprovalRequest(m.PendingApproval(sessionID), dec)
+}
+
+// CommandApprovalPaused checks the current policy independently of the
+// immutable target captured when a provider asked for permission.
+func (m *Manager) CommandApprovalPaused(sessionID string) bool {
+	if m == nil {
+		return true
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	rt := m.sessions[sessionID]
+	if rt == nil || rt.Session == nil {
+		return true
+	}
+	s := rt.Session
+	return s.Mode == ModeAsk || s.Mode == ModePlan || s.Approval == ApprovalReadOnly
+}
+
+// ResolveApprovalRequest answers only the request the user actually saw.
+func (m *Manager) ResolveApprovalRequest(req *PendingApproval, dec ApprovalDecision) bool {
+	if m == nil || req == nil || dec != DecisionDeny && req.Command != nil && m.CommandApprovalPaused(req.SessionID) {
+		return false
+	}
+	return m.broker.ResolveRequest(req.SessionID, req.ID, dec)
 }
 
 // PendingQuestion returns the active interactive question waiting on user input for sessionID.
@@ -334,6 +368,7 @@ func (m *Manager) rebuildBackendsLocked() []*ACPBackend {
 				add(prev)
 			} else {
 				add(&ClaudeCLIBackend{
+					Broker:         m.broker,
 					GodeBinaryPath: m.lastGodeBin,
 					GatewayURL:     m.mcpGatewayURL,
 					InternalToken:  m.mcpInternalToken,
@@ -901,17 +936,33 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 	}
 	if turnEngine != nil {
 		req.WorkspaceRoots = turnEngine.WorkspaceRoots()
-		if finished == nil {
+		if finished == nil || env == nil && session.FollowActiveFile {
 			if ac, err := turnEngine.ActiveContext(ctx); err == nil && ac != nil {
 				req.ActiveFile = ac.ActiveFile
+			}
+			if session.FollowActiveFile && len(req.WorkspaceRoots) > 1 {
+				// Resolve at the start of this turn. A tab switch must not
+				// redirect a running tool or a pending permission request.
+				req.ScopeRoot = req.WorkspaceRoots[0].Name
+				alias, _, _ := strings.Cut(filepath.ToSlash(req.ActiveFile), "/")
+				for _, root := range req.WorkspaceRoots {
+					if root.Name == alias || req.ActiveFile == "" && root.Dir == m.selectedFolder {
+						req.ScopeRoot = root.Name
+						break
+					}
+				}
 			}
 		}
 	}
 	var scopeErr error
-	if finished != nil && req.ScopeRoot != "" && !slices.ContainsFunc(req.WorkspaceRoots, func(root engine.WorkspaceRoot) bool {
+	if req.ScopeRoot != "" && !slices.ContainsFunc(req.WorkspaceRoots, func(root engine.WorkspaceRoot) bool {
 		return root.Name == req.ScopeRoot
 	}) {
-		scopeErr = scheduleErrorf("scheduled workspace root %q is no longer attached", "定时任务使用的目录 %q 已从工作区移除", req.ScopeRoot)
+		if finished != nil {
+			scopeErr = scheduleErrorf("scheduled workspace root %q is no longer attached", "定时任务使用的目录 %q 已从工作区移除", req.ScopeRoot)
+		} else {
+			scopeErr = scheduleErrorf("Project %q is no longer attached. Select a new AI scope.", "AI 作用范围 %q 已从工作区移除，请重新选择项目", req.ScopeRoot)
+		}
 	}
 	initialSnap := cloneSession(session)
 	m.mu.Unlock()
@@ -995,6 +1046,9 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 			turnErr = scheduleErrorf("AI backend %q was not found", "未找到 AI 后端 %q", backendID)
 		default:
 			turnErr = backend.RunTurn(ctx, req, func(ev Event) {
+				if ctx.Err() == nil && ev.Kind == EventToolDone {
+					ev.blocked = req.blockedCommand(ev)
+				}
 				curAsstIdx = m.applyEvent(rt, curAsstIdx, ev, turnEngine)
 				if ev.Kind == EventDone && (ev.StopReason == "cancelled" || ev.StopReason == "canceled") {
 					cancel()
@@ -1085,6 +1139,10 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 				t := msg.Blocks[i].Tool
 				t.Running = false
 				t.Output = ev.Output
+				t.BlockedCommand = ev.blocked
+				if ev.InputJSON != "" {
+					t.InputJSON = ev.InputJSON
+				}
 				t.IsError = ev.IsError
 				t.DurationMs = ev.DurationMs
 				if ev.AddedLines > 0 || ev.DeletedLines > 0 {
@@ -1500,6 +1558,10 @@ func cloneSession(s *Session) Session {
 					bc := blk
 					if blk.Tool != nil {
 						tc := *blk.Tool
+						if tc.BlockedCommand != nil {
+							c := *tc.BlockedCommand
+							tc.BlockedCommand = &c
+						}
 						bc.Tool = &tc
 					}
 					mc.Blocks[j] = bc

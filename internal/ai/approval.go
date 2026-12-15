@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -23,6 +24,9 @@ const (
 // waiting on the user's Sticky Approval Card (completely separate from external
 // Passenger MCP permissions).
 type PendingApproval struct {
+	Provider string          `json:"provider,omitempty"`
+	Command  *CommandContext `json:"command,omitempty"`
+
 	ID          string    `json:"id"`
 	SessionID   string    `json:"session_id"`
 	ToolName    string    `json:"tool_name"`
@@ -30,13 +34,14 @@ type PendingApproval struct {
 	Verb        string    `json:"verb"`
 	Target      string    `json:"target"`
 	Reason      string    `json:"reason"`
-	ReasonEN    string    `json:"reason_en,omitempty"` // optional translation for Gode's scheduled task requests
+	ReasonEN    string    `json:"reason_en,omitempty"` // optional English translation
 	InputJSON   string    `json:"input_json,omitempty"`
 	Preview     string    `json:"preview,omitempty"` // optional compact diff/command preview
 	RequestedAt time.Time `json:"requested_at"`
 }
 
 type approvalWaiter struct {
+	ctx context.Context
 	req PendingApproval
 	ch  chan ApprovalDecision
 }
@@ -51,7 +56,7 @@ type questionWaiter struct {
 type ApprovalBroker struct {
 	mu              sync.Mutex
 	seq             uint64
-	pendingBySess   map[string]*approvalWaiter
+	pendingBySess   map[string][]*approvalWaiter
 	questionsBySess map[string]*questionWaiter
 	sessionApproved map[string]map[string]bool // sessionID -> category -> auto-allowed
 	onChange        func()
@@ -60,7 +65,7 @@ type ApprovalBroker struct {
 // NewApprovalBroker creates an ApprovalBroker for built-in AI sessions.
 func NewApprovalBroker(onChange func()) *ApprovalBroker {
 	return &ApprovalBroker{
-		pendingBySess:   make(map[string]*approvalWaiter),
+		pendingBySess:   make(map[string][]*approvalWaiter),
 		questionsBySess: make(map[string]*questionWaiter),
 		sessionApproved: make(map[string]map[string]bool),
 		onChange:        onChange,
@@ -74,28 +79,39 @@ func (b *ApprovalBroker) Pending(sessionID string) *PendingApproval {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	w := b.pendingBySess[sessionID]
-	if w == nil {
+	return firstApproval(b.pendingBySess[sessionID])
+}
+
+func firstApproval(queue []*approvalWaiter) *PendingApproval {
+	if len(queue) == 0 {
 		return nil
 	}
-	cp := w.req
+	cp := queue[0].req.clone()
 	return &cp
 }
 
-// AnyPending returns the first pending approval across any session (for status bar alerts).
+func (cp PendingApproval) clone() PendingApproval {
+	if cp.Command != nil {
+		c := *cp.Command
+		cp.Command = &c
+	}
+	return cp
+}
+
+// AnyPending returns the oldest request, so status bar clicks are stable.
 func (b *ApprovalBroker) AnyPending() *PendingApproval {
 	if b == nil {
 		return nil
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for _, w := range b.pendingBySess {
-		if w != nil {
-			cp := w.req
-			return &cp
+	var oldest []*approvalWaiter
+	for _, q := range b.pendingBySess {
+		if len(q) > 0 && (len(oldest) == 0 || q[0].req.RequestedAt.Before(oldest[0].req.RequestedAt)) {
+			oldest = q
 		}
 	}
-	return nil
+	return firstApproval(oldest)
 }
 
 // Request blocks until the user resolves the approval card for sessionID or ctx cancels.
@@ -111,8 +127,11 @@ func (b *ApprovalBroker) RequestDecision(ctx context.Context, req PendingApprova
 	if b == nil {
 		return DecisionAllowOnce, nil
 	}
+	if err := ctx.Err(); err != nil {
+		return DecisionDeny, err
+	}
 	b.mu.Lock()
-	if cats := b.sessionApproved[req.SessionID]; cats != nil && cats[req.Category] {
+	if cats := b.sessionApproved[req.SessionID]; req.Command == nil && cats[req.Category] {
 		b.mu.Unlock()
 		return DecisionAllowSession, nil
 	}
@@ -120,36 +139,20 @@ func (b *ApprovalBroker) RequestDecision(ctx context.Context, req PendingApprova
 	req.ID = fmt.Sprintf("appr-%d", b.seq)
 	req.RequestedAt = time.Now()
 	w := &approvalWaiter{
-		req: req,
+		ctx: ctx,
+		req: req.clone(),
 		ch:  make(chan ApprovalDecision, 1),
 	}
-	b.pendingBySess[req.SessionID] = w
+	b.pendingBySess[req.SessionID] = append(b.pendingBySess[req.SessionID], w)
 	b.mu.Unlock()
 
 	b.notify()
 
-	defer func() {
-		b.mu.Lock()
-		if b.pendingBySess[req.SessionID] == w {
-			delete(b.pendingBySess, req.SessionID)
-		}
-		b.mu.Unlock()
-		b.notify()
-	}()
-
 	select {
 	case dec := <-w.ch:
 		switch dec {
-		case DecisionAllowOnce:
-			return DecisionAllowOnce, nil
-		case DecisionAllowSession:
-			b.mu.Lock()
-			if b.sessionApproved[req.SessionID] == nil {
-				b.sessionApproved[req.SessionID] = make(map[string]bool)
-			}
-			b.sessionApproved[req.SessionID][req.Category] = true
-			b.mu.Unlock()
-			return DecisionAllowSession, nil
+		case DecisionAllowOnce, DecisionAllowSession:
+			return dec, nil
 		default:
 			if req.ReasonEN != "" {
 				return DecisionDeny, scheduleErrorf("user denied %s (%s)", "用户拒绝执行 %s（%s）", req.ToolName, req.Target)
@@ -157,6 +160,13 @@ func (b *ApprovalBroker) RequestDecision(ctx context.Context, req PendingApprova
 			return DecisionDeny, fmt.Errorf("用户拒绝执行 %s (%s)", req.Verb, req.Target)
 		}
 	case <-ctx.Done():
+		b.mu.Lock()
+		q := b.pendingBySess[req.SessionID]
+		if i := slices.Index(q, w); i >= 0 {
+			b.removeLocked(req.SessionID, q, i)
+		}
+		b.mu.Unlock()
+		b.notify()
 		if req.ReasonEN != "" {
 			return DecisionDeny, ctx.Err()
 		}
@@ -164,23 +174,51 @@ func (b *ApprovalBroker) RequestDecision(ctx context.Context, req PendingApprova
 	}
 }
 
-// Resolve answers a pending approval request for sessionID (or matching approvalID).
+func (b *ApprovalBroker) removeLocked(sid string, q []*approvalWaiter, i int) {
+	q = slices.Delete(q, i, i+1)
+	if len(q) == 0 {
+		delete(b.pendingBySess, sid)
+	} else {
+		b.pendingBySess[sid] = q
+	}
+}
+
+// Resolve is for callers that explicitly want the current head. UI callbacks
+// always use ResolveRequest with the ID of the displayed request.
 func (b *ApprovalBroker) Resolve(sessionID string, dec ApprovalDecision) bool {
+	return b.resolve(sessionID, "", dec)
+}
+
+func (b *ApprovalBroker) ResolveRequest(sessionID, id string, dec ApprovalDecision) bool {
+	return id != "" && b.resolve(sessionID, id, dec)
+}
+
+func (b *ApprovalBroker) resolve(sid, id string, dec ApprovalDecision) bool {
 	if b == nil {
 		return false
 	}
 	b.mu.Lock()
-	w := b.pendingBySess[sessionID]
+	q := b.pendingBySess[sid]
+	if len(q) == 0 || (id != "" && q[0].req.ID != id) || q[0].ctx.Err() != nil {
+		b.mu.Unlock()
+		return false
+	}
+	w := q[0]
+	if dec != DecisionDeny && w.req.Command != nil && (!w.req.Command.Complete() || id != "" && dec != DecisionAllowOnce) {
+		b.mu.Unlock()
+		return false
+	}
+	b.removeLocked(sid, q, 0)
+	if dec == DecisionAllowSession && w.req.Command == nil {
+		if b.sessionApproved[sid] == nil {
+			b.sessionApproved[sid] = make(map[string]bool)
+		}
+		b.sessionApproved[sid][w.req.Category] = true
+	}
+	w.ch <- dec
 	b.mu.Unlock()
-	if w == nil {
-		return false
-	}
-	select {
-	case w.ch <- dec:
-		return true
-	default:
-		return false
-	}
+	b.notify()
+	return true
 }
 
 // ClearSession removes any session-scoped approval grants and cancels pending
@@ -190,13 +228,10 @@ func (b *ApprovalBroker) ClearSession(sessionID string) {
 		return
 	}
 	b.mu.Lock()
-	if w := b.pendingBySess[sessionID]; w != nil {
-		select {
-		case w.ch <- DecisionDeny:
-		default:
-		}
-		delete(b.pendingBySess, sessionID)
+	for _, w := range b.pendingBySess[sessionID] {
+		w.ch <- DecisionDeny
 	}
+	delete(b.pendingBySess, sessionID)
 	if qw := b.questionsBySess[sessionID]; qw != nil {
 		select {
 		case qw.ch <- "":

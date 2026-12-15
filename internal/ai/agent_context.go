@@ -122,6 +122,17 @@ func (req TurnRequest) localInstructions(backend BackendKind) string {
 		return ""
 	}
 	var sb strings.Builder
+	if backend == BackendACP && req.CLISessionID != "" && len(req.WorkspaceRoots) > 0 && req.schedulePermission == "" {
+		// A reused ACP process keeps its original system instructions.
+		// Send the current scope again, including a return to all projects.
+		if len(req.WorkspaceRoots) == 1 {
+			fmt.Fprintf(&sb, "The only project mounted for this request is %q at %s.\n", req.WorkspaceRoots[0].Name, req.WorkspaceRoots[0].Dir)
+		}
+		appendWorkspaceContext(&sb, req)
+		if req.ScopeRoot == "" && len(req.WorkspaceRoots) > 1 {
+			sb.WriteString("The current request may refer to all mounted workspace roots.\n")
+		}
+	}
 	files := projectRuleRelPaths
 	if backend == BackendClaudeCLI {
 		// Claude already loads CLAUDE.md with its own imports and scope.

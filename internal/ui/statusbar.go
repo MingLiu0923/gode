@@ -159,6 +159,7 @@ func lspStatusIndicator(p theme.Palette, name, status, progress string) lspIndic
 //     optional Update / Diagnostics (only when >0) / Active Debug / Cursor (with
 //     EOL & Tab Size right-click menu) / LSP dot / Worktree / Git Branch / 28x28 Quick Icons.
 func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
+	targetRepo := a.gitRepo
 	errs, warns := a.eng.DiagnosticCounts()
 	bps, _ := a.eng.ListBreakpoints(context.Background())
 	dbg, _ := a.eng.DebugState(context.Background())
@@ -169,7 +170,10 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 		multiRoot := len(wsRoots) > 1
 		rootName := filepath.Base(a.eng.RootDir())
 		if multiRoot {
-			rootName = fmt.Sprintf("%s +%d", rootName, len(wsRoots)-1)
+			rootName = fmt.Sprintf(a.tr("工作区 · %d 个项目", "Workspace · %d projects"), len(wsRoots))
+			if a.editingSplit && a.splitOpen && a.tabs[a.splitAbs] != nil {
+				tab = a.tabs[a.splitAbs]
+			}
 		}
 		if tab != nil && tab.doc.RelPath != "" {
 			rawSegs := strings.Split(filepath.ToSlash(tab.doc.RelPath), "/")
@@ -802,7 +806,7 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 						m.Separator()
 						if m.Item(a.tr("清理无效工作树 (Prune)", "Prune Stale Worktrees")).Chosen() {
 							a.runGitOp(a.tr("清理无效工作树", "Prune Worktrees"), func(ctx context.Context) error {
-								return a.gitRepo.PruneWorktrees(ctx)
+								return targetRepo.PruneWorktrees(ctx)
 							})
 						}
 					}
@@ -816,12 +820,18 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				}
 			}
 
+			if multiRoot && a.cfg.ModuleEnabled("git") {
+				a.statusRepoButton(c, p)
+			}
 			// Git Branch chip (matching Winc `🌿 branch ⌄`, roomy single-line)
 			if a.cfg.ModuleEnabled("git") && a.gitStatus.IsRepo && a.gitStatus.Branch != "" {
 				curPR := a.findCachedPRForBranch(a.gitStatus.Branch)
 				brTip := a.tr("切换 Git 分支 / 拉取 / 推送", "Switch Git Branch / Pull / Push")
+				branch := a.gitStatus.Branch
 				if multiRoot {
-					brTip = fmt.Sprintf("%s · %s", filepath.Base(a.activeGitRootDir()), brTip)
+					brTip = a.gitTargetText() + "\n" + brTip
+					w, _ := a.viewportSize(c)
+					branch = shortWorkspaceBranch(branch, min(34, max(10, int((w-556)/18))))
 				}
 				brBtn := ui.Row(c.Key("sb-branch")).Height(26).Padding(0, 7).Gap(5).AlignItems(ui.Center).
 					Shrink(0).Radius(5).Cursor(ui.CursorPointer).Transition(theme.HoverTransition()).
@@ -831,7 +841,7 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				}
 				brBtn.Children(func() {
 					theme.DrawIcon(c, theme.IconGit, 15, p.TextMuted)
-					ui.Text(c, a.gitStatus.Branch).FontSize(12.5).TextColor(p.TextMuted).MaxWidth(220).SingleLine().Ellipsis("…")
+					ui.Text(c, branch).FontSize(12.5).TextColor(p.TextMuted).MaxWidth(242).SingleLine().Ellipsis("…")
 					if a.gitStatus.Ahead > 0 {
 						ui.Textf(c, "↑%d", a.gitStatus.Ahead).FontSize(11.5).TextColor(p.GitAdd).SingleLine()
 					}
@@ -864,7 +874,7 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 						a.pushCurrentBranchQuick()
 					}
 					if m.Item(a.tr("获取更新 (Git Fetch)", "Git Fetch")).Chosen() {
-						a.runGitOp("Git Fetch", func(ctx context.Context) error { return a.gitRepo.Fetch(ctx) })
+						a.runGitOp("Git Fetch", func(ctx context.Context) error { return targetRepo.Fetch(ctx) })
 					}
 					m.Separator()
 					if m.Item(a.tr("命名储藏 (Stash Changes...)", "Stash Changes...")).Chosen() {
@@ -944,11 +954,15 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 			// Winc Rightmost Quick Panel Icon Cluster: AI Agent (✨) / Git Log (🕒) / Terminal (>_) / Settings (⚙)
 			ui.Row(c.Key("sb-quick-cluster")).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
 				aiRunning := a.ai.mgr != nil && a.ai.mgr.AnyRunning()
-				aiPending := a.ai.mgr != nil && a.ai.mgr.AnyPendingApproval() != nil
+				pending := a.ai.mgr.AnyPendingApproval()
+				aiPending := pending != nil
+				commandPending := aiPending && pending.Command != nil
 				aiBtn := ui.Row(c.Key("sb-btn-ai")).Height(24).Padding(0, 7).Gap(4).AlignItems(ui.Center).
 					Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
 					Tooltip(a.withShortcutHint(a.tr("展开/收起内置 AI Agent 侧栏", "Toggle Built-in AI Agent Sidebar"), keymap.ActionToggleAI))
-				if a.ai.show {
+				if commandPending {
+					aiBtn.Background(p.Warning.Alpha(.18)).Tooltip(a.tr("查看待审批命令", "Review pending command"))
+				} else if a.ai.show {
 					aiBtn.Background(p.AIViolet.Alpha(0.18))
 				} else if aiPending {
 					aiBtn.Background(p.Warning.Alpha(0.18))
@@ -956,7 +970,7 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					aiBtn.Background(p.Hover)
 				}
 				aiBtn.Children(func() {
-					if aiRunning {
+					if aiRunning && !commandPending {
 						loading.Arc(c, loading.Options{Size: 11, Color: p.AIViolet})
 					} else {
 						icCol := p.TextMuted
@@ -974,13 +988,21 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					} else if aiPending {
 						lblCol = p.Warning
 					}
-					ui.Text(c, "AI").FontSize(11).Bold().TextColor(lblCol).SingleLine()
-					if aiPending {
+					if commandPending {
+						ui.Text(c, a.tr("待审批", "Review")).FontSize(11).Bold().TextColor(p.Warning).SingleLine()
+					} else {
+						ui.Text(c, "AI").FontSize(11).Bold().TextColor(lblCol).SingleLine()
+					}
+					if aiPending && !commandPending {
 						ui.Box(c).Width(6).Height(6).Radius(3).Background(p.Warning).Shrink(0)
 					}
 				})
 				if aiBtn.Clicked() {
-					a.toggleAISidebar(c)
+					if commandPending {
+						a.showCommandApproval(pending)
+					} else {
+						a.toggleAISidebar(c)
+					}
 				}
 
 				if a.cfg.ModuleEnabled("git") {

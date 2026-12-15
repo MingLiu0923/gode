@@ -154,18 +154,21 @@ type Event struct {
 	textSnapshot string
 
 	// ToolStart / ToolDone
-	ToolCallID   string `json:"tool_call_id,omitempty"`
-	ToolName     string `json:"tool_name,omitempty"`
-	DisplayVerb  string `json:"display_verb,omitempty"`
-	Target       string `json:"target,omitempty"`
-	InputJSON    string `json:"input_json,omitempty"`
-	Output       string `json:"output,omitempty"`
-	ReadOnly     bool   `json:"read_only,omitempty"`
-	IsError      bool   `json:"is_error,omitempty"`
-	DurationMs   int64  `json:"duration_ms,omitempty"`
-	FilePath     string `json:"file_path,omitempty"`
-	AddedLines   int    `json:"added_lines,omitempty"`
-	DeletedLines int    `json:"deleted_lines,omitempty"`
+	blocked           *CommandContext
+	toolKind          string
+	permissionHandled bool   // the provider already sent a permission request
+	ToolCallID        string `json:"tool_call_id,omitempty"`
+	ToolName          string `json:"tool_name,omitempty"`
+	DisplayVerb       string `json:"display_verb,omitempty"`
+	Target            string `json:"target,omitempty"`
+	InputJSON         string `json:"input_json,omitempty"`
+	Output            string `json:"output,omitempty"`
+	ReadOnly          bool   `json:"read_only,omitempty"`
+	IsError           bool   `json:"is_error,omitempty"`
+	DurationMs        int64  `json:"duration_ms,omitempty"`
+	FilePath          string `json:"file_path,omitempty"`
+	AddedLines        int    `json:"added_lines,omitempty"`
+	DeletedLines      int    `json:"deleted_lines,omitempty"`
 
 	// PlanUpdate / PlanProposal
 	PlanSteps    []PlanStep    `json:"plan_steps,omitempty"`
@@ -243,6 +246,9 @@ type CLIStatus struct {
 
 // ToolCallBlock represents one tool invocation stored inside an assistant message.
 type ToolCallBlock struct {
+	// Only live turns may offer recovery. Restored logs stay read-only.
+	BlockedCommand *CommandContext `json:"-"`
+
 	ID           string `json:"id"`
 	Name         string `json:"name"`
 	DisplayVerb  string `json:"display_verb"`

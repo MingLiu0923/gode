@@ -22,31 +22,32 @@ import (
 // Session represents one persisted AI conversation scoped to a workspace root
 // (stored under ~/.config/gode/ai_sessions/<wsHash>/<id>.json).
 type Session struct {
-	ID              string         `json:"id"`
-	WorkspaceRoot   string         `json:"workspace_root"`
-	Title           string         `json:"title"`
-	Pinned          bool           `json:"pinned,omitempty"`
-	ScopeRoot       string         `json:"scope_root,omitempty"`
-	BackendID       string         `json:"backend_id,omitempty"`
-	BackendKind     BackendKind    `json:"backend_kind,omitempty"`
-	Model           string         `json:"model,omitempty"`
-	Effort          string         `json:"effort,omitempty"`
-	ServiceTier     string         `json:"service_tier,omitempty"`
-	Mode            AgentMode      `json:"mode,omitempty"`
-	Approval        ApprovalPolicy `json:"approval,omitempty"`
-	CLISessionID    string         `json:"cli_session_id,omitempty"`
-	ImportedFrom    string         `json:"imported_from,omitempty"` // "claude", "codex", etc. when imported from local CLI history
-	ExternalID      string         `json:"external_id,omitempty"`   // original external session UUID for idempotent re-import
-	InputTokens     int            `json:"input_tokens,omitempty"`
-	OutputTokens    int            `json:"output_tokens,omitempty"`
-	ContextUsed     int            `json:"context_used,omitempty"`
-	ContextWindow   int            `json:"context_window,omitempty"`
-	WindowEstimated bool           `json:"window_estimated"`
-	CostUSD         float64        `json:"cost_usd,omitempty"`
-	PlanSteps       []PlanStep     `json:"plan_steps,omitempty"`
-	CreatedAt       time.Time      `json:"created_at"`
-	UpdatedAt       time.Time      `json:"updated_at"`
-	Messages        []Message      `json:"messages"`
+	ID               string         `json:"id"`
+	WorkspaceRoot    string         `json:"workspace_root"`
+	Title            string         `json:"title"`
+	Pinned           bool           `json:"pinned,omitempty"`
+	ScopeRoot        string         `json:"scope_root,omitempty"`
+	FollowActiveFile bool           `json:"follow_active_file,omitempty"`
+	BackendID        string         `json:"backend_id,omitempty"`
+	BackendKind      BackendKind    `json:"backend_kind,omitempty"`
+	Model            string         `json:"model,omitempty"`
+	Effort           string         `json:"effort,omitempty"`
+	ServiceTier      string         `json:"service_tier,omitempty"`
+	Mode             AgentMode      `json:"mode,omitempty"`
+	Approval         ApprovalPolicy `json:"approval,omitempty"`
+	CLISessionID     string         `json:"cli_session_id,omitempty"`
+	ImportedFrom     string         `json:"imported_from,omitempty"` // "claude", "codex", etc. when imported from local CLI history
+	ExternalID       string         `json:"external_id,omitempty"`   // original external session UUID for idempotent re-import
+	InputTokens      int            `json:"input_tokens,omitempty"`
+	OutputTokens     int            `json:"output_tokens,omitempty"`
+	ContextUsed      int            `json:"context_used,omitempty"`
+	ContextWindow    int            `json:"context_window,omitempty"`
+	WindowEstimated  bool           `json:"window_estimated"`
+	CostUSD          float64        `json:"cost_usd,omitempty"`
+	PlanSteps        []PlanStep     `json:"plan_steps,omitempty"`
+	CreatedAt        time.Time      `json:"created_at"`
+	UpdatedAt        time.Time      `json:"updated_at"`
+	Messages         []Message      `json:"messages"`
 }
 
 // SessionSummary is lightweight metadata used to render the Conversation List

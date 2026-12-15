@@ -398,6 +398,10 @@ func (a *App) pushCurrentBranchQuick() {
 	if a.gitRepo == nil {
 		return
 	}
+	if a.eng != nil && a.eng.IsMultiRoot() {
+		a.openGitPushDialog("")
+		return
+	}
 	repo := a.gitRepo
 	pushedBranch := strings.TrimSpace(a.gitStatus.Branch)
 	hasWin := a.win != nil
@@ -762,6 +766,9 @@ func (a *App) gitPushPreviewModal(c *ui.Context, p theme.Palette) {
 				theme.DrawIcon(c, theme.IconPush, 14, p.Accent)
 				ui.Text(c, a.tr("推送提交预览 (Push Commits)", "Push Commits Preview")).
 					FontSize(13).Bold().TextColor(p.Text).Shrink(0)
+				if a.eng != nil && a.eng.IsMultiRoot() {
+					ui.Text(c, a.gitTargetName()).Bold().FontSize(12).TextColor(p.Accent).MaxWidth(150).SingleLine().Ellipsis("…").Tooltip(a.activeGitRoot)
+				}
 				ui.Box(c).Grow(1)
 				if prev != nil {
 					if prev.Detached {
@@ -1622,10 +1629,7 @@ func (a *App) gitReflogModal(c *ui.Context, p theme.Palette) {
 					ui.Box(c).Grow(1)
 					if wincPillBtn(c, p, "reflog-checkout", a.tr("检出 (Checkout)", "Checkout"), false) {
 						a.gitReflogOpen = false
-						repo := a.gitRepo
-						a.runGitOp(a.tr("检出 ", "Checkout ")+sel.SHA, func(ctx context.Context) error {
-							return repo.Checkout(ctx, targetRef)
-						})
+						a.checkoutBranch(targetRef, false)
 					}
 					if wincPillBtn(c, p, "reflog-new-br", a.tr("从此新建分支...", "New Branch Here..."), true) {
 						a.gitReflogOpen = false
@@ -2169,7 +2173,9 @@ func (a *App) gitConfirmModal(c *ui.Context, p theme.Palette) {
 			})
 
 			if a.gitConfirmBody != "" {
-				ui.Text(c, a.gitConfirmBody).FontSize(12).TextColor(p.TextMuted)
+				ui.Scroll(c.Key("git-confirm-body")).FillWidth().MaxHeight(250).Children(func() {
+					ui.Text(c, a.gitConfirmBody).FontSize(12).TextColor(p.TextMuted).FillWidth().Wrap().Selectable()
+				})
 			}
 
 			ui.Row(c).FillWidth().Justify(ui.End).Gap(8).Padding(4, 0, 0, 0).Children(func() {

@@ -229,6 +229,21 @@ func (e *Engine) AddWorkspaceRoot(dir string) (WorkspaceRoot, bool, error) {
 	return root, true, nil
 }
 
+// UnsavedFileInDirectory also checks editor buffers opened by diffs and
+// agent tools, even when the document has no visible editor tab.
+func (e *Engine) UnsavedFileInDirectory(dir string) string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	for path, doc := range e.docs {
+		if doc != nil && doc.Buffer != nil && doc.Buffer.Modified() {
+			if _, ok := pathWithinDir(dir, path); ok {
+				return path
+			}
+		}
+	}
+	return ""
+}
+
 // RemoveWorkspaceRoot detaches a previously added secondary project folder from
 // the workspace (closing open docs and per-root LSP clients belonging to it).
 // The primary root (roots[0]) cannot be detached; switch workspace instead.
