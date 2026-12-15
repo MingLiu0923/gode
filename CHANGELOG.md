@@ -1,5 +1,17 @@
 # Changelog
 
+## v0.7.13 (2026-12-15)
+
+- feat(ai): show agent plans and delegation, and keep chat available during scheduled tasks (#5 by @MingLiu0923)
+- test(ai,ui): wait for cancelled turn persistence before TempDir cleanup (d144d2d)
+- fix(git,ai,ui): prevent worktree index.lock leaks with unlock-retry UI and add non-interrupting AI mid-turn follow-ups (db1b0b8)
+- fix(ipc): release unused connections when scheduled task servers stop (c6d2c19)
+- fix(ai): reconcile Claude replies and refresh legacy context estimates (7735712)
+- fix(engine): preserve prior drafts and file contents on checkpoint restore (807ed2a)
+- feat(ui,config): enable selectable AI chat copy, message copy buttons, and adjustable chat font size (e8a3b3a)
+- feat(ai): show agent progress and keep chat available during scheduled tasks (a5b6938)
+- perf(ui): coalesce terminal redraws and skip hidden sessions (e2002f7)
+
 ## v0.7.12 (2026-12-15)
 
 ### 中文
