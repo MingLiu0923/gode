@@ -1907,6 +1907,9 @@ func (a *App) bindEditorCallbacksForState(tab *editorTab, st *editor.State) {
 		}()
 	}
 
+	st.RenderHover = func(c *ui.Context, panel ui.Element, h *editor.HoverCard) {
+		a.renderEditorHover(c, panel, st, h, doc.AbsPath)
+	}
 	st.OnHover = func(r editor.HoverRequest) {
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
