@@ -47,9 +47,7 @@ func TestFileTreeMultiSelectShortcutsAndBatchDelete(t *testing.T) {
 
 	// 1. Plain click on alpha.go selects it, previews it, AND keeps focus in the file tree
 	// (so keyboard shortcuts immediately target the file tree, not the code editor).
-	if err := tt.Click("alpha.go"); err != nil {
-		t.Fatalf("Click alpha.go: %v", err)
-	}
+	clickSidebarItem(t, tt, "alpha.go")
 	tt.Frame()
 	if !app.treeSelected["alpha.go"] || len(app.treeSelected) != 1 {
 		t.Fatalf("expected only alpha.go selected after plain click, got %+v", app.treeSelected)
@@ -61,9 +59,7 @@ func TestFileTreeMultiSelectShortcutsAndBatchDelete(t *testing.T) {
 	}
 
 	// 2. Cmd+Click toggles additional non-contiguous items (gamma.go) without switching the active editor tab.
-	if err := tt.ClickWith(ui.Cmd, "gamma.go"); err != nil {
-		t.Fatalf("Cmd+Click gamma.go: %v", err)
-	}
+	clickSidebarItemWith(t, tt, ui.Cmd, "gamma.go")
 	tt.Frame()
 	if !app.treeSelected["alpha.go"] || !app.treeSelected["gamma.go"] || len(app.treeSelected) != 2 {
 		t.Fatalf("expected alpha.go + gamma.go selected after Cmd+Click, got %+v", app.treeSelected)
@@ -77,9 +73,7 @@ func TestFileTreeMultiSelectShortcutsAndBatchDelete(t *testing.T) {
 
 	// Cmd+Click again (after double-click window) toggles gamma.go back off.
 	tt.Advance(time.Second)
-	if err := tt.ClickWith(ui.Cmd, "gamma.go"); err != nil {
-		t.Fatalf("second Cmd+Click gamma.go: %v", err)
-	}
+	clickSidebarItemWith(t, tt, ui.Cmd, "gamma.go")
 	tt.Frame()
 	if app.treeSelected["gamma.go"] || !app.treeSelected["alpha.go"] || len(app.treeSelected) != 1 {
 		t.Fatalf("expected gamma.go toggled off, got %+v", app.treeSelected)
@@ -88,13 +82,9 @@ func TestFileTreeMultiSelectShortcutsAndBatchDelete(t *testing.T) {
 	// 3. Shift+Click selects contiguous range from alpha.go to gamma.go (alpha.go, beta.go, delta.go, gamma.go).
 	// Alphabetical order: pkg, pkg/another.go, pkg/nested.go, alpha.go, beta.go, delta.go, gamma.go.
 	tt.Advance(time.Second)
-	if err := tt.Click("alpha.go"); err != nil {
-		t.Fatalf("Click alpha.go to reset anchor: %v", err)
-	}
+	clickSidebarItem(t, tt, "alpha.go")
 	tt.Frame()
-	if err := tt.ClickWith(ui.Shift, "gamma.go"); err != nil {
-		t.Fatalf("Shift+Click gamma.go: %v", err)
-	}
+	clickSidebarItemWith(t, tt, ui.Shift, "gamma.go")
 	tt.Frame()
 	for _, want := range []string{"alpha.go", "beta.go", "delta.go", "gamma.go"} {
 		if !app.treeSelected[want] {
@@ -119,10 +109,8 @@ func TestFileTreeMultiSelectShortcutsAndBatchDelete(t *testing.T) {
 	tt.Frame()
 
 	tt.Advance(time.Second)
-	rectBefore, _ := tt.Find("alpha.go")
-	if err := tt.Click("alpha.go"); err != nil {
-		t.Fatalf("Click alpha.go: %v", err)
-	}
+	rectBefore := findSidebarItemRect(t, tt, "alpha.go")
+	clickSidebarItem(t, tt, "alpha.go")
 	tt.Frame()
 	if tab := app.currentTab(); tab != nil && tab.editor != nil && tab.editor.Focused() {
 		t.Fatalf("after single-clicking alpha.go (rect=%+v), editor stole focus! active=%q suppress=%q pending=%q sel=%+v",
@@ -163,9 +151,7 @@ func TestFileTreeMultiSelectShortcutsAndBatchDelete(t *testing.T) {
 
 	// Re-focus tree & trigger with plain Delete key, then press Enter to confirm batch delete.
 	tt.Advance(time.Second)
-	if err := tt.Click("alpha.go"); err != nil {
-		t.Fatalf("Click alpha.go: %v", err)
-	}
+	clickSidebarItem(t, tt, "alpha.go")
 	tt.Frame()
 	tt.Key(ui.Shift, ui.KeyDown)
 	tt.Frame()
@@ -196,9 +182,7 @@ func TestFileTreeMultiSelectShortcutsAndBatchDelete(t *testing.T) {
 	// 6. Cmd+A selects all remaining visible items (pkg, pkg/another.go, pkg/nested.go, gamma.go);
 	// right-clicking a selected item shows multi-select menu and deduplicates pkg + its children to 2 targets!
 	tt.Advance(time.Second)
-	if err := tt.Click("gamma.go"); err != nil {
-		t.Fatalf("Click gamma.go: %v", err)
-	}
+	clickSidebarItem(t, tt, "gamma.go")
 	tt.Frame()
 	tt.Key(ui.Cmd, ui.KeyA)
 	tt.Frame()
@@ -212,9 +196,7 @@ func TestFileTreeMultiSelectShortcutsAndBatchDelete(t *testing.T) {
 	tt.Frame()
 
 	// Right-click gamma.go (which is inside the multi-selection) -> multi-select context menu.
-	if err := tt.RightClick("gamma.go"); err != nil {
-		t.Fatalf("RightClick gamma.go: %v", err)
-	}
+	rightClickSidebarItem(t, tt, "gamma.go")
 	tt.Frame()
 	if err := tt.ChooseMenuItem("删除选中的 2 项"); err != nil {
 		t.Fatalf("ChooseMenuItem 删除选中的 2 项 (menu=%v): %v", tt.Menu(), err)

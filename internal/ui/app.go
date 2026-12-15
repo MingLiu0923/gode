@@ -2846,14 +2846,21 @@ func (a *App) notifyToast(title, desc, kind string) {
 
 func (a *App) notifyToastSilentLog(title, desc, kind string) {
 	timeout := 3500 * time.Millisecond
+	var onAction func()
 	if kind == "error" || kind == "warning" {
 		timeout = 5000 * time.Millisecond
+		if a.eng != nil {
+			onAction = func() {
+				a.openLogsPanel("errors")
+			}
+		}
 	}
 	a.pendingToasts = append(a.pendingToasts, ui.Toast{
 		Title:       title,
 		Description: desc,
 		Type:        kind,
 		Timeout:     timeout,
+		OnAction:    onAction,
 	})
 }
 
@@ -4481,7 +4488,7 @@ func (a *App) view(c *ui.Context) {
 				if a.showBottom && !a.panelMax && !a.cfg.PanelDockRight {
 					sashBudget += 6
 				}
-				availPanelsH := max(float32(140), winH-theme.StatusBarHeight-theme.IslandMargin-sashBudget-editorMinH)
+				availPanelsH := max(float32(140), winH-theme.StatusBarHeight-(theme.TopBarHeight+theme.IslandMargin)-sashBudget-editorMinH)
 				bothBottom := showGitLog && !a.gitLogMax && a.showBottom && !a.panelMax && !a.cfg.PanelDockRight
 				if bothBottom {
 					totalWant := effGitLogH + effBottomH
@@ -4511,6 +4518,13 @@ func (a *App) view(c *ui.Context) {
 				}
 			}
 
+			// Unified single-row top bar (Plan C): traffic lights + sidebar toggle +
+			// workspace switcher + file tabs + window actions. Keeps all islands below
+			// aligned flush at Y = TopBarHeight + IslandMargin (44px) with zero traffic
+			// light collision in both expanded and collapsed sidebar states.
+			tab = a.currentTab()
+			a.unifiedTopBarView(c, p, tab)
+
 			// Keep the rail alive while the log or editor columns resize.
 			ui.Row(c.Key("workbench")).Grow(1).MinHeight(0).FillWidth().AlignItems(ui.Stretch).Children(func() {
 				a.activityRail(c, p)
@@ -4518,7 +4532,7 @@ func (a *App) view(c *ui.Context) {
 					if !(showGitLog && a.gitLogMax) {
 						// Main Island Stage (Sidebar + Workspace/Editor/Terminal Island)
 						ui.Row(c.Key("main-stage")).Grow(1).FillWidth().MinHeight(0).
-							Padding(theme.IslandMargin, theme.IslandMargin, 0, theme.IslandMargin).Children(func() {
+							Padding(0, theme.IslandMargin, 0, theme.IslandMargin).Children(func() {
 							sbTrans := theme.SidebarTransition()
 							if a.draggingSidebar || winHidden {
 								sbTrans = theme.NoTransition()
@@ -4577,12 +4591,8 @@ func (a *App) view(c *ui.Context) {
 						} else {
 							a.draggingGitLog = false
 						}
-						glTopPad := float32(0)
-						if a.gitLogMax {
-							glTopPad = theme.IslandMargin
-						}
 						glBox := ui.Box(c.Key("gitlog-island")).FillWidth().
-							Padding(glTopPad, theme.IslandMargin, 0, theme.IslandMargin).
+							Padding(0, theme.IslandMargin, 0, theme.IslandMargin).
 							Transition(glTrans)
 						if a.gitLogMax {
 							glBox.Grow(1).MinHeight(0)
@@ -4632,33 +4642,66 @@ func (a *App) view(c *ui.Context) {
 				case "warning":
 					accent = p.Warning
 				}
-				tp.Root.Row().MaxWidth(340).Padding(9, 12).Gap(10).AlignItems(ui.Center).
+				clickableBody := t.Action == "" && t.OnAction != nil
+				maxW := float32(340)
+				if clickableBody || t.Action != "" {
+					maxW = 380
+				}
+				tp.Root.Row().MaxWidth(maxW).Padding(9, 10, 9, 12).Gap(8).AlignItems(ui.Center).
 					Radius(theme.RadiusBar).
 					Material(glass.Glass{Tint: p.PopupBg.Alpha(0.92), Clarity: 0.3}).
 					BorderWidth(1).BorderColor(p.Border).Shadow(0, 8, 22, 0, ui.RGBA(0, 0, 0, 0.22))
 				tp.Root.Children(func() {
-					ui.Box(c).Width(3).Height(22).Radius(1.5).Background(accent).Shrink(0)
-					message := ui.ButtonBase(c).Column().AlignItems(ui.Stretch).Grow(1).Shrink(1).MinWidth(0).Gap(1).
-						Cursor(ui.CursorPointer).Tooltip(a.tr("查看完整通知", "View full notification"))
-					message.Children(func() {
-						if t.Title != "" {
-							ui.Text(c, t.Title).FontSize(11.5).Bold().TextColor(p.Text).SingleLine().Ellipsis("…")
+					if clickableBody {
+						body := tp.ActionButton().Row().Grow(1).MinWidth(0).Gap(10).AlignItems(ui.Center).
+							Cursor(ui.CursorPointer).
+							Tooltip(a.tr("点击查看完整日志", "Click to view full log"))
+						if body.Hovered() {
+							tp.Root.BorderColor(accent.Alpha(0.55))
 						}
-						if t.Description != "" {
-							ui.Text(c, t.Description).FontSize(10.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
-						}
-					})
-					if message.Clicked() {
-						a.toastDetail = &t
-						c.CloseToast(t.ID)
-					}
-					if t.Action != "" {
-						ab := tp.ActionButton().Padding(3, 8).Radius(theme.RadiusRow).Background(p.CurrentFile).Cursor(ui.CursorPointer)
-						ab.Children(func() {
-							ui.Text(c, t.Action).FontSize(10.5).Bold().TextColor(p.Accent)
+						body.Children(func() {
+							ui.Box(c).Width(3).MinHeight(22).AlignSelf(ui.Stretch).Radius(1.5).Background(accent).Shrink(0)
+							ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+								if t.Title != "" {
+									ui.Text(c, t.Title).FontSize(11.5).Bold().TextColor(p.Text).SingleLine().Ellipsis("…")
+								}
+								if t.Description != "" {
+									ui.Text(c, t.Description).FontSize(10.5).TextColor(p.TextMuted).MaxLines(2).Ellipsis("…")
+								}
+							})
+							chevCol := p.TextDim
+							if body.Hovered() {
+								chevCol = p.Text
+							}
+							theme.DrawIcon(c, theme.IconChevR, 10, chevCol)
 						})
+					} else {
+						ui.Box(c).Width(3).MinHeight(22).AlignSelf(ui.Stretch).Radius(1.5).Background(accent).Shrink(0)
+						message := ui.ButtonBase(c).Column().AlignItems(ui.Stretch).Grow(1).Shrink(1).MinWidth(0).Gap(1).
+							Cursor(ui.CursorPointer).Tooltip(a.tr("查看完整通知", "View full notification"))
+						message.Children(func() {
+							if t.Title != "" {
+								ui.Text(c, t.Title).FontSize(11.5).Bold().TextColor(p.Text).SingleLine().Ellipsis("…")
+							}
+							if t.Description != "" {
+								ui.Text(c, t.Description).FontSize(10.5).TextColor(p.TextMuted).MaxLines(2).Ellipsis("…")
+							}
+						})
+						if message.Clicked() {
+							a.toastDetail = &t
+							c.CloseToast(t.ID)
+						}
+						if t.Action != "" {
+							ab := tp.ActionButton().Padding(3, 8).Radius(theme.RadiusRow).Background(p.CurrentFile).Cursor(ui.CursorPointer).Shrink(0)
+							if ab.Hovered() {
+								ab.Background(p.Hover)
+							}
+							ab.Children(func() {
+								ui.Text(c, t.Action).FontSize(10.5).Bold().TextColor(p.Accent).SingleLine()
+							})
+						}
 					}
-					cb := tp.CloseButton().Width(18).Height(18).Center().Radius(4).Cursor(ui.CursorPointer).
+					cb := tp.CloseButton().Width(18).Height(18).Center().Radius(4).Cursor(ui.CursorPointer).Shrink(0).
 						Label(a.tr("关闭通知", "Dismiss notification"))
 					if cb.Hovered() {
 						cb.Background(p.Hover)

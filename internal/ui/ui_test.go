@@ -636,9 +636,7 @@ func TestRightClickContextMenusEndToEnd(t *testing.T) {
 	tt.Frame()
 
 	// 1. Right-click file in explorer -> Duplicate creates main_copy.go on disk & opens it!
-	if err := tt.RightClick("main.go"); err != nil {
-		t.Fatalf("RightClick main.go: %v", err)
-	}
+	rightClickSidebarItem(t, tt, "main.go")
 	if !tt.HasText("创建副本 (Duplicate)") {
 		t.Fatalf("expected file context menu with Duplicate item")
 	}

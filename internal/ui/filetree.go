@@ -1402,11 +1402,11 @@ func projectMonogram(name string) string {
 	return strings.ToUpper(string(runes[0]))
 }
 
-// sidebarView is the resizable drawer. Its navigation stays in the rail.
+// sidebarView is the resizable drawer. Its navigation stays in the rail, and
+// workspace switcher + sidebar toggle live in the unified top bar.
 func (a *App) sidebarView(c *ui.Context, p theme.Palette) {
 	ui.Column(c).Fill().Background(p.CardBg).Radius(theme.RadiusIsland).
 		BorderWidth(1).BorderColor(p.Border).Clip().Children(func() {
-		a.sidebarProjectHeader(c, p)
 		if pid, vid, ok := strings.Cut(a.plugins.activeSidebarKey, ":"); ok && pid != "" {
 			a.pluginSidebarBody(c, p, pid, vid)
 			return
@@ -1429,7 +1429,7 @@ func (a *App) sidebarView(c *ui.Context, p theme.Palette) {
 	})
 }
 
-func (a *App) sidebarProjectHeader(c *ui.Context, p theme.Palette) {
+func (a *App) projectSwitcherButton(c *ui.Context, p theme.Palette, maxW float32) {
 	wsRoots := a.eng.WorkspaceRoots()
 	projName := filepath.Base(a.eng.RootDir())
 	mono := projectMonogram(projName)
@@ -1448,93 +1448,86 @@ func (a *App) sidebarProjectHeader(c *ui.Context, p theme.Palette) {
 		badgeFg = ui.Hex("#24272E")
 	}
 
-	ui.Row(c).Height(theme.TopBarHeight).Shrink(0).FillWidth().Padding(0, 6, 0, railTitleInset(c)).Gap(3).AlignItems(ui.Center).DragWindow().Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-		projBtn := ui.Row(c.Key("sb-proj-btn")).Height(26).MinWidth(0).Padding(0, 4, 0, 2).Gap(4).
-			AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
-			Tooltip(projTip).Transition(theme.HoverTransition())
-		if projBtn.Hovered() {
-			projBtn.Background(p.Hover)
-		}
-		projBtn.Children(func() {
-			// Winc circular 20x20 project monogram avatar (e.g. `HA harbor ⌄`)
-			ui.Row(c).Width(20).Height(20).Shrink(0).Center().Radius(10).Background(badgeBg).Children(func() {
-				ui.Text(c, mono).FontSize(9).Bold().TextColor(badgeFg).SingleLine()
+	projBtn := ui.Row(c.Key("sb-proj-btn")).Height(26).MinWidth(0).Padding(0, 5, 0, 3).Gap(5).
+		AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+		Tooltip(projTip).Transition(theme.HoverTransition())
+	if maxW > 0 {
+		projBtn.MaxWidth(maxW)
+	}
+	if projBtn.Hovered() {
+		projBtn.Background(p.Hover)
+	}
+	projBtn.Children(func() {
+		// Winc circular 20x20 project monogram avatar (e.g. `HA harbor ⌄`)
+		ui.Row(c).Width(20).Height(20).Shrink(0).Center().Radius(10).Background(badgeBg).Children(func() {
+			ui.Text(c, mono).FontSize(9).Bold().TextColor(badgeFg).SingleLine()
+		})
+		ui.Text(c, projName).FontSize(12.5).Bold().TextColor(p.Text).MinWidth(0).SingleLine().Ellipsis("…")
+		if len(wsRoots) > 1 {
+			ui.Row(c).Height(16).Padding(0, 4).Shrink(0).Center().Radius(8).Background(p.Accent.Alpha(0.16)).Children(func() {
+				ui.Textf(c, "+%d", len(wsRoots)-1).FontSize(9.5).Bold().TextColor(p.Accent).SingleLine()
 			})
-			ui.Text(c, projName).FontSize(12.5).TextColor(p.Text).MinWidth(0).SingleLine().Ellipsis("…")
-			if len(wsRoots) > 1 {
-				ui.Row(c).Height(16).Padding(0, 4).Shrink(0).Center().Radius(8).Background(p.Accent.Alpha(0.16)).Children(func() {
-					ui.Textf(c, "+%d", len(wsRoots)-1).FontSize(9.5).Bold().TextColor(p.Accent).SingleLine()
-				})
-			}
-			theme.DrawIcon(c, theme.IconChevD, 11, p.TextDim)
-		})
-		projBtn.ContextMenu(func(m *ui.Menu) {
-			if m.Item(a.tr("添加文件夹到当前工作区...", "Add Folder to Workspace...")).Chosen() {
-				a.pickFolderAndAddToWorkspace()
-			}
-			m.Separator()
-			followLbl := "开启切换文件自动跟随"
-			if a.cfg.AutoFollowTree {
-				followLbl = "✓ 切换文件时自动跟随定位"
-			}
-			if m.Item(followLbl).Chosen() {
-				a.cfg.AutoFollowTree = !a.cfg.AutoFollowTree
-				a.persistSettings()
-			}
-			filterLbl := "显示文件名过滤条"
-			if a.treeFilterOpen {
-				filterLbl = "隐藏文件名过滤条"
-			}
-			if m.Item(filterLbl).Chosen() {
-				a.treeFilterOpen = !a.treeFilterOpen
-				if !a.treeFilterOpen {
-					a.treeFilter = ""
-				}
-			}
-			sortLbl := a.tr("按修改时间排序", "Sort by Modified Time")
-			if a.fileTreeSortByModTime {
-				sortLbl = a.tr("✓ 按修改时间排序（点击恢复按名称）", "✓ Sorted by Modified Time (Click for Name)")
-			}
-			if m.Item(sortLbl).Chosen() {
-				a.fileTreeSortByModTime = !a.fileTreeSortByModTime
-				invalidateTreeModTimeCache()
-			}
-			compactLbl := a.tr("合并单子目录 (Compact Folders)", "Compact Middle Folders")
-			if a.fileTreeCompactFolders {
-				compactLbl = a.tr("✓ 合并单子目录 (Compact Folders)", "✓ Compact Middle Folders")
-			}
-			if m.Item(compactLbl).Chosen() {
-				a.fileTreeCompactFolders = !a.fileTreeCompactFolders
-				invalidateTreeModTimeCache()
-			}
-			m.Separator()
-			if m.Item("复制工作区路径").Chosen() {
-				c.WriteClipboard(a.eng.RootDir())
-				a.statusMsg = "已复制工作区路径"
-			}
-			if m.Item("在访达中显示工作区").Chosen() {
-				revealInOSFileManager(a.eng.RootDir())
-			}
-		})
-		if projBtn.Clicked() {
-			a.openProjectPicker()
 		}
-
-		ui.Box(c).Grow(1)
-
-		if (a.plugins.activeSidebarKey != "" || a.sidebarTab != sidebarPlugins) && a.sidebarWidth >= 214 {
-			if wincIconBtn(c, p, "project-plugins", theme.IconPluginCenter, 24, false, false, a.tr("打开插件中心", "Open Plugin Center")) {
-				a.focusSidebar(sidebarPlugins)
-			}
-		}
-		a.sidebarToggle(c, p)
+		theme.DrawIcon(c, theme.IconChevD, 11, p.TextDim)
 	})
+	projBtn.ContextMenu(func(m *ui.Menu) {
+		if m.Item(a.tr("添加文件夹到当前工作区...", "Add Folder to Workspace...")).Chosen() {
+			a.pickFolderAndAddToWorkspace()
+		}
+		m.Separator()
+		followLbl := "开启切换文件自动跟随"
+		if a.cfg.AutoFollowTree {
+			followLbl = "✓ 切换文件时自动跟随定位"
+		}
+		if m.Item(followLbl).Chosen() {
+			a.cfg.AutoFollowTree = !a.cfg.AutoFollowTree
+			a.persistSettings()
+		}
+		filterLbl := "显示文件名过滤条"
+		if a.treeFilterOpen {
+			filterLbl = "隐藏文件名过滤条"
+		}
+		if m.Item(filterLbl).Chosen() {
+			a.treeFilterOpen = !a.treeFilterOpen
+			if !a.treeFilterOpen {
+				a.treeFilter = ""
+			}
+		}
+		sortLbl := a.tr("按修改时间排序", "Sort by Modified Time")
+		if a.fileTreeSortByModTime {
+			sortLbl = a.tr("✓ 按修改时间排序（点击恢复按名称）", "✓ Sorted by Modified Time (Click for Name)")
+		}
+		if m.Item(sortLbl).Chosen() {
+			a.fileTreeSortByModTime = !a.fileTreeSortByModTime
+			invalidateTreeModTimeCache()
+		}
+		compactLbl := a.tr("合并单子目录 (Compact Folders)", "Compact Middle Folders")
+		if a.fileTreeCompactFolders {
+			compactLbl = a.tr("✓ 合并单子目录 (Compact Folders)", "✓ Compact Middle Folders")
+		}
+		if m.Item(compactLbl).Chosen() {
+			a.fileTreeCompactFolders = !a.fileTreeCompactFolders
+			invalidateTreeModTimeCache()
+		}
+		m.Separator()
+		if m.Item("复制工作区路径").Chosen() {
+			c.WriteClipboard(a.eng.RootDir())
+			a.statusMsg = "已复制工作区路径"
+		}
+		if m.Item("在访达中显示工作区").Chosen() {
+			revealInOSFileManager(a.eng.RootDir())
+		}
+	})
+	if projBtn.Clicked() {
+		a.openProjectPicker()
+	}
 }
 
 func (a *App) sidebarToolbar(c *ui.Context, p theme.Palette) {
-	ui.Row(c).Height(32).Shrink(0).FillWidth().Padding(0, 6, 0, 9).Gap(3).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).Height(36).Shrink(0).FillWidth().Padding(0, 8, 0, 10).Gap(3).AlignItems(ui.Center).
+		Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 		if a.sidebarWidth >= 200 || a.sidebarTab != sidebarFiles {
-			ui.Text(c, a.sidebarTitle(a.sidebarTab)).SingleLine().MinWidth(0).Ellipsis("…").FontSize(11.5).TextColor(p.TextMuted)
+			ui.Text(c, a.sidebarTitle(a.sidebarTab)).SingleLine().MinWidth(0).Ellipsis("…").FontSize(12).Bold().TextColor(p.Text)
 		}
 		ui.Box(c).Grow(1)
 		ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {

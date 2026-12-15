@@ -183,13 +183,20 @@ func TestPluginCenterNarrowTabsAndViewPin(t *testing.T) {
 		t.Fatalf("narrow selector did not offer all tabs: %v", tt.Menu())
 	}
 	tt.CloseMenu()
-	for _, label := range []string{"刷新", "插件配置", "固定到竖栏 · Tool 000", "固定到竖栏 · Jira", "我的任务", "工单示例"} {
+	for _, label := range []string{"刷新", "插件配置", "固定到竖栏 · Tool 000", "我的任务", "工单示例"} {
 		b, ok := tt.Find(label)
 		if !ok || b.W < 10 || b.X+b.W > 242 {
 			t.Fatalf("missing or clipped in 180px drawer: %q %v", label, b)
 		}
 	}
-	railClick(t, tt, "固定到竖栏 · Jira")
+	if _, dup := tt.Find("固定到竖栏 · Jira"); dup {
+		t.Fatal("sub-tab pin should be merged into the header pin menu instead of rendering a second pin button")
+	}
+	railClick(t, tt, "固定到竖栏 · Tool 000")
+	if err := tt.ChooseMenuItem("固定到竖栏 · Jira"); err != nil {
+		t.Fatalf("choose sub-tab pin from unified menu: %v (menu=%v)", err, tt.Menu())
+	}
+	tt.Frame()
 	railClick(t, tt, "文件资源管理器")
 	railClick(t, tt, "Jira")
 	if a.plugins.activeSidebarKey != "demo.plug000:main" || !tt.HasText("工单示例") {
@@ -383,7 +390,11 @@ func TestPluginCenterLaunchesNativeTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	wait("space", func() bool { return tt.HasText("Engineering 研发架构") })
-	railClick(t, tt, "固定到竖栏 · Confluence")
+	railClick(t, tt, "固定到竖栏 · Atlassian")
+	if err := tt.ChooseMenuItem("固定到竖栏 · Confluence"); err != nil {
+		t.Fatalf("choose Confluence pin from unified menu: %v (menu=%v)", err, tt.Menu())
+	}
+	tt.Frame()
 	railClick(t, tt, "文件资源管理器")
 	railClick(t, tt, "Confluence")
 	if !tt.HasText("Engineering 研发架构") {

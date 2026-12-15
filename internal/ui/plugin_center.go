@@ -103,13 +103,14 @@ func (a *App) centerResults() []pluginTool {
 func (a *App) pluginCenter(c *ui.Context, p theme.Palette) {
 	n, cat := &a.navigation, a.toolCatalog()
 	ui.Column(c.Key("plugin-center")).Grow(1).MinHeight(0).FillWidth().Clip().Children(func() {
-		ui.Row(c).FillWidth().Height(38).Shrink(0).Padding(0, 8).Gap(5).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).FillWidth().Height(36).Shrink(0).Padding(0, 8, 0, 10).Gap(5).AlignItems(ui.Center).
+			Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 			if n.page != "" || n.query != "" {
 				if wincIconBtn(c, p, "center-back", theme.IconBack, 22, false, false, a.tr("返回插件中心", "Back to Plugin Center")) {
 					a.centerPage("")
 				}
 			}
-			ui.Text(c, a.centerTitle()).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").FontSize(13).Bold().TextColor(p.Text)
+			ui.Text(c, a.centerTitle()).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").FontSize(12).Bold().TextColor(p.Text)
 			if n.page == "" {
 				ui.Textf(c, a.tr("%d 个已启用", "%d enabled"), len(cat.primary)).FontSize(11).SingleLine().TextColor(p.TextMuted)
 			} else if id, ok := strings.CutPrefix(n.page, "plugin:"); ok {
@@ -120,7 +121,7 @@ func (a *App) pluginCenter(c *ui.Context, p theme.Palette) {
 		})
 		var input ui.Element
 		old := n.query
-		ui.Row(c).FillWidth().Padding(0, 8, 7, 8).Shrink(0).Children(func() {
+		ui.Row(c).FillWidth().Padding(7, 8, 7, 8).Shrink(0).Children(func() {
 			input = ui.SearchField(c.Key("center-search"), &n.query).Grow(1).MinWidth(0).Placeholder(a.tr("搜索插件或功能", "Search plugins or tools"))
 			if n.focusSearch {
 				input.Focus()

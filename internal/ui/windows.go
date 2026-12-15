@@ -423,7 +423,7 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 		Height:               a.initialWindowSize.Height,
 		Hidden:               isRestoredBg,
 		TitleBarStyle:        mygo.TitleBarHidden,
-		TrafficLightPosition: &mygo.Point{X: 14, Y: 19},
+		TrafficLightPosition: &mygo.Point{X: 14, Y: 15},
 		TitleBarHeight:       int(theme.TopBarHeight + theme.IslandMargin),
 		BackgroundColor:      windowBackgroundColorForConfig(a.cfg),
 		Content:              ui.View(a.view),

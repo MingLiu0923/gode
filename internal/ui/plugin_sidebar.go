@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"slices"
 	"strings"
 	"time"
 
@@ -217,15 +218,70 @@ func pluginLabelWidth(label string) float32 {
 	return width
 }
 
+func activePluginViewTab(st *pluginSidebarViewState) (godeplugin.ViewTab, bool) {
+	if st == nil || st.Result == nil || len(st.Result.Tabs) == 0 {
+		return godeplugin.ViewTab{}, false
+	}
+	chosen := st.Result.Tabs[0]
+	for _, tab := range st.Result.Tabs {
+		if tab.ID == st.Tab || (st.Tab == "" && tab.ID == st.Result.ActiveTab) {
+			return tab, true
+		}
+	}
+	return chosen, true
+}
+
+func (a *App) pluginViewPinMenuButton(c *ui.Context, p theme.Palette, t pluginTool, tab godeplugin.ViewTab) {
+	n := &a.navigation
+	viewRef := t.ref
+	tabRef := toolRef{PluginID: viewRef.PluginID, ViewID: viewRef.ViewID, TabID: tab.ID}
+	viewPinned := slices.Contains(n.pins, viewRef)
+	tabPinned := slices.Contains(n.pins, tabRef)
+	anyPinned := viewPinned || tabPinned
+
+	pic := theme.IconPin
+	fg := p.TextMuted
+	if anyPinned {
+		pic = theme.IconPinFill
+		fg = p.Accent
+	}
+	tip := a.tr("固定到竖栏 · ", "Pin to Rail · ") + t.name
+	btn := ui.Row(c.Key("pin-menu:" + toolKey(viewRef))).Width(23).Height(23).Shrink(0).Center().
+		Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+		Label(tip).Tooltip(tip).Transition(theme.HoverTransition())
+	if anyPinned {
+		btn.Background(p.CurrentFile)
+	} else if btn.Hovered() {
+		btn.Background(p.Hover)
+		fg = p.Text
+	}
+	btn.Children(func() {
+		theme.DrawIcon(c, pic, 12.5, fg)
+	})
+	btn.Menu(func(m *ui.Menu) {
+		if m.Item(a.tr("固定到竖栏 · ", "Pin to Rail · ") + t.name).Checked(viewPinned).Chosen() {
+			n.togglePin(viewRef)
+		}
+		if m.Item(a.tr("固定到竖栏 · ", "Pin to Rail · ") + tab.Label).Checked(tabPinned).Chosen() {
+			n.togglePin(tabRef)
+		}
+	})
+}
+
 func (a *App) pluginViewHeader(c *ui.Context, p theme.Palette, st *pluginSidebarViewState) {
 	t, ok := a.resolveTool(toolRef{PluginID: st.PluginID, ViewID: st.ViewID})
 	if !ok {
 		t.name = st.PluginID
 	}
-	ui.Row(c).Height(34).FillWidth().Shrink(0).Padding(0, 7).Gap(2).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).Height(36).FillWidth().Shrink(0).Padding(0, 8, 0, 10).Gap(2).AlignItems(ui.Center).
+		Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
 		ui.Text(c, t.name).FontSize(12).Bold().TextColor(p.Text).SingleLine().Grow(1).MinWidth(0).Ellipsis("…").Tooltip(t.name)
 		if ok {
-			a.toolPinButton(c, p, t)
+			if tab, hasTab := activePluginViewTab(st); hasTab {
+				a.pluginViewPinMenuButton(c, p, t, tab)
+			} else {
+				a.toolPinButton(c, p, t)
+			}
 		}
 		if wincIconBtn(c, p, "psb-refresh", theme.IconRefresh, 22, false, st.Loading, a.tr("刷新", "Refresh")) {
 			a.queryPluginSidebar(st.PluginID, st.ViewID, true)
@@ -238,16 +294,13 @@ func (a *App) pluginViewHeader(c *ui.Context, p theme.Palette, st *pluginSidebar
 
 func (a *App) pluginViewTabs(c *ui.Context, p theme.Palette, st *pluginSidebarViewState) {
 	tabs := st.Result.Tabs
-	chosen := tabs[0]
-	need := float32(50)
+	chosen, _ := activePluginViewTab(st)
+	need := float32(24)
 	for _, tab := range tabs {
-		if tab.ID == st.Tab || (st.Tab == "" && tab.ID == st.Result.ActiveTab) {
-			chosen = tab
-		}
 		need += max(35, pluginLabelWidth(tab.Label)+12)
 	}
-	ui.Row(c).Height(32).FillWidth().Shrink(0).Padding(0, 7).Gap(4).AlignItems(ui.Center).Children(func() {
-		if a.sidebarWidth < max(220, need) {
+	ui.Row(c).Height(34).FillWidth().Shrink(0).Padding(4, 8, 2, 8).Gap(4).AlignItems(ui.Center).Children(func() {
+		if a.sidebarWidth < max(200, need) {
 			ui.MenuButton(c.Key("plugin-tab-menu"), chosen.Label, func(m *ui.Menu) {
 				for _, tab := range tabs {
 					if m.Item(tab.Label).Checked(chosen.ID == tab.ID).Chosen() && tab.ID != st.Tab {
@@ -284,6 +337,5 @@ func (a *App) pluginViewTabs(c *ui.Context, p theme.Palette, st *pluginSidebarVi
 				}
 			})
 		}
-		a.toolPinButton(c, p, pluginTool{ref: toolRef{PluginID: st.PluginID, ViewID: st.ViewID, TabID: chosen.ID}, name: chosen.Label})
 	})
 }

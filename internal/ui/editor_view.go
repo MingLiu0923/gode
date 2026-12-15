@@ -138,7 +138,6 @@ func (a *App) ensureTabOutline(tab *editorTab) []engine.SymbolEntry {
 func (a *App) editorIslandCard(c *ui.Context, p theme.Palette, tab *editorTab) {
 	ui.Column(c).Fill().Background(p.CardBg).Radius(theme.RadiusIsland).
 		BorderWidth(1).BorderColor(p.Border).Clip().Children(func() {
-		a.editorTopBarView(c, p, tab)
 		a.pluginWorkflowProgressBanner(c, p)
 		if dt := a.activeDiffTab(); dt != nil {
 			a.diffTabView(c, p, dt)

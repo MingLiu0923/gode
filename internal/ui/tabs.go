@@ -70,19 +70,18 @@ func tabTooltipPath(doc *engine.Document, absPath string) string {
 	return filepath.ToSlash(target)
 }
 
-// editorTopBarView renders Winc's unified 38px minimalist Editor Island top bar:
-// - Horizontally scrollable floating pill tabs (file tabs with drag-to-reorder + independent Diff Tabs)
-// - Crisp `+` (Quick Open) and `⌄` (Tab List Popover Menu)
-// - Contextual-only Debug controls & AI Edit Review pills (zero clutter at rest).
-func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
+// unifiedTopBarView renders Gode's single-row 44px window top bar (Plan C):
+//   - Left: native macOS traffic lights inset + sidebar toggle + workspace switcher
+//     (aligns the first tab with the Editor Island when the sidebar is expanded, and
+//     reclaims the freed horizontal width for tabs when the sidebar is collapsed)
+//   - Center: horizontally scrollable file / diff / plugin / PR tabs
+//   - Right: dedicated drag handle + contextual Agent/Debug controls + Minimap / AI / + / ⌄
+func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 	dbg, _ := a.eng.DebugState(context.Background())
 	isDebugging := dbg != nil && (dbg.State == "starting" || dbg.State == "running" || dbg.State == "paused")
 
-	// When the sidebar is collapsed, leave room on the left for macOS traffic lights + sidebar toggle.
-	leftPad := float32(8)
-	if !a.showSidebar {
-		leftPad = railTitleInset(c)
-	}
+	leftPad := topBarLeftInset(c)
+	sidebarVisible := a.showSidebar && !(a.showGitLog && a.cfg.ModuleEnabled("git") && a.gitLogMax)
 
 	// Detect duplicate basenames across open tabs (Winc top_bar.rs behavior).
 	nameCounts := make(map[string]int, len(a.openOrder))
@@ -108,18 +107,12 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 	diffActive := a.activeDiffKey != ""
 	pluginActive := !diffActive && a.plugins.activeTabKey != ""
 	prActive := !diffActive && !pluginActive && a.pr.activeTabKey != ""
-	rightPad := float32(8)
-	if !a.ai.show {
-		if tbRight := c.TitleBar().Right; tbRight > 0 {
-			rightPad += tbRight
-		}
+	rightPad := float32(10)
+	if tbRight := c.TitleBar().Right; tbRight > 0 {
+		rightPad += tbRight
 	}
-	bar := ui.Row(c).Height(theme.TopBarHeight).FillWidth().Padding(0, rightPad, 0, leftPad).Gap(4).
-		AlignItems(ui.Center).DragWindow()
-	if diffActive || a.page == 1 {
-		// Subtle separator only in Diff mode where a dedicated 28px diff sub-header sits below.
-		bar.BorderWidth(0, 0, 1, 0).BorderColor(p.Border)
-	}
+	bar := ui.Row(c.Key("unified-top-bar")).Height(theme.TopBarHeight+theme.IslandMargin).Shrink(0).FillWidth().
+		Padding(0, rightPad, 0, 0).Gap(4).AlignItems(ui.Center).DragWindow()
 
 	var reorderSrc, reorderDst string
 	var pendingCloseAbs string
@@ -157,8 +150,29 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 	}
 
 	bar.Children(func() {
-		if !a.showSidebar {
+		leftCluster := ui.Row(c.Key("top-bar-left")).FillHeight().Shrink(0).
+			Gap(4).AlignItems(ui.Center).DragWindow()
+		if sidebarVisible {
+			// Match rail + sidebar + sash width so the first tab aligns with Editor Island's left edge.
+			sidebarSpan := theme.IslandMargin + theme.ActivityRailWidth + theme.IslandGap + a.sidebarWidth + theme.IslandGap
+			leftCluster.Width(sidebarSpan).Padding(0, 8, 0, leftPad)
+		} else {
+			// When collapsed, shrink to fit so tabs immediately expand leftward into the freed width.
+			leftCluster.Padding(0, 8, 0, leftPad)
+		}
+		leftCluster.Children(func() {
 			a.sidebarToggle(c, p)
+			maxProjW := float32(0)
+			if !sidebarVisible {
+				maxProjW = 180
+			}
+			a.projectSwitcherButton(c, p, maxProjW)
+			if sidebarVisible {
+				ui.Box(c).Grow(1).FillHeight().DragWindow()
+			}
+		})
+		if !sidebarVisible {
+			ui.Box(c).Width(1).Height(16).Shrink(0).Background(p.Border)
 		}
 		// Stable left overflow button whenever tabs overflow (avoids ±24px layout jitter
 		// when X crosses 0 or MaxX during tab close / reveal).
@@ -368,6 +382,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					if !diffActive && a.activeAbs == abs && a.provisionalAbs == abs {
 						a.provisionalAbs = ""
 					}
+					a.gitLogMax = false
 					a.activeDiffKey = ""
 					a.plugins.activeTabKey = ""
 					a.pr.activeTabKey = ""
@@ -491,6 +506,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				if closed {
 					pendingCloseDiffKey = dtCur.Key
 				} else if pill.Clicked() {
+					a.gitLogMax = false
 					a.activeDiffKey = dtCur.Key
 					a.plugins.activeTabKey = ""
 					a.pr.activeTabKey = ""
@@ -573,6 +589,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				if closed {
 					pendingClosePluginKey = ptCur.Key
 				} else if pill.Clicked() {
+					a.gitLogMax = false
 					a.pr.activeTabKey = ""
 					a.activatePluginTab(ptCur.Key)
 				}
@@ -667,6 +684,7 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				if closed {
 					pendingClosePRKey = ptCur.Key
 				} else if pill.Clicked() {
+					a.gitLogMax = false
 					a.activatePRTab(ptCur.Key)
 				}
 			}
@@ -683,6 +701,9 @@ func (a *App) editorTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 				a.tabBarScroll.ScrollTo(target, 0, ui.Smooth)
 			}
 		}
+
+		// Dedicated window drag gap so the title bar remains easy to grab even when many tabs are open.
+		ui.Box(c.Key("top-bar-drag-gap")).Width(28).FillHeight().Shrink(0).DragWindow()
 
 		// Right: Minimalist Winc action cluster (+ Quick Open, ⌄ Tab List, and contextual-only Debug/AI pills)
 		ui.Row(c).Gap(3).Shrink(0).AlignItems(ui.Center).Children(func() {
@@ -892,6 +913,7 @@ func (a *App) renderTabListPopover(c *ui.Context, p theme.Palette, anchor ui.Ele
 							return
 						}
 						if row.Clicked() {
+							a.gitLogMax = false
 							a.activeDiffKey = ""
 							a.plugins.activeTabKey = ""
 							a.pr.activeTabKey = ""
@@ -943,6 +965,7 @@ func (a *App) renderTabListPopover(c *ui.Context, p theme.Palette, anchor ui.Ele
 								return
 							}
 							if row.Clicked() {
+								a.gitLogMax = false
 								a.activeDiffKey = dtCur.Key
 								a.plugins.activeTabKey = ""
 								a.pr.activeTabKey = ""
@@ -990,6 +1013,7 @@ func (a *App) renderTabListPopover(c *ui.Context, p theme.Palette, anchor ui.Ele
 								return
 							}
 							if row.Clicked() {
+								a.gitLogMax = false
 								a.pr.activeTabKey = ""
 								a.activatePluginTab(ptCur.Key)
 								a.tabListMenuOpen = false
@@ -1049,6 +1073,7 @@ func (a *App) renderTabListPopover(c *ui.Context, p theme.Palette, anchor ui.Ele
 								return
 							}
 							if row.Clicked() {
+								a.gitLogMax = false
 								a.activatePRTab(ptCur.Key)
 								a.tabListMenuOpen = false
 							}
@@ -1367,6 +1392,7 @@ func (a *App) tabSwitcherModal(c *ui.Context, p theme.Palette) {
 					ui.Text(c, dir).FontSize(11).TextColor(sub).Grow(1)
 				})
 				if row.Clicked() {
+					a.gitLogMax = false
 					a.activeDiffKey = ""
 					a.plugins.activeTabKey = ""
 					a.pr.activeTabKey = ""

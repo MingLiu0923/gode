@@ -10,20 +10,30 @@ import (
 	"gode/internal/theme"
 )
 
-// The rail occupies part of the title bar. Only the remaining native window
-// controls need to be accounted for inside the drawer or collapsed editor.
-func railTitleInset(c *ui.Context) float32 {
+// topBarLeftInset reserves space at the start of the unified top bar for
+// native macOS traffic lights while collapsing cleanly in fullscreen and on
+// platforms without left window controls.
+func topBarLeftInset(c *ui.Context) float32 {
 	left := c.TitleBar().Left
-	if runtime.GOOS == "darwin" && left > 0 {
-		left = max(76, left)
+	if left > 0 {
+		if runtime.GOOS == "darwin" {
+			left = max(70, left)
+		}
+		return left + 12
 	}
-	return max(8, left-theme.ActivityRailWidth-theme.IslandMargin-theme.IslandGap+6)
+	return 10
 }
 
 func (a *App) sidebarToggle(c *ui.Context, p theme.Palette) {
 	hint := a.withShortcutHint(a.tr("展开/收起侧边栏", "Toggle Sidebar"), keymap.ActionToggleSidebar)
-	if wincIconBtn(c, p, "pinned-sb-toggle", theme.IconSidebar, 24, false, false, hint) {
-		a.showSidebar = !a.showSidebar
+	active := a.showSidebar && !(a.showGitLog && a.gitLogMax)
+	if wincIconBtn(c, p, "pinned-sb-toggle", theme.IconSidebar, 24, active, false, hint) {
+		if a.showGitLog && a.gitLogMax {
+			a.gitLogMax = false
+			a.showSidebar = true
+		} else {
+			a.showSidebar = !a.showSidebar
+		}
 	}
 }
 
@@ -94,10 +104,10 @@ func (a *App) activityRail(c *ui.Context, p theme.Palette) {
 		}
 	}
 	rail := ui.Column(c.Key("activity-rail")).Width(theme.ActivityRailWidth).Shrink(0).AlignSelf(ui.Stretch).
-		Margin(theme.IslandMargin, 0, 0, theme.IslandMargin).AlignItems(ui.Center).Clip()
+		Margin(0, 0, 0, theme.IslandMargin).AlignItems(ui.Center).Clip()
 	size := float32(34)
 	if height := rail.Bounds().H; height > 0 {
-		size = max(19, min(size, (height-theme.TopBarHeight-40)/7))
+		size = max(19, min(size, (height-40)/7))
 	}
 	visible := a.showSidebar && !(a.showGitLog && a.gitLogMax)
 	active := a.currentRailPin()
@@ -105,8 +115,6 @@ func (a *App) activityRail(c *ui.Context, p theme.Palette) {
 		active = toolRef{}
 	}
 	rail.Children(func() {
-		// Keep this band draggable, including when the sidebar is collapsed.
-		ui.Box(c).Height(theme.TopBarHeight).FillWidth().Shrink(0).DragWindow()
 		button := func(key, label, tip string, ic theme.IconSpec, on bool, ref toolRef) bool {
 			el := ui.Row(c.Key(key)).Width(34).Height(size).Shrink(0).Margin(2, 0).Center().Radius(theme.RadiusBar).
 				Label(label).Tooltip(tip).Cursor(ui.CursorPointer).Transition(theme.HoverTransition())

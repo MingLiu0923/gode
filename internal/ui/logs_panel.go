@@ -12,8 +12,7 @@ import (
 )
 
 func (a *App) openLogsPanel(filter string) {
-	a.showBottom = true
-	a.bottomTab = bottomLogs
+	a.openBottomDock(bottomLogs)
 	if filter != "" {
 		a.logsFilter = filter
 	}
