@@ -85,6 +85,14 @@ type pendingResponse struct {
 	err    error
 }
 
+// workspace/applyEdit carries no ID for the command that caused it.
+// Keep at most one such command in flight per server.
+type pendingCommand struct {
+	id   int64
+	ctx  context.Context
+	done chan struct{}
+}
+
 // Client manages a single LSP language server subprocess over JSON-RPC 2.0 stdio.
 type Client struct {
 	cfg     ServerConfig
@@ -98,13 +106,13 @@ type Client struct {
 	writeMu sync.Mutex
 	nextID  atomic.Int64
 
-	pendingMu sync.Mutex
-	pending   map[int64]chan pendingResponse
+	pendingMu   sync.Mutex
+	pending     map[int64]chan pendingResponse
+	command     *pendingCommand
+	onApplyEdit func(context.Context, WorkspaceEdit) error
 
 	onDiagnostics func(uri string, diags []Diagnostic)
 	onStatus      func(status string)
-	applyMu       sync.RWMutex
-	onApplyEdit   func(edit WorkspaceEdit) error
 
 	progressMu    sync.RWMutex
 	progressOrder []string
@@ -308,9 +316,19 @@ func (c *Client) ReadyStatus() string {
 // SetApplyEditHandler registers the callback invoked when the language server
 // sends a server-initiated workspace/applyEdit request (e.g. gopls extract/fillstruct/add-import).
 func (c *Client) SetApplyEditHandler(fn func(edit WorkspaceEdit) error) {
-	c.applyMu.Lock()
+	if fn == nil {
+		c.SetApplyEditContextHandler(nil)
+		return
+	}
+	c.SetApplyEditContextHandler(func(_ context.Context, edit WorkspaceEdit) error { return fn(edit) })
+}
+
+// SetApplyEditContextHandler preserves the caller's checkpoint for edits
+// requested during ExecuteCommand. Unsolicited edits use a background context.
+func (c *Client) SetApplyEditContextHandler(fn func(context.Context, WorkspaceEdit) error) {
+	c.pendingMu.Lock()
 	c.onApplyEdit = fn
-	c.applyMu.Unlock()
+	c.pendingMu.Unlock()
 }
 
 // SetProgressHandler registers a callback invoked whenever the server's active
@@ -741,6 +759,25 @@ func (c *Client) Call(ctx context.Context, method string, params any, out any) e
 
 	ch := make(chan pendingResponse, 1)
 	c.pendingMu.Lock()
+	if method == "workspace/executeCommand" {
+		for c.command != nil {
+			done := c.command.done
+			c.pendingMu.Unlock()
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-c.done:
+				return errors.New("lsp server exited")
+			case <-done:
+			}
+			c.pendingMu.Lock()
+		}
+		if err := ctx.Err(); err != nil {
+			c.pendingMu.Unlock()
+			return err
+		}
+		c.command = &pendingCommand{id: id, ctx: ctx, done: make(chan struct{})}
+	}
 	c.pending[id] = ch
 	c.pendingMu.Unlock()
 
@@ -753,6 +790,7 @@ func (c *Client) Call(ctx context.Context, method string, params any, out any) e
 	if err := c.writeMessage(msg); err != nil {
 		c.pendingMu.Lock()
 		delete(c.pending, id)
+		c.finishCommandLocked(id)
 		c.pendingMu.Unlock()
 		return err
 	}
@@ -771,6 +809,8 @@ func (c *Client) Call(ctx context.Context, method string, params any, out any) e
 	case <-ctx.Done():
 		c.pendingMu.Lock()
 		delete(c.pending, id)
+		// The server may still send edits before replying to cancellation.
+		// Retain the cancelled command so those edits are rejected.
 		c.pendingMu.Unlock()
 		if !c.closing.Load() && !c.closed.Load() {
 			go func(cancelID int64) {
@@ -780,6 +820,13 @@ func (c *Client) Call(ctx context.Context, method string, params any, out any) e
 		return ctx.Err()
 	case <-c.done:
 		return errors.New("lsp server exited")
+	}
+}
+
+func (c *Client) finishCommandLocked(id int64) {
+	if c.command != nil && c.command.id == id {
+		close(c.command.done)
+		c.command = nil
 	}
 }
 
@@ -870,6 +917,7 @@ func (c *Client) readLoop() {
 			var id int64
 			if err := json.Unmarshal(*msg.ID, &id); err == nil {
 				c.pendingMu.Lock()
+				c.finishCommandLocked(id)
 				ch, ok := c.pending[id]
 				if ok {
 					delete(c.pending, id)
@@ -939,12 +987,18 @@ func (c *Client) handleServerRequest(msg rpcMessage) {
 		if err := json.Unmarshal(msg.Params, &params); err != nil {
 			result = ApplyWorkspaceEditResult{Applied: false, FailureReason: err.Error()}
 		} else {
-			c.applyMu.RLock()
+			c.pendingMu.Lock()
 			fn := c.onApplyEdit
-			c.applyMu.RUnlock()
+			ctx := context.Background()
+			if c.command != nil {
+				ctx = c.command.ctx
+			}
+			c.pendingMu.Unlock()
 			if fn == nil {
 				result = ApplyWorkspaceEditResult{Applied: false, FailureReason: "no applyEdit handler registered"}
-			} else if err := fn(params.Edit); err != nil {
+			} else if err := ctx.Err(); err != nil {
+				result = ApplyWorkspaceEditResult{Applied: false, FailureReason: err.Error()}
+			} else if err := fn(ctx, params.Edit); err != nil {
 				result = ApplyWorkspaceEditResult{Applied: false, FailureReason: err.Error()}
 			} else {
 				result = ApplyWorkspaceEditResult{Applied: true}

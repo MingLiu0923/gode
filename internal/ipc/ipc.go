@@ -8,10 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"gode/internal/dap"
@@ -117,7 +119,25 @@ func Listen(rootDir string, svc engine.Service) (*Server, error) {
 
 	life, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
-	s.httpSrv = &http.Server{Handler: mux, BaseContext: func(net.Listener) context.Context { return life }}
+	// A speculative dial can remain in StateNew without ever sending a
+	// request. HTTP shutdown waits longer for these than our two-second
+	// grace period. Close only unused connections on cancellation. Once a
+	// request starts, its handler drains normally via BaseContext.
+	var unused sync.Map // net.Conn -> stop function for the shutdown callback
+	s.httpSrv = &http.Server{
+		Handler:     mux,
+		BaseContext: func(net.Listener) context.Context { return life },
+		ConnState: func(c net.Conn, state http.ConnState) {
+			switch state {
+			case http.StateNew:
+				unused.Store(c, context.AfterFunc(life, func() { _ = c.Close() }))
+			case http.StateActive, http.StateClosed, http.StateHijacked:
+				if stop, ok := unused.LoadAndDelete(c); ok {
+					stop.(func() bool)()
+				}
+			}
+		},
+	}
 	go func() {
 		_ = s.httpSrv.Serve(ln)
 	}()
@@ -700,6 +720,9 @@ func dial(ctx context.Context, rootDir string, timeout time.Duration) (*Client, 
 	if err != nil {
 		return nil, err
 	}
+	// Consume the tiny health response before the first RPC so the
+	// transport can immediately reuse this connection.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("unexpected health status: %d", resp.StatusCode)

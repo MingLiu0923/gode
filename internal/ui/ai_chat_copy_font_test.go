@@ -144,9 +144,10 @@ func TestAIChatTextSelectableAndCopyAcrossMessages(t *testing.T) {
 			Done: true,
 		},
 		{
-			ID:   "a1",
-			Role: "assistant",
-			Done: true,
+			ID:        "a1",
+			Role:      "assistant",
+			Done:      true,
+			PlanSteps: []ai.PlanStep{{Title: "Progress card step", Status: "pending"}},
 			Blocks: []ai.ContentBlock{
 				{Type: "tool", Tool: &ai.ToolCallBlock{
 					ID: "ro1", Name: "editor_read", DisplayVerb: "读取文件", Target: "main.go", ReadOnly: true,
@@ -156,8 +157,12 @@ func TestAIChatTextSelectableAndCopyAcrossMessages(t *testing.T) {
 		},
 	})
 
+	app.ai.progressExpanded = map[string]bool{"a1": true}
 	tt := ui.NewTester(app.view, 1280, 820)
 	tt.Frame()
+	if !tt.HasText("Progress card step") {
+		t.Fatal("missing expanded progress card")
+	}
 
 	// 1. Drag-select across the user bubble text and press Cmd+C.
 	uRect, ok := tt.Find(userText)
@@ -208,7 +213,7 @@ func TestAIChatTextSelectableAndCopyAcrossMessages(t *testing.T) {
 			t.Fatalf("Select All + Copy missing %q; got:\n%s", want, allCopied)
 		}
 	}
-	for _, chrome := range []string{"@main.go", "复制", "探索了"} {
+	for _, chrome := range []string{"@main.go", "复制", "探索了", "Progress card step"} {
 		if strings.Contains(allCopied, chrome) {
 			t.Fatalf("Select All + Copy should exclude UI chrome %q; got:\n%s", chrome, allCopied)
 		}

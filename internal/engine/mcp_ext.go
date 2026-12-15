@@ -15,31 +15,43 @@ import (
 )
 
 // CreateWorkspaceFile creates a new file inside the workspace with optional initial content.
-func (e *Engine) CreateWorkspaceFile(_ context.Context, relPath, content string) (string, error) {
-	if targetAbs, _, err := e.ensureWithinRoot(relPath); err == nil {
-		e.CapturePreEditSnapshot(targetAbs)
+func (e *Engine) CreateWorkspaceFile(ctx context.Context, relPath, content string) (string, error) {
+	targetAbs, _, err := e.ensureWithinRoot(relPath)
+	if err != nil {
+		return "", err
+	}
+	cp, err := e.captureAgentEdits(ctx, targetAbs)
+	if err != nil {
+		return "", err
 	}
 	abs, err := e.CreateFile(relPath)
 	if err != nil {
 		return "", err
 	}
-	if content != "" {
-		if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+	data := []byte(content)
+	if len(data) != 0 {
+		if err := os.WriteFile(abs, data, 0o644); err != nil {
 			return "", err
 		}
 	}
+	e.recordCheckpointSave(cp, abs, data)
 	e.MarkAgentEdited(abs)
 	e.notifyChange()
 	return e.VirtualRelPath(abs), nil
 }
 
 // RenameWorkspacePath renames a file or directory inside the workspace safely.
-func (e *Engine) RenameWorkspacePath(_ context.Context, oldRel, newRel string) (string, error) {
-	if oldAbs, _, err := e.ensureWithinRoot(oldRel); err == nil {
-		e.CapturePreEditSnapshot(oldAbs)
+func (e *Engine) RenameWorkspacePath(ctx context.Context, oldRel, newRel string) (string, error) {
+	oldAbs, _, err := e.ensureWithinRoot(oldRel)
+	if err != nil {
+		return "", err
 	}
-	if newAbs, _, err := e.ensureWithinRoot(newRel); err == nil {
-		e.CapturePreEditSnapshot(newAbs)
+	newAbs, _, err := e.ensureWithinRoot(newRel)
+	if err != nil {
+		return "", err
+	}
+	if _, err := e.captureAgentEdits(ctx, oldAbs, newAbs); err != nil {
+		return "", err
 	}
 	abs, err := e.RenamePath(oldRel, newRel)
 	if err != nil {
@@ -50,7 +62,7 @@ func (e *Engine) RenameWorkspacePath(_ context.Context, oldRel, newRel string) (
 }
 
 // DeleteWorkspacePath deletes a file or directory inside the workspace safely.
-func (e *Engine) DeleteWorkspacePath(_ context.Context, relPath string) error {
+func (e *Engine) DeleteWorkspacePath(ctx context.Context, relPath string) error {
 	abs, rel, err := e.ensureWithinRoot(relPath)
 	if err != nil {
 		return err
@@ -63,7 +75,9 @@ func (e *Engine) DeleteWorkspacePath(_ context.Context, relPath string) error {
 		}
 		return err
 	}
-	e.CapturePreEditSnapshot(abs)
+	if _, err := e.captureAgentEdits(ctx, abs); err != nil {
+		return err
+	}
 	if err := e.DeletePath(relPath); err != nil {
 		return err
 	}

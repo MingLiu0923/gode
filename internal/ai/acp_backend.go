@@ -274,13 +274,21 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 			textReq.Attachments = append(textReq.Attachments, att)
 		}
 	}
-	promptText := buildPromptWithAttachments(textReq)
+	promptText := nativeChatPrompt(textReq)
 	var instructions string
 	if !reusedSession {
 		instructions = buildGodeSystemPrompt(req)
 	} else {
 		// A persistent session may span midnight or a timezone change.
 		instructions = req.scheduleInstructions()
+	}
+	if req.canDelegate() {
+		instructions += "\nFor multi-step work, publish a concrete plan in the user's language via your native planning tool. Keep its step statuses current. When native subagents are available, use them for independent investigations or explicit delegation requests. Wait for their results, verify them and summarize. Preserve the current sandbox and approvals."
+		if req.Approval != ApprovalReadOnly {
+			instructions += " Assign each editing worker distinct files and serialize dependent edits."
+		} else {
+			instructions += " Delegate read-only analysis only."
+		}
 	}
 	if instructions != "" {
 		promptText = "<ide_instructions>\n" + instructions + "\n</ide_instructions>\n\n" + promptText
@@ -1141,13 +1149,14 @@ func (p *acpSessionProc) handleRequest(ctx context.Context, method string, param
 }
 
 type acpToolTracker struct {
-	name      string
-	title     string
-	kind      string
-	inputJSON string
-	startedAt time.Time
-	started   bool
-	done      bool
+	subagent, spawn bool
+	name            string
+	title           string
+	kind            string
+	inputJSON       string
+	startedAt       time.Time
+	started         bool
+	done            bool
 }
 
 type acpTurnState struct {
@@ -1159,8 +1168,9 @@ type acpTurnState struct {
 	emit               func(Event)
 	broker             *ApprovalBroker
 
-	mu    sync.Mutex
-	tools map[string]*acpToolTracker
+	mu         sync.Mutex
+	tools      map[string]*acpToolTracker
+	childCalls map[string]string // provider agent ID -> spawning tool call
 }
 
 func (t *acpTurnState) handleUpdate(kind string, raw json.RawMessage) {
@@ -1255,6 +1265,15 @@ func (t *acpTurnState) handleToolUpdate(raw json.RawMessage) {
 	if toolName == "" {
 		toolName = tr.kind
 	}
+	statusLow := strings.ToLower(strings.TrimSpace(p.Status))
+	updates, child := t.agentEvents(tr, p.ToolCallID, toolName, statusLow, p.RawOutput, p.Content)
+	if child {
+		t.mu.Unlock()
+		for _, event := range updates {
+			t.emit(event)
+		}
+		return
+	}
 	meta := ClassifyTool(toolName, tr.inputJSON)
 	if meta.Target == "" && tr.title != "" && tr.title != meta.CanonicalName {
 		meta.Target = tr.title
@@ -1279,7 +1298,6 @@ func (t *acpTurnState) handleToolUpdate(raw json.RawMessage) {
 		startEv = &ev
 	}
 
-	statusLow := strings.ToLower(strings.TrimSpace(p.Status))
 	if !tr.done && (statusLow == "completed" || statusLow == "failed" || statusLow == "error" || statusLow == "cancelled") {
 		tr.done = true
 		outText := extractACPToolOutput(p.RawOutput, p.Content)
@@ -1297,16 +1315,20 @@ func (t *acpTurnState) handleToolUpdate(raw json.RawMessage) {
 		}
 		doneEv = &ev
 	}
+	inputJSON := tr.inputJSON
 	t.mu.Unlock()
 
+	for _, event := range updates {
+		t.emit(event)
+	}
 	if startEv != nil {
 		t.emit(*startEv)
 	}
 	if doneEv != nil {
 		t.emit(*doneEv)
 	}
-	if IsPlanToolName(toolName) && tr.inputJSON != "" {
-		if steps, ok := ParsePlanStepsFromJSON([]byte(tr.inputJSON)); ok {
+	if IsPlanToolName(toolName) && inputJSON != "" && (doneEv == nil || !doneEv.IsError) {
+		if steps, ok := ParsePlanStepsFromJSON([]byte(inputJSON)); ok {
 			t.emit(Event{Kind: EventPlanUpdate, PlanSteps: steps})
 		}
 	}
@@ -1316,7 +1338,7 @@ func (t *acpTurnState) finalizePendingTools() {
 	t.mu.Lock()
 	var events []Event
 	for id, tr := range t.tools {
-		if tr.started && !tr.done {
+		if tr.started && !tr.done && !tr.subagent {
 			tr.done = true
 			name := tr.name
 			if name == "" {

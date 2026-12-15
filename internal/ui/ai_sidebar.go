@@ -71,7 +71,7 @@ type aiUIState struct {
 	// Interactive UI toggles
 	popover              string // "", "sessions", "backend", "settings", "slash", "at", "scope"
 	trayExpanded         bool   // collapsed to 1-line summary by default
-	planExpanded         bool   // toggles full PlanSteps checklist bar
+	progressExpanded     map[string]bool
 	questionCustomInput  string // custom free-text reply for AskUserQuestion card
 	projectRulesCache    []string
 	projectRulesRoot     string
@@ -109,6 +109,7 @@ type aiUIState struct {
 	// Slash Command Palette & @ Context Picker
 	slashCommands      []ai.SlashCommand
 	slashDirty         bool
+	slashRoots         string
 	slashIdx           int
 	slashScroll        ui.ScrollState
 	lastObservedInput  string
@@ -236,7 +237,7 @@ func (a *App) resetAIForWorkspaceSwitch() {
 	a.ai.forkNext = false
 	a.ai.attachments = nil
 	a.ai.popover = ""
-	a.ai.planExpanded = false
+	a.ai.progressExpanded = nil
 	a.ai.questionCustomInput = ""
 	a.ai.projectRulesCache = nil
 	a.ai.projectRulesRoot = ""
@@ -608,14 +609,17 @@ func (a *App) ensureActiveAISession() *ai.Session {
 		return nil
 	}
 	wsRoot := a.eng.RootDir()
-	if a.ai.activeID != "" {
+	if a.ai.activeID != "" && !a.ai.mgr.IsRunningTask(a.ai.activeID) {
 		if rt := a.ai.mgr.GetRuntime(wsRoot, a.ai.activeID); rt != nil && rt.Session != nil {
 			return rt.Session
 		}
 	}
 	// Try loading the most recent persisted session for this workspace.
-	if list := a.ai.mgr.Store().List(wsRoot, ""); len(list) > 0 {
-		if rt := a.ai.mgr.GetRuntime(wsRoot, list[0].ID); rt != nil && rt.Session != nil {
+	for _, item := range a.ai.mgr.Store().List(wsRoot, "") {
+		if a.ai.mgr.IsRunningTask(item.ID) {
+			continue
+		}
+		if rt := a.ai.mgr.GetRuntime(wsRoot, item.ID); rt != nil && rt.Session != nil {
 			a.selectAIConversation(rt.Session.ID)
 			return rt.Session
 		}
@@ -635,6 +639,7 @@ func (a *App) selectAIConversation(id string) {
 	a.ai.images.full = nil
 	a.ai.contextLoad = nil
 	a.ai.focusComposerEnd = false
+	a.ai.progressExpanded = nil
 	if old != "" && id != "" && (a.ai.input != "" || len(a.ai.attachments) > 0) {
 		if a.ai.drafts == nil {
 			a.ai.drafts = make(map[string]chatDraft)
@@ -652,9 +657,10 @@ func (a *App) newAIDraftSession() *ai.Session {
 		return nil
 	}
 	bID, bKind, model := a.defaultAIBackendAndModel()
-	mode := ai.ModeAgent
+	mode := ai.AgentMode(a.cfg.AI.EffectiveMode())
 	approval := a.defaultAIApproval()
 	scope := ""
+	effort, tier := "", ""
 	if cur := a.currentAISessionSnapshot(); cur != nil {
 		if cur.BackendID != "" {
 			bID = cur.BackendID
@@ -670,9 +676,11 @@ func (a *App) newAIDraftSession() *ai.Session {
 			approval = cur.Approval
 		}
 		scope = cur.ScopeRoot
+		effort, tier = cur.Effort, cur.ServiceTier
 	}
 	s := ai.NewDraftSession(a.eng.RootDir(), bID, bKind, model, mode, approval)
 	s.ScopeRoot = scope
+	s.Effort, s.ServiceTier = effort, tier
 	a.ai.mgr.PutSession(s)
 	a.selectAIConversation(s.ID)
 	a.ai.forkNext = false
@@ -946,27 +954,23 @@ func (a *App) buildGitDiffAttachment() *ai.ContextAttachment {
 	}
 }
 
-func (a *App) projectRuleFiles() []string {
+func (a *App) aiContextRoots(scope string) []string {
 	if a.eng == nil {
 		return nil
 	}
-	var rootDirs []string
-	for _, r := range a.eng.WorkspaceRoots() {
-		if strings.TrimSpace(r.Dir) != "" {
-			rootDirs = append(rootDirs, r.Dir)
-		}
-	}
-	if len(rootDirs) == 0 && a.eng.RootDir() != "" {
-		rootDirs = []string{a.eng.RootDir()}
-	}
-	key := strings.Join(rootDirs, "|")
+	return ai.ContextRoots(a.eng.WorkspaceRoots(), a.eng.RootDir(), scope)
+}
+
+func (a *App) projectRuleFiles(scope string) []string {
+	rootDirs := a.aiContextRoots(scope)
+	key := strings.Join(rootDirs, "\x00")
 	if key == "" {
 		return nil
 	}
 	if a.ai.projectRulesRoot == key {
 		return a.ai.projectRulesCache
 	}
-	_, names := ai.LoadProjectRules(rootDirs)
+	names := ai.ChatRuleFiles(rootDirs)
 	a.ai.projectRulesRoot = key
 	a.ai.projectRulesCache = names
 	return names
@@ -1124,14 +1128,16 @@ func (a *App) sendRawAIPrompt(sess *ai.Session, prompt string) {
 		a.statusMsg = a.tr("请先处理 AI 面板中待确认的操作或问题", "Resolve pending AI approval or question first")
 		return
 	}
-	if a.ai.mgr.IsRunning(sess.ID) {
-		if a.ai.mgr.QueueFollowUp(sess.ID, prompt, a.ai.attachments...) {
-			a.ai.input = ""
-			a.ai.lastObservedInput = ""
-			a.ai.attachments = nil
-			a.ai.popover = ""
-			a.statusMsg = a.tr("已加入当前对话，将在合适节点自动衔接（未打断执行）", "Added to conversation; will fold in without interrupting")
-		}
+	if a.ai.mgr.IsRunningTask(sess.ID) {
+		a.statusMsg = a.tr("这是运行中的定时任务，请在普通对话中发送。", "Open a regular conversation to send a message while this task runs.")
+		return
+	}
+	if a.ai.mgr.QueueFollowUp(sess.ID, prompt, a.ai.attachments...) {
+		a.ai.input = ""
+		a.ai.lastObservedInput = ""
+		a.ai.attachments = nil
+		a.ai.popover = ""
+		a.statusMsg = a.tr("已加入当前对话，将在合适节点自动衔接（未打断执行）", "Added to conversation without interrupting")
 		return
 	}
 
@@ -1165,16 +1171,13 @@ func (a *App) sendRawAIPrompt(sess *ai.Session, prompt string) {
 	a.ai.sessionsDirty.Store(true)
 }
 
-func (a *App) refreshAISlashCommands() []ai.SlashCommand {
-	if !a.ai.slashDirty && len(a.ai.slashCommands) > 0 {
+func (a *App) refreshAISlashCommands(scope string) []ai.SlashCommand {
+	rootDirs := a.aiContextRoots(scope)
+	key := strings.Join(rootDirs, "\x00")
+	if !a.ai.slashDirty && a.ai.slashRoots == key && len(a.ai.slashCommands) > 0 {
 		return a.ai.slashCommands
 	}
-	var rootDirs []string
-	if a.eng != nil {
-		for _, r := range a.eng.WorkspaceRoots() {
-			rootDirs = append(rootDirs, r.Dir)
-		}
-	}
+	a.ai.slashRoots = key
 	var cliCmds []string
 	if a.ai.mgr != nil {
 		cliCmds = a.ai.mgr.CLISlashCommands()
@@ -1185,23 +1188,23 @@ func (a *App) refreshAISlashCommands() []ai.SlashCommand {
 }
 
 func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool {
-	all := a.refreshAISlashCommands()
-	var matched *ai.SlashCommand
-	for i := range all {
-		c := &all[i]
-		if strings.EqualFold(c.Name, cmdName) {
-			matched = c
-			break
-		}
-		for _, al := range c.Aliases {
-			if strings.EqualFold(al, cmdName) {
-				matched = c
-				break
+	// A complete command may be pasted without ever opening the palette.
+	// Retry a cache miss once so a newly created skill takes effect immediately.
+	find := func() *ai.SlashCommand {
+		all := a.refreshAISlashCommands(sess.ScopeRoot)
+		for i := range all {
+			cmd := &all[i]
+			if strings.EqualFold(cmd.Name, cmdName) || slices.ContainsFunc(cmd.Aliases, func(alias string) bool { return strings.EqualFold(alias, cmdName) }) {
+				return cmd
 			}
 		}
-		if matched != nil {
-			break
-		}
+		return nil
+	}
+	cached := !a.ai.slashDirty && len(a.ai.slashCommands) > 0
+	matched := find()
+	if cached && matched == nil {
+		a.ai.slashDirty = true
+		matched = find()
 	}
 
 	clearInput := func() {
@@ -1302,6 +1305,22 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 		}
 		return true
 
+	case "delegate":
+		if sess.Mode != ai.ModeAgent {
+			a.ai.popover = ""
+			a.statusMsg = a.tr("请先切换到 Agent 模式再分派子任务。", "Switch to Agent mode before delegating.")
+			return true
+		}
+		if args == "" {
+			a.ai.input = "/delegate "
+			a.ai.lastObservedInput = a.ai.input
+			a.ai.focusComposerEnd = true
+			a.ai.popover = ""
+			a.statusMsg = a.tr("输入子任务，可按行分别指定。", "Enter one subtask per line.")
+			return true
+		}
+		a.sendRawAIPrompt(sess, a.tr("请将以下任务分派给子代理，核对各项结果后汇总。如果无法分派，请明确说明。", "Delegate these tasks to subagents, verify their results, and summarize. Report if delegation is unavailable.")+"\n"+args)
+		return true
 	case "agent":
 		a.ai.mgr.UpdateSession(sess.ID, func(s *ai.Session) { s.Mode = ai.ModeAgent })
 		a.statusMsg = a.tr("已切换到 Agent 模式", "Switched to Agent mode")
@@ -1445,8 +1464,8 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 		return true
 	}
 
-	// Local .claude/commands/*.md, .agents/skills/*/SKILL.md, or Claude CLI slash command
-	if sess.BackendKind == ai.BackendClaudeCLI && (matched.Source == "cli" || matched.Source == "claude_cmd") {
+	// Local commands and skills take precedence over CLI-reported suggestions.
+	if sess.BackendKind == ai.BackendClaudeCLI && matched.ClaudeNative() {
 		raw := "/" + matched.Name
 		if args != "" {
 			raw += " " + args
@@ -1455,7 +1474,13 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 		return true
 	}
 	if matched.FilePath != "" {
-		expanded := ai.ReadLocalCommandPrompt(matched.FilePath, args)
+		expanded, err := matched.ContextPrompt(args, a.eng.WorkspaceRoots(), a.eng.RootDir())
+		if err != nil || strings.TrimSpace(expanded) == "" {
+			a.ai.slashDirty = true
+			a.ai.popover = ""
+			a.notifyToast(a.tr("无法读取本地命令或技能", "Cannot read local command or skill"), matched.Name+" · "+a.tr("请检查文件后重试，草稿已保留。", "Check the file and retry. The draft was kept."), "error")
+			return true
+		}
 		a.sendRawAIPrompt(sess, expanded)
 		return true
 	}
@@ -1471,6 +1496,7 @@ func buildAISlashHelpMarkdown() string {
 	return strings.TrimSpace(`
 ### 可用斜杠命令（输入 ` + "`/`" + ` 唤起）
 
+- ` + "`/delegate <子任务>`" + ` · 在 Agent 模式下指定分工，可按行列出多项，主 Agent 核对并汇总。
 - ` + "`/model [模型名]`" + `：打开会话设置，或直接切换模型（如 ` + "`/model opus`" + `、` + "`/model gpt-5.4`" + `）
 - ` + "`/effort [default|minimal|low|medium|high|xhigh|max]`" + `：切换模型思考强度
 - ` + "`/fast [on|off]`" + `：切换 ⚡ Fast 低延迟模式（` + "`priority / fast`" + `）
@@ -1478,7 +1504,7 @@ func buildAISlashHelpMarkdown() string {
 - ` + "`/agent`" + ` · ` + "`/plan [任务]`" + ` · ` + "`/ask [问题]`" + `：切换工作模式（` + "`⇧Tab`" + ` 快速开关 Plan 模式）
 - ` + "`/review`" + ` · ` + "`/test`" + ` · ` + "`/fix`" + ` · ` + "`/explain`" + ` · ` + "`/debug`" + ` · ` + "`/diff`" + `：自动挂载 IDE 上下文并执行任务
 - ` + "`/new`" + `（` + "`/clear`" + `）· ` + "`/import`" + ` · ` + "`/fork`" + ` · ` + "`/compact`" + ` · ` + "`/export`" + `：会话管理与按项目导入本机历史
-- 自动发现项目与主目录下的 ` + "`.claude/commands/*.md`" + ` 与 ` + "`.agents/skills/*/SKILL.md`" + `
+- 自动发现项目与主目录下的 ` + "`.claude/commands/*.md`" + ` 和 .agents/skills、.agent/skills、.claude/skills 下的技能。可按任务自动选用，也可用 /技能名 手动调用。
 
 **常用快捷键**：` + "`⌘I`" + ` 切换 AI 侧栏 · ` + "`⇧⌘L`" + ` 发送选区 · ` + "`Enter`" + ` 发送 · ` + "`⇧↵`" + ` 换行 · ` + "`⇧Tab`" + ` 切换 Plan · ` + "`⌘↵`" + ` 允许确认
 `)
@@ -1719,7 +1745,10 @@ func (a *App) applyMarkdownCodeToActiveEditor(code string) {
 		return
 	}
 	doc := tab.doc
-	a.eng.CapturePreEditSnapshot(doc.AbsPath)
+	if err := a.eng.CapturePreEditSnapshot(doc.AbsPath); err != nil {
+		a.notifyToast(a.tr("无法应用代码", "Cannot Apply Code"), err.Error(), "warning")
+		return
+	}
 	sel := tab.editor.Selection()
 	if !sel.Empty() {
 		doc.Buffer.Edit(editor.Edit{Start: sel.Start(), End: sel.End(), Text: code})
@@ -2022,6 +2051,9 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 	pending := a.ai.mgr.PendingApproval(sess.ID)
 	pendingQ := a.ai.mgr.PendingQuestion(sess.ID)
 	backend := a.ai.mgr.Backend(sess.BackendID)
+	if sess.BackendKind == ai.BackendClaudeCLI {
+		a.probeClaudeCLIAsync(false)
+	}
 	var caps ai.BackendCapabilities
 	backendName := sess.BackendID
 	if backend != nil {
@@ -2079,11 +2111,6 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 			// 4. Interactive AskUserQuestion Card (pinned above Composer!)
 			if pendingQ != nil {
 				a.aiPendingQuestionCard(c, p, pendingQ)
-			}
-
-			// 5. Structured Plan Steps Progress Strip
-			if len(sess.PlanSteps) > 0 {
-				a.aiPlanStepsBar(c, p, sess.PlanSteps)
 			}
 
 			// 6. Collapsible 1-line Review Tray (collapsed by default!)
@@ -2347,7 +2374,12 @@ func shortModelDisplay(models []ai.ModelOption, modelID string) string {
 		return "默认"
 	}
 	for _, opt := range models {
-		if strings.EqualFold(opt.ID, m) || (opt.ResolvedID != "" && strings.EqualFold(opt.ResolvedID, m)) {
+		if strings.EqualFold(opt.ID, m) {
+			return opt.Label
+		}
+	}
+	for _, opt := range models {
+		if opt.ID != "" && strings.EqualFold(opt.ResolvedID, m) {
 			return opt.Label
 		}
 	}
@@ -2381,6 +2413,10 @@ func (a *App) aiConversationStream(c *ui.Context, p theme.Palette, sess ai.Sessi
 	var contentLen int
 	if n := len(sess.Messages); n > 0 {
 		last := sess.Messages[n-1]
+		contentLen += len(last.PlanSteps)*32 + len(last.Subagents)*32
+		for _, child := range last.Subagents {
+			contentLen += len(child.Detail) + len(child.Result)
+		}
 		for _, blk := range last.Blocks {
 			contentLen += len(blk.Text)
 			if blk.Tool != nil {
@@ -2406,6 +2442,9 @@ func (a *App) aiConversationStream(c *ui.Context, p theme.Palette, sess ai.Sessi
 				if msg.Role == "user" {
 					a.aiUserMessageCard(c, p, msg, i)
 				} else {
+					if i == len(sess.Messages)-1 && len(msg.PlanSteps) == 0 {
+						msg.PlanSteps = sess.PlanSteps
+					}
 					a.aiAssistantMessageCard(c, p, msg, i, running && i == len(sess.Messages)-1, mdOpts)
 					if msg.Done && msg.Error == "" && msg.ScheduleProposal != nil && a.ai.popover != "schedules" {
 						a.aiScheduleProposalCard(c, p, sess, msg)
@@ -2595,11 +2634,22 @@ func groupAssistantBlocks(msgID string, blocks []ai.ContentBlock) []aiDisplaySeg
 
 func (a *App) aiAssistantMessageCard(c *ui.Context, p theme.Palette, msg ai.Message, msgIdx int, isStreaming bool, mdOpts *markdown.Options) {
 	ui.Column(c.Key(fmt.Sprintf("ai-asst-%s-%d", msg.ID, msgIdx))).FillWidth().Gap(6).Children(func() {
-		segs := groupAssistantBlocks(msg.ID, msg.Blocks)
+		progress := len(msg.PlanSteps) > 0 || len(msg.Subagents) > 0
+		blocks := msg.Blocks
+		if msg.Text != "" && !slices.ContainsFunc(blocks, func(b ai.ContentBlock) bool { return b.Type == "text" && b.Text != "" }) {
+			blocks = append(slices.Clone(blocks), ai.ContentBlock{Type: "text", Text: msg.Text})
+		}
+		if len(msg.PlanSteps) > 0 {
+			blocks = visibleProgressBlocks(blocks)
+		}
+		segs := groupAssistantBlocks(msg.ID, blocks)
+		if progress && !isStreaming {
+			a.agentProgressCard(c, p, msg, false)
+		}
 		for _, seg := range segs {
 			switch seg.kind {
 			case "thinking":
-				a.aiThinkingAccordion(c, p, fmt.Sprintf("%s-th-%d", msg.ID, seg.blockIdx), seg.block, isStreaming && !msg.Done)
+				a.aiThinkingAccordion(c, p, fmt.Sprintf("%s-th-%d", msg.ID, seg.blockIdx), seg.block, isStreaming && !msg.Done && seg.blockIdx == len(blocks)-1)
 			case "read_group":
 				a.aiReadOnlyToolGroup(c, p, seg.groupKey, seg.readTools)
 			case "tool":
@@ -2619,7 +2669,10 @@ func (a *App) aiAssistantMessageCard(c *ui.Context, p theme.Palette, msg ai.Mess
 			}
 		}
 
-		if isStreaming && len(msg.Blocks) == 0 && msg.Error == "" {
+		if progress && isStreaming {
+			a.agentProgressCard(c, p, msg, true)
+		}
+		if isStreaming && !progress && len(blocks) == 0 && msg.Error == "" {
 			ui.Row(c.Key("ai-thinking-init")).Gap(6).AlignItems(ui.Center).Padding(2, 2).Unselectable().Children(func() {
 				loading.Arc(c, loading.Options{Size: 12, Color: p.AIViolet})
 				ui.Text(c, a.tr("正在思考并连接工具…", "Thinking…")).FontSize(11.5).TextColor(p.TextMuted)
@@ -3108,87 +3161,6 @@ func (a *App) aiPendingQuestionCard(c *ui.Context, p theme.Palette, q *ai.Pendin
 	})
 }
 
-func (a *App) aiPlanStepsBar(c *ui.Context, p theme.Palette, steps []ai.PlanStep) {
-	doneCount := 0
-	activeTitle := ""
-	for _, st := range steps {
-		if st.Status == "done" {
-			doneCount++
-		} else if activeTitle == "" && st.Status == "in_progress" {
-			activeTitle = st.Title
-		}
-	}
-	if activeTitle == "" {
-		for _, st := range steps {
-			if st.Status != "done" {
-				activeTitle = st.Title
-				break
-			}
-		}
-	}
-	if activeTitle == "" && len(steps) > 0 {
-		activeTitle = steps[len(steps)-1].Title
-	}
-
-	ui.Column(c.Key("ai-plan-steps-bar")).FillWidth().Background(p.GroupBg.Alpha(0.75)).
-		BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
-		hdr := ui.Row(c.Key("ai-plan-steps-toggle")).FillWidth().Height(28).Padding(0, 10).Gap(6).
-			AlignItems(ui.Center).Cursor(ui.CursorPointer)
-		if hdr.Hovered() {
-			hdr.Background(p.Hover)
-		}
-		hdr.Children(func() {
-			ic := theme.IconChevR
-			if a.ai.planExpanded {
-				ic = theme.IconChevD
-			}
-			theme.DrawIcon(c, ic, 9, p.TextDim)
-			badgeCol := p.AIViolet
-			if doneCount == len(steps) {
-				badgeCol = p.Success
-			}
-			ui.Textf(c, a.tr("计划 %d/%d", "Plan %d/%d"), doneCount, len(steps)).
-				FontSize(10.5).Bold().TextColor(badgeCol).Shrink(0)
-			ui.Text(c, "·").FontSize(10).TextColor(p.TextDim).Shrink(0)
-			ui.Text(c, activeTitle).FontSize(10.5).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-		})
-		if hdr.Clicked() {
-			a.ai.planExpanded = !a.ai.planExpanded
-		}
-
-		if a.ai.planExpanded {
-			ui.Column(c).FillWidth().Padding(2, 10, 6, 18).Gap(3).Children(func() {
-				for idx, st := range steps {
-					ui.Row(c.Key(fmt.Sprintf("ai-plan-st-%d", idx))).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-						glyph := "○"
-						col := p.TextDim
-						txtCol := p.TextMuted
-						switch st.Status {
-						case "done":
-							glyph = "✓"
-							col = p.Success
-							txtCol = p.TextDim
-						case "in_progress":
-							glyph = "●"
-							col = p.AIViolet
-							txtCol = p.Text
-						case "failed":
-							glyph = "✕"
-							col = p.Error
-							txtCol = p.Error
-						}
-						ui.Text(c, glyph).FontSize(10.5).Bold().TextColor(col).Width(12).Shrink(0)
-						t := ui.Text(c, st.Title).FontSize(10.5).TextColor(txtCol).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-						if st.Status == "in_progress" {
-							t.Bold()
-						}
-					})
-				}
-			})
-		}
-	})
-}
-
 func (a *App) restoreQueuedPromptToComposer(q ai.QueuedPrompt) {
 	if strings.TrimSpace(q.Text) != "" {
 		if strings.TrimSpace(a.ai.input) == "" {
@@ -3341,6 +3313,9 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 		if a.ai.input != a.ai.dismissedInlinePop {
 			a.ai.dismissedInlinePop = ""
 			if strings.HasPrefix(a.ai.input, "/") && !strings.ContainsAny(a.ai.input, " \t\n\r") {
+				if a.ai.popover != "slash" {
+					a.ai.slashDirty = true
+				}
 				a.ai.popover = "slash"
 				a.ai.slashIdx = 0
 				a.ai.atFromTyping = false
@@ -3462,7 +3437,7 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 						}
 						// Slash command palette navigation & execution.
 						if a.ai.popover == "slash" && (k.Mods == 0 || (k.Mods == ui.Cmd && k.Key == ui.KeyEnter)) {
-							allCmds := a.refreshAISlashCommands()
+							allCmds := a.refreshAISlashCommands(sess.ScopeRoot)
 							q := strings.TrimPrefix(strings.TrimSpace(cur), "/")
 							filtered := ai.FilterSlashCommands(allCmds, q)
 							if len(filtered) > 0 {
@@ -3645,7 +3620,7 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 				}
 
 			}
-			ctxUsed, ctxWin, ctxPct, ctxEst := aiSessionContextStats(sess)
+			ctxUsed, ctxWin, ctxPct, ctxEst := a.aiSessionContextStats(sess)
 			twoRows := a.ai.width < 360 || (a.ai.width < 470 && (running || hasPending || ctxPct >= 75 || a.eng.IsMultiRoot()))
 			if twoRows {
 				ui.Row(c.Key("ai-toolbar-options")).FillWidth().Height(22).Gap(3).AlignItems(ui.Center).Children(modelControls)
@@ -3724,64 +3699,34 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 					ctxTip = fmt.Sprintf(a.tr("上下文窗口 0 / %s (0%%) · 点击查看当前注入上下文", "Context window: 0 / %s (0%%) · Click to inspect context"),
 						formatTokenCount(ctxWin))
 				}
-				meter := ui.Row(c.Key("ai-ctx-meter")).Height(20).Padding(0, 6).Gap(4).AlignItems(ui.Center).
-					Radius(4).Shrink(0).Cursor(ui.CursorPointer).Tooltip(ctxTip)
-				if a.ai.popover == "context" {
-					meter.Background(p.Selected).BorderWidth(1).BorderColor(p.AIViolet.Alpha(0.5))
-				} else if critCtx {
-					meter.Background(p.Error.Alpha(0.16)).BorderWidth(1).BorderColor(p.Error.Alpha(0.45))
-				} else if highCtx {
-					meter.Background(p.Warning.Alpha(0.16)).BorderWidth(1).BorderColor(p.Warning.Alpha(0.45))
-				} else if meter.Hovered() {
-					meter.Background(p.Hover).BorderWidth(1).BorderColor(p.Border)
-				} else {
-					meter.Background(p.CardBg.Alpha(0.75)).BorderWidth(1).BorderColor(p.Border.Alpha(0.7))
+				if sess.ContextWindow <= 0 || sess.WindowEstimated {
+					ctxTip += a.tr(" · 容量为估算值", " · Estimated capacity")
 				}
-				meter.Children(func() {
-					barCol := p.AIViolet
-					txtCol := p.TextMuted
-					if critCtx {
-						barCol = p.Error
-						txtCol = p.Error
-					} else if highCtx {
-						barCol = p.Warning
-						txtCol = p.Warning
-					} else if ctxPct == 0 {
-						txtCol = p.TextDim
-					}
-					const barW float32 = 16
-					fillW := barW * float32(ctxPct) / 100.0
-					if ctxPct > 0 && fillW < 2.5 {
-						fillW = 2.5
-					}
-					ui.Box(c).Width(barW).Height(4.5).Radius(2.5).Background(p.Border).Clip().Shrink(0).Children(func() {
-						if fillW > 0 {
-							ui.Box(c).Width(fillW).Height(4.5).Radius(2.5).Background(barCol)
-						}
-					})
-					t := ui.Text(c, ctxLabel).FontSize(9.5).TextColor(txtCol).SingleLine()
-					if highCtx || critCtx {
-						t.Bold()
-					}
-				})
+				meter := ui.Row(c.Key("ai-ctx-meter")).Width(26).Height(26).Center().Shrink(0).Radius(13).
+					Role(ui.RoleButton).Label(a.tr("上下文用量 ", "Context usage ") + ctxLabel).Cursor(ui.CursorPointer).Tooltip(ctxTip)
+				if a.ai.popover == "context" {
+					meter.Background(p.Selected)
+				} else if meter.Hovered() {
+					meter.Background(p.Hover)
+				}
+				ringColor := p.AIViolet
+				if critCtx {
+					ringColor = p.Error
+				} else if highCtx {
+					ringColor = p.Warning
+				}
+				meter.Children(func() { agentContextRing(c, p, ringColor, ctxPct) })
 				if meter.Clicked() {
 					if a.ai.popover == "context" {
 						a.ai.popover = ""
 					} else {
+						a.ai.projectRulesRoot = ""
+						a.ai.slashDirty = true
 						a.ai.popover = "context"
 					}
 				}
 				if highCtx && !running && !hasPending {
-					cmpBtn := ui.Row(c.Key("ai-ctx-compact")).Height(20).Padding(0, 5).Center().Radius(4).Shrink(0).
-						Background(p.Warning.Alpha(0.18)).Cursor(ui.CursorPointer).
-						Tooltip(a.tr("上下文接近上限，点击执行 /compact 压缩上下文", "Context nearing limit—click to run /compact"))
-					if cmpBtn.Hovered() {
-						cmpBtn.Background(p.Warning.Alpha(0.30))
-					}
-					cmpBtn.Children(func() {
-						ui.Text(c, a.tr("压缩", "Compact")).FontSize(9.5).Bold().TextColor(p.Warning).SingleLine()
-					})
-					if cmpBtn.Clicked() {
+					if wincColoredIconBtn(c, p, "ai-ctx-compact", theme.IconCompactContext, 24, p.Warning, a.tr("压缩上下文", "Compact context")) {
 						if rt := a.ai.mgr.GetRuntime(sess.WorkspaceRoot, sess.ID); rt != nil && rt.Session != nil {
 							a.tryHandleSlashSubmit(rt.Session, "compact", "")
 						}
@@ -3790,8 +3735,9 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 
 				// Send / Queue / Stop button (Reviewer #3 & #7!)
 				if hasPending {
-					ui.Row(c.Key("ai-send-blocked")).Height(22).Padding(0, 8).Center().Radius(5).Shrink(0).Background(p.Hover).Children(func() {
-						ui.Text(c, a.tr("先处理确认", "Resolve First")).FontSize(10.5).TextColor(p.TextDim).SingleLine()
+					label := a.tr("先处理确认", "Resolve first")
+					ui.Box(c.Key("ai-send-blocked")).Width(26).Height(26).Center().Role(ui.RoleButton).Disabled(true).Label(label).Tooltip(label).Children(func() {
+						theme.DrawIcon(c, theme.IconAlert, 15, p.Warning)
 					})
 				} else if running {
 					if a.ai.filePick == nil && (strings.TrimSpace(a.ai.input) != "" || len(a.ai.attachments) > 0) {
@@ -3804,21 +3750,20 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 							qBtn.Background(p.AIViolet.Alpha(0.86))
 						}
 						qBtn.Children(func() {
-							theme.DrawIcon(c, theme.IconSend, 13.5, p.OnAccent)
+							theme.DrawIcon(c, theme.IconQueuePrompt, 14, p.OnAccent)
 						})
 						if qBtn.Clicked() {
 							a.submitAIComposer()
 						}
 					}
-					stopBtn := ui.Row(c.Key("ai-stop-btn")).Height(22).Padding(0, 8).Gap(4).Center().Shrink(0).
-						Radius(5).Background(p.Error.Alpha(0.16)).BorderWidth(1).BorderColor(p.Error.Alpha(0.45)).Cursor(ui.CursorPointer)
+					stopLabel := a.tr("停止当前任务", "Stop current task")
+					stopBtn := ui.Row(c.Key("ai-stop-btn")).Width(28).Height(28).Center().Shrink(0).
+						Role(ui.RoleButton).Label(stopLabel).Tooltip(stopLabel).Radius(14).
+						Background(p.Error.Alpha(0.16)).BorderWidth(1).BorderColor(p.Error.Alpha(0.45)).Cursor(ui.CursorPointer)
 					if stopBtn.Hovered() {
 						stopBtn.Background(p.Error.Alpha(0.28))
 					}
-					stopBtn.Children(func() {
-						theme.DrawIcon(c, theme.IconStop, 9.5, p.Error)
-						ui.Text(c, a.tr("停止", "Stop")).FontSize(10.5).Bold().TextColor(p.Error).SingleLine()
-					})
+					stopBtn.Children(func() { theme.DrawIcon(c, theme.IconStop, 16, p.Error) })
 					if stopBtn.Clicked() {
 						a.stopAITurnPreservingQueue(sess.ID)
 					}
@@ -3874,13 +3819,14 @@ func formatCompactTokens(n int) string {
 	return fmt.Sprintf("%d", n)
 }
 
-func aiSessionContextStats(sess ai.Session) (used int, winSize int, pct int, estimated bool) {
+func (a *App) aiSessionContextStats(sess ai.Session) (used int, winSize int, pct int, estimated bool) {
 	winSize = sess.ContextWindow
 	if winSize <= 0 {
-		winSize = ai.EstimateContextWindow(sess.Model)
-	}
-	if winSize <= 0 {
-		winSize = 200_000
+		if sess.BackendKind == ai.BackendClaudeCLI {
+			winSize = ai.ClaudeContextEstimate(a.claudeContextModel(sess))
+		} else {
+			winSize = ai.EstimateContextWindow(sess.Model)
+		}
 	}
 	used, estimated = ai.EstimateSessionContextUsed(sess)
 	if used > 0 {
@@ -4212,6 +4158,18 @@ func (a *App) deleteAIConversation(item ai.SessionSummary) {
 }
 
 func (a *App) openSavedAISession(item ai.SessionSummary) {
+	if a.ai.mgr.IsRunningTask(item.ID) {
+		for _, run := range a.ai.schedules.running {
+			if run.SessionID == item.ID {
+				a.openPendingSchedule(run)
+				return
+			}
+		}
+		a.ai.popover = "schedules"
+		a.showSchedulePage("running")
+		a.refreshScheduleRunningNow()
+		return
+	}
 	if !sameWorkspaceDir(item.WorkspaceRoot, a.eng.RootDir()) {
 		if info, err := os.Stat(item.WorkspaceRoot); err == nil && info.IsDir() {
 			a.switchWorkspace(item.WorkspaceRoot)
@@ -4777,7 +4735,7 @@ func (a *App) aiSessionSettingsPopover(c *ui.Context, p theme.Palette, sess ai.S
 }
 
 func (a *App) aiSlashPopover(c *ui.Context, p theme.Palette, sess ai.Session) {
-	allCmds := a.refreshAISlashCommands()
+	allCmds := a.refreshAISlashCommands(sess.ScopeRoot)
 	q := ""
 	if strings.HasPrefix(a.ai.input, "/") {
 		q = strings.TrimPrefix(strings.TrimSpace(a.ai.input), "/")
@@ -5016,7 +4974,7 @@ func (a *App) aiScopePopover(c *ui.Context, p theme.Palette, sess ai.Session) {
 }
 
 func (a *App) aiContextPopover(c *ui.Context, p theme.Palette, sess ai.Session, running, hasPending bool) {
-	used, winSize, pct, estimated := aiSessionContextStats(sess)
+	used, winSize, pct, estimated := a.aiSessionContextStats(sess)
 	remain := winSize - used
 	if remain < 0 {
 		remain = 0
@@ -5073,9 +5031,15 @@ func (a *App) aiContextPopover(c *ui.Context, p theme.Palette, sess ai.Session, 
 			})
 
 			if estimated {
-				ui.Text(c, a.tr("旧历史会话按消息内容估算，继续对话后将更新为精确值。",
-					"Estimated from saved messages; updates to exact usage on next turn.")).
+				ui.Text(c, a.tr("用量按消息估算，收到后端统计后校正。",
+					"Usage is estimated from messages until the backend reports it.")).
 					FontSize(9.5).TextColor(p.TextDim).Wrap()
+			}
+			if sess.ContextWindow <= 0 || sess.WindowEstimated {
+				ui.Text(c, a.tr("容量按模型估算，收到后端上报后校正。", "Estimated capacity until the backend reports it.")).FontSize(10).TextColor(p.TextDim).Wrap()
+			}
+			if sess.BackendKind == ai.BackendClaudeCLI {
+				a.claudeCompactPicker(c, p, sess, winSize)
 			}
 			if sess.InputTokens+sess.OutputTokens > 0 || sess.CostUSD > 0 {
 				meta := fmt.Sprintf(a.tr("本会话累计：输入 %s · 输出 %s", "Session total: in %s · out %s"),
@@ -5110,14 +5074,28 @@ func (a *App) aiContextPopover(c *ui.Context, p theme.Palette, sess ai.Session, 
 				})
 
 				// 2. Auto-loaded project rules (AGENTS.md / CLAUDE.md)
-				rules := a.projectRuleFiles()
+				rules := a.projectRuleFiles(sess.ScopeRoot)
 				if len(rules) > 0 {
 					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 						theme.DrawIcon(c, theme.IconInfo, 11, p.TextMuted)
-						ui.Text(c, strings.Join(rules, ", ")).FontSize(10.5).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+						ui.Text(c, strings.Join(rules, ", ")).FontSize(10.5).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Tooltip(strings.Join(rules, "\n"))
 						ui.Row(c).Height(16).Padding(0, 5).Center().Radius(3).Background(p.Success.Alpha(0.14)).Shrink(0).Children(func() {
 							ui.Text(c, a.tr("项目规则", "Rules")).FontSize(9).TextColor(p.Success).SingleLine()
 						})
+					})
+				}
+
+				var skills []string
+				for _, cmd := range a.refreshAISlashCommands(sess.ScopeRoot) {
+					if cmd.Source == "skill" {
+						skills = append(skills, "/"+cmd.Name)
+					}
+				}
+				if len(skills) > 0 {
+					ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+						theme.DrawIcon(c, theme.IconAI, 11, p.AIViolet)
+						ui.Text(c, strings.Join(skills, "  ")).FontSize(10.5).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Tooltip(strings.Join(skills, "\n"))
+						ui.Textf(c, a.tr("%d 个技能", "%d skills"), len(skills)).FontSize(10).TextColor(p.AIViolet).Shrink(0)
 					})
 				}
 

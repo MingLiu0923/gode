@@ -236,16 +236,22 @@ func (e *Engine) ApplyWorkspaceEdit(ctx context.Context, wsEdit *lsp.WorkspaceEd
 		return nil, nil
 	}
 	// Check all destinations before a multi-file edit changes any buffers or files.
+	paths := make([]string, 0, len(fileEdits))
 	for uri := range fileEdits {
+		paths = append(paths, filepath.Clean(lsp.URIToPath(uri)))
 		if err := e.CheckWorkspaceFileWrite(lsp.URIToPath(uri)); err != nil {
 			return nil, fmt.Errorf("refusing workspace edit (%s): %w", uri, err)
 		}
 	}
+	cp, err := e.reserveCheckpointPaths(ctx, paths...)
+	if err != nil {
+		return nil, err
+	}
 	var touched []string
 	for uri, edits := range fileEdits {
 		absPath := filepath.Clean(lsp.URIToPath(uri))
-		if e.ActiveCheckpointTurnID() != "" {
-			e.CapturePreEditSnapshot(absPath)
+		if cp != nil {
+			e.captureSnapshot(cp, absPath)
 		}
 		e.mu.RLock()
 		doc, isOpen := e.docs[absPath]
@@ -265,9 +271,11 @@ func (e *Engine) ApplyWorkspaceEdit(ctx context.Context, wsEdit *lsp.WorkspaceEd
 		}
 		tmpBuf := editor.NewBuffer(string(data))
 		applyLSPEditsToBuffer(tmpBuf, edits)
-		if err := os.WriteFile(absPath, []byte(tmpBuf.String()), 0o644); err != nil {
+		updated := []byte(tmpBuf.String())
+		if err := os.WriteFile(absPath, updated, 0o644); err != nil {
 			return touched, fmt.Errorf("write %s: %w", absPath, err)
 		}
+		e.recordCheckpointSave(cp, absPath, updated)
 		touched = append(touched, e.VirtualRelPath(absPath))
 		if client := e.getLSPForPath(absPath); client != nil {
 			_ = client.DidChangeWatchedFiles([]lsp.FileEvent{{

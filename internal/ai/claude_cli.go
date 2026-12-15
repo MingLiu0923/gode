@@ -92,6 +92,8 @@ type ClaudeCLIBackend struct {
 	DefaultModel     string // optional model alias/ID override
 	PersistentStream bool   // force persistent bidirectional stream-json sessions (useful in tests)
 
+	promptProbe         sync.Once
+	refreshPrompt       bool
 	mu                  sync.Mutex
 	cachedModels        []ModelOption
 	currentModel        string
@@ -301,6 +303,13 @@ func claudePersistentConfigSig(bin string, req TurnRequest, defaultModel, gwURL,
 	sb.WriteByte('|')
 	sb.WriteString(strings.TrimSpace(req.ServiceTier))
 	sb.WriteByte('|')
+	// These settings are supplied at launch, not in the follow-up line.
+	// Reuse the process for ordinary follow-ups, but resume with new flags
+	// when the IDE context or the compaction policy changes.
+	sb.WriteString(req.claudeAutoCompact)
+	sb.WriteByte('|')
+	sb.WriteString(claudeInstructions(req))
+	sb.WriteByte('|')
 	sb.WriteString(gwURL)
 	sb.WriteByte('|')
 	sb.WriteString(gwTok)
@@ -319,10 +328,10 @@ func (b *ClaudeCLIBackend) SetGateway(url, token string) {
 	b.mu.Unlock()
 }
 
-func (b *ClaudeCLIBackend) gatewayConfig() (string, string) {
+func (b *ClaudeCLIBackend) launchConfig() (string, string, string, string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.GatewayURL, b.InternalToken
+	return b.GatewayURL, b.InternalToken, b.GodeBinaryPath, b.DefaultModel
 }
 
 // AvailableModels returns the live model catalog (with exact versions, effort
@@ -702,6 +711,13 @@ func BuildClaudeArgs(req TurnRequest, mcpConfigPath, defaultModel string) []stri
 				cliPermMode = "dontAsk"
 				allowedTools = claudeReadOnlyAllowedTools + ",mcp__gode__editor_edit,mcp__gode__lsp_format"
 			}
+			if req.canDelegate() {
+				args = append(args, "--agents", claudeAgents(req))
+				if req.Approval != ApprovalReadOnly {
+					allowedTools += ",Agent(gode-worker)"
+				}
+				allowedTools += ",Agent(gode-research),TaskCreate,TaskUpdate,TaskList,TaskGet,TodoWrite"
+			}
 			args = append(args,
 				"--permission-mode", cliPermMode,
 				"--allowedTools", allowedTools,
@@ -724,6 +740,12 @@ func BuildClaudeArgs(req TurnRequest, mcpConfigPath, defaultModel string) []stri
 	if model != "" && !strings.EqualFold(model, "default") {
 		args = append(args, "--model", model)
 	}
+	if !req.interactiveAt.IsZero() && req.schedulePermission == "" && !req.DisableTools {
+		switch req.claudeAutoCompact {
+		case "auto", "200000", "400000", "1000000":
+			args = append(args, "--autocompact", req.claudeAutoCompact)
+		}
+	}
 
 	if effort := strings.TrimSpace(req.Effort); effort != "" && !strings.EqualFold(effort, "default") {
 		args = append(args, "--effort", effort)
@@ -732,7 +754,8 @@ func BuildClaudeArgs(req TurnRequest, mcpConfigPath, defaultModel string) []stri
 		args = append(args, "--settings", `{"fastMode":true}`)
 	}
 
-	if sysPrompt := buildGodeSystemPrompt(req); sysPrompt != "" {
+	sysPrompt := claudeInstructions(req)
+	if sysPrompt != "" {
 		args = append(args, "--append-system-prompt", sysPrompt)
 	}
 
@@ -746,23 +769,7 @@ func buildGodeSystemPrompt(req TurnRequest) string {
 	if req.schedulePermission != "" {
 		sb.WriteString("This is a scheduled task. Use the attached Gode MCP tools for workspace operations. Only those tools can apply the task's execution permission or request approval.\n")
 	}
-	if len(req.WorkspaceRoots) > 1 {
-		sb.WriteString("This is a MULTI-ROOT workspace with the following mounted roots:\n")
-		for i, r := range req.WorkspaceRoots {
-			role := "attached"
-			if i == 0 {
-				role = "primary"
-			}
-			fmt.Fprintf(&sb, "- %s (%s): %s\n", r.Name, role, r.Dir)
-		}
-		sb.WriteString("Use virtual paths '<rootName>/<relPath>' (or absolute paths) with mcp__gode__* tools, and pass the 'root' parameter when targeting a specific repo/module for go_test_run, go_build, go_vet, or git_* tools.\n")
-	}
-	if scope := strings.TrimSpace(req.ScopeRoot); scope != "" {
-		fmt.Fprintf(&sb, "The user scoped this request to workspace root %q; prioritize inspecting and editing files in that root.\n", scope)
-	}
-	if req.ActiveFile != "" {
-		fmt.Fprintf(&sb, "Active editor file: %s\n", req.ActiveFile)
-	}
+	appendWorkspaceContext(&sb, req)
 	if req.Mode == ModePlan {
 		sb.WriteString("MODE=PLAN: Read-only exploration only. Do not modify files or run mutating commands; produce a concise, actionable implementation plan.\n")
 	} else if req.Mode == ModeAsk {
@@ -771,6 +778,26 @@ func buildGodeSystemPrompt(req TurnRequest) string {
 		sb.WriteString("Always prefer mcp__gode__editor_edit and mcp__gode__workspace_create_file for file changes (do NOT use shell redirection to edit source files) so edits appear live in the editor with checkpoint undo and hunk review. Use mcp__gode__lsp_* for Go type/reference lookups and mcp__gode__go_test_run to verify tests.\n")
 	}
 	return strings.TrimSpace(sb.String())
+}
+
+func appendWorkspaceContext(sb *strings.Builder, req TurnRequest) {
+	if len(req.WorkspaceRoots) > 1 {
+		sb.WriteString("This is a MULTI-ROOT workspace with the following mounted roots:\n")
+		for i, r := range req.WorkspaceRoots {
+			role := "attached"
+			if i == 0 {
+				role = "primary"
+			}
+			fmt.Fprintf(sb, "- %s (%s): %s\n", r.Name, role, r.Dir)
+		}
+		sb.WriteString("Use virtual paths '<rootName>/<relPath>' (or absolute paths) with mcp__gode__* tools, and pass the 'root' parameter when targeting a specific repo/module for go_test_run, go_build, go_vet, or git_* tools.\n")
+	}
+	if scope := strings.TrimSpace(req.ScopeRoot); scope != "" {
+		fmt.Fprintf(sb, "The user scoped this request to workspace root %q; prioritize inspecting and editing files in that root.\n", scope)
+	}
+	if req.ActiveFile != "" {
+		fmt.Fprintf(sb, "Active editor file: %s\n", req.ActiveFile)
+	}
 }
 
 func hasImageAttachments(atts []ContextAttachment) bool {
@@ -810,7 +837,7 @@ func buildClaudeStreamJSONUserInput(req TurnRequest) string {
 	}
 	blocks = append(blocks, map[string]any{
 		"type": "text",
-		"text": buildPromptWithAttachments(textReq),
+		"text": claudeChatPrompt(textReq),
 	})
 	raw, _ := json.Marshal(map[string]any{
 		"type":               "user",
@@ -989,9 +1016,9 @@ func (b *ClaudeCLIBackend) RunTurn(ctx context.Context, req TurnRequest, emit fu
 	return b.runOneShotTurn(ctx, bin, req, emit)
 }
 
-func (b *ClaudeCLIBackend) ensurePersistentProc(bin string, req TurnRequest) (*claudeSessionProc, bool, error) {
-	gwURL, gwTok := b.gatewayConfig()
-	sig := claudePersistentConfigSig(bin, req, b.DefaultModel, gwURL, gwTok)
+func (b *ClaudeCLIBackend) ensurePersistentProc(ctx context.Context, bin string, req TurnRequest) (*claudeSessionProc, bool, error) {
+	gwURL, gwTok, godeBinary, defaultModel := b.launchConfig()
+	sig := claudePersistentConfigSig(bin, req, defaultModel, gwURL, gwTok)
 
 	b.mu.Lock()
 	existing := b.procs[req.SessionID]
@@ -1008,12 +1035,17 @@ func (b *ClaudeCLIBackend) ensurePersistentProc(bin string, req TurnRequest) (*c
 		b.dropSessionProc(req.SessionID, existing)
 	}
 
-	mcpCfgPath, err := writeTempMCPConfig(b.GodeBinaryPath, req, gwURL, gwTok)
+	mcpCfgPath, err := writeTempMCPConfig(godeBinary, req, gwURL, gwTok)
 	if err != nil {
 		return nil, false, err
 	}
 
-	args := buildClaudePersistentArgs(req, mcpCfgPath, b.DefaultModel)
+	args := buildClaudePersistentArgs(req, mcpCfgPath, defaultModel)
+	args = b.withPromptRefresh(ctx, bin, req, args)
+	if err := ctx.Err(); err != nil {
+		_ = os.Remove(mcpCfgPath)
+		return nil, false, err
+	}
 	cmd := exec.Command(bin, args...)
 	if req.PrimaryRoot != "" {
 		cmd.Dir = req.PrimaryRoot
@@ -1097,7 +1129,7 @@ func (b *ClaudeCLIBackend) ensurePersistentProc(bin string, req TurnRequest) (*c
 }
 
 func (b *ClaudeCLIBackend) runPersistentTurn(ctx context.Context, bin string, req TurnRequest, emit func(Event)) error {
-	proc, reused, err := b.ensurePersistentProc(bin, req)
+	proc, reused, err := b.ensurePersistentProc(ctx, bin, req)
 	if err != nil {
 		emit(Event{Kind: EventError, Err: err.Error()})
 		return err
@@ -1128,7 +1160,7 @@ func (b *ClaudeCLIBackend) runPersistentTurn(ctx context.Context, bin string, re
 			if req.CLISessionID == "" && prevSID != "" {
 				req.CLISessionID = prevSID
 			}
-			proc, _, err = b.ensurePersistentProc(bin, req)
+			proc, _, err = b.ensurePersistentProc(ctx, bin, req)
 			if err != nil {
 				emit(Event{Kind: EventError, Err: err.Error()})
 				return err
@@ -1143,6 +1175,7 @@ func (b *ClaudeCLIBackend) runPersistentTurn(ctx context.Context, bin string, re
 	}
 
 	parser := newClaudeStreamParser(emit)
+	parser.observeModel(b.ResolveContextModel(req.Model))
 	for {
 		select {
 		case <-ctx.Done():
@@ -1193,6 +1226,9 @@ func (b *ClaudeCLIBackend) runPersistentTurn(ctx context.Context, bin string, re
 				proc.setCLISessionID(parser.lastSessionID)
 			}
 			if parser.sawDone {
+				if parser.sawError {
+					return errors.New("Claude Code reported a failed turn")
+				}
 				return nil
 			}
 		}
@@ -1200,11 +1236,11 @@ func (b *ClaudeCLIBackend) runPersistentTurn(ctx context.Context, bin string, re
 }
 
 func (b *ClaudeCLIBackend) runOneShotTurn(ctx context.Context, bin string, req TurnRequest, emit func(Event)) error {
+	gwURL, gwTok, godeBinary, defaultModel := b.launchConfig()
 	var mcpCfgPath string
 	if !req.DisableTools {
-		gwURL, gwTok := b.gatewayConfig()
 		var err error
-		mcpCfgPath, err = writeTempMCPConfig(b.GodeBinaryPath, req, gwURL, gwTok)
+		mcpCfgPath, err = writeTempMCPConfig(godeBinary, req, gwURL, gwTok)
 		if err != nil {
 			emit(Event{Kind: EventError, Err: err.Error()})
 			return err
@@ -1212,7 +1248,10 @@ func (b *ClaudeCLIBackend) runOneShotTurn(ctx context.Context, bin string, req T
 		defer os.Remove(mcpCfgPath)
 	}
 
-	args := BuildClaudeArgs(req, mcpCfgPath, b.DefaultModel)
+	args := b.withPromptRefresh(ctx, bin, req, BuildClaudeArgs(req, mcpCfgPath, defaultModel))
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	cmd := exec.Command(bin, args...)
 	if req.PrimaryRoot != "" {
 		cmd.Dir = req.PrimaryRoot
@@ -1222,7 +1261,7 @@ func (b *ClaudeCLIBackend) runOneShotTurn(ctx context.Context, bin string, req T
 	if hasImageAttachments(req.Attachments) {
 		cmd.Stdin = strings.NewReader(buildClaudeStreamJSONUserInput(req))
 	} else {
-		cmd.Stdin = strings.NewReader(buildPromptWithAttachments(req))
+		cmd.Stdin = strings.NewReader(claudeChatPrompt(req))
 	}
 
 	stdout, err := cmd.StdoutPipe()
@@ -1250,6 +1289,7 @@ func (b *ClaudeCLIBackend) runOneShotTurn(ctx context.Context, bin string, req T
 	}()
 
 	parser := newClaudeStreamParser(emit)
+	parser.observeModel(b.ResolveContextModel(req.Model))
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
 	for scanner.Scan() {
@@ -1271,7 +1311,12 @@ func (b *ClaudeCLIBackend) runOneShotTurn(ctx context.Context, bin string, req T
 		emit(Event{Kind: EventError, Err: scanErr.Error()})
 		return scanErr
 	}
-	if waitErr != nil && !parser.sawError {
+	if parser.sawError {
+		// The detailed provider error was already emitted. Also fail one-shot
+		// callers, which must not accept a partial reply as successful.
+		return errors.New("Claude Code reported a failed turn")
+	}
+	if waitErr != nil {
 		msg := strings.TrimSpace(stderrBuf.String())
 		if msg == "" {
 			msg = waitErr.Error()
@@ -1288,11 +1333,10 @@ func (b *ClaudeCLIBackend) runOneShotTurn(ctx context.Context, bin string, req T
 // --- Claude Code stream-json NDJSON parser ---
 
 type claudeStreamParser struct {
-	emit func(Event)
+	emit     func(Event)
+	progress claudeProgress
+	answer   claudeAnswer
 
-	// Per-turn dedup flags so partial stream_event chunks aren't duplicated
-	// when the full `assistant` message envelope arrives afterwards.
-	streamedTextThisMsg     bool
 	streamedThinkingThisMsg bool
 
 	// Active partial content block tracking (by content_block index).
@@ -1336,32 +1380,6 @@ func (m claudeModelUsagePayload) window() int {
 	return m.ContextWindowSnake
 }
 
-func extractClaudeContextWindow(modelUsage map[string]claudeModelUsagePayload, preferredModel string) int {
-	if len(modelUsage) > 0 {
-		pref := strings.ToLower(strings.TrimSpace(preferredModel))
-		if pref != "" {
-			for k, v := range modelUsage {
-				if w := v.window(); w > 0 {
-					kl := strings.ToLower(strings.TrimSpace(k))
-					if kl == pref || strings.Contains(kl, pref) || strings.Contains(pref, kl) {
-						return w
-					}
-				}
-			}
-		}
-		best := 0
-		for _, v := range modelUsage {
-			if w := v.window(); w > best {
-				best = w
-			}
-		}
-		if best > 0 {
-			return best
-		}
-	}
-	return EstimateContextWindow(preferredModel)
-}
-
 func (p *claudeStreamParser) emitLiveContextUsage(usage *claudeUsagePayload) {
 	if usage == nil {
 		return
@@ -1370,20 +1388,18 @@ func (p *claudeStreamParser) emitLiveContextUsage(usage *claudeUsagePayload) {
 	if ctxUsed <= 0 {
 		return
 	}
-	ctxWin := p.lastContextWindow
-	if ctxWin <= 0 {
-		ctxWin = EstimateContextWindow(p.lastModel)
-	}
+	ctxWin := ClaudeContextEstimate(p.lastModel)
 	if ctxUsed == p.lastContextUsed && ctxWin == p.lastContextWindow {
 		return
 	}
 	p.lastContextUsed = ctxUsed
 	p.lastContextWindow = ctxWin
 	p.emit(Event{
-		Kind:          EventUsage,
-		ContextUsed:   ctxUsed,
-		ContextWindow: ctxWin,
-		ManagedByCLI:  true,
+		Kind:            EventUsage,
+		ContextUsed:     ctxUsed,
+		ContextWindow:   ctxWin,
+		WindowEstimated: true,
+		ManagedByCLI:    true,
 	})
 }
 
@@ -1391,6 +1407,7 @@ type claudeToolState struct {
 	name      string
 	startedAt time.Time
 	inputJSON string
+	finished  bool
 }
 
 func newClaudeStreamParser(emit func(Event)) *claudeStreamParser {
@@ -1409,12 +1426,18 @@ func (p *claudeStreamParser) FeedLine(line string) {
 	var env struct {
 		Type          string                             `json:"type"`
 		Subtype       string                             `json:"subtype"`
+		UUID          string                             `json:"uuid"`
+		Supersedes    []string                           `json:"supersedes"`
+		ParentID      string                             `json:"parent_tool_use_id"`
+		AgentID       string                             `json:"agent_id"`
+		ToolUseResult json.RawMessage                    `json:"tool_use_result"`
 		SessionID     string                             `json:"session_id"`
 		Model         string                             `json:"model"`
 		SlashCommands []string                           `json:"slash_commands"`
 		Skills        []string                           `json:"skills"`
 		IsError       bool                               `json:"is_error"`
 		Result        string                             `json:"result"`
+		Errors        []string                           `json:"errors"`
 		Suggestion    string                             `json:"suggestion"`
 		Text          string                             `json:"text"`
 		TotalCost     float64                            `json:"total_cost_usd"`
@@ -1427,16 +1450,32 @@ func (p *claudeStreamParser) FeedLine(line string) {
 	if err := json.Unmarshal([]byte(line), &env); err != nil {
 		return
 	}
+	// Nested content is a separate conversation. Never apply its tool calls,
+	// reasoning, usage, or partial-block indices to the parent turn.
+	if env.Type == "tool_progress" {
+		p.handleClaudeProgress(env.Type, line)
+		return
+	}
+	if env.ParentID != "" || (env.AgentID != "" && env.Type != "system") {
+		if env.Type == "assistant" {
+			p.childToolActivity(env.ParentID, env.AgentID, env.Message)
+		}
+		return
+	}
 
 	switch env.Type {
 	case "system":
+		if strings.HasPrefix(env.Subtype, "task_") {
+			p.handleClaudeProgress(env.Subtype, line)
+			return
+		}
 		if env.SessionID != "" {
 			p.lastSessionID = env.SessionID
 		}
 		if env.Model != "" {
-			p.lastModel = env.Model
+			p.observeModel(env.Model)
 		}
-		if env.Subtype == "init" || env.SessionID != "" {
+		if env.Subtype == "init" || (env.Subtype == "" && env.SessionID != "") {
 			p.emit(Event{
 				Kind:          EventSessionInit,
 				CLISessionID:  env.SessionID,
@@ -1459,19 +1498,25 @@ func (p *claudeStreamParser) FeedLine(line string) {
 		p.handleStreamEvent(env.Event)
 
 	case "assistant":
-		p.handleAssistantMessage(env.Message)
+		if p.beginEnvelope(env.UUID, env.Supersedes) {
+			p.handleAssistantMessage(env.Message, env.UUID)
+		}
 
 	case "user":
-		p.handleUserToolResults(env.Message)
+		p.handleUserToolResults(env.Message, env.ToolUseResult)
 
 	case "result":
+		if p.sawDone {
+			return
+		}
 		if env.SessionID != "" {
 			p.lastSessionID = env.SessionID
 			p.emit(Event{Kind: EventSessionInit, CLISessionID: env.SessionID})
 		}
-		ctxWin := extractClaudeContextWindow(env.ModelUsage, p.lastModel)
-		if ctxWin > 0 {
-			p.lastContextWindow = ctxWin
+		ctxWin := reportedClaudeWindow(env.ModelUsage, p.lastModel)
+		estimated := ctxWin <= 0
+		if estimated {
+			ctxWin = ClaudeContextEstimate(p.lastModel)
 		}
 		// Prefer the latest single-step assistant/message_start context occupancy
 		// when observed (Claude CLI's result.usage sums across every tool-loop step,
@@ -1480,24 +1525,30 @@ func (p *claudeStreamParser) FeedLine(line string) {
 		if ctxUsed <= 0 {
 			ctxUsed = env.Usage.contextTokens()
 		}
-		if env.Usage.InputTokens > 0 || env.Usage.OutputTokens > 0 || ctxUsed > 0 || env.TotalCost > 0 {
+		if env.Usage.InputTokens > 0 || env.Usage.OutputTokens > 0 || ctxUsed > 0 || env.TotalCost > 0 || !estimated {
 			p.emit(Event{
-				Kind:          EventUsage,
-				InputTokens:   env.Usage.InputTokens,
-				OutputTokens:  env.Usage.OutputTokens,
-				ContextUsed:   ctxUsed,
-				ContextWindow: ctxWin,
-				CostUSD:       env.TotalCost,
-				ManagedByCLI:  true,
+				Kind:            EventUsage,
+				InputTokens:     env.Usage.InputTokens,
+				OutputTokens:    env.Usage.OutputTokens,
+				ContextUsed:     ctxUsed,
+				ContextWindow:   ctxWin,
+				WindowEstimated: estimated,
+				CostUSD:         env.TotalCost,
+				ManagedByCLI:    true,
 			})
 		}
-		if env.IsError {
+		if env.IsError || strings.HasPrefix(env.Subtype, "error_") {
 			p.sawError = true
 			msg := strings.TrimSpace(env.Result)
+			if msg == "" {
+				msg = strings.TrimSpace(strings.Join(env.Errors, "\n"))
+			}
 			if msg == "" {
 				msg = "Claude CLI 执行失败"
 			}
 			p.emit(Event{Kind: EventError, Err: msg})
+		} else {
+			p.finalAnswer(env.Result)
 		}
 		p.sawDone = true
 		reason := env.StopReason
@@ -1521,6 +1572,7 @@ func (p *claudeStreamParser) handleStreamEvent(raw json.RawMessage) {
 		} `json:"message"`
 		ContentBlock struct {
 			Type string `json:"type"`
+			Text string `json:"text"`
 			ID   string `json:"id"`
 			Name string `json:"name"`
 		} `json:"content_block"`
@@ -1538,10 +1590,10 @@ func (p *claudeStreamParser) handleStreamEvent(raw json.RawMessage) {
 	switch ev.Type {
 	case "message_start":
 		if ev.Message.Model != "" && !strings.HasPrefix(ev.Message.Model, "<") {
-			p.lastModel = ev.Message.Model
+			p.observeModel(ev.Message.Model)
 		}
 		p.emitLiveContextUsage(ev.Message.Usage)
-		p.streamedTextThisMsg = false
+		p.answer.partial = nil
 		p.streamedThinkingThisMsg = false
 		p.blockKinds = make(map[int]string)
 		p.blockToolIDs = make(map[int]string)
@@ -1550,23 +1602,26 @@ func (p *claudeStreamParser) handleStreamEvent(raw json.RawMessage) {
 
 	case "content_block_start":
 		p.blockKinds[ev.Index] = ev.ContentBlock.Type
+		if ev.ContentBlock.Type == "text" {
+			delete(p.answer.partial, ev.Index)
+			p.streamText(ev.Index, ev.ContentBlock.Text)
+		}
 		if ev.ContentBlock.Type == "tool_use" {
 			p.blockToolIDs[ev.Index] = ev.ContentBlock.ID
 			p.blockToolNames[ev.Index] = ev.ContentBlock.Name
 			p.blockToolInput[ev.Index] = &strings.Builder{}
-			p.startedTools[ev.ContentBlock.ID] = claudeToolState{
-				name:      ev.ContentBlock.Name,
-				startedAt: time.Now(),
+			if !p.emittedTools[ev.ContentBlock.ID] {
+				p.startedTools[ev.ContentBlock.ID] = claudeToolState{
+					name:      ev.ContentBlock.Name,
+					startedAt: time.Now(),
+				}
 			}
 		}
 
 	case "content_block_delta":
 		switch ev.Delta.Type {
 		case "text_delta":
-			if ev.Delta.Text != "" {
-				p.streamedTextThisMsg = true
-				p.emit(Event{Kind: EventTextDelta, Text: ev.Delta.Text})
-			}
+			p.streamText(ev.Index, ev.Delta.Text)
 		case "thinking_delta":
 			if ev.Delta.Thinking != "" {
 				p.streamedThinkingThisMsg = true
@@ -1591,7 +1646,7 @@ func (p *claudeStreamParser) handleStreamEvent(raw json.RawMessage) {
 	}
 }
 
-func (p *claudeStreamParser) handleAssistantMessage(raw json.RawMessage) {
+func (p *claudeStreamParser) handleAssistantMessage(raw json.RawMessage, uuid string) {
 	if len(raw) == 0 {
 		return
 	}
@@ -1611,25 +1666,24 @@ func (p *claudeStreamParser) handleAssistantMessage(raw json.RawMessage) {
 		return
 	}
 	if msg.Model != "" && !strings.HasPrefix(msg.Model, "<") {
-		p.lastModel = msg.Model
+		p.observeModel(msg.Model)
 	}
 	p.emitLiveContextUsage(msg.Usage)
-	for _, blk := range msg.Content {
+	for index, blk := range msg.Content {
 		switch blk.Type {
 		case "thinking":
 			if !p.streamedThinkingThisMsg && blk.Thinking != "" {
 				p.emit(Event{Kind: EventThinkingDelta, Text: blk.Thinking})
 			}
 		case "text":
-			if !p.streamedTextThisMsg && blk.Text != "" {
-				p.emit(Event{Kind: EventTextDelta, Text: blk.Text})
+			if blk.Text != "" {
+				p.assistantText(uuid, index, len(msg.Content) == 1, blk.Text)
 			}
 		case "tool_use":
 			p.emitToolStartOnce(blk.ID, blk.Name, string(blk.Input))
 		}
 	}
 	// Reset partial flags for the next assistant message in a multi-step tool loop.
-	p.streamedTextThisMsg = false
 	p.streamedThinkingThisMsg = false
 }
 
@@ -1638,12 +1692,17 @@ func (p *claudeStreamParser) emitToolStartOnce(id, name, inputJSON string) {
 		return
 	}
 	p.emittedTools[id] = true
+	p.answer.firstText = 0
 	st, ok := p.startedTools[id]
 	if !ok {
 		st = claudeToolState{name: name, startedAt: time.Now()}
 	}
 	st.inputJSON = inputJSON
 	p.startedTools[id] = st
+	if name == "Agent" || name == "Task" {
+		p.startClaudeAgent(id, inputJSON)
+		return
+	}
 
 	meta := ClassifyTool(name, inputJSON)
 	p.emit(Event{
@@ -1663,7 +1722,7 @@ func (p *claudeStreamParser) emitToolStartOnce(id, name, inputJSON string) {
 	}
 }
 
-func (p *claudeStreamParser) handleUserToolResults(raw json.RawMessage) {
+func (p *claudeStreamParser) handleUserToolResults(raw, result json.RawMessage) {
 	if len(raw) == 0 {
 		return
 	}
@@ -1678,12 +1737,38 @@ func (p *claudeStreamParser) handleUserToolResults(raw json.RawMessage) {
 	if err := json.Unmarshal(raw, &msg); err != nil {
 		return
 	}
+	// The envelope-level result belongs to a single tool invocation only.
+	if len(msg.Content) != 1 {
+		result = nil
+	}
 	for _, blk := range msg.Content {
 		if blk.Type != "tool_result" || blk.ToolUseID == "" {
 			continue
 		}
-		outText := extractToolResultText(blk.Content)
 		st := p.startedTools[blk.ToolUseID]
+		if st.finished {
+			continue
+		}
+		st.finished = true
+		p.startedTools[blk.ToolUseID] = st
+		if st.name == "Agent" || st.name == "Task" {
+			p.finishClaudeAgent(blk.ToolUseID, blk.Content, result, blk.IsError)
+			continue
+		}
+		outText := extractToolResultText(blk.Content)
+		switch st.name {
+		case "TaskCreate", "TaskUpdate", "TaskGet", "TaskList":
+			var plan claudePlanResult
+			_ = json.Unmarshal(result, &plan)
+			if plan.Error != "" || (plan.Success != nil && !*plan.Success) {
+				blk.IsError = true
+				if outText == "" {
+					outText = plan.Error
+				}
+			} else if !blk.IsError {
+				p.updateClaudePlan(st, outText, plan)
+			}
+		}
 		var durMs int64
 		if !st.startedAt.IsZero() {
 			durMs = time.Since(st.startedAt).Milliseconds()

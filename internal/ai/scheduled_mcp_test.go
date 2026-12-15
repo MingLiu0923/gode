@@ -8,7 +8,61 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"gode/internal/engine"
+	"gode/internal/ipc"
 )
+
+func TestScheduledMCPConcurrentChat(t *testing.T) {
+	f := startScheduledChatFixture(t, ModeAgent)
+	task := f.next(t, "scheduled")
+	host := f.service.Engine
+	chat := NewDraftSession(task.PrimaryRoot, f.task.BackendID, BackendOpenAICompat, "", ModeAgent, ApprovalAuto)
+	if err := f.manager.SendPrompt(chat, chat.BackendID, "foreground", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	defer f.manager.Cancel(chat.ID)
+	f.next(t, "foreground")
+	endpoint := t.TempDir()
+	server, err := ipc.Listen(endpoint, f.service)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	client, err := ipc.Dial(endpoint)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err = client.CreateWorkspaceFile(ctx, "report.txt", "summary"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = host.EditFile(ctx, engine.EditRequest{Path: "report.txt", FullFile: true, NewText: "wrong"}); err == nil {
+		t.Fatal("foreground write crossed into task file")
+	}
+	if cps := host.ListCheckpoints(task.SessionID); len(cps) != 1 || len(cps[0].Files) != 1 {
+		t.Fatalf("missing scheduled IPC edit: %+v", cps)
+	}
+	if cps := host.ListCheckpoints(chat.ID); len(cps) != 1 || len(cps[0].Files) != 0 {
+		t.Fatalf("scheduled edit attributed to foreground: %+v", cps)
+	}
+	close(f.releaseChat)
+	waitForInteractiveChat(t, f.manager, chat)
+}
+
+func waitForInteractiveChat(t *testing.T, manager *Manager, s *Session) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if saved, err := manager.Store().Load(s.WorkspaceRoot, s.ID); err == nil && len(saved.Messages) == 2 && saved.Messages[1].Done {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("foreground did not finish")
+}
 
 func TestScheduledMCPArgsForCLIBackends(t *testing.T) {
 	const testGateway, token = "http://127.0.0.1:12345/mcp", "test-internal-token"

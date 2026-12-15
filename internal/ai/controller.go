@@ -19,10 +19,12 @@ import (
 type SessionRuntime struct {
 	Session         *Session
 	Running         bool
+	scheduled       bool
 	PendingApproval bool
 	queuedPrompts   []QueuedPrompt
 	SuggestedPrompt string
 	followUps       *followUpJob
+	contextChanged  bool // ignore late usage for a previous model selection
 	cancel          context.CancelFunc
 	thinkStart      time.Time
 }
@@ -79,18 +81,17 @@ type Manager struct {
 	broker   *ApprovalBroker
 	onChange func()
 
-	mu                  sync.RWMutex
-	sessions            map[string]*SessionRuntime
-	backends            map[string]Backend
-	backendOrder        []string
-	cliSlashCommands    []string
-	discoveredACP       []DiscoveredACP
-	lastCfg             config.AIAgentSettings
-	lastGodeBin         string
-	mcpGatewayURL       string
-	mcpInternalToken    string
-	hasCfg              bool
-	scheduledCheckpoint string // held exclusively by an editing scheduled turn
+	mu               sync.RWMutex
+	sessions         map[string]*SessionRuntime
+	backends         map[string]Backend
+	backendOrder     []string
+	cliSlashCommands []string
+	discoveredACP    []DiscoveredACP
+	lastCfg          config.AIAgentSettings
+	lastGodeBin      string
+	mcpGatewayURL    string
+	mcpInternalToken string
+	hasCfg           bool
 }
 
 // NewManager creates an AI session Manager wired to eng and store.
@@ -205,6 +206,7 @@ func (m *Manager) SyncBackends(cfg config.AIAgentSettings, godeBinPath string) {
 	// Scheduled turns may discover providers while settings are edited in the UI.
 	cfg.DisabledCLIs = maps.Clone(cfg.DisabledCLIs)
 	cfg.BackendModels = maps.Clone(cfg.BackendModels)
+	cfg.ClaudeAutoCompact = maps.Clone(cfg.ClaudeAutoCompact)
 	cfg.Presets = slices.Clone(cfg.Presets)
 	for i := range cfg.Presets {
 		cfg.Presets[i].Headers = maps.Clone(cfg.Presets[i].Headers)
@@ -324,9 +326,11 @@ func (m *Manager) rebuildBackendsLocked() []*ACPBackend {
 	if m.hasCfg {
 		if !m.lastCfg.DisabledCLIs["claude_cli"] {
 			if prev, ok := m.backends["claude_cli"].(*ClaudeCLIBackend); ok && prev != nil {
+				prev.mu.Lock()
 				prev.GodeBinaryPath = m.lastGodeBin
-				prev.SetGateway(m.mcpGatewayURL, m.mcpInternalToken)
 				prev.DefaultModel = m.lastCfg.BackendModels["claude_cli"]
+				prev.mu.Unlock()
+				prev.SetGateway(m.mcpGatewayURL, m.mcpInternalToken)
 				add(prev)
 			} else {
 				add(&ClaudeCLIBackend{
@@ -516,6 +520,7 @@ func (m *Manager) PutSession(s *Session) *SessionRuntime {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	s.attachLegacyPlan()
 	if rt, ok := m.sessions[s.ID]; ok {
 		rt.cancelFollowUps()
 		rt.Session = s
@@ -548,6 +553,15 @@ func (m *Manager) IsRunning(sessionID string) bool {
 	defer m.mu.RUnlock()
 	rt := m.sessions[sessionID]
 	return rt != nil && rt.Running
+}
+
+// IsRunningTask distinguishes a scheduler-owned transcript from a
+// conversation which accepts queued user messages.
+func (m *Manager) IsRunningTask(sessionID string) bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	rt := m.sessions[sessionID]
+	return rt != nil && rt.Running && rt.scheduled
 }
 
 // AnyRunning reports whether ANY session has an active turn running in the background.
@@ -613,7 +627,7 @@ func (m *Manager) QueueFollowUp(sessionID, prompt string, attachments ...Context
 	}
 	m.mu.Lock()
 	rt := m.sessions[sessionID]
-	if rt == nil || !rt.Running {
+	if rt == nil || !rt.Running || rt.scheduled {
 		m.mu.Unlock()
 		return false
 	}
@@ -733,9 +747,15 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 	}
 	m.mu.Lock()
 	isolated := env != nil && env.isolated
-	if finished != nil && !isolated && m.anyRunningLocked() {
-		m.mu.Unlock()
-		return errScheduledBusy
+	if finished != nil && !isolated {
+		// Preserve foreground priority when a task is starting. A blocking
+		// plugin turn is interactive and can coexist with a running task.
+		for id, active := range m.sessions {
+			if active.Running && (env != nil || !active.scheduled || id == session.ID) {
+				m.mu.Unlock()
+				return errScheduledBusy
+			}
+		}
 	}
 	backend := m.backends[backendID]
 	turnEngine := m.eng
@@ -764,14 +784,14 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 		m.sessions[session.ID] = rt
 	}
 	if rt.Running {
+		if rt.scheduled || finished != nil {
+			m.mu.Unlock()
+			return errScheduledBusy
+		}
 		rt.enqueue(prompt, attachments)
 		m.mu.Unlock()
 		m.notify()
 		return nil
-	}
-	if finished == nil && m.scheduledCheckpoint != "" {
-		m.mu.Unlock()
-		return errors.New("定时任务正在使用编辑检查点，请等待任务完成，或在执行历史中停止任务后重试")
 	}
 
 	now := time.Now()
@@ -792,10 +812,15 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 	checkpointID := ""
 	writeCapable := session.Mode != ModeAsk && session.Mode != ModePlan
 	if !isolated && turnEngine != nil && backend != nil && (finished == nil || writeCapable) {
-		checkpointID = turnEngine.BeginCheckpointTurn(session.ID, turnID, DeriveTitleFromPrompt(prompt))
-		if finished != nil {
-			m.scheduledCheckpoint = checkpointID
+		if env != nil {
+			// The per-run service receives independent IPC contexts for
+			// native tools. Bind those to the same turn as direct calls.
+			checkpointID = turnEngine.BeginTaskCheckpoint(session.ID, turnID, DeriveTitleFromPrompt(prompt))
+			env.service.checkpoint.Store(&checkpointID)
+		} else {
+			checkpointID = turnEngine.BeginCheckpointTurn(session.ID, turnID, DeriveTitleFromPrompt(prompt))
 		}
+		parent = engine.WithCheckpointTurn(parent, checkpointID)
 	}
 
 	userMsg := Message{
@@ -812,11 +837,15 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 		Role:      "assistant",
 		CreatedAt: now,
 	}
+	session.attachLegacyPlan()
+	session.PlanSteps = nil
 	session.Messages = append(session.Messages, userMsg, asstMsg)
 	asstIdx := len(session.Messages) - 1
 
 	ctx, cancel := context.WithCancel(parent)
 	rt.Running = true
+	rt.scheduled = env != nil
+	rt.contextChanged = false
 	rt.cancelFollowUps()
 	rt.SuggestedPrompt = ""
 	rt.cancel = cancel
@@ -840,6 +869,10 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 	}
 	if finished == nil {
 		req.interactiveAt = now
+		if cli, ok := backend.(*ClaudeCLIBackend); ok {
+			model := cli.ResolveContextModel(req.Model)
+			req.claudeAutoCompact = m.lastCfg.ClaudeAutoCompact[model]
+		}
 		req.DrainSteer = func() []QueuedPrompt {
 			m.mu.Lock()
 			if !rt.Running || len(rt.queuedPrompts) == 0 {
@@ -900,11 +933,12 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 			var nextQueuedText string
 			var nextQueuedAttachments []ContextAttachment
 			m.mu.Lock()
-			if checkpointID != "" && m.scheduledCheckpoint == checkpointID {
-				m.scheduledCheckpoint = ""
-			}
 			if curAsstIdx < len(session.Messages) {
 				session.Messages[curAsstIdx].Done = true
+				session.Messages[curAsstIdx].finishProgress(ctx.Err() != nil, turnErr != nil || session.Messages[curAsstIdx].Error != "")
+				if curAsstIdx == len(session.Messages)-1 {
+					session.PlanSteps = slices.Clone(session.Messages[curAsstIdx].PlanSteps)
+				}
 				if finished == nil && turnErr == nil && ctx.Err() == nil && session.Messages[curAsstIdx].Error == "" {
 					session.Messages[curAsstIdx].captureScheduleProposal(req, backendID)
 				}
@@ -916,6 +950,7 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 			}
 			session.UpdatedAt = time.Now()
 			rt.Running = false
+			rt.scheduled = false
 			rt.cancel = nil
 			stillPresent := m.sessions[session.ID] == rt
 			if stillPresent && len(rt.queuedPrompts) > 0 && ctx.Err() == nil {
@@ -988,10 +1023,10 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 
 	switch ev.Kind {
 	case EventSessionInit:
-		if ev.CLISessionID != "" {
+		if ev.CLISessionID != "" && !rt.contextChanged {
 			s.CLISessionID = ev.CLISessionID
 		}
-		if ev.Model != "" && (s.Model == "" || strings.EqualFold(s.Model, "default")) {
+		if !rt.contextChanged && s.BackendKind != BackendClaudeCLI && ev.Model != "" && (s.Model == "" || strings.EqualFold(s.Model, "default")) {
 			s.Model = ev.Model
 		}
 		if len(ev.SlashCommands) > 0 || len(ev.Skills) > 0 {
@@ -1025,14 +1060,7 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 
 	case EventTextDelta:
 		rt.thinkStart = time.Time{}
-		if n := len(msg.Blocks); n > 0 && msg.Blocks[n-1].Type == "text" {
-			msg.Blocks[n-1].Text += ev.Text
-		} else {
-			msg.Blocks = append(msg.Blocks, ContentBlock{
-				Type: "text",
-				Text: ev.Text,
-			})
-		}
+		msg.applyTextDelta(ev)
 
 	case EventToolStart:
 		rt.thinkStart = time.Time{}
@@ -1077,15 +1105,27 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 		s.InputTokens += ev.InputTokens
 		s.OutputTokens += ev.OutputTokens
 		s.CostUSD += ev.CostUSD
+		if rt.contextChanged {
+			break
+		}
 		if ev.ContextUsed > 0 {
 			s.ContextUsed = ev.ContextUsed
 		}
-		if ev.ContextWindow > 0 {
+		if ev.ContextWindow > 0 && (!ev.WindowEstimated || s.ContextWindow <= 0 || s.WindowEstimated) {
 			s.ContextWindow = ev.ContextWindow
+			s.WindowEstimated = ev.WindowEstimated
 		}
 
 	case EventPlanUpdate:
-		s.PlanSteps = append([]PlanStep(nil), ev.PlanSteps...)
+		msg.PlanSteps = slices.Clone(ev.PlanSteps)
+		if asstIdx == len(s.Messages)-1 {
+			s.PlanSteps = slices.Clone(msg.PlanSteps)
+		}
+
+	case EventSubagentUpdate:
+		if ev.Subagent != nil {
+			msg.updateSubagent(*ev.Subagent)
+		}
 
 	case EventPromptSuggestion:
 		rt.SuggestedPrompt = strings.TrimSpace(ev.Text)
@@ -1103,6 +1143,10 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 		}
 		now := time.Now()
 		seq := queuedPromptSeq.Add(1)
+		// Steering splits the transcript, not the turn. Move the live
+		// checklist and agents so later events update the same card.
+		steps, agents := msg.PlanSteps, msg.Subagents
+		msg.PlanSteps, msg.Subagents = nil, nil
 		s.Messages = append(s.Messages,
 			Message{
 				ID:          fmt.Sprintf("u-steer-%d-%d", now.UnixNano(), seq),
@@ -1115,6 +1159,8 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 			Message{
 				ID:        fmt.Sprintf("a-steer-%d-%d", now.UnixNano(), seq),
 				Role:      "assistant",
+				PlanSteps: steps,
+				Subagents: agents,
 				CreatedAt: now,
 			},
 		)
@@ -1162,7 +1208,13 @@ func (m *Manager) UpdateSession(sessionID string, fn func(*Session)) {
 		m.mu.Unlock()
 		return
 	}
+	previousModel, previousBackend := rt.Session.Model, rt.Session.BackendID
 	fn(rt.Session)
+	if previousModel != rt.Session.Model || previousBackend != rt.Session.BackendID {
+		rt.Session.ContextUsed, rt.Session.ContextWindow = 0, 0
+		rt.Session.WindowEstimated = false
+		rt.contextChanged = rt.Running
+	}
 	shouldSave := len(rt.Session.Messages) > 0
 	var snap Session
 	if shouldSave {
@@ -1216,6 +1268,9 @@ func (m *Manager) AppendLocalNote(sessionID, userText, markdownNote string) {
 		m.mu.Unlock()
 		return
 	}
+	rt.cancelFollowUps()
+	rt.Session.attachLegacyPlan()
+	rt.Session.PlanSteps = nil
 	now := time.Now()
 	if strings.TrimSpace(userText) != "" {
 		rt.Session.Messages = append(rt.Session.Messages, Message{
@@ -1399,6 +1454,8 @@ func cloneSession(s *Session) Session {
 		cp.Messages = make([]Message, len(s.Messages))
 		for i, msg := range s.Messages {
 			mc := msg
+			mc.PlanSteps = slices.Clone(msg.PlanSteps)
+			mc.Subagents = slices.Clone(msg.Subagents)
 			if msg.ScheduleProposal != nil {
 				proposal := *msg.ScheduleProposal
 				mc.ScheduleProposal = &proposal

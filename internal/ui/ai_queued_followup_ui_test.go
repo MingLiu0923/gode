@@ -153,8 +153,8 @@ func TestAIChatPendingFollowUpAddEditRecallRemoveAndStopRestore(t *testing.T) {
 		t.Fatalf("queue before stop: %v", err)
 	}
 	tt.Frame()
-	if err := tt.Click("停止"); err != nil {
-		t.Fatalf("click '停止': %v", err)
+	if err := tt.Click("停止当前任务"); err != nil {
+		t.Fatalf("click stop icon: %v", err)
 	}
 	tt.Frame()
 	if !strings.Contains(app.ai.input, "停止后也不能丢掉这条补充") {
@@ -165,6 +165,9 @@ func TestAIChatPendingFollowUpAddEditRecallRemoveAndStopRestore(t *testing.T) {
 	for time.Now().Before(deadline) {
 		if !app.ai.mgr.IsRunning(sess.ID) {
 			if loaded, err := sessStore.Load(ws, sess.ID); err == nil && len(loaded.Messages) == 2 && loaded.Messages[1].Done {
+				if !bk.interrupted.Load() || len(app.ai.mgr.QueuedPrompts(sess.ID)) != 0 {
+					t.Fatal("stop did not cancel the active turn and drain the queue")
+				}
 				return
 			}
 		}

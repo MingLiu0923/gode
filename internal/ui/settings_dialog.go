@@ -60,6 +60,7 @@ func normalizeSettingsPage(page string) string {
 }
 
 func (a *App) openSettings(page string) {
+	a.ai.projectRulesRoot = ""
 	if page != "" {
 		a.settingsPage = normalizeSettingsPage(page)
 	}
@@ -3160,16 +3161,16 @@ func (a *App) settingsMCPPage(c *ui.Context, p theme.Palette) {
 		}
 
 		// Auto-discovered project rules status row
-		ruleFiles := a.projectRuleFiles()
+		ruleFiles := a.projectRuleFiles("")
 		ui.Row(c.Key("ai-project-rules-badge")).FillWidth().Padding(10, 14).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 				ui.Text(c, a.tr("项目 AI 规则自动加载", "Project Rules Auto-Loading")).FontSize(12.5).TextColor(p.Text)
 				if len(ruleFiles) > 0 {
 					ui.Textf(c, a.tr("当前工作区已自动加载：%s", "Loaded for this workspace: %s"), strings.Join(ruleFiles, ", ")).
-						FontSize(11).TextColor(p.Success)
+						FontSize(11).TextColor(p.Success).SingleLine().Ellipsis("…").Tooltip(strings.Join(ruleFiles, "\n"))
 				} else {
-					ui.Text(c, a.tr("自动读取工作区中的 AGENTS.md、CLAUDE.md、.cursorrules 与 .github/copilot-instructions.md",
-						"Automatically loads AGENTS.md, CLAUDE.md, .cursorrules, and .github/copilot-instructions.md when present")).
+					ui.Text(c, a.tr("自动读取 .agents 和 .agent 下的 rule、rules 及项目根目录中的规则文件。",
+						"Loads rule and rules under .agents and .agent, plus project instruction files.")).
 						FontSize(11).TextColor(p.TextMuted)
 				}
 			})

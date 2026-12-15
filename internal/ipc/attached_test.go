@@ -92,6 +92,31 @@ func TestRemoveStaleSocketPreservesLiveAndRegularFiles(t *testing.T) {
 	}
 }
 
+func TestServerCloseWithUnusedConnection(t *testing.T) {
+	root := t.TempDir()
+	srv, err := Listen(root, &waitingApproval{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	// A transport may open a second socket and then reuse the first
+	// connection for its RPC. The unused socket never sends a header.
+	spare, err := net.Dial("unix", srv.SocketPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer spare.Close()
+	// A later health request confirms the server accepted the spare.
+	client, err := DialAttached(context.Background(), root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if err := srv.Close(); err != nil {
+		t.Fatalf("unused connection prevented shutdown: %v", err)
+	}
+}
+
 func TestServerCloseCancelsAcceptedTaskCalls(t *testing.T) {
 	root := t.TempDir()
 	svc := &waitingApproval{started: make(chan struct{}), canceled: make(chan struct{})}
