@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // CursorPos stores a 0-based line and column for session restoration.
@@ -77,6 +78,48 @@ func sessionPath(rootDir string) string {
 	sum := sha256.Sum256([]byte(filepath.Clean(abs)))
 	base := filepath.Dir(DefaultPath())
 	return filepath.Join(base, "sessions", hex.EncodeToString(sum[:8])+".json")
+}
+
+// AICheckpointPath returns the per-workspace gzip-compressed AI review &
+// checkpoint persistence file path: ~/.config/gode/sessions/<hash>-ai-checkpoints.json.gz.
+func AICheckpointPath(rootDir string) string {
+	abs, err := filepath.Abs(rootDir)
+	if err != nil {
+		abs = rootDir
+	}
+	sum := sha256.Sum256([]byte(filepath.Clean(abs)))
+	base := filepath.Dir(DefaultPath())
+	return filepath.Join(base, "sessions", hex.EncodeToString(sum[:8])+"-ai-checkpoints.json.gz")
+}
+
+// PruneStaleAICheckpointFiles removes abandoned *-ai-checkpoints.json.gz files
+// in the sessions directory older than maxAge (skipping keepPath).
+func PruneStaleAICheckpointFiles(keepPath string, maxAge time.Duration) {
+	if maxAge <= 0 {
+		return
+	}
+	dir := filepath.Dir(keepPath)
+	if dir == "" || dir == "." {
+		dir = filepath.Join(filepath.Dir(DefaultPath()), "sessions")
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cleanKeep := filepath.Clean(keepPath)
+	cutoff := time.Now().Add(-maxAge)
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), "-ai-checkpoints.json.gz") {
+			continue
+		}
+		p := filepath.Join(dir, ent.Name())
+		if filepath.Clean(p) == cleanKeep {
+			continue
+		}
+		if info, err := ent.Info(); err == nil && info.ModTime().Before(cutoff) {
+			_ = os.Remove(p)
+		}
+	}
 }
 
 // LoadSession reads the saved WorkspaceSession for rootDir, returning nil if absent.

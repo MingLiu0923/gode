@@ -1124,6 +1124,11 @@ func (a *App) switchWorkspace(dir string) {
 	newEng.SetGUIAttached(true)
 	newEng.SetMCPPolicy(a.cfg.MCPMode, false)
 	a.bindEngineHooks(newEng)
+	if a.cfgPath == config.DefaultPath() {
+		cpPath := config.AICheckpointPath(newEng.RootDir())
+		newEng.SetCheckpointStorePath(cpPath)
+		_ = newEng.LoadCheckpointState()
+	}
 
 	// Reset workspace UI state cleanly (including diff tabs, split pane, and Git Log state)
 	a.tabs = make(map[string]*editorTab)

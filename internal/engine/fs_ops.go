@@ -435,6 +435,14 @@ func (e *Engine) RenamePath(oldRel, newRel string) (string, error) {
 	for _, pair := range aiRemap {
 		delete(e.aiEdited, pair[0])
 		e.aiEdited[pair[1]] = true
+		if snap := e.aiBaselines[pair[0]]; snap != nil {
+			delete(e.aiBaselines, pair[0])
+			updated := *snap
+			updated.AbsPath = pair[1]
+			updated.RelPath = e.VirtualRelPath(pair[1])
+			updated.claimPath = checkpointPath(pair[1])
+			e.aiBaselines[pair[1]] = &updated
+		}
 	}
 	for k := range e.diags {
 		if k == oldAbs || strings.HasPrefix(k, oldPrefix) {
@@ -442,6 +450,9 @@ func (e *Engine) RenamePath(oldRel, newRel string) (string, error) {
 		}
 	}
 	e.mu.Unlock()
+	if len(aiRemap) > 0 {
+		e.scheduleCheckpointSave()
+	}
 
 	for _, m := range toMove {
 		e.CloseDocument(m.oldAbs)
@@ -496,9 +507,17 @@ func (e *Engine) DeletePath(relPath string) error {
 	}
 
 	e.mu.Lock()
+	aiRemoved := false
 	for k := range e.aiEdited {
 		if k == abs || strings.HasPrefix(k, prefix) {
 			delete(e.aiEdited, k)
+			aiRemoved = true
+		}
+	}
+	for k := range e.aiBaselines {
+		if k == abs || strings.HasPrefix(k, prefix) {
+			delete(e.aiBaselines, k)
+			aiRemoved = true
 		}
 	}
 	for k := range e.diags {
@@ -507,6 +526,9 @@ func (e *Engine) DeletePath(relPath string) error {
 		}
 	}
 	e.mu.Unlock()
+	if aiRemoved {
+		e.scheduleCheckpointSave()
+	}
 	e.notifyChange()
 	return nil
 }
@@ -520,6 +542,7 @@ func (e *Engine) MarkAgentEdited(absPath string) {
 	}
 	e.aiEdited[clean] = true
 	e.mu.Unlock()
+	e.scheduleCheckpointSave()
 }
 
 // IsAgentEdited reports whether absPath has an unreviewed MCP AI edit.
@@ -590,6 +613,7 @@ func (e *Engine) AcceptAllAgentEdits() int {
 	e.aiBaselines = make(map[string]*FileSnapshot)
 	e.mu.Unlock()
 	if n > 0 {
+		e.scheduleCheckpointSave()
 		e.notifyChange()
 	}
 	return n

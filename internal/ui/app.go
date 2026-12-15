@@ -897,6 +897,12 @@ func newAppWithOptions(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit, 
 		a.refreshGit()
 	}
 	restored := a.restoreSession(sess)
+	if cfgPath == config.DefaultPath() {
+		cpPath := config.AICheckpointPath(eng.RootDir())
+		eng.SetCheckpointStorePath(cpPath)
+		_ = eng.LoadCheckpointState()
+		go config.PruneStaleAICheckpointFiles(cpPath, 30*24*time.Hour)
+	}
 	if !asyncInit && !restored {
 		if initial := pickInitialFile(a.files); initial != "" {
 			a.openFileTab(initial)
@@ -1130,6 +1136,7 @@ func (a *App) saveSession() {
 		}
 	}
 	_ = config.SaveSession(a.eng.RootDir(), sess)
+	_ = a.eng.FlushCheckpointState()
 }
 
 // onEngineChanged runs on the UI thread after any engine state change (edits,

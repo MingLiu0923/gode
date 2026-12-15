@@ -283,17 +283,23 @@ func (e *Engine) RemoveWorkspaceRoot(dir string) error {
 			delete(e.diags, k)
 		}
 	}
+	aiRemoved := false
 	for k := range e.aiEdited {
 		if k == removed.Dir || strings.HasPrefix(k, prefix) {
 			delete(e.aiEdited, k)
+			aiRemoved = true
 		}
 	}
 	for k := range e.aiBaselines {
 		if k == removed.Dir || strings.HasPrefix(k, prefix) {
 			delete(e.aiBaselines, k)
+			aiRemoved = true
 		}
 	}
 	e.mu.Unlock()
+	if aiRemoved {
+		e.scheduleCheckpointSave()
+	}
 
 	e.closeLSPsForRoot(removed.Dir)
 	e.refreshOpenDocRelPaths()

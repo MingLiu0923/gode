@@ -124,18 +124,25 @@ func (e *Engine) EndCheckpointTurn(turnID string) {
 	if turnID == "" {
 		turnID = e.activeTurnID
 	}
+	hadFiles := false
 	for _, cp := range e.checkpoints {
 		if cp.ID == turnID {
 			cp.running = false
 			cp.claims = nil
+			hadFiles = len(cp.Files) > 0
 			break
 		}
 	}
 	if e.activeTurnID == turnID {
 		e.activeTurnID = ""
 	}
+	prevLen := len(e.checkpoints)
 	e.trimCheckpointsLocked()
+	trimmed := len(e.checkpoints) != prevLen
 	e.mu.Unlock()
+	if hadFiles || trimmed {
+		e.scheduleCheckpointSave()
+	}
 }
 
 type checkpointTurnKey struct{}
@@ -361,6 +368,7 @@ func (e *Engine) captureSnapshot(activeCP *TurnCheckpoint, clean string) {
 		activeCP.Files[clean] = &tCopy
 	}
 	e.mu.Unlock()
+	e.scheduleCheckpointSave()
 }
 
 func (e *Engine) recordCheckpointSave(cp *TurnCheckpoint, path string, data []byte) {
@@ -369,10 +377,15 @@ func (e *Engine) recordCheckpointSave(cp *TurnCheckpoint, path string, data []by
 	}
 	sum := sha256.Sum256(data)
 	e.mu.Lock()
+	recorded := false
 	if snap := cp.Files[path]; snap != nil {
 		snap.savedHash = &sum
+		recorded = true
 	}
 	e.mu.Unlock()
+	if recorded {
+		e.scheduleCheckpointSave()
+	}
 }
 
 // restoreFileSnapshot restores a single file to snap (preserving pre-AI unsaved
@@ -452,12 +465,16 @@ func (e *Engine) restoreFileSnapshot(snap *FileSnapshot) error {
 
 func (e *Engine) clearAgentFileState(cleanAbs string) {
 	e.mu.Lock()
+	changed := e.aiEdited[cleanAbs] || e.aiBaselines[cleanAbs] != nil
 	delete(e.aiEdited, cleanAbs)
 	delete(e.aiBaselines, cleanAbs)
 	if doc := e.docs[cleanAbs]; doc != nil {
 		doc.agentDiff = nil
 	}
 	e.mu.Unlock()
+	if changed {
+		e.scheduleCheckpointSave()
+	}
 }
 
 // RestoreToCheckpoint rewinds all files modified in checkpointID and any subsequent
@@ -581,6 +598,7 @@ func (e *Engine) RestoreToCheckpoint(checkpointID string) ([]string, error) {
 		e.mu.Lock()
 		e.checkpoints = slices.DeleteFunc(e.checkpoints, func(cp *TurnCheckpoint) bool { return rewound[cp] })
 		e.mu.Unlock()
+		e.scheduleCheckpointSave()
 	}
 	e.notifyChange()
 	return restored, firstErr
@@ -760,6 +778,7 @@ func (e *Engine) AcceptAgentHunk(absPath string, hunkIndex int) error {
 	if len(e.AgentFileHunks(clean)) == 0 {
 		e.ClearAgentEdited(clean)
 	} else {
+		e.scheduleCheckpointSave()
 		e.notifyChange()
 	}
 	return nil
@@ -792,6 +811,7 @@ func (e *Engine) RejectAgentHunk(absPath string, hunkIndex int) error {
 	if len(e.AgentFileHunks(clean)) == 0 {
 		e.ClearAgentEdited(clean)
 	} else {
+		e.scheduleCheckpointSave()
 		e.notifyChange()
 	}
 	return nil

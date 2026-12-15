@@ -216,6 +216,14 @@ type Engine struct {
 	cursorLine    int // 1-based
 	cursorCol     int // 1-based
 
+	cpSaveMu      sync.Mutex // serializes disk writes; always acquired before cpStoreMu
+	cpStoreMu     sync.Mutex
+	cpStorePath   string
+	cpStoreLimits CheckpointStoreLimits
+	cpSaveTimer   *time.Timer
+	cpDirty       bool
+	cpStoreClosed bool
+
 	lspMu                sync.RWMutex
 	closed               bool
 	lspConfigs           map[string]lsp.ServerConfig
@@ -998,6 +1006,7 @@ func (e *Engine) DrainBackgroundServices() {
 		for _, f := range stop {
 			f()
 		}
+		e.closeCheckpointStore()
 	})
 }
 
