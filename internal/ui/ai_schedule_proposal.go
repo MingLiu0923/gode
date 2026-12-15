@@ -113,7 +113,7 @@ func (a *App) aiScheduleProposalCard(c *ui.Context, p theme.Palette, sess ai.Ses
 			a.ai.popover = "schedules"
 			a.editSchedule(task)
 		}
-		ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
+		ui.Row(c).FillWidth().Wrap().Gap(6).Unselectable().Children(func() {
 			if saved {
 				if wincPillBtn(c, p, "chat-task-view-"+msg.ID, a.tr("查看任务", "View task"), false) {
 					a.ai.popover = "schedules"

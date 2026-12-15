@@ -1028,3 +1028,42 @@ func TestPRHostConfigMatchAndPersistence(t *testing.T) {
 		t.Fatalf("unexpected corp PRHostConfig after reload: %+v", corp)
 	}
 }
+
+func TestAIChatFontSizeDefaultPersistenceAndValidation(t *testing.T) {
+	def := Default()
+	if def.AI.ChatFontSize != DefaultAIChatFontSize || def.AI.EffectiveChatFontSize() != DefaultAIChatFontSize {
+		t.Fatalf("default AI chat font size = %v (effective %v), want %v", def.AI.ChatFontSize, def.AI.EffectiveChatFontSize(), DefaultAIChatFontSize)
+	}
+
+	path := filepath.Join(t.TempDir(), "settings.json")
+	def.AI.ChatFontSize = 15.5
+	if err := Save(path, def); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded := Load(path)
+	if loaded.AI.ChatFontSize != 15.5 {
+		t.Fatalf("loaded AI chat font size = %v, want 15.5", loaded.AI.ChatFontSize)
+	}
+
+	// Missing field in existing settings.json falls back to default 12.5.
+	if err := os.WriteFile(path, []byte(`{"ai":{"default_backend":"claude_cli"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := Load(path).AI.ChatFontSize; got != DefaultAIChatFontSize {
+		t.Fatalf("missing ai.chat_font_size loaded as %v, want %v", got, DefaultAIChatFontSize)
+	}
+
+	// Out-of-range values normalize back to default.
+	for _, raw := range []string{
+		`{"ai":{"chat_font_size":0}}`,
+		`{"ai":{"chat_font_size":4}}`,
+		`{"ai":{"chat_font_size":48}}`,
+	} {
+		if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := Load(path).AI.ChatFontSize; got != DefaultAIChatFontSize {
+			t.Fatalf("invalid %s loaded as %v, want %v", raw, got, DefaultAIChatFontSize)
+		}
+	}
+}

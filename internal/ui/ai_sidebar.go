@@ -136,8 +136,10 @@ type aiUIState struct {
 	importScanOpts *ai.ScanHistoryOptions // optional test override
 
 	// Shared Markdown renderer options (single instance per MyGo guideline)
-	mdOpts     *markdown.Options
-	mdThemeSig string
+	mdOpts         *markdown.Options
+	mdThemeSig     string
+	copiedMsgKey   string
+	copiedMsgUntil time.Time
 
 	// Settings → AI & MCP editor draft state
 	editingPresetIdx  int
@@ -1826,8 +1828,89 @@ func (a *App) openAIFileLink(raw string) {
 	}
 }
 
+func clampAIChatFontSize(size float32) float32 {
+	if size < config.MinAIChatFontSize {
+		size = config.MinAIChatFontSize
+	}
+	if size > config.MaxAIChatFontSize {
+		size = config.MaxAIChatFontSize
+	}
+	return float32(math.Round(float64(size)*2) / 2)
+}
+
+func (a *App) aiChatFontSize() float32 {
+	return a.cfg.AI.EffectiveChatFontSize()
+}
+
+func (a *App) setAIChatFontSize(size float32) {
+	clamped := clampAIChatFontSize(size)
+	if a.cfg.AI.ChatFontSize == clamped {
+		return
+	}
+	a.cfg.AI.ChatFontSize = clamped
+	a.persistSettings()
+	for _, other := range snapshotWindowApps() {
+		if other != nil && other != a && other.cfgPath == a.cfgPath {
+			other.postUI(func() {
+				other.cfg.AI.ChatFontSize = clamped
+			})
+		}
+	}
+}
+
+func assistantMessageCopyText(msg ai.Message) string {
+	var parts []string
+	for _, blk := range msg.Blocks {
+		if blk.Type == "text" {
+			if s := strings.TrimSpace(blk.Text); s != "" {
+				parts = append(parts, s)
+			}
+		}
+	}
+	if len(parts) > 0 {
+		return strings.Join(parts, "\n\n")
+	}
+	return strings.TrimSpace(msg.Text)
+}
+
+func (a *App) aiCopyActionButton(c *ui.Context, p theme.Palette, btnKey, copyKey, text, label, tooltip, statusLabel string) {
+	copied := a.ai.copiedMsgKey == copyKey && c.Now().Before(a.ai.copiedMsgUntil)
+	if copied {
+		c.After(a.ai.copiedMsgUntil.Sub(c.Now()))
+	}
+	btn := ui.Row(c.Key(btnKey)).Height(20).Padding(0, 5).Gap(3).
+		AlignItems(ui.Center).Radius(4).Cursor(ui.CursorPointer).
+		Role(ui.RoleButton).Label(label).Tooltip(tooltip)
+	if !copied {
+		btn.Width(22).Center()
+	}
+	if btn.Hovered() {
+		btn.Background(p.Hover)
+	}
+	btn.Children(func() {
+		if copied {
+			theme.DrawIcon(c, theme.IconCheck, 10.5, p.Success)
+			ui.Text(c, a.tr("已复制", "Copied")).FontSize(10.5).TextColor(p.Success).SingleLine()
+			return
+		}
+		fg := p.TextMuted
+		if btn.Hovered() {
+			fg = p.Text
+		}
+		theme.DrawIcon(c, theme.IconCopy, 11, fg)
+	})
+	if btn.Clicked() {
+		c.WriteClipboard(text)
+		a.ai.copiedMsgKey = copyKey
+		a.ai.copiedMsgUntil = c.Now().Add(1500 * time.Millisecond)
+		a.statusMsg = statusLabel
+		c.Invalidate()
+	}
+}
+
 func (a *App) ensureAIMarkdownOptions(c *ui.Context, p theme.Palette) *markdown.Options {
-	sig := fmt.Sprintf("%s:%v:%.1f", p.ID, p.Dark, a.cfg.FontSize)
+	chatFS := a.aiChatFontSize()
+	sig := fmt.Sprintf("%s:%v:%.1f", p.ID, p.Dark, chatFS)
 	if a.ai.mdOpts == nil {
 		services := c.Services()
 		a.ai.mdOpts = &markdown.Options{
@@ -1853,7 +1936,7 @@ func (a *App) ensureAIMarkdownOptions(c *ui.Context, p theme.Palette) *markdown.
 					Radius(theme.RadiusTab).Background(pal.GroupBg).
 					BorderWidth(1).BorderColor(pal.Border).Clip().Children(func() {
 					ui.Row(bc).FillWidth().Height(26).Padding(0, 8).Gap(6).AlignItems(ui.Center).
-						Background(pal.FrameBg.Alpha(0.55)).BorderWidth(0, 0, 1, 0).BorderColor(pal.Border).Children(func() {
+						Background(pal.FrameBg.Alpha(0.55)).BorderWidth(0, 0, 1, 0).BorderColor(pal.Border).Unselectable().Children(func() {
 						lang := b.Language
 						if lang == "" {
 							lang = "code"
@@ -1906,7 +1989,7 @@ func (a *App) ensureAIMarkdownOptions(c *ui.Context, p theme.Palette) *markdown.
 		}
 	}
 	if a.ai.mdThemeSig != sig {
-		a.ai.mdOpts.Theme = buildMarkdownTheme(p, 12.5)
+		a.ai.mdOpts.Theme = buildMarkdownTheme(p, chatFS)
 		a.enableMermaid(a.ai.mdOpts, p)
 		a.ai.mdThemeSig = sig
 	}
@@ -2144,7 +2227,7 @@ func (a *App) aiHeaderBar(c *ui.Context, p theme.Palette, sess ai.Session, backe
 
 		scheduleLabel := a.tr("定时任务", "Tasks")
 		var schedules bool
-		if available < 410 {
+		if available < 435 {
 			schedules = wincIconBtn(c, p, "ai-schedules-trigger", theme.IconSchedule, 24, false, false, scheduleLabel)
 		} else {
 			schedules = wincPillBtn(c, p, "ai-schedules-trigger", scheduleLabel, false)
@@ -2154,10 +2237,54 @@ func (a *App) aiHeaderBar(c *ui.Context, p theme.Palette, sess ai.Session, backe
 			a.scheduleStatusChanged(a.workspaceScheduleStore())
 			a.ai.popover = "schedules"
 		}
-		// Right action cluster: New (+), Settings (⚙), Close (×)
+		// Right action cluster: New (+), Font Size (Aa on >=340px), Settings (⚙), Close (×)
 		if wincIconBtn(c, p, "ai-new-chat", theme.IconPlus, 24, false, false, a.tr("新建对话", "New Conversation")) {
 			a.newAIDraftSession()
 			a.ai.composer.Focus(c)
+		}
+		if available >= 340 {
+			chatFS := a.aiChatFontSize()
+			fsTip := fmt.Sprintf(a.tr("调整对话字号 (当前 %.1f px)", "Chat Font Size (%.1f px)"), chatFS)
+			fsBtn := ui.Row(c.Key("ai-font-size")).Width(24).Height(24).Shrink(0).Center().
+				Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
+				Role(ui.RoleButton).Label(a.tr("调整对话字号", "Chat Font Size")).Tooltip(fsTip)
+			if fsBtn.Hovered() {
+				fsBtn.Background(p.Hover)
+			}
+			fsBtn.Children(func() {
+				fg := p.TextMuted
+				if chatFS != config.DefaultAIChatFontSize {
+					fg = p.AIViolet
+				} else if fsBtn.Hovered() {
+					fg = p.Text
+				}
+				ui.Text(c, "Aa").FontSize(10.5).Bold().TextColor(fg).SingleLine()
+			})
+			fsBtn.Menu(func(m *ui.Menu) {
+				if m.Item(a.tr("增大字号 (A+)", "Increase Font Size (A+)")).Disabled(chatFS >= config.MaxAIChatFontSize).Chosen() {
+					a.setAIChatFontSize(chatFS + 1)
+				}
+				if m.Item(a.tr("减小字号 (A-)", "Decrease Font Size (A-)")).Disabled(chatFS <= config.MinAIChatFontSize).Chosen() {
+					a.setAIChatFontSize(chatFS - 1)
+				}
+				if m.Item(fmt.Sprintf(a.tr("重置默认 (%.1f px)", "Reset Default (%.1f px)"), config.DefaultAIChatFontSize)).
+					Disabled(chatFS == config.DefaultAIChatFontSize).Chosen() {
+					a.setAIChatFontSize(config.DefaultAIChatFontSize)
+				}
+				m.Separator()
+				for _, preset := range []float32{11, 12.5, 14, 16, 18, 20} {
+					lbl := fmt.Sprintf("%.1f px", preset)
+					if preset == float32(int(preset)) {
+						lbl = fmt.Sprintf("%.0f px", preset)
+					}
+					if preset == config.DefaultAIChatFontSize {
+						lbl += a.tr(" (默认)", " (Default)")
+					}
+					if m.Item(lbl).Checked(chatFS == preset).Chosen() {
+						a.setAIChatFontSize(preset)
+					}
+				}
+			})
 		}
 		if wincIconBtn(c, p, "ai-open-settings", theme.IconGear, 24, false, false, a.tr("AI 与 MCP 设置", "AI & MCP Settings")) {
 			a.ai.popover = ""
@@ -2271,7 +2398,7 @@ func (a *App) aiConversationStream(c *ui.Context, p theme.Palette, sess ai.Sessi
 	}
 
 	ui.Scroll(c.Key(key)).Grow(1).FillWidth().MinHeight(0).TrackScroll(&state.scroll).Children(func() {
-		ui.Column(c).FillWidth().Padding(10, 10, 14, 10).Gap(10).Children(func() {
+		ui.Column(c.Key(key+"-content")).FillWidth().Padding(10, 10, 14, 10).Gap(10).Selectable().Children(func() {
 			if len(sess.Messages) == 0 {
 				a.aiEmptyLaunchpad(c, p, sess)
 				return
@@ -2291,7 +2418,7 @@ func (a *App) aiConversationStream(c *ui.Context, p theme.Palette, sess ai.Sessi
 }
 
 func (a *App) aiEmptyLaunchpad(c *ui.Context, p theme.Palette, sess ai.Session) {
-	ui.Column(c.Key("ai-empty-launchpad")).FillWidth().Padding(16, 4, 8, 4).Gap(12).Children(func() {
+	ui.Column(c.Key("ai-empty-launchpad")).FillWidth().Padding(16, 4, 8, 4).Gap(12).Unselectable().Children(func() {
 		ui.Column(c).FillWidth().Gap(4).Children(func() {
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 				theme.DrawIcon(c, theme.IconAI, 16, p.AIViolet)
@@ -2375,10 +2502,11 @@ func (a *App) aiEmptyLaunchpad(c *ui.Context, p theme.Palette, sess ai.Session) 
 }
 
 func (a *App) aiUserMessageCard(c *ui.Context, p theme.Palette, msg ai.Message, idx int) {
+	chatFS := a.aiChatFontSize()
 	ui.Column(c.Key(fmt.Sprintf("ai-user-%s-%d", msg.ID, idx))).FillWidth().Padding(8, 10).Gap(5).
 		Radius(theme.RadiusTab).Background(p.GroupBg).BorderWidth(1).BorderColor(p.Border).Children(func() {
 		if len(msg.Attachments) > 0 {
-			ui.Row(c).FillWidth().Wrap().Gap(4).Children(func() {
+			ui.Row(c).FillWidth().Wrap().Gap(4).Unselectable().Children(func() {
 				for aiIdx, att := range msg.Attachments {
 					if att.Kind == "image" {
 						a.chatImageTile(c, p, fmt.Sprintf("sent-image-%d", aiIdx), att, false)
@@ -2392,23 +2520,37 @@ func (a *App) aiUserMessageCard(c *ui.Context, p theme.Palette, msg ai.Message, 
 				}
 			})
 		}
-		ui.Text(c, msg.Text).FontSize(12.5).TextColor(p.Text).Wrap()
+		ui.Text(c, msg.Text).FontSize(chatFS).TextColor(p.Text).Wrap()
 
-		// Pre-Turn Checkpoint Restore action ("↺ 回到此处") — preserves user's unsaved edits!
-		if a.ai.popover != "schedules" && msg.CheckpointID != "" && a.eng != nil && a.eng.HasCheckpoint(msg.CheckpointID) {
-			ui.Row(c).FillWidth().Children(func() {
+		// Footer actions: one-click Copy + Pre-Turn Checkpoint Restore ("↺ 回到此处")
+		hasCopy := strings.TrimSpace(msg.Text) != ""
+		hasRestore := a.ai.popover != "schedules" && msg.CheckpointID != "" && a.eng != nil && a.eng.HasCheckpoint(msg.CheckpointID)
+		if hasCopy || hasRestore {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(4).Unselectable().Children(func() {
 				ui.Box(c).Grow(1)
-				btn := ui.Row(c.Key("ai-restore-"+msg.CheckpointID)).Height(20).Padding(0, 6).Gap(3).
-					AlignItems(ui.Center).Radius(4).Cursor(ui.CursorPointer)
-				if btn.Hovered() {
-					btn.Background(p.Hover)
+				if hasCopy {
+					a.aiCopyActionButton(c, p,
+						fmt.Sprintf("ai-user-copy-%s-%d", msg.ID, idx),
+						fmt.Sprintf("user:%s:%d", msg.ID, idx),
+						msg.Text,
+						a.tr("复制消息", "Copy message"),
+						a.tr("复制此条消息", "Copy message"),
+						a.tr("已复制消息", "Copied message"),
+					)
 				}
-				btn.Children(func() {
-					theme.DrawIcon(c, theme.IconUndo, 10, p.TextMuted)
-					ui.Text(c, a.tr("回到此处", "Restore")).FontSize(10.5).TextColor(p.TextMuted).SingleLine()
-				})
-				if btn.Clicked() {
-					a.restoreAICheckpoint(msg.CheckpointID)
+				if hasRestore {
+					btn := ui.Row(c.Key("ai-restore-"+msg.CheckpointID)).Height(20).Padding(0, 6).Gap(3).
+						AlignItems(ui.Center).Radius(4).Cursor(ui.CursorPointer)
+					if btn.Hovered() {
+						btn.Background(p.Hover)
+					}
+					btn.Children(func() {
+						theme.DrawIcon(c, theme.IconUndo, 10, p.TextMuted)
+						ui.Text(c, a.tr("回到此处", "Restore")).FontSize(10.5).TextColor(p.TextMuted).SingleLine()
+					})
+					if btn.Clicked() {
+						a.restoreAICheckpoint(msg.CheckpointID)
+					}
 				}
 			})
 		}
@@ -2479,27 +2621,44 @@ func (a *App) aiAssistantMessageCard(c *ui.Context, p theme.Palette, msg ai.Mess
 		}
 
 		if isStreaming && len(msg.Blocks) == 0 && msg.Error == "" {
-			ui.Row(c.Key("ai-thinking-init")).Gap(6).AlignItems(ui.Center).Padding(2, 2).Children(func() {
+			ui.Row(c.Key("ai-thinking-init")).Gap(6).AlignItems(ui.Center).Padding(2, 2).Unselectable().Children(func() {
 				loading.Arc(c, loading.Options{Size: 12, Color: p.AIViolet})
 				ui.Text(c, a.tr("正在思考并连接工具…", "Thinking…")).FontSize(11.5).TextColor(p.TextMuted)
 			})
 		}
 
 		if msg.Error != "" {
+			errFS := max(float32(10), a.aiChatFontSize()-1.5)
 			ui.Row(c.Key("ai-msg-err")).FillWidth().Padding(7, 9).Gap(6).AlignItems(ui.Center).
 				Radius(theme.RadiusRow).Background(p.Error.Alpha(0.12)).BorderWidth(1).BorderColor(p.Error.Alpha(0.35)).Children(func() {
 				theme.DrawIcon(c, theme.IconErrorCircle, 12, p.Error)
-				ui.Text(c, msg.Error).FontSize(11).TextColor(p.Error).Grow(1).Wrap()
+				ui.Text(c, msg.Error).FontSize(errFS).TextColor(p.Error).Grow(1).Wrap()
 			})
+		}
+
+		if msg.Done {
+			if copyText := assistantMessageCopyText(msg); copyText != "" {
+				ui.Row(c.Key(fmt.Sprintf("ai-asst-actions-%s-%d", msg.ID, msgIdx))).FillWidth().AlignItems(ui.Center).Gap(4).Unselectable().Children(func() {
+					a.aiCopyActionButton(c, p,
+						fmt.Sprintf("ai-asst-copy-%s-%d", msg.ID, msgIdx),
+						fmt.Sprintf("asst:%s:%d", msg.ID, msgIdx),
+						copyText,
+						a.tr("复制回复", "Copy reply"),
+						a.tr("复制整条回复 (Markdown)", "Copy full reply (Markdown)"),
+						a.tr("已复制 AI 回复", "Copied AI reply"),
+					)
+				})
+			}
 		}
 	})
 }
 
 func (a *App) aiThinkingAccordion(c *ui.Context, p theme.Palette, key string, blk ai.ContentBlock, active bool) {
 	expanded := a.ai.expandedThink[key]
+	thinkFS := max(float32(10), a.aiChatFontSize()-1.5)
 	ui.Column(c.Key("th-wrap-" + key)).FillWidth().Gap(4).Children(func() {
 		hdr := ui.Row(c.Key("th-hdr-"+key)).FillWidth().Height(22).Padding(0, 6).Gap(5).
-			AlignItems(ui.Center).Radius(4).Cursor(ui.CursorPointer)
+			AlignItems(ui.Center).Radius(4).Cursor(ui.CursorPointer).Unselectable()
 		if hdr.Hovered() {
 			hdr.Background(p.Hover)
 		}
@@ -2525,7 +2684,7 @@ func (a *App) aiThinkingAccordion(c *ui.Context, p theme.Palette, key string, bl
 		if expanded {
 			ui.Box(c).FillWidth().Padding(6, 8).Radius(theme.RadiusRow).Background(p.GroupBg.Alpha(0.7)).
 				BorderWidth(0, 0, 0, 2).BorderColor(p.AIViolet.Alpha(0.45)).Children(func() {
-				ui.Text(c, blk.Text).FontSize(11).TextColor(p.TextMuted).Wrap()
+				ui.Text(c, blk.Text).FontSize(thinkFS).TextColor(p.TextMuted).Wrap()
 			})
 		}
 	})
@@ -2543,7 +2702,7 @@ func (a *App) aiReadOnlyToolGroup(c *ui.Context, p theme.Palette, key string, to
 		}
 	}
 	summary := ai.SummarizeReadOnlyTools(tools)
-	ui.Column(c.Key("rg-wrap-" + key)).FillWidth().Gap(3).Children(func() {
+	ui.Column(c.Key("rg-wrap-" + key)).FillWidth().Gap(3).Unselectable().Children(func() {
 		row := ui.Row(c.Key("rg-row-"+key)).FillWidth().Height(24).Padding(0, 7).Gap(6).
 			AlignItems(ui.Center).Radius(theme.RadiusRow).Background(p.GroupBg.Alpha(0.55)).Cursor(ui.CursorPointer)
 		if row.Hovered() {
@@ -2598,10 +2757,11 @@ func (a *App) aiReadOnlyToolGroup(c *ui.Context, p theme.Palette, key string, to
 
 func (a *App) aiSideEffectToolCard(c *ui.Context, p theme.Palette, key string, t *ai.ToolCallBlock) {
 	expanded := a.ai.expandedTools[key]
+	outFS := max(float32(10), a.aiChatFontSize()-2)
 	ui.Column(c.Key("tl-card-" + key)).FillWidth().Radius(theme.RadiusRow).Background(p.GroupBg).
 		BorderWidth(1).BorderColor(p.Border).Clip().Children(func() {
 		hdr := ui.Row(c.Key("tl-hdr-"+key)).FillWidth().Height(28).Padding(0, 8).Gap(6).
-			AlignItems(ui.Center).Cursor(ui.CursorPointer)
+			AlignItems(ui.Center).Cursor(ui.CursorPointer).Unselectable()
 		if hdr.Hovered() {
 			hdr.Background(p.Hover)
 		}
@@ -2655,7 +2815,7 @@ func (a *App) aiSideEffectToolCard(c *ui.Context, p theme.Palette, key string, t
 			}
 			ui.Box(c).FillWidth().Padding(6, 8).Background(p.FrameBg.Alpha(0.6)).
 				BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
-				ui.Text(c, out).FontSize(10.5).TextColor(p.TextMuted).Wrap()
+				ui.Text(c, out).FontSize(outFS).TextColor(p.TextMuted).Wrap()
 			})
 		}
 	})
@@ -3154,7 +3314,9 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 			}
 
 			// Multi-line prompt input: Enter sends, Shift+Enter inserts a newline.
-			ui.Box(c).FillWidth().Height(62).Children(func() {
+			chatFS := a.aiChatFontSize()
+			composerH := min(float32(104), max(float32(62), chatFS*4.8))
+			ui.Box(c).FillWidth().Height(composerH).Children(func() {
 				ph := a.tr("输入任务，Enter 发送，⇧↵ 换行，`/` 命令，`@` 上下文…", "Type a task (Enter to send, ⇧↵ newline, / commands, @ context)…")
 				if running {
 					ph = a.tr("运行中，输入后按 Enter 加入排队补充（⇧↵ 换行）…", "Running—type a follow-up and press Enter to queue (⇧↵ newline)…")
@@ -3163,6 +3325,7 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 				}
 				svc := c.Services()
 				ta := ui.TextArea(c.Key("ai-composer-input"), &a.ai.input).Bind(&a.ai.composer).Fill().
+					FontSize(chatFS).
 					Label(a.tr("对话输入框", "Message input")).
 					OnPaste(func(text string) bool { return a.pasteAIContent(svc, text) }).
 					Background(ui.Transparent).BorderWidth(0).Placeholder(ph).
@@ -4468,6 +4631,25 @@ func (a *App) aiSessionSettingsPopover(c *ui.Context, p theme.Palette, sess ai.S
 						permRow(ai.ApprovalAuto, p.Accent, a.tr("自动放行", "Auto-Approve"), "auto")
 						permRow(ai.ApprovalBypass, p.Warning, a.tr("跳过确认 (YOLO)", "Bypass"), "bypassPermissions")
 						permRow(ai.ApprovalReadOnly, p.TextMuted, a.tr("不询问（仅安全）", "Don't Ask"), "dontAsk")
+					})
+
+					// 6. Chat Font Size (accessible at all sidebar widths including narrow 300px)
+					ui.Box(c).FillWidth().Height(1).Background(p.Border)
+					chatFS := a.aiChatFontSize()
+					ui.Row(c.Key("ai-set-font-size-row")).FillWidth().Height(28).Padding(0, 8).Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.Text(c, a.tr("对话字号", "Chat Font Size")).FontSize(12).TextColor(p.Text).Grow(1)
+						if wincPillBtn(c, p, "ai-pop-fs-dec", "A−", false) && chatFS > config.MinAIChatFontSize {
+							a.setAIChatFontSize(chatFS - 1)
+						}
+						ui.Textf(c, "%.1f", chatFS).FontSize(11).Bold().TextColor(p.Text).SingleLine()
+						if wincPillBtn(c, p, "ai-pop-fs-inc", "A+", false) && chatFS < config.MaxAIChatFontSize {
+							a.setAIChatFontSize(chatFS + 1)
+						}
+						if chatFS != config.DefaultAIChatFontSize {
+							if wincPillBtn(c, p, "ai-pop-fs-reset", a.tr("重置", "Reset"), false) {
+								a.setAIChatFontSize(config.DefaultAIChatFontSize)
+							}
+						}
 					})
 				})
 			})

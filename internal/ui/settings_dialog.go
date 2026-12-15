@@ -3075,6 +3075,30 @@ func (a *App) settingsMCPPage(c *ui.Context, p theme.Palette) {
 			},
 		)
 
+		chatFS := a.aiChatFontSize()
+		ui.Row(c.Key("ai-chat-font-size-row")).Padding(10, 14).Gap(8).AlignItems(ui.Center).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+			ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
+				ui.Text(c, a.tr("AI 对话字号 (px)", "AI Chat Font Size (px)")).FontSize(12.5).TextColor(p.Text)
+				ui.Text(c, a.tr("控制 AI 侧栏消息、Markdown 回复与输入框字号，实时生效并持久化保存",
+					"Controls AI sidebar messages, Markdown replies, and input font size; applied live and saved")).
+					FontSize(11).TextColor(p.TextMuted)
+			})
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+				if wincPillBtn(c, p, "ai-fs-dec", "−", false) && chatFS > config.MinAIChatFontSize {
+					a.setAIChatFontSize(chatFS - 0.5)
+				}
+				ui.Textf(c, "%.1f", chatFS).FontSize(12).Bold().TextColor(p.Text)
+				if wincPillBtn(c, p, "ai-fs-inc", "+", false) && chatFS < config.MaxAIChatFontSize {
+					a.setAIChatFontSize(chatFS + 0.5)
+				}
+				if chatFS != config.DefaultAIChatFontSize {
+					if wincPillBtn(c, p, "ai-fs-reset", a.tr("重置", "Reset"), false) {
+						a.setAIChatFontSize(config.DefaultAIChatFontSize)
+					}
+				}
+			})
+		})
+
 		autoCol := a.cfg.AI.AutoCollapseTreeOnSmall == nil || *a.cfg.AI.AutoCollapseTreeOnSmall
 		prevAutoCol := autoCol
 		a.settingsSwitchRow(c, p, "ai-auto-collapse-tree",
