@@ -12,6 +12,7 @@ on:
 permissions:
   contents: write
   pull-requests: read
+  models: read
 
 concurrency:
   group: auto-release-main
@@ -109,6 +110,8 @@ jobs:
                       val = str(v)
                       if "\n" in val or "\r" in val:
                           delim = "EOF_AUTO_RELEASE_PR"
+                          while delim in val:
+                              delim += "_X"
                           f.write(f"{k}<<{delim}\n{val}\n{delim}\n")
                       else:
                           f.write(f"{k}={val}\n")
@@ -137,6 +140,7 @@ jobs:
                   "number": pr["number"],
                   "title": pr.get("title") or "",
                   "author": (pr.get("user") or {}).get("login") or "",
+                  "body": pr.get("body") or "",
                   "merge_sha": merge_sha,
               })
           PY
@@ -157,9 +161,13 @@ jobs:
           PR_NUMBER: ${{ steps.pr.outputs.number }}
           PR_TITLE: ${{ steps.pr.outputs.title }}
           PR_AUTHOR: ${{ steps.pr.outputs.author }}
+          PR_BODY: ${{ steps.pr.outputs.body }}
           PR_MERGE_SHA: ${{ steps.pr.outputs.merge_sha }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          RELEASE_NOTES_API_KEY: ${{ secrets.RELEASE_NOTES_API_KEY }}
+          RELEASE_NOTES_BASE_URL: ${{ vars.RELEASE_NOTES_BASE_URL }}
+          RELEASE_NOTES_MODEL: ${{ vars.RELEASE_NOTES_MODEL }}
         run: |
           set -euo pipefail
           die() { echo "::error::auto-release: $*" >&2; exit 1; }
@@ -314,48 +322,17 @@ jobs:
           bi.write_text(txt)
           PY
 
-          # Prepend changelog entry with merged PR summary + commits since previous tag.
+          # Prepend bilingual (Chinese + English) changelog entry:
+          #   1. PR <!-- release-notes --> override (when filled by author)
+          #   2. GitHub Models free tier (or optional custom OpenAI-compat API)
+          #   3. Deterministic noise-filtered categorized fallback
           PREV_TAG="$(git describe --tags --abbrev=0 2>/dev/null || true)"
           DATE="$(date -u +%Y-%m-%d)"
-          python3 - "$TAG" "$DATE" "$PREV_TAG" <<'PY'
-          import os, pathlib, subprocess, sys
-          tag, date, prev_tag = sys.argv[1:4]
-          pr_num = os.environ.get("PR_NUMBER", "").strip()
-          pr_title = os.environ.get("PR_TITLE", "").strip()
-          pr_author = os.environ.get("PR_AUTHOR", "").strip()
-
-          lines = []
-          if pr_num and pr_title:
-              by = f" by @{pr_author}" if pr_author else ""
-              lines.append(f"- {pr_title} (#{pr_num}{by})")
-
-          rev_range = f"{prev_tag}..HEAD" if prev_tag else "HEAD"
-          raw = subprocess.check_output(
-              ["git", "log", rev_range, "--pretty=format:- %s (%h)", "--no-merges"],
-              text=True,
-          ).strip()
-          if raw:
-              for line in raw.splitlines():
-                  if line.startswith("- chore(release):"):
-                      continue
-                  if pr_num and f"(#{pr_num})" in line:
-                      continue
-                  lines.append(line)
-
-          cl = pathlib.Path("CHANGELOG.md")
-          old_body = ""
-          if cl.exists():
-              existing = cl.read_text().splitlines()
-              if existing and existing[0].strip() == "# Changelog":
-                  existing = existing[1:]
-              old_body = "\n".join(existing).lstrip("\n")
-
-          section = f"## {tag} ({date})\n\n" + ("\n".join(lines) if lines else "- Maintenance release") + "\n"
-          out = "# Changelog\n\n" + section + ("\n" + old_body if old_body else "")
-          if not out.endswith("\n"):
-              out += "\n"
-          cl.write_text(out)
-          PY
+          python3 scripts/generate-release-notes.py \
+            --tag "$TAG" \
+            --date "$DATE" \
+            --prev-tag "$PREV_TAG" \
+            --prepend CHANGELOG.md
 
           git config user.name "banmashushu"
           git config user.email "939588372@qq.com"
