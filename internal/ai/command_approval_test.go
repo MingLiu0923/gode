@@ -62,6 +62,29 @@ func TestCommandApprovalQueueAndIdentity(t *testing.T) {
 	}
 }
 
+func TestCommandApprovalWindowsQuotedCD(t *testing.T) {
+	const path = `C:\Users\RUNNER~1\AppData\Local\Temp\other project`
+	for _, tc := range []struct {
+		command string
+		windows bool
+		want    string
+	}{
+		{`cd "` + path + `" && pwd`, true, path},
+		{`cd -- "D:\repo\sub dir"; git status`, true, `D:\repo\sub dir`},
+		{`cd "` + path + `" && pwd`, false, ""},
+		{`cd "C:\%USERPROFILE%\repo" && pwd`, true, ""},
+		{`cd "C:\$HOME\repo" && pwd`, true, ""},
+		{`cd "C:\!DIR!\repo" && pwd`, true, ""},
+		{`cd "repo\" && pwd`, true, ""},
+		{`cd "a\ b" && pwd`, false, ""},
+		{`cd "a b" && pwd`, false, "a b"},
+	} {
+		if got := literalCDPath(tc.command, tc.windows); got != tc.want {
+			t.Errorf("literalCDPath(%q, %t) = %q, want %q", tc.command, tc.windows, got, tc.want)
+		}
+	}
+}
+
 func TestCommandApprovalPathsAndExactInput(t *testing.T) {
 	root := t.TempDir()
 	sub := filepath.Join(root, "libs", "foo bar")

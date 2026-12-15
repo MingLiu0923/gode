@@ -38,7 +38,12 @@ func hasCommandInput(input string) bool {
 
 // Extract just a simple, literal directory. Never evaluate a shell expression
 // or reconstruct a command from a display title, tool result or model prose.
-var literalCD = regexp.MustCompile(`^cd[ \t]+(?:--[ \t]+)?(?:'([^'\r\n]+)'|"([^"$\x60\\\r\n]+)"|([^ \t\r\n;&|$\x60\\'"(){}*?!<>~\[\]]+))[ \t]*(?:&&|;|\r?\n|$)`)
+var literalCD = regexp.MustCompile(`^cd[ \t]+(?:--[ \t]+)?(?:'([^'\r\n]+)'|"([^"$\x60\r\n]+)"|([^ \t\r\n;&|$\x60\\'"(){}*?!<>~\[\]]+))[ \t]*(?:&&|;|\r?\n|$)`)
+
+// In a double-quoted cd, only accept backslashes as separators in a
+// literal Windows drive path. Keep shell escapes and variable expansion
+// out of the directory used for approval and terminal replay.
+var literalWindowsDriveDir = regexp.MustCompile(`^[A-Za-z]:(?:\\[^\\%!:*?<>|\x00-\x1f]+)+$`)
 
 func commandTarget(dir, cmd string) string {
 	if dir == "" {
@@ -48,18 +53,29 @@ func commandTarget(dir, cmd string) string {
 	if cmd != "cd" && !strings.HasPrefix(cmd, "cd ") && !strings.HasPrefix(cmd, "cd\t") {
 		return dir
 	}
-	m := literalCD.FindStringSubmatch(cmd)
-	if m == nil {
-		return ""
-	}
-	path := m[1] + m[2] + m[3]
-	if strings.HasPrefix(path, "-") {
+	path := literalCDPath(cmd, filepath.Separator == '\\')
+	if path == "" {
 		return ""
 	}
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(dir, path)
 	}
 	return filepath.Clean(path)
+}
+
+func literalCDPath(cmd string, windows bool) string {
+	m := literalCD.FindStringSubmatch(cmd)
+	if m == nil {
+		return ""
+	}
+	if strings.Contains(m[2], `\`) && (!windows || !literalWindowsDriveDir.MatchString(m[2])) {
+		return ""
+	}
+	path := m[1] + m[2] + m[3]
+	if strings.HasPrefix(path, "-") {
+		return ""
+	}
+	return path
 }
 
 func realCommandPath(path string) string {
