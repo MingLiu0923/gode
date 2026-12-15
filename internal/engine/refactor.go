@@ -271,9 +271,11 @@ func (e *Engine) ApplyWorkspaceEdit(ctx context.Context, wsEdit *lsp.WorkspaceEd
 		}
 		tmpBuf := editor.NewBuffer(string(data))
 		applyLSPEditsToBuffer(tmpBuf, edits)
-		if err := os.WriteFile(absPath, []byte(tmpBuf.String()), 0o644); err != nil {
+		updated := []byte(tmpBuf.String())
+		if err := os.WriteFile(absPath, updated, 0o644); err != nil {
 			return touched, fmt.Errorf("write %s: %w", absPath, err)
 		}
+		e.recordCheckpointSave(cp, absPath, updated)
 		touched = append(touched, e.VirtualRelPath(absPath))
 		if client := e.getLSPForPath(absPath); client != nil {
 			_ = client.DidChangeWatchedFiles([]lsp.FileEvent{{

@@ -16,20 +16,25 @@ import (
 
 // CreateWorkspaceFile creates a new file inside the workspace with optional initial content.
 func (e *Engine) CreateWorkspaceFile(ctx context.Context, relPath, content string) (string, error) {
-	if targetAbs, _, err := e.ensureWithinRoot(relPath); err == nil {
-		if err := e.captureAgentEdits(ctx, targetAbs); err != nil {
-			return "", err
-		}
+	targetAbs, _, err := e.ensureWithinRoot(relPath)
+	if err != nil {
+		return "", err
+	}
+	cp, err := e.captureAgentEdits(ctx, targetAbs)
+	if err != nil {
+		return "", err
 	}
 	abs, err := e.CreateFile(relPath)
 	if err != nil {
 		return "", err
 	}
-	if content != "" {
-		if err := os.WriteFile(abs, []byte(content), 0o644); err != nil {
+	data := []byte(content)
+	if len(data) != 0 {
+		if err := os.WriteFile(abs, data, 0o644); err != nil {
 			return "", err
 		}
 	}
+	e.recordCheckpointSave(cp, abs, data)
 	e.MarkAgentEdited(abs)
 	e.notifyChange()
 	return e.VirtualRelPath(abs), nil
@@ -45,7 +50,7 @@ func (e *Engine) RenameWorkspacePath(ctx context.Context, oldRel, newRel string)
 	if err != nil {
 		return "", err
 	}
-	if err := e.captureAgentEdits(ctx, oldAbs, newAbs); err != nil {
+	if _, err := e.captureAgentEdits(ctx, oldAbs, newAbs); err != nil {
 		return "", err
 	}
 	abs, err := e.RenamePath(oldRel, newRel)
@@ -70,7 +75,7 @@ func (e *Engine) DeleteWorkspacePath(ctx context.Context, relPath string) error 
 		}
 		return err
 	}
-	if err := e.captureAgentEdits(ctx, abs); err != nil {
+	if _, err := e.captureAgentEdits(ctx, abs); err != nil {
 		return err
 	}
 	if err := e.DeletePath(relPath); err != nil {

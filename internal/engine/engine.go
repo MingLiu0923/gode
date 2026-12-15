@@ -2664,12 +2664,8 @@ func (e *Engine) EditFile(ctx context.Context, req EditRequest) (*EditResult, er
 		return nil, fmt.Errorf("cannot edit binary file %s", doc.RelPath)
 	}
 
-	if req.FullFile {
-		if err := e.captureAgentEdits(ctx, doc.AbsPath); err != nil {
-			return nil, err
-		}
-		doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: req.NewText})
-	} else {
+	edit := editor.Edit{End: doc.Buffer.Len(), Text: req.NewText}
+	if !req.FullFile {
 		if req.OldText == "" {
 			return nil, errors.New("old_text is required unless full_file is true")
 		}
@@ -2678,21 +2674,18 @@ func (e *Engine) EditFile(ctx context.Context, req EditRequest) (*EditResult, er
 		if idx < 0 {
 			return nil, fmt.Errorf("old_text not found in %s", doc.RelPath)
 		}
-		if err := e.captureAgentEdits(ctx, doc.AbsPath); err != nil {
-			return nil, err
-		}
-		doc.Buffer.EditRemote(editor.Edit{
-			Start: idx,
-			End:   idx + len(req.OldText),
-			Text:  req.NewText,
-		})
+		edit.Start, edit.End = idx, idx+len(req.OldText)
 	}
-
+	cp, err := e.captureAgentEdits(ctx, doc.AbsPath)
+	if err != nil {
+		return nil, err
+	}
+	doc.Buffer.EditRemote(edit)
 	e.syncDocToLSP(doc)
 	e.MarkAgentEdited(doc.AbsPath)
 	saved := false
 	if req.Save {
-		if err := e.saveDocument(doc); err != nil {
+		if err := e.saveDocumentInTurn(doc, cp); err != nil {
 			return nil, err
 		}
 		saved = true
@@ -2721,10 +2714,11 @@ func (e *Engine) SaveFile(ctx context.Context, path string) error {
 	if doc.ExternalReadOnly {
 		return ErrReadOnlyExternal
 	}
-	if _, err := e.reserveCheckpointPaths(ctx, doc.AbsPath); err != nil {
+	cp, err := e.reserveCheckpointPaths(ctx, doc.AbsPath)
+	if err != nil {
 		return err
 	}
-	if err := e.saveDocument(doc); err != nil {
+	if err := e.saveDocumentInTurn(doc, cp); err != nil {
 		return err
 	}
 	e.notifyChange()
@@ -2732,6 +2726,10 @@ func (e *Engine) SaveFile(ctx context.Context, path string) error {
 }
 
 func (e *Engine) saveDocument(doc *Document) error {
+	return e.saveDocumentInTurn(doc, nil)
+}
+
+func (e *Engine) saveDocumentInTurn(doc *Document, cp *TurnCheckpoint) error {
 	if doc == nil {
 		return errors.New("document is nil")
 	}
@@ -2745,11 +2743,13 @@ func (e *Engine) saveDocument(doc *Document) error {
 	if _, err := doc.Buffer.WriteTo(&sb); err != nil {
 		return err
 	}
-	if err := os.WriteFile(doc.AbsPath, []byte(sb.String()), 0o644); err != nil {
+	data := []byte(sb.String())
+	if err := os.WriteFile(doc.AbsPath, data, 0o644); err != nil {
 		return fmt.Errorf("write %s: %w", doc.RelPath, err)
 	}
+	e.recordCheckpointSave(cp, doc.AbsPath, data)
 	doc.Buffer.MarkSaved()
-	doc.Original.Reset(doc.Buffer.String())
+	doc.Original.Reset(sb.String())
 	doc.mu.Lock()
 	doc.SizeBytes = int64(sb.Len())
 	doc.LargeFile = IsLargeFile(doc.SizeBytes)
@@ -2996,6 +2996,10 @@ func (e *Engine) formatterConfigSnapshot() FormatterConfig {
 // gofumpt/prettier/biome/ruff/black/rustfmt/google-java-format, or custom command),
 // optionally organizing imports and applying .editorconfig normalization.
 func (e *Engine) FormatDocument(ctx context.Context, doc *Document) (*EditResult, error) {
+	return e.formatDocument(ctx, doc, false)
+}
+
+func (e *Engine) formatDocument(ctx context.Context, doc *Document, fromTool bool) (*EditResult, error) {
 	if doc == nil {
 		return nil, errors.New("document is nil")
 	}
@@ -3004,6 +3008,30 @@ func (e *Engine) FormatDocument(ctx context.Context, doc *Document) (*EditResult
 	}
 	if doc.BinaryFile {
 		return nil, fmt.Errorf("cannot format binary file %s", doc.RelPath)
+	}
+
+	// Reserve before running a formatter, but only snapshot a real edit.
+	// Rejected files (notably binary files with empty editor buffers) and
+	// unchanged results must never be written back by a later restore.
+	var cp *TurnCheckpoint
+	if fromTool {
+		var err error
+		cp, err = e.reserveCheckpointPaths(ctx, doc.AbsPath)
+		if err != nil {
+			return nil, err
+		}
+	}
+	beforeChange := func() {
+		if cp != nil {
+			e.captureSnapshot(cp, doc.AbsPath)
+			cp = nil
+		}
+	}
+	replaceText := func(src, out string) {
+		if out != src {
+			beforeChange()
+			doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: out})
+		}
 	}
 
 	ec := e.EditorConfigFor(doc.AbsPath)
@@ -3047,6 +3075,7 @@ func (e *Engine) FormatDocument(ctx context.Context, doc *Document) (*EditResult
 			}
 			// Apply from bottom to top so earlier offsets remain valid.
 			sort.Slice(bufEdits, func(i, j int) bool { return bufEdits[i].Start > bufEdits[j].Start })
+			beforeChange()
 			doc.Buffer.Transact(func() {
 				for _, be := range bufEdits {
 					doc.Buffer.EditRemote(be)
@@ -3071,9 +3100,7 @@ func (e *Engine) FormatDocument(ctx context.Context, doc *Document) (*EditResult
 			src := doc.Buffer.String()
 			out, tool, fErr := FormatWithExternalTool(ctx, docRoot, doc.AbsPath, src)
 			if fErr == nil {
-				if out != src {
-					doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: out})
-				}
+				replaceText(src, out)
 				formatted = true
 				usedTool = tool
 			} else if !errors.Is(fErr, ErrNoFormatter) {
@@ -3091,9 +3118,7 @@ func (e *Engine) FormatDocument(ctx context.Context, doc *Document) (*EditResult
 				if fErr != nil {
 					return nil, fErr
 				}
-				if out != src {
-					doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: out})
-				}
+				replaceText(src, out)
 				formatted = true
 				usedTool = tool
 			} else if !ec.HasNormalization() {
@@ -3113,9 +3138,7 @@ func (e *Engine) FormatDocument(ctx context.Context, doc *Document) (*EditResult
 		if fErr != nil {
 			return nil, fErr
 		}
-		if out != src {
-			doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: out})
-		}
+		replaceText(src, out)
 		formatted = true
 		usedTool = tool
 	}
@@ -3125,11 +3148,10 @@ func (e *Engine) FormatDocument(ctx context.Context, doc *Document) (*EditResult
 		textNormCfg.EndOfLine = ""
 		if textNormCfg.HasNormalization() {
 			cur := doc.Buffer.String()
-			if norm := textNormCfg.ApplyNormalization(cur); norm != cur {
-				doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: norm})
-			}
+			replaceText(cur, textNormCfg.ApplyNormalization(cur))
 		}
 		if eol := ec.LineEndingString(); eol != "" && (doc.Buffer.LineEnding() != eol || doc.Buffer.MixedLineEndings()) {
+			beforeChange()
 			doc.Buffer.SetLineEnding(eol)
 		}
 	}
@@ -3154,14 +3176,7 @@ func (e *Engine) FormatFile(ctx context.Context, path string) (*EditResult, erro
 	if err != nil {
 		return nil, err
 	}
-	cp, err := e.reserveCheckpointPaths(ctx, doc.AbsPath)
-	if err != nil {
-		return nil, err
-	}
-	if cp != nil {
-		e.captureSnapshot(cp, doc.AbsPath)
-	}
-	return e.FormatDocument(ctx, doc)
+	return e.formatDocument(ctx, doc, true)
 }
 
 func (e *Engine) ToggleBreakpoint(_ context.Context, path string, line int, condition, source string) (bool, error) {

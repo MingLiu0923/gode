@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
@@ -22,14 +23,17 @@ const maxStoredCheckpoints = 60
 // FileSnapshot captures the exact pre-edit state of a file before an AI edit
 // touches it, preserving any unsaved user buffer edits.
 type FileSnapshot struct {
-	AbsPath       string    `json:"abs_path"`
-	RelPath       string    `json:"rel_path"`
-	ExistedOnDisk bool      `json:"existed_on_disk"`
-	HadOpenBuffer bool      `json:"had_open_buffer"`
-	WasModified   bool      `json:"was_modified"`
-	PreContent    string    `json:"pre_content"`
-	CapturedAt    time.Time `json:"captured_at"`
-	claimPath     string    // stable even if this path is deleted or renamed
+	AbsPath       string           `json:"abs_path"`
+	RelPath       string           `json:"rel_path"`
+	ExistedOnDisk bool             `json:"existed_on_disk"`
+	HadOpenBuffer bool             `json:"had_open_buffer"`
+	WasModified   bool             `json:"was_modified"`
+	PreContent    string           `json:"pre_content"`
+	CapturedAt    time.Time        `json:"captured_at"`
+	claimPath     string           // stable even if this path is deleted or renamed
+	diskBefore    *editor.Snapshot // saved version, distinct from a dirty buffer
+	savedHash     *[sha256.Size]byte
+	priorReview   *FileSnapshot
 }
 
 // TurnCheckpoint groups all pre-edit file snapshots taken during one AI turn,
@@ -290,18 +294,19 @@ func (e *Engine) HasCheckpoint(checkpointID string) bool {
 // Calling this multiple times for the same file in one turn is a no-op so the
 // original pre-turn content (including user's unsaved edits) is preserved intact.
 func (e *Engine) CapturePreEditSnapshot(absPath string) error {
-	return e.captureAgentEdits(context.Background(), absPath)
+	_, err := e.captureAgentEdits(context.Background(), absPath)
+	return err
 }
 
-func (e *Engine) captureAgentEdits(ctx context.Context, paths ...string) error {
+func (e *Engine) captureAgentEdits(ctx context.Context, paths ...string) (*TurnCheckpoint, error) {
 	cp, err := e.reserveCheckpointPaths(ctx, paths...)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, path := range paths {
 		e.captureSnapshot(cp, filepath.Clean(path))
 	}
-	return nil
+	return cp, nil
 }
 
 // Use the same owner before and after reading the buffer. A foreground
@@ -326,10 +331,14 @@ func (e *Engine) captureSnapshot(activeCP *TurnCheckpoint, clean string) {
 	if info, err := os.Stat(clean); err == nil && !info.IsDir() {
 		snap.ExistedOnDisk = true
 	}
-	if doc != nil {
+	if doc != nil && !doc.BinaryFile {
 		snap.HadOpenBuffer = true
 		snap.WasModified = doc.Buffer.Modified()
 		snap.PreContent = doc.Buffer.String()
+		if snap.ExistedOnDisk && doc.Original != nil && (snap.WasModified || doc.Original.LineEnding() != "\n" || doc.Original.MixedLineEndings()) {
+			saved := doc.Original.Snapshot()
+			snap.diskBefore = &saved
+		}
 	} else if snap.ExistedOnDisk {
 		if data, err := os.ReadFile(clean); err == nil {
 			snap.PreContent = string(data)
@@ -346,7 +355,22 @@ func (e *Engine) captureSnapshot(activeCP *TurnCheckpoint, clean string) {
 	}
 	if activeCP != nil && activeCP.Files[clean] == nil {
 		tCopy := snap
+		if hasBaseline && e.aiEdited[clean] {
+			tCopy.priorReview = e.aiBaselines[clean]
+		}
 		activeCP.Files[clean] = &tCopy
+	}
+	e.mu.Unlock()
+}
+
+func (e *Engine) recordCheckpointSave(cp *TurnCheckpoint, path string, data []byte) {
+	if cp == nil {
+		return
+	}
+	sum := sha256.Sum256(data)
+	e.mu.Lock()
+	if snap := cp.Files[path]; snap != nil {
+		snap.savedHash = &sum
 	}
 	e.mu.Unlock()
 }
@@ -374,29 +398,42 @@ func (e *Engine) restoreFileSnapshot(snap *FileSnapshot) error {
 	doc, open := e.docs[clean]
 	e.mu.RUnlock()
 
+	diskText := snap.PreContent
+	if snap.diskBefore != nil {
+		var disk strings.Builder
+		if _, err := snap.diskBefore.WriteTo(&disk); err != nil {
+			return err
+		}
+		diskText = disk.String()
+	}
 	if snap.ExistedOnDisk {
 		if _, err := os.Stat(clean); errors.Is(err, os.ErrNotExist) {
 			// AI deleted this file on disk -> recreate parent dirs & file.
 			if err := os.MkdirAll(filepath.Dir(clean), 0o755); err != nil {
 				return fmt.Errorf("restore dir %s: %w", snap.RelPath, err)
 			}
-			if err := os.WriteFile(clean, []byte(snap.PreContent), 0o644); err != nil {
+			if err := os.WriteFile(clean, []byte(diskText), 0o644); err != nil {
 				return fmt.Errorf("restore file %s: %w", snap.RelPath, err)
 			}
-		} else if !open || !snap.WasModified {
-			// If AI saved changes to disk (or file wasn't open), restore disk file as well
-			// when the user didn't have unsaved buffer-only edits before AI ran.
-			if err := os.WriteFile(clean, []byte(snap.PreContent), 0o644); err != nil {
+		} else if !open || !snap.WasModified || snap.savedHash != nil {
+			if err := os.WriteFile(clean, []byte(diskText), 0o644); err != nil {
 				return fmt.Errorf("restore disk file %s: %w", snap.RelPath, err)
 			}
 		}
 	}
 
-	if open && doc != nil {
+	if open && doc != nil && !doc.BinaryFile {
+		// A save may have replaced the saved version beneath another
+		// turn's pending edit. Re-establish that version before the draft.
+		if snap.WasModified && snap.savedHash != nil && snap.diskBefore != nil {
+			doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: snap.diskBefore.String()})
+			doc.Buffer.MarkSaved()
+			doc.Original.Reset(diskText)
+		}
 		doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: snap.PreContent})
 		if !snap.WasModified {
 			if doc.Original != nil && doc.Original.String() != snap.PreContent && snap.ExistedOnDisk {
-				doc.Original.Reset(snap.PreContent)
+				doc.Original.Reset(diskText)
 			}
 			if doc.Original != nil && doc.Buffer.String() == doc.Original.String() {
 				doc.Buffer.MarkSaved()
@@ -404,7 +441,12 @@ func (e *Engine) restoreFileSnapshot(snap *FileSnapshot) error {
 		}
 		e.syncDocToLSP(doc)
 	}
-	e.clearAgentFileState(clean)
+	e.mu.RLock()
+	keepReview := snap.priorReview != nil && e.aiBaselines[clean] == snap.priorReview && e.aiEdited[clean]
+	e.mu.RUnlock()
+	if !keepReview {
+		e.clearAgentFileState(clean)
+	}
 	return nil
 }
 
@@ -446,6 +488,7 @@ func (e *Engine) RestoreToCheckpoint(checkpointID string) ([]string, error) {
 	// earliest pre-turn snapshot wins for any file touched across multiple turns.
 	merged := make(map[string]*FileSnapshot)
 	kept := make([]*TurnCheckpoint, 0, idx)
+	rewound := make(map[*TurnCheckpoint]bool)
 	for i := 0; i < len(e.checkpoints); i++ {
 		cp := e.checkpoints[i]
 		inScope := i >= idx && (targetSession == "" || cp.SessionID == targetSession)
@@ -455,6 +498,8 @@ func (e *Engine) RestoreToCheckpoint(checkpointID string) ([]string, error) {
 		}
 		if !inScope {
 			kept = append(kept, cp)
+		} else {
+			rewound[cp] = true
 		}
 	}
 	for i := len(e.checkpoints) - 1; i >= idx; i-- {
@@ -464,6 +509,11 @@ func (e *Engine) RestoreToCheckpoint(checkpointID string) ([]string, error) {
 		}
 		for abs, snap := range cp.Files {
 			sc := *snap
+			// The oldest buffer and the most recent save describe the
+			// two ends of a multi-turn rollback.
+			if later := merged[abs]; later != nil && later.savedHash != nil {
+				sc.savedHash = later.savedHash
+			}
 			merged[abs] = &sc
 		}
 	}
@@ -498,11 +548,19 @@ func (e *Engine) RestoreToCheckpoint(checkpointID string) ([]string, error) {
 		e.restoring[snap.claimPath] = true
 	}
 	defer func() { e.mu.Lock(); e.restoring = nil; e.mu.Unlock() }()
-	e.checkpoints = kept
 	e.mu.Unlock()
 
 	absList := make([]string, 0, len(merged))
-	for abs := range merged {
+	for abs, snap := range merged {
+		if snap.savedHash != nil {
+			data, err := os.ReadFile(abs)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				return nil, err
+			}
+			if err == nil && sha256.Sum256(data) != *snap.savedHash {
+				return nil, fmt.Errorf("%s 在保存后已变更，无法回退", snap.RelPath)
+			}
+		}
 		absList = append(absList, abs)
 	}
 	sort.Strings(absList)
@@ -518,6 +576,11 @@ func (e *Engine) RestoreToCheckpoint(checkpointID string) ([]string, error) {
 			continue
 		}
 		restored = append(restored, snap.RelPath)
+	}
+	if firstErr == nil {
+		e.mu.Lock()
+		e.checkpoints = slices.DeleteFunc(e.checkpoints, func(cp *TurnCheckpoint) bool { return rewound[cp] })
+		e.mu.Unlock()
 	}
 	e.notifyChange()
 	return restored, firstErr
