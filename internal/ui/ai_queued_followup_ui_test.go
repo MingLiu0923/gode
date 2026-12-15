@@ -60,7 +60,8 @@ func TestAIChatPendingFollowUpAddEditRecallRemoveAndStopRestore(t *testing.T) {
 	app := NewApp(eng, "MCP", filepath.Join(t.TempDir(), "settings.json"))
 	cleanupTestApp(t, app)
 	app.initAI()
-	app.ai.mgr = ai.NewManager(eng, ai.NewSessionStore(t.TempDir()), nil)
+	sessStore := ai.NewSessionStore(t.TempDir())
+	app.ai.mgr = ai.NewManager(eng, sessStore, nil)
 	bk := &runningFakeAIBackend{
 		id:      "fake-running",
 		started: make(chan struct{}),
@@ -159,4 +160,15 @@ func TestAIChatPendingFollowUpAddEditRecallRemoveAndStopRestore(t *testing.T) {
 	if !strings.Contains(app.ai.input, "停止后也不能丢掉这条补充") {
 		t.Fatalf("Stop should preserve unconsumed pending follow-up in composer; got input=%q", app.ai.input)
 	}
+	// Wait for the cancelled turn's defer to finish persisting to sessStore before t.TempDir() cleanup.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if !app.ai.mgr.IsRunning(sess.ID) {
+			if loaded, err := sessStore.Load(ws, sess.ID); err == nil && len(loaded.Messages) == 2 && loaded.Messages[1].Done {
+				return
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("stopped turn did not finish persisting before test exit")
 }

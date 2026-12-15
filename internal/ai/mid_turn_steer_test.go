@@ -114,7 +114,9 @@ func TestOpenAIMidTurnToolBoundarySteeringWithoutInterrupt(t *testing.T) {
 	for time.Now().Before(deadline) {
 		snap, running, queued, ok := mgr.SnapshotSession(sess.ID)
 		if ok && !running && len(queued) == 0 && len(snap.Messages) == 4 && snap.Messages[3].Done {
-			break
+			if loaded, err := store.Load(ws, sess.ID); err == nil && len(loaded.Messages) == 4 && loaded.Messages[3].Done {
+				break
+			}
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
@@ -257,7 +259,9 @@ done
 	for time.Now().Before(deadline) {
 		snap, running, _, ok := mgr.SnapshotSession(sess.ID)
 		if ok && !running && len(snap.Messages) == 6 && snap.Messages[5].Done {
-			break
+			if loaded, err := store.Load(ws, sess.ID); err == nil && len(loaded.Messages) == 6 && loaded.Messages[5].Done {
+				break
+			}
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
@@ -281,7 +285,8 @@ func TestManagerQueuedPromptRemovePopAndCancelTake(t *testing.T) {
 	defer close(block)
 	backend := &blockingTestBackend{id: "block", block: block}
 
-	mgr := NewManager(eng, NewSessionStore(t.TempDir()), nil)
+	store := NewSessionStore(t.TempDir())
+	mgr := NewManager(eng, store, nil)
 	mgr.RegisterBackend(backend)
 	sess := NewDraftSession(ws, "block", BackendOpenAICompat, "", ModeAgent, ApprovalReview)
 	mgr.PutSession(sess)
@@ -310,6 +315,18 @@ func TestManagerQueuedPromptRemovePopAndCancelTake(t *testing.T) {
 	if got := mgr.QueuedPrompts(sess.ID); len(got) != 0 {
 		t.Fatalf("expected empty queue after CancelAndTakeQueued, got %+v", got)
 	}
+	// Wait for the cancelled turn's defer to finish persisting to store before
+	// t.TempDir() cleanup removes the directory.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if !mgr.IsRunning(sess.ID) {
+			if loaded, err := store.Load(ws, sess.ID); err == nil && len(loaded.Messages) == 2 && loaded.Messages[1].Done {
+				return
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("cancelled turn did not finish persisting before test exit")
 }
 
 type blockingTestBackend struct {
