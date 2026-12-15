@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.7.14 (2026-12-15)
+
+### 中文
+
+- 从左上角的**工作区**菜单切换项目，保留已打开的文件。底部列出各仓库及当前分支，Git 可跟随当前编辑的文件，也可固定到指定仓库。各仓库的提交草稿、差异标签和撤销记录独立保存。
+- 每个对话都可以单独选择 **AI 范围**，包括全部项目、指定项目或当前文件所属项目。切换文件或 Git 仓库不会改变已经发出的命令审批请求。
+- **ACP 和 Claude Code 命令审批**会显示命令原文、工作目录及工作区外提示。可以拒绝或仅允许本次执行。后台对话有待审批命令时，点击通知即可返回对应对话。
+- 如果工具报错但没有发来审批请求，可以展开**命令记录**查看每次尝试，确认加入外部项目，或核对完整命令后在独立终端运行。「重新请求审批」会填入可编辑的草稿，发送前不会重试。
+- 通过对话里的 **AI 计划卡片**批准实施、提出修改意见或忽略计划。任务进度固定在输入框上方，聊天可以跟随新内容滚动，也可以在阅读历史消息后跳回底部。
+- 重启 Gode 后可继续**审阅 AI 改动或恢复对话检查点**。本地快照会去重、压缩并按容量和保留时间清理。文件在外部还原或删除后，审阅列表也会更新。
+
+### English
+
+- Switch projects from the **Workspace** menu without closing your files. The repository list shows each current branch. Git can follow the active editor or stay pinned to one repository. Commit drafts, diff tabs and undo history stay separate for each repository.
+- Set the **AI scope** for each conversation to all projects, a specific project or the project containing the active file. Switching files or Git repositories leaves pending command requests unchanged.
+- Review **ACP and Claude Code commands** with the original command, working directory and an indicator for targets outside the workspace. Deny the request or allow it once. A notification takes you to the conversation waiting for approval.
+- If a tool reports that approval is required but sends no request, open **Command history** to inspect each attempt. You can confirm adding an external project or review the full command before running it in a separate terminal. Requesting approval again prepares an editable draft and waits for you to send it.
+- Use **AI plan cards** in chat to approve implementation, request changes or dismiss a plan. A progress bar above the composer tracks active tasks. Follow new messages automatically or jump back to the latest reply after reading earlier messages.
+- Resume **AI edit reviews and restore turn checkpoints** after restarting Gode. Local snapshots are deduplicated, compressed and pruned by size and age. The review list updates when files are reverted or deleted outside Gode.
+
 ## v0.7.13 (2026-12-15)
 
 - feat(ai): show agent plans and delegation, and keep chat available during scheduled tasks (#5 by @MingLiu0923)
