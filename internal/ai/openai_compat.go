@@ -116,7 +116,8 @@ func (b *OpenAICompatBackend) RunTurn(ctx context.Context, req TurnRequest, emit
 		tools = nil
 	}
 
-	for step := 0; step < maxDirectAgentSteps; step++ {
+	maxSteps := maxDirectAgentSteps
+	for step := 0; step < maxSteps; step++ {
 		if ctx.Err() != nil {
 			emit(Event{Kind: EventDone, StopReason: "cancelled"})
 			return ctx.Err()
@@ -136,6 +137,22 @@ func (b *OpenAICompatBackend) RunTurn(ctx context.Context, req TurnRequest, emit
 			return errors.New("unexpected tool request in a text-only completion")
 		}
 		if len(res.toolCalls) == 0 {
+			if req.DrainSteer != nil {
+				if steered := req.DrainSteer(); len(steered) > 0 {
+					if res.text != "" {
+						messages = append(messages, chatMsg{Role: "assistant", Content: res.text})
+					}
+					text, atts := MergeQueuedPrompts(steered)
+					if text != "" {
+						emit(Event{Kind: EventUserInjected, Text: text, Attachments: atts})
+						messages = append(messages, buildOpenAIUserMessage(text, atts))
+						if maxSteps < maxDirectAgentSteps*2 {
+							maxSteps = min(maxDirectAgentSteps*2, step+maxDirectAgentSteps)
+						}
+						continue
+					}
+				}
+			}
 			reason := res.finishReason
 			if reason == "" {
 				reason = "stop"
@@ -200,11 +217,67 @@ func (b *OpenAICompatBackend) RunTurn(ctx context.Context, req TurnRequest, emit
 				Content:    out,
 			})
 		}
+
+		// Mid-turn steering: fold any user follow-ups submitted during tool
+		// execution straight into the live loop before the next model call.
+		if req.DrainSteer != nil {
+			if steered := req.DrainSteer(); len(steered) > 0 {
+				text, atts := MergeQueuedPrompts(steered)
+				if text != "" {
+					emit(Event{Kind: EventUserInjected, Text: text, Attachments: atts})
+					messages = append(messages, buildOpenAIUserMessage(text, atts))
+					if maxSteps < maxDirectAgentSteps*2 {
+						maxSteps = min(maxDirectAgentSteps*2, step+maxDirectAgentSteps)
+					}
+				}
+			}
+		}
 	}
 
 	emit(Event{Kind: EventError, Err: "已达到单轮最大工具调用步数上限 (24 步)"})
 	emit(Event{Kind: EventDone, StopReason: "max_steps"})
 	return nil
+}
+
+func buildOpenAIUserMessage(prompt string, attachments []ContextAttachment) chatMsg {
+	userReq := TurnRequest{
+		Prompt:       prompt,
+		Attachments:  attachments,
+		CLISessionID: "omit", // avoid duplicate prior_conversation block
+	}
+	if hasImageAttachments(attachments) {
+		userReq.Attachments = nil
+		for _, att := range attachments {
+			if att.Kind != "image" {
+				userReq.Attachments = append(userReq.Attachments, att)
+			}
+		}
+		promptText := buildPromptWithAttachments(userReq)
+		parts := []map[string]any{
+			{"type": "text", "text": promptText},
+		}
+		for _, att := range attachments {
+			if att.Kind != "image" {
+				continue
+			}
+			if mime, b64, err := LoadImageAttachmentBase64(att); err == nil && b64 != "" {
+				parts = append(parts, map[string]any{
+					"type": "image_url",
+					"image_url": map[string]string{
+						"url": fmt.Sprintf("data:%s;base64,%s", mime, b64),
+					},
+				})
+			}
+		}
+		return chatMsg{
+			Role:    "user",
+			Content: parts,
+		}
+	}
+	return chatMsg{
+		Role:    "user",
+		Content: buildPromptWithAttachments(userReq),
+	}
 }
 
 func (b *OpenAICompatBackend) buildInitialMessages(req TurnRequest) []chatMsg {
@@ -229,43 +302,7 @@ func (b *OpenAICompatBackend) buildInitialMessages(req TurnRequest) []chatMsg {
 		msgs = append(msgs, chatMsg{Role: role, Content: txt})
 	}
 	// Current user message with any attached @ context snippets and/or multimodal images.
-	userReq := req
-	userReq.History = nil
-	userReq.CLISessionID = "omit" // avoid duplicate prior_conversation block
-	if hasImageAttachments(req.Attachments) {
-		userReq.Attachments = nil
-		for _, att := range req.Attachments {
-			if att.Kind != "image" {
-				userReq.Attachments = append(userReq.Attachments, att)
-			}
-		}
-		promptText := buildPromptWithAttachments(userReq)
-		parts := []map[string]any{
-			{"type": "text", "text": promptText},
-		}
-		for _, att := range req.Attachments {
-			if att.Kind != "image" {
-				continue
-			}
-			if mime, b64, err := LoadImageAttachmentBase64(att); err == nil && b64 != "" {
-				parts = append(parts, map[string]any{
-					"type": "image_url",
-					"image_url": map[string]string{
-						"url": fmt.Sprintf("data:%s;base64,%s", mime, b64),
-					},
-				})
-			}
-		}
-		msgs = append(msgs, chatMsg{
-			Role:    "user",
-			Content: parts,
-		})
-	} else {
-		msgs = append(msgs, chatMsg{
-			Role:    "user",
-			Content: buildPromptWithAttachments(userReq),
-		})
-	}
+	msgs = append(msgs, buildOpenAIUserMessage(req.Prompt, req.Attachments))
 	return msgs
 }
 

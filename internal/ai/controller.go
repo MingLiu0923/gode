@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gode/internal/config"
@@ -19,20 +20,54 @@ type SessionRuntime struct {
 	Session         *Session
 	Running         bool
 	PendingApproval bool
-	queuedPrompts   []queuedPrompt
+	queuedPrompts   []QueuedPrompt
 	SuggestedPrompt string
 	followUps       *followUpJob
 	cancel          context.CancelFunc
 	thinkStart      time.Time
 }
 
-type queuedPrompt struct {
-	text        string
-	attachments []ContextAttachment
+var queuedPromptSeq atomic.Uint64
+
+func (rt *SessionRuntime) enqueue(text string, attachments []ContextAttachment) QueuedPrompt {
+	q := QueuedPrompt{
+		ID:          fmt.Sprintf("q-%d-%d", time.Now().UnixNano(), queuedPromptSeq.Add(1)),
+		Text:        text,
+		Attachments: slices.Clone(attachments),
+		QueuedAt:    time.Now(),
+	}
+	rt.queuedPrompts = append(rt.queuedPrompts, q)
+	return q
 }
 
-func (rt *SessionRuntime) enqueue(text string, attachments []ContextAttachment) {
-	rt.queuedPrompts = append(rt.queuedPrompts, queuedPrompt{text: text, attachments: slices.Clone(attachments)})
+// MergeQueuedPrompts folds one or more queued follow-up messages into a single
+// combined prompt + deduplicated attachment list in submission order.
+func MergeQueuedPrompts(items []QueuedPrompt) (string, []ContextAttachment) {
+	if len(items) == 0 {
+		return "", nil
+	}
+	if len(items) == 1 {
+		return strings.TrimSpace(items[0].Text), slices.Clone(items[0].Attachments)
+	}
+	var texts []string
+	var atts []ContextAttachment
+	seenAtt := make(map[string]bool)
+	for _, it := range items {
+		if s := strings.TrimSpace(it.Text); s != "" {
+			texts = append(texts, s)
+		}
+		for _, att := range it.Attachments {
+			if att.Kind != "image" && att.Path != "" {
+				key := fmt.Sprintf("%s:%s:%d:%d", att.Kind, att.Path, att.StartLine, att.EndLine)
+				if seenAtt[key] {
+					continue
+				}
+				seenAtt[key] = true
+			}
+			atts = append(atts, att)
+		}
+	}
+	return strings.Join(texts, "\n\n"), atts
 }
 
 // Manager coordinates multiple concurrent AI sessions, Pre-Turn Checkpoint
@@ -433,14 +468,21 @@ func (m *Manager) Close() {
 		rt.cancelFollowUps()
 	}
 	var acps []*ACPBackend
+	var claudes []*ClaudeCLIBackend
 	for _, b := range m.backends {
-		if ab, ok := b.(*ACPBackend); ok {
-			acps = append(acps, ab)
+		switch typed := b.(type) {
+		case *ACPBackend:
+			acps = append(acps, typed)
+		case *ClaudeCLIBackend:
+			claudes = append(claudes, typed)
 		}
 	}
 	m.mu.Unlock()
 	for _, ab := range acps {
 		ab.Close()
+	}
+	for _, cb := range claudes {
+		cb.Close()
 	}
 }
 
@@ -526,11 +568,26 @@ func (m *Manager) anyRunningLocked() bool {
 
 // Cancel stops the currently running turn in sessionID cleanly (sending SIGTERM to CLI process group).
 func (m *Manager) Cancel(sessionID string) {
+	_ = m.CancelAndTakeQueued(sessionID)
+}
+
+// CancelAndTakeQueued stops the currently running turn in sessionID and returns
+// any unconsumed queued follow-up prompts so the UI can restore them into the
+// composer draft rather than discarding user input.
+func (m *Manager) CancelAndTakeQueued(sessionID string) []QueuedPrompt {
 	m.mu.Lock()
 	rt := m.sessions[sessionID]
 	var cancel context.CancelFunc
+	var taken []QueuedPrompt
 	if rt != nil {
 		rt.cancelFollowUps()
+		if len(rt.queuedPrompts) > 0 {
+			taken = make([]QueuedPrompt, len(rt.queuedPrompts))
+			for i, q := range rt.queuedPrompts {
+				q.Attachments = slices.Clone(q.Attachments)
+				taken[i] = q
+			}
+		}
 		rt.queuedPrompts = nil
 		rt.SuggestedPrompt = ""
 		cancel = rt.cancel
@@ -543,9 +600,12 @@ func (m *Manager) Cancel(sessionID string) {
 		m.broker.Resolve(sessionID, DecisionDeny)
 		m.broker.ResolveQuestion(sessionID, "")
 	}
+	m.notify()
+	return taken
 }
 
-// QueueFollowUp appends a follow-up prompt to run automatically once the current turn finishes.
+// QueueFollowUp appends a follow-up prompt to be folded into the active
+// conversation without interrupting the running turn.
 func (m *Manager) QueueFollowUp(sessionID, prompt string, attachments ...ContextAttachment) bool {
 	prompt = strings.TrimSpace(prompt)
 	if prompt == "" {
@@ -561,6 +621,79 @@ func (m *Manager) QueueFollowUp(sessionID, prompt string, attachments ...Context
 	m.mu.Unlock()
 	m.notify()
 	return true
+}
+
+// QueuedPrompts returns a cloned snapshot of pending follow-up prompts waiting
+// to be folded into sessionID.
+func (m *Manager) QueuedPrompts(sessionID string) []QueuedPrompt {
+	if m == nil || sessionID == "" {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	rt := m.sessions[sessionID]
+	if rt == nil || len(rt.queuedPrompts) == 0 {
+		return nil
+	}
+	out := make([]QueuedPrompt, len(rt.queuedPrompts))
+	for i, q := range rt.queuedPrompts {
+		q.Attachments = slices.Clone(q.Attachments)
+		out[i] = q
+	}
+	return out
+}
+
+// RemoveQueuedFollowUp removes one pending queued prompt by ID before it is
+// consumed by the backend, returning the removed item so the UI can recall it
+// into the composer for editing.
+func (m *Manager) RemoveQueuedFollowUp(sessionID, queueID string) (QueuedPrompt, bool) {
+	if m == nil || sessionID == "" || queueID == "" {
+		return QueuedPrompt{}, false
+	}
+	m.mu.Lock()
+	rt := m.sessions[sessionID]
+	if rt == nil {
+		m.mu.Unlock()
+		return QueuedPrompt{}, false
+	}
+	idx := -1
+	for i, q := range rt.queuedPrompts {
+		if q.ID == queueID {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		m.mu.Unlock()
+		return QueuedPrompt{}, false
+	}
+	removed := rt.queuedPrompts[idx]
+	removed.Attachments = slices.Clone(removed.Attachments)
+	rt.queuedPrompts = slices.Delete(rt.queuedPrompts, idx, idx+1)
+	m.mu.Unlock()
+	m.notify()
+	return removed, true
+}
+
+// PopLastQueuedFollowUp removes and returns the most recently queued follow-up
+// prompt (supporting Up-arrow draft recall in an empty composer, like Claude Code).
+func (m *Manager) PopLastQueuedFollowUp(sessionID string) (QueuedPrompt, bool) {
+	if m == nil || sessionID == "" {
+		return QueuedPrompt{}, false
+	}
+	m.mu.Lock()
+	rt := m.sessions[sessionID]
+	if rt == nil || len(rt.queuedPrompts) == 0 {
+		m.mu.Unlock()
+		return QueuedPrompt{}, false
+	}
+	last := len(rt.queuedPrompts) - 1
+	removed := rt.queuedPrompts[last]
+	removed.Attachments = slices.Clone(removed.Attachments)
+	rt.queuedPrompts = rt.queuedPrompts[:last]
+	m.mu.Unlock()
+	m.notify()
+	return removed, true
 }
 
 // SendPrompt appends the user turn + streaming assistant placeholder to session,
@@ -707,6 +840,22 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 	}
 	if finished == nil {
 		req.interactiveAt = now
+		req.DrainSteer = func() []QueuedPrompt {
+			m.mu.Lock()
+			if !rt.Running || len(rt.queuedPrompts) == 0 {
+				m.mu.Unlock()
+				return nil
+			}
+			drained := make([]QueuedPrompt, len(rt.queuedPrompts))
+			for i, q := range rt.queuedPrompts {
+				q.Attachments = slices.Clone(q.Attachments)
+				drained[i] = q
+			}
+			rt.queuedPrompts = nil
+			m.mu.Unlock()
+			m.notify()
+			return drained
+		}
 	}
 	if env != nil {
 		req.schedulePermission = env.permission
@@ -739,6 +888,7 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 
 	go func() {
 		var turnErr error
+		curAsstIdx := asstIdx
 		defer cancel()
 		defer func() {
 			if ab, ok := backend.(*ACPBackend); ok && finished != nil {
@@ -747,18 +897,19 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 			if turnEngine != nil && checkpointID != "" {
 				turnEngine.EndCheckpointTurn(checkpointID)
 			}
-			var nextQueued queuedPrompt
+			var nextQueuedText string
+			var nextQueuedAttachments []ContextAttachment
 			m.mu.Lock()
 			if checkpointID != "" && m.scheduledCheckpoint == checkpointID {
 				m.scheduledCheckpoint = ""
 			}
-			if asstIdx < len(session.Messages) {
-				session.Messages[asstIdx].Done = true
-				if finished == nil && turnErr == nil && ctx.Err() == nil && session.Messages[asstIdx].Error == "" {
-					session.Messages[asstIdx].captureScheduleProposal(req, backendID)
+			if curAsstIdx < len(session.Messages) {
+				session.Messages[curAsstIdx].Done = true
+				if finished == nil && turnErr == nil && ctx.Err() == nil && session.Messages[curAsstIdx].Error == "" {
+					session.Messages[curAsstIdx].captureScheduleProposal(req, backendID)
 				}
-				for bi := range session.Messages[asstIdx].Blocks {
-					if tb := session.Messages[asstIdx].Blocks[bi].Tool; tb != nil {
+				for bi := range session.Messages[curAsstIdx].Blocks {
+					if tb := session.Messages[curAsstIdx].Blocks[bi].Tool; tb != nil {
 						tb.Running = false
 					}
 				}
@@ -768,18 +919,17 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 			rt.cancel = nil
 			stillPresent := m.sessions[session.ID] == rt
 			if stillPresent && len(rt.queuedPrompts) > 0 && ctx.Err() == nil {
-				nextQueued = rt.queuedPrompts[0]
-				rt.queuedPrompts[0] = queuedPrompt{}
-				rt.queuedPrompts = rt.queuedPrompts[1:]
+				nextQueuedText, nextQueuedAttachments = MergeQueuedPrompts(rt.queuedPrompts)
+				rt.queuedPrompts = nil
 			} else if stillPresent && finished == nil && ctx.Err() == nil && turnErr == nil &&
-				m.lastCfg.GenerateFollowUps && asstIdx == len(session.Messages)-1 && session.Messages[asstIdx].Error == "" {
-				m.startFollowUpsLocked(rt, backend, req.Model, prompt, session.Messages[asstIdx].PlainText())
+				m.lastCfg.GenerateFollowUps && curAsstIdx == len(session.Messages)-1 && session.Messages[curAsstIdx].Error == "" {
+				m.startFollowUpsLocked(rt, backend, req.Model, prompt, session.Messages[curAsstIdx].PlainText())
 			}
 			finalSnap := cloneSession(session)
 			if ctx.Err() != nil {
 				turnErr = ctx.Err()
-			} else if finished != nil && turnErr == nil && asstIdx < len(finalSnap.Messages) && finalSnap.Messages[asstIdx].Error != "" {
-				turnErr = errors.New(finalSnap.Messages[asstIdx].Error)
+			} else if finished != nil && turnErr == nil && curAsstIdx < len(finalSnap.Messages) && finalSnap.Messages[curAsstIdx].Error != "" {
+				turnErr = errors.New(finalSnap.Messages[curAsstIdx].Error)
 			}
 			m.mu.Unlock()
 
@@ -793,8 +943,8 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 			}
 			m.notify()
 
-			if nextQueued.text != "" {
-				_ = m.SendPrompt(session, backendID, nextQueued.text, nextQueued.attachments, false)
+			if nextQueuedText != "" {
+				_ = m.SendPrompt(session, backendID, nextQueuedText, nextQueuedAttachments, false)
 			}
 		}()
 
@@ -809,7 +959,7 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 			turnErr = scheduleErrorf("AI backend %q was not found", "未找到 AI 后端 %q", backendID)
 		default:
 			turnErr = backend.RunTurn(ctx, req, func(ev Event) {
-				m.applyEvent(rt, asstIdx, ev, turnEngine)
+				curAsstIdx = m.applyEvent(rt, curAsstIdx, ev, turnEngine)
 				if ev.Kind == EventDone && (ev.StopReason == "cancelled" || ev.StopReason == "canceled") {
 					cancel()
 				}
@@ -817,8 +967,8 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 		}
 		if turnErr != nil && ctx.Err() == nil {
 			m.mu.Lock()
-			if asstIdx < len(session.Messages) && session.Messages[asstIdx].Error == "" {
-				session.Messages[asstIdx].Error = turnErr.Error()
+			if curAsstIdx < len(session.Messages) && session.Messages[curAsstIdx].Error == "" {
+				session.Messages[curAsstIdx].Error = turnErr.Error()
 			}
 			m.mu.Unlock()
 		}
@@ -827,12 +977,12 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 	return nil
 }
 
-func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngine *engine.Engine) {
+func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngine *engine.Engine) int {
 	m.mu.Lock()
 	s := rt.Session
 	if s == nil || asstIdx >= len(s.Messages) {
 		m.mu.Unlock()
-		return
+		return asstIdx
 	}
 	msg := &s.Messages[asstIdx]
 
@@ -940,6 +1090,36 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 	case EventPromptSuggestion:
 		rt.SuggestedPrompt = strings.TrimSpace(ev.Text)
 
+	case EventUserInjected:
+		// Mid-turn steering message absorbed without interrupting the running turn:
+		// close out the current assistant segment cleanly, insert the user bubble
+		// in exact chronological order, and open a fresh continuing assistant bubble.
+		rt.thinkStart = time.Time{}
+		msg.Done = true
+		for bi := range msg.Blocks {
+			if tb := msg.Blocks[bi].Tool; tb != nil {
+				tb.Running = false
+			}
+		}
+		now := time.Now()
+		seq := queuedPromptSeq.Add(1)
+		s.Messages = append(s.Messages,
+			Message{
+				ID:          fmt.Sprintf("u-steer-%d-%d", now.UnixNano(), seq),
+				Role:        "user",
+				Text:        strings.TrimSpace(ev.Text),
+				Attachments: slices.Clone(ev.Attachments),
+				Done:        true,
+				CreatedAt:   now,
+			},
+			Message{
+				ID:        fmt.Sprintf("a-steer-%d-%d", now.UnixNano(), seq),
+				Role:      "assistant",
+				CreatedAt: now,
+			},
+		)
+		asstIdx = len(s.Messages) - 1
+
 	case EventError:
 		msg.Error = ev.Err
 
@@ -950,6 +1130,7 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 	m.mu.Unlock()
 
 	m.notify()
+	return asstIdx
 }
 
 // SnapshotSession returns a deep, race-free snapshot of sessionID plus its live
@@ -964,7 +1145,7 @@ func (m *Manager) SnapshotSession(sessionID string) (Session, bool, []string, bo
 	cp := cloneSession(rt.Session)
 	var queued []string
 	for _, turn := range rt.queuedPrompts {
-		queued = append(queued, turn.text)
+		queued = append(queued, turn.Text)
 	}
 	return cp, rt.Running, queued, true
 }
@@ -1118,14 +1299,21 @@ func (m *Manager) DeleteSession(workspaceRoot, sessionID string) error {
 	m.mu.Lock()
 	delete(m.sessions, sessionID)
 	var acps []*ACPBackend
+	var claudes []*ClaudeCLIBackend
 	for _, b := range m.backends {
-		if ab, ok := b.(*ACPBackend); ok {
-			acps = append(acps, ab)
+		switch typed := b.(type) {
+		case *ACPBackend:
+			acps = append(acps, typed)
+		case *ClaudeCLIBackend:
+			claudes = append(claudes, typed)
 		}
 	}
 	m.mu.Unlock()
 	for _, ab := range acps {
 		ab.CloseSession(sessionID)
+	}
+	for _, cb := range claudes {
+		cb.CloseSession(sessionID)
 	}
 	err := m.store.Delete(workspaceRoot, sessionID)
 	m.notify()

@@ -1129,7 +1129,8 @@ func (a *App) sendRawAIPrompt(sess *ai.Session, prompt string) {
 			a.ai.input = ""
 			a.ai.lastObservedInput = ""
 			a.ai.attachments = nil
-			a.statusMsg = a.tr("已加入 AI 排队补充提示", "Queued follow-up prompt")
+			a.ai.popover = ""
+			a.statusMsg = a.tr("已加入当前对话，将在合适节点自动衔接（未打断执行）", "Added to conversation; will fold in without interrupting")
 		}
 		return
 	}
@@ -2013,10 +2014,11 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 		return
 	}
 	a.ensureActiveAISession()
-	sess, running, queued, ok := a.ai.mgr.SnapshotSession(a.ai.activeID)
+	sess, running, _, ok := a.ai.mgr.SnapshotSession(a.ai.activeID)
 	if !ok {
 		return
 	}
+	queuedItems := a.ai.mgr.QueuedPrompts(sess.ID)
 	pending := a.ai.mgr.PendingApproval(sess.ID)
 	pendingQ := a.ai.mgr.PendingQuestion(sess.ID)
 	backend := a.ai.mgr.Backend(sess.BackendID)
@@ -2089,13 +2091,10 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 				a.aiReviewTray(c, p, reviews)
 			}
 
-			// 7. Queued Follow-Up indicator (while running)
-			if len(queued) > 0 {
-				ui.Row(c.Key("ai-queued-bar")).FillWidth().Padding(5, 10).Gap(6).AlignItems(ui.Center).
-					Background(p.AIViolet.Alpha(0.10)).BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
-					ui.Textf(c, a.tr("已排队补充 (%d)：%s", "Queued (%d): %s"), len(queued), queued[0]).
-						FontSize(11).TextColor(p.AIViolet).Grow(1).SingleLine().Ellipsis("…")
-				})
+			// 7. Pending Follow-Up Stack (Claude Code style: add without interrupting,
+			//    inspect every pending message, edit/recall with ↑ or button, or remove)
+			if len(queuedItems) > 0 {
+				a.aiQueuedPromptsStrip(c, p, sess.ID, queuedItems)
 			}
 
 			// 8. Auto-suggested Delve Paused Debug Context chip (Gode signature!)
@@ -3190,6 +3189,113 @@ func (a *App) aiPlanStepsBar(c *ui.Context, p theme.Palette, steps []ai.PlanStep
 	})
 }
 
+func (a *App) restoreQueuedPromptToComposer(q ai.QueuedPrompt) {
+	if strings.TrimSpace(q.Text) != "" {
+		if strings.TrimSpace(a.ai.input) == "" {
+			a.ai.input = q.Text
+		} else {
+			a.ai.input = q.Text + "\n" + a.ai.input
+		}
+		a.ai.lastObservedInput = a.ai.input
+	}
+	for _, att := range q.Attachments {
+		a.addAIAttachment(att)
+	}
+}
+
+func (a *App) recallQueuedAIPrompt(c *ui.Context, sessionID, queueID string) {
+	if a.ai.mgr == nil {
+		return
+	}
+	if removed, ok := a.ai.mgr.RemoveQueuedFollowUp(sessionID, queueID); ok {
+		a.restoreQueuedPromptToComposer(removed)
+		a.ai.focusComposerEnd = true
+		a.ai.composer.Focus(c)
+		a.statusMsg = a.tr("已将待加入消息撤回至输入框", "Recalled pending message to composer")
+	}
+}
+
+func (a *App) stopAITurnPreservingQueue(sessionID string) {
+	if a.ai.mgr == nil {
+		return
+	}
+	taken := a.ai.mgr.CancelAndTakeQueued(sessionID)
+	if len(taken) > 0 {
+		mergedText, mergedAtts := ai.MergeQueuedPrompts(taken)
+		a.restoreQueuedPromptToComposer(ai.QueuedPrompt{
+			Text:        mergedText,
+			Attachments: mergedAtts,
+		})
+		a.ai.focusComposerEnd = true
+		a.statusMsg = a.tr("已停止当前 AI 任务，未发送的补充已保留到输入框", "Stopped AI task and restored pending follow-ups to composer")
+		return
+	}
+	a.statusMsg = a.tr("已停止当前 AI 任务", "Stopped AI task")
+}
+
+func (a *App) aiQueuedPromptsStrip(c *ui.Context, p theme.Palette, sessionID string, items []ai.QueuedPrompt) {
+	ui.Column(c.Key("ai-queued-bar")).FillWidth().Shrink(0).Padding(6, 10).Gap(4).
+		Background(p.AIViolet.Alpha(0.08)).BorderWidth(1, 0, 0, 0).BorderColor(p.AIViolet.Alpha(0.28)).Children(func() {
+		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Box(c).Width(6).Height(6).Radius(3).Background(p.AIViolet).Shrink(0)
+			ui.Textf(c, a.tr("待加入对话 (%d)", "Pending follow-up (%d)"), len(items)).
+				FontSize(10.5).Bold().TextColor(p.AIViolet).Grow(1).MinWidth(0).SingleLine()
+			ui.Text(c, a.tr("不打断执行 · ↑ 撤回编辑", "Won't interrupt · ↑ to edit")).
+				FontSize(9.5).TextColor(p.TextDim).SingleLine()
+		})
+		for idx, item := range items {
+			q := item
+			summary := strings.TrimSpace(q.Text)
+			if nl := strings.IndexByte(summary, '\n'); nl >= 0 {
+				summary = strings.TrimSpace(summary[:nl]) + "…"
+			}
+			ui.Row(c.Key("ai-queued-item-"+q.ID)).FillWidth().Padding(4, 6).Gap(5).AlignItems(ui.Center).
+				Radius(5).Background(p.CardBg.Alpha(0.75)).BorderWidth(1).BorderColor(p.Border).Tooltip(q.Text).Children(func() {
+				if len(items) > 1 {
+					ui.Row(c).Height(16).Padding(0, 4).Center().Radius(3).Background(p.AIViolet.Alpha(0.14)).Shrink(0).Children(func() {
+						ui.Textf(c, "#%d", idx+1).FontSize(9.5).Bold().TextColor(p.AIViolet).SingleLine()
+					})
+				}
+				ui.Text(c, summary).FontSize(11).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				if len(q.Attachments) > 0 {
+					ui.Row(c).Height(16).Padding(0, 5).Center().Radius(3).Background(p.AIViolet.Alpha(0.12)).Shrink(0).Children(func() {
+						ui.Textf(c, "@%d", len(q.Attachments)).FontSize(9.5).TextColor(p.AIViolet).SingleLine()
+					})
+				}
+				editBtn := ui.Row(c.Key("ai-q-edit-" + q.ID)).Width(20).Height(20).Center().Radius(4).Shrink(0).
+					Cursor(ui.CursorPointer).Role(ui.RoleButton).
+					Label(a.tr("撤回编辑", "Edit pending message")).
+					Tooltip(a.tr("撤回至输入框继续编辑", "Recall to composer for editing"))
+				if editBtn.Hovered() {
+					editBtn.Background(p.Hover)
+				}
+				editBtn.Children(func() {
+					theme.DrawIcon(c, theme.IconRename, 10, p.TextMuted)
+				})
+				if editBtn.Clicked() {
+					a.recallQueuedAIPrompt(c, sessionID, q.ID)
+				}
+
+				rmBtn := ui.Row(c.Key("ai-q-rm-" + q.ID)).Width(20).Height(20).Center().Radius(4).Shrink(0).
+					Cursor(ui.CursorPointer).Role(ui.RoleButton).
+					Label(a.tr("移除待发消息", "Remove pending message")).
+					Tooltip(a.tr("取消此条待加入消息", "Remove pending follow-up"))
+				if rmBtn.Hovered() {
+					rmBtn.Background(p.Error.Alpha(0.16))
+				}
+				rmBtn.Children(func() {
+					theme.DrawIcon(c, theme.IconClose, 9.5, p.TextMuted)
+				})
+				if rmBtn.Clicked() {
+					if _, ok := a.ai.mgr.RemoveQueuedFollowUp(sessionID, q.ID); ok {
+						a.statusMsg = a.tr("已取消待加入消息", "Removed pending follow-up")
+					}
+				}
+			})
+		}
+	})
+}
+
 func (a *App) aiFollowUpBar(c *ui.Context, p theme.Palette, sess ai.Session, suggestions []ai.FollowUpSuggestion, pending bool) {
 	ui.Row(c.Key("ai-followup-bar")).FillWidth().Padding(5, 8, 2, 8).Gap(4).Wrap().AlignItems(ui.Center).Children(func() {
 		if pending {
@@ -3319,7 +3425,7 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 			ui.Box(c).FillWidth().Height(composerH).Children(func() {
 				ph := a.tr("输入任务，Enter 发送，⇧↵ 换行，`/` 命令，`@` 上下文…", "Type a task (Enter to send, ⇧↵ newline, / commands, @ context)…")
 				if running {
-					ph = a.tr("运行中，输入后按 Enter 加入排队补充（⇧↵ 换行）…", "Running—type a follow-up and press Enter to queue (⇧↵ newline)…")
+					ph = a.tr("执行中，继续输入按 Enter 直接加入对话（不打断，↑ 撤回待发）…", "Running—press Enter to add without interrupting (↑ edits last pending)…")
 				} else if !hasPending && len(suggestions) > 0 {
 					ph = fmt.Sprintf(a.tr("💡 %s  (Tab 填入)", "💡 %s  (Tab to fill)"), suggestions[0].Prompt)
 				}
@@ -3343,6 +3449,17 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 							return false
 						}
 						cur := k.Text()
+						// Up arrow in an empty composer recalls the latest pending follow-up
+						// into the composer for editing (matching Claude Code TUI).
+						if k.Mods == 0 && k.Key == ui.KeyUp && running && a.ai.popover == "" &&
+							strings.TrimSpace(cur) == "" && a.ai.mgr != nil {
+							if popped, ok := a.ai.mgr.PopLastQueuedFollowUp(sess.ID); ok {
+								a.restoreQueuedPromptToComposer(popped)
+								k.SetText(a.ai.input)
+								a.ai.focusComposerEnd = true
+								return true
+							}
+						}
 						// Slash command palette navigation & execution.
 						if a.ai.popover == "slash" && (k.Mods == 0 || (k.Mods == ui.Cmd && k.Key == ui.KeyEnter)) {
 							allCmds := a.refreshAISlashCommands()
@@ -3678,13 +3795,16 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 					})
 				} else if running {
 					if a.ai.filePick == nil && (strings.TrimSpace(a.ai.input) != "" || len(a.ai.attachments) > 0) {
-						qBtn := ui.Row(c.Key("ai-queue-btn")).Height(22).Padding(0, 8).Center().Shrink(0).
-							Radius(5).Background(p.AIViolet.Alpha(0.16)).Cursor(ui.CursorPointer)
+						qBtn := ui.Row(c.Key("ai-queue-btn")).Width(24).Height(24).Center().Shrink(0).
+							Radius(12).Background(p.AIViolet).Cursor(ui.CursorPointer).
+							Role(ui.RoleButton).
+							Label(a.tr("加入对话", "Add to conversation")).
+							Tooltip(a.tr("直接加入当前对话，不打断执行 (Enter)", "Add to conversation without interrupting (Enter)"))
 						if qBtn.Hovered() {
-							qBtn.Background(p.AIViolet.Alpha(0.28))
+							qBtn.Background(p.AIViolet.Alpha(0.86))
 						}
 						qBtn.Children(func() {
-							ui.Text(c, a.tr("排队", "Queue")).FontSize(10.5).Bold().TextColor(p.AIViolet).SingleLine()
+							theme.DrawIcon(c, theme.IconSend, 13.5, p.OnAccent)
 						})
 						if qBtn.Clicked() {
 							a.submitAIComposer()
@@ -3700,8 +3820,7 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 						ui.Text(c, a.tr("停止", "Stop")).FontSize(10.5).Bold().TextColor(p.Error).SingleLine()
 					})
 					if stopBtn.Clicked() {
-						a.ai.mgr.Cancel(sess.ID)
-						a.statusMsg = a.tr("已停止当前 AI 任务", "Stopped AI task")
+						a.stopAITurnPreservingQueue(sess.ID)
 					}
 				} else {
 					if (voice.Supported || a.ai.voiceRunner != nil) && wincIconBtn(c, p, "ai-voice", theme.IconMicrophone, 26, false, false, a.tr("语音输入", "Voice input")) {

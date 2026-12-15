@@ -367,7 +367,9 @@ func (r *Repo) Worktrees(ctx context.Context) []WorktreeInfo {
 }
 
 func quickWorktreeStats(ctx context.Context, wtPath string) (dirty, ahead, behind int) {
-	cmd := exec.CommandContext(ctx, "git", "-C", wtPath, "status", "--porcelain=v2", "--branch")
+	cmd := exec.CommandContext(ctx, "git", "-C", wtPath, "--no-optional-locks", "status", "--porcelain=v2", "--branch")
+	cmd.Env = withEnvKV(os.Environ(), "GIT_OPTIONAL_LOCKS", "0")
+	configureGitCmdCancel(cmd, false)
 	var stdout bytes.Buffer
 	cmd.Stdout = &stdout
 	if err := cmd.Run(); err != nil {

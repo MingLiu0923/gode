@@ -189,3 +189,139 @@ func TestIndexWriteRetriesTransientIndexLock(t *testing.T) {
 		t.Fatalf("unexpected file content after discard: %q", string(data))
 	}
 }
+
+func TestQuickWorktreeStatsLeavesNoIndexLock(t *testing.T) {
+	dir, repo := initLockTestRepo(t)
+	ctx := context.Background()
+
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.StageAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Commit(ctx, "initial", false); err != nil {
+		t.Fatal(err)
+	}
+
+	wtPath := filepath.Join(t.TempDir(), "wt-dev")
+	if err := repo.CreateWorktree(ctx, wtPath, "wt-dev", ""); err != nil {
+		t.Fatalf("CreateWorktree: %v", err)
+	}
+	// Modify file mtimes so git status would normally try to refresh index stat cache
+	// unless --no-optional-locks / GIT_OPTIONAL_LOCKS=0 is passed.
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(filepath.Join(dir, "a.txt"), future, future)
+	_ = os.Chtimes(filepath.Join(wtPath, "a.txt"), future, future)
+
+	wts := repo.Worktrees(ctx)
+	if len(wts) != 2 {
+		t.Fatalf("expected 2 worktrees, got %d", len(wts))
+	}
+
+	mainLock, err := repo.IndexLockPath(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(mainLock); !os.IsNotExist(err) {
+		t.Fatalf("unexpected main index.lock left after Worktrees(): %v", err)
+	}
+	wtRepo := NewRepo(wtPath)
+	wtLock, err := wtRepo.IndexLockPath(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(wtLock); !os.IsNotExist(err) {
+		t.Fatalf("unexpected worktree index.lock left after Worktrees(): %v", err)
+	}
+
+	if err := os.WriteFile(filepath.Join(wtPath, "a.txt"), []byte("modified\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dirty, _, _ := quickWorktreeStats(ctx, wtPath)
+	if dirty != 1 {
+		t.Fatalf("quickWorktreeStats dirty = %d, want 1", dirty)
+	}
+}
+
+func TestRepoStateDetectsAndRemovesIndexLockInMainAndWorktree(t *testing.T) {
+	dir, repo := initLockTestRepo(t)
+	ctx := context.Background()
+
+	if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.StageAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Commit(ctx, "initial", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.run(ctx, "branch", "develop"); err != nil {
+		t.Fatal(err)
+	}
+
+	wtPath := filepath.Join(t.TempDir(), "wt-linked")
+	if err := repo.CreateWorktree(ctx, wtPath, "wt-linked", ""); err != nil {
+		t.Fatalf("CreateWorktree: %v", err)
+	}
+
+	checkRepo := func(name string, r *Repo, checkoutTarget string) {
+		t.Helper()
+		lockPath, err := r.IndexLockPath(ctx)
+		if err != nil {
+			t.Fatalf("%s IndexLockPath: %v", name, err)
+		}
+		if st := r.RepoState(ctx); st.IndexLocked {
+			t.Fatalf("%s expected clean IndexLocked=false initially", name)
+		}
+
+		// Simulate a 0-byte orphaned index.lock file.
+		if err := os.WriteFile(lockPath, nil, 0o644); err != nil {
+			t.Fatalf("%s write stale lock: %v", name, err)
+		}
+
+		st := r.RepoState(ctx)
+		if !st.IndexLocked || st.IndexLockPath != lockPath || st.IndexLockModTime.IsZero() {
+			t.Fatalf("%s RepoState did not report stale lock: %+v (want path %s)", name, st, lockPath)
+		}
+		if st.InProgress() {
+			t.Fatalf("%s stale index.lock should not set InProgress()=true", name)
+		}
+
+		if checkoutTarget != "" {
+			shortCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+			defer cancel()
+			err := r.Checkout(shortCtx, checkoutTarget)
+			if err == nil {
+				t.Fatalf("%s expected checkout to fail while index.lock exists", name)
+			}
+			if !IsIndexLockError(err) {
+				t.Fatalf("%s expected IsIndexLockError(err)=true, got: %v", name, err)
+			}
+		}
+
+		if err := r.RemoveIndexLock(ctx); err != nil {
+			t.Fatalf("%s RemoveIndexLock: %v", name, err)
+		}
+		// Idempotent when already removed.
+		if err := r.RemoveIndexLock(ctx); err != nil {
+			t.Fatalf("%s second RemoveIndexLock: %v", name, err)
+		}
+		if st := r.RepoState(ctx); st.IndexLocked {
+			t.Fatalf("%s expected IndexLocked=false after removal", name)
+		}
+
+		if checkoutTarget != "" {
+			if err := r.Checkout(ctx, checkoutTarget); err != nil {
+				t.Fatalf("%s checkout after RemoveIndexLock failed: %v", name, err)
+			}
+		}
+	}
+
+	checkRepo("linked-worktree", NewRepo(wtPath), "")
+	if err := repo.RemoveWorktree(ctx, wtPath, true); err != nil {
+		t.Fatalf("RemoveWorktree: %v", err)
+	}
+	checkRepo("main-repo", repo, "develop")
+}

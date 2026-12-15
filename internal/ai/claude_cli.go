@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -84,11 +85,12 @@ func resolveClaudeBinary(customPath string) string {
 // `claude` CLI process using `-p --output-format stream-json` with Gode's
 // multi-root MCP server injected via `--mcp-config`.
 type ClaudeCLIBackend struct {
-	BinaryPath     string // optional override; auto-detected when empty
-	GodeBinaryPath string // optional override for `gode --mcp`; defaults to os.Executable()
-	GatewayURL     string // live local HTTP MCP gateway URL (e.g. "http://127.0.0.1:64345/mcp")
-	InternalToken  string // in-memory shared secret authenticating built-in sidebar callers
-	DefaultModel   string // optional model alias/ID override
+	BinaryPath       string // optional override; auto-detected when empty
+	GodeBinaryPath   string // optional override for `gode --mcp`; defaults to os.Executable()
+	GatewayURL       string // live local HTTP MCP gateway URL (e.g. "http://127.0.0.1:64345/mcp")
+	InternalToken    string // in-memory shared secret authenticating built-in sidebar callers
+	DefaultModel     string // optional model alias/ID override
+	PersistentStream bool   // force persistent bidirectional stream-json sessions (useful in tests)
 
 	mu                  sync.Mutex
 	cachedModels        []ModelOption
@@ -96,6 +98,213 @@ type ClaudeCLIBackend struct {
 	cachedSlashCommands []string
 	probed              bool
 	probeErr            string
+	procs               map[string]*claudeSessionProc
+}
+
+type syncBytesBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBytesBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.buf.Len() >= 64*1024 {
+		return len(p), nil
+	}
+	return b.buf.Write(p)
+}
+
+func (b *syncBytesBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type claudeSessionProc struct {
+	cmd        *exec.Cmd
+	stdin      io.WriteCloser
+	linesCh    chan string
+	stopCh     chan struct{}
+	doneCh     chan struct{}
+	stderr     *syncBytesBuffer
+	mcpCfgPath string
+	configSig  string
+
+	writeMu   sync.Mutex
+	closeOnce sync.Once
+
+	mu        sync.Mutex
+	cliSessID string
+	scanErr   error
+	waitErr   error
+}
+
+func (p *claudeSessionProc) isDone() bool {
+	select {
+	case <-p.doneCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *claudeSessionProc) setCLISessionID(id string) {
+	if id == "" {
+		return
+	}
+	p.mu.Lock()
+	p.cliSessID = id
+	p.mu.Unlock()
+}
+
+func (p *claudeSessionProc) getCLISessionID() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.cliSessID
+}
+
+func (p *claudeSessionProc) writeLine(line string) error {
+	p.writeMu.Lock()
+	defer p.writeMu.Unlock()
+	_, err := io.WriteString(p.stdin, line)
+	return err
+}
+
+func (p *claudeSessionProc) drainIdleLines() {
+	for {
+		select {
+		case _, ok := <-p.linesCh:
+			if !ok {
+				return
+			}
+		default:
+			return
+		}
+	}
+}
+
+func (p *claudeSessionProc) close() {
+	p.closeOnce.Do(func() {
+		close(p.stopCh)
+		if p.stdin != nil {
+			_ = p.stdin.Close()
+		}
+		if p.cmd != nil {
+			killChildProcGroup(p.cmd)
+		}
+		select {
+		case <-p.doneCh:
+		case <-time.After(1500 * time.Millisecond):
+		}
+		if p.mcpCfgPath != "" {
+			_ = os.Remove(p.mcpCfgPath)
+		}
+	})
+}
+
+// CloseSession terminates any persistent Claude CLI subprocess bound to sessionID.
+func (b *ClaudeCLIBackend) CloseSession(sessionID string) {
+	if b == nil || sessionID == "" {
+		return
+	}
+	b.mu.Lock()
+	proc := b.procs[sessionID]
+	delete(b.procs, sessionID)
+	b.mu.Unlock()
+	if proc != nil {
+		proc.close()
+	}
+}
+
+// Close terminates all active persistent Claude CLI subprocesses managed by b.
+func (b *ClaudeCLIBackend) Close() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	procs := b.procs
+	b.procs = nil
+	b.mu.Unlock()
+	for _, proc := range procs {
+		if proc != nil {
+			proc.close()
+		}
+	}
+}
+
+func (b *ClaudeCLIBackend) dropSessionProc(sessionID string, proc *claudeSessionProc) {
+	b.mu.Lock()
+	if b.procs != nil && b.procs[sessionID] == proc {
+		delete(b.procs, sessionID)
+	}
+	b.mu.Unlock()
+	if proc != nil {
+		proc.close()
+	}
+}
+
+func (b *ClaudeCLIBackend) usePersistentStream(req TurnRequest) bool {
+	if req.schedulePermission != "" || req.DisableTools || strings.TrimSpace(req.SessionID) == "" {
+		return false
+	}
+	if b.PersistentStream || strings.TrimSpace(b.BinaryPath) == "" {
+		return true
+	}
+	b.mu.Lock()
+	ok := b.probed && b.probeErr == ""
+	b.mu.Unlock()
+	return ok
+}
+
+func buildClaudePersistentArgs(req TurnRequest, mcpConfigPath, defaultModel string) []string {
+	args := BuildClaudeArgs(req, mcpConfigPath, defaultModel)
+	hasInputFormat := false
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--input-format" && args[i+1] == "stream-json" {
+			hasInputFormat = true
+			break
+		}
+	}
+	if !hasInputFormat {
+		args = append(args, "--input-format", "stream-json")
+	}
+	return args
+}
+
+func claudePersistentConfigSig(bin string, req TurnRequest, defaultModel, gwURL, gwTok string) string {
+	var sb strings.Builder
+	sb.WriteString(bin)
+	sb.WriteByte('|')
+	sb.WriteString(req.PrimaryRoot)
+	sb.WriteByte('|')
+	for _, r := range req.WorkspaceRoots {
+		sb.WriteString(r.Name)
+		sb.WriteByte('=')
+		sb.WriteString(r.Dir)
+		sb.WriteByte(',')
+	}
+	sb.WriteByte('|')
+	sb.WriteString(req.ScopeRoot)
+	sb.WriteByte('|')
+	sb.WriteString(string(req.Mode))
+	sb.WriteByte('|')
+	sb.WriteString(string(req.Approval))
+	sb.WriteByte('|')
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		model = strings.TrimSpace(defaultModel)
+	}
+	sb.WriteString(model)
+	sb.WriteByte('|')
+	sb.WriteString(strings.TrimSpace(req.Effort))
+	sb.WriteByte('|')
+	sb.WriteString(strings.TrimSpace(req.ServiceTier))
+	sb.WriteByte('|')
+	sb.WriteString(gwURL)
+	sb.WriteByte('|')
+	sb.WriteString(gwTok)
+	return sb.String()
 }
 
 func (b *ClaudeCLIBackend) ID() string        { return "claude_cli" }
@@ -604,7 +813,9 @@ func buildClaudeStreamJSONUserInput(req TurnRequest) string {
 		"text": buildPromptWithAttachments(textReq),
 	})
 	raw, _ := json.Marshal(map[string]any{
-		"type": "user",
+		"type":               "user",
+		"parent_tool_use_id": nil,
+		"session_id":         strings.TrimSpace(req.CLISessionID),
 		"message": map[string]any{
 			"role":    "user",
 			"content": blocks,
@@ -751,8 +962,10 @@ func writeTempMCPConfig(godeBin string, req TurnRequest, gatewayURL, internalTok
 	return path, nil
 }
 
-// RunTurn spawns the local `claude` CLI in stream-json mode and streams normalized
-// Events into emit until completion or ctx cancellation.
+// RunTurn executes one turn against the local `claude` CLI. Interactive
+// sessions reuse a persistent bidirectional `--input-format stream-json`
+// process so follow-up messages submitted mid-turn flow straight into the same
+// live CLI session at the turn boundary without cold-start respawn overhead.
 func (b *ClaudeCLIBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Event)) error {
 	if err := req.checkScheduledNativeMCP(); err != nil {
 		return err
@@ -769,6 +982,224 @@ func (b *ClaudeCLIBackend) RunTurn(ctx context.Context, req TurnRequest, emit fu
 		primaryRoot = req.WorkspaceRoots[0].Dir
 	}
 	req.PrimaryRoot = primaryRoot
+
+	if b.usePersistentStream(req) {
+		return b.runPersistentTurn(ctx, bin, req, emit)
+	}
+	return b.runOneShotTurn(ctx, bin, req, emit)
+}
+
+func (b *ClaudeCLIBackend) ensurePersistentProc(bin string, req TurnRequest) (*claudeSessionProc, bool, error) {
+	gwURL, gwTok := b.gatewayConfig()
+	sig := claudePersistentConfigSig(bin, req, b.DefaultModel, gwURL, gwTok)
+
+	b.mu.Lock()
+	existing := b.procs[req.SessionID]
+	b.mu.Unlock()
+
+	if existing != nil && !existing.isDone() && existing.configSig == sig && !req.ForkCLISession {
+		existingSID := existing.getCLISessionID()
+		reqSID := strings.TrimSpace(req.CLISessionID)
+		if reqSID == "" || existingSID == "" || reqSID == existingSID {
+			return existing, true, nil
+		}
+	}
+	if existing != nil {
+		b.dropSessionProc(req.SessionID, existing)
+	}
+
+	mcpCfgPath, err := writeTempMCPConfig(b.GodeBinaryPath, req, gwURL, gwTok)
+	if err != nil {
+		return nil, false, err
+	}
+
+	args := buildClaudePersistentArgs(req, mcpCfgPath, b.DefaultModel)
+	cmd := exec.Command(bin, args...)
+	if req.PrimaryRoot != "" {
+		cmd.Dir = req.PrimaryRoot
+	}
+	cmd.Env = os.Environ()
+	configureChildProcGroup(cmd)
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		_ = os.Remove(mcpCfgPath)
+		return nil, false, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		_ = os.Remove(mcpCfgPath)
+		return nil, false, err
+	}
+	stderrBuf := &syncBytesBuffer{}
+	cmd.Stderr = stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = os.Remove(mcpCfgPath)
+		return nil, false, fmt.Errorf("启动 claude CLI 失败: %w", err)
+	}
+
+	proc := &claudeSessionProc{
+		cmd:        cmd,
+		stdin:      stdin,
+		linesCh:    make(chan string, 128),
+		stopCh:     make(chan struct{}),
+		doneCh:     make(chan struct{}),
+		stderr:     stderrBuf,
+		mcpCfgPath: mcpCfgPath,
+		configSig:  sig,
+		cliSessID:  strings.TrimSpace(req.CLISessionID),
+	}
+
+	go func() {
+		defer func() {
+			waitErr := cmd.Wait()
+			proc.mu.Lock()
+			proc.waitErr = waitErr
+			proc.mu.Unlock()
+			close(proc.linesCh)
+			close(proc.doneCh)
+		}()
+		scanner := bufio.NewScanner(stdout)
+		scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if line == "" {
+				continue
+			}
+			select {
+			case proc.linesCh <- line:
+			case <-proc.stopCh:
+				return
+			}
+		}
+		if err := scanner.Err(); err != nil {
+			proc.mu.Lock()
+			proc.scanErr = err
+			proc.mu.Unlock()
+		}
+	}()
+
+	b.mu.Lock()
+	if b.procs == nil {
+		b.procs = make(map[string]*claudeSessionProc)
+	}
+	prev := b.procs[req.SessionID]
+	b.procs[req.SessionID] = proc
+	b.mu.Unlock()
+	if prev != nil && prev != proc {
+		prev.close()
+	}
+
+	return proc, false, nil
+}
+
+func (b *ClaudeCLIBackend) runPersistentTurn(ctx context.Context, bin string, req TurnRequest, emit func(Event)) error {
+	proc, reused, err := b.ensurePersistentProc(bin, req)
+	if err != nil {
+		emit(Event{Kind: EventError, Err: err.Error()})
+		return err
+	}
+
+	sendUser := func(p *claudeSessionProc, isReused bool) error {
+		if isReused {
+			p.drainIdleLines()
+		}
+		turnReq := req
+		if isReused {
+			// Process already holds full in-memory session context; skip re-injecting
+			// <prior_conversation> transcript.
+			if sid := p.getCLISessionID(); sid != "" {
+				turnReq.CLISessionID = sid
+			} else {
+				turnReq.CLISessionID = "reused"
+			}
+		}
+		return p.writeLine(buildClaudeStreamJSONUserInput(turnReq))
+	}
+
+	if err := sendUser(proc, reused); err != nil {
+		if reused {
+			// Idle persistent process died before write; transparently respawn with --resume.
+			prevSID := proc.getCLISessionID()
+			b.dropSessionProc(req.SessionID, proc)
+			if req.CLISessionID == "" && prevSID != "" {
+				req.CLISessionID = prevSID
+			}
+			proc, _, err = b.ensurePersistentProc(bin, req)
+			if err != nil {
+				emit(Event{Kind: EventError, Err: err.Error()})
+				return err
+			}
+			err = sendUser(proc, false)
+		}
+		if err != nil {
+			b.dropSessionProc(req.SessionID, proc)
+			emit(Event{Kind: EventError, Err: err.Error()})
+			return err
+		}
+	}
+
+	parser := newClaudeStreamParser(emit)
+	for {
+		select {
+		case <-ctx.Done():
+			// Try graceful stream-json interrupt before terminating the process group.
+			intLine, _ := json.Marshal(map[string]any{
+				"type":       "control_request",
+				"request_id": fmt.Sprintf("gode_int_%d", time.Now().UnixNano()),
+				"request":    map[string]any{"subtype": "interrupt"},
+			})
+			_ = proc.writeLine(string(intLine) + "\n")
+			b.dropSessionProc(req.SessionID, proc)
+			emit(Event{Kind: EventDone, StopReason: "cancelled"})
+			return ctx.Err()
+
+		case line, ok := <-proc.linesCh:
+			if !ok {
+				<-proc.doneCh
+				proc.mu.Lock()
+				scanErr := proc.scanErr
+				waitErr := proc.waitErr
+				proc.mu.Unlock()
+				stderrMsg := strings.TrimSpace(proc.stderr.String())
+				b.dropSessionProc(req.SessionID, proc)
+
+				if ctx.Err() != nil {
+					emit(Event{Kind: EventDone, StopReason: "cancelled"})
+					return ctx.Err()
+				}
+				if scanErr != nil && !parser.sawDone {
+					emit(Event{Kind: EventError, Err: scanErr.Error()})
+					return scanErr
+				}
+				if waitErr != nil && !parser.sawError && !parser.sawDone {
+					msg := stderrMsg
+					if msg == "" {
+						msg = waitErr.Error()
+					}
+					emit(Event{Kind: EventError, Err: "claude CLI 退出异常: " + msg})
+					return fmt.Errorf("claude CLI exited: %s", msg)
+				}
+				if !parser.sawDone {
+					emit(Event{Kind: EventDone, StopReason: "end_turn"})
+				}
+				return nil
+			}
+			parser.FeedLine(line)
+			if parser.lastSessionID != "" {
+				proc.setCLISessionID(parser.lastSessionID)
+			}
+			if parser.sawDone {
+				return nil
+			}
+		}
+	}
+}
+
+func (b *ClaudeCLIBackend) runOneShotTurn(ctx context.Context, bin string, req TurnRequest, emit func(Event)) error {
 	var mcpCfgPath string
 	if !req.DisableTools {
 		gwURL, gwTok := b.gatewayConfig()
@@ -783,8 +1214,8 @@ func (b *ClaudeCLIBackend) RunTurn(ctx context.Context, req TurnRequest, emit fu
 
 	args := BuildClaudeArgs(req, mcpCfgPath, b.DefaultModel)
 	cmd := exec.Command(bin, args...)
-	if primaryRoot != "" {
-		cmd.Dir = primaryRoot
+	if req.PrimaryRoot != "" {
+		cmd.Dir = req.PrimaryRoot
 	}
 	cmd.Env = os.Environ()
 	configureChildProcGroup(cmd)
@@ -873,6 +1304,7 @@ type claudeStreamParser struct {
 	// Tool call start timestamps and metadata for duration + result matching.
 	startedTools      map[string]claudeToolState
 	emittedTools      map[string]bool
+	lastSessionID     string
 	lastModel         string
 	lastContextUsed   int
 	lastContextWindow int
@@ -998,6 +1430,9 @@ func (p *claudeStreamParser) FeedLine(line string) {
 
 	switch env.Type {
 	case "system":
+		if env.SessionID != "" {
+			p.lastSessionID = env.SessionID
+		}
 		if env.Model != "" {
 			p.lastModel = env.Model
 		}
@@ -1031,6 +1466,7 @@ func (p *claudeStreamParser) FeedLine(line string) {
 
 	case "result":
 		if env.SessionID != "" {
+			p.lastSessionID = env.SessionID
 			p.emit(Event{Kind: EventSessionInit, CLISessionID: env.SessionID})
 		}
 		ctxWin := extractClaudeContextWindow(env.ModelUsage, p.lastModel)
