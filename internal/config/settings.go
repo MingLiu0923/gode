@@ -258,7 +258,15 @@ type AIAgentSettings struct {
 	FIMEnabled              bool               `json:"fim_enabled,omitempty"`         // editor AI ghost-text inline completion (uses direct API/Ollama preset)
 	GenerateFollowUps       bool               `json:"generate_follow_ups,omitempty"` // opt in to one extra model call per interactive answer
 	FIMPresetID             string             `json:"fim_preset_id,omitempty"`       // optional preset ID for FIM (empty = first available direct preset)
+	ChatFontSize            float32            `json:"chat_font_size,omitempty"`      // AI sidebar conversation font size in px (default 12.5, range 10..22)
 }
+
+// AI sidebar chat font size bounds and default.
+const (
+	DefaultAIChatFontSize float32 = 12.5
+	MinAIChatFontSize     float32 = 10.0
+	MaxAIChatFontSize     float32 = 22.0
+)
 
 // PluginRegistryConfig describes one official or private plugin marketplace index URL.
 type PluginRegistryConfig struct {
@@ -311,6 +319,7 @@ func DefaultAISettings() AIAgentSettings {
 		DefaultMode:             "agent",
 		DefaultApproval:         "review",
 		AutoCollapseTreeOnSmall: &autoCollapse,
+		ChatFontSize:            DefaultAIChatFontSize,
 		Presets: []AIProviderPreset{
 			{
 				ID:       "openai",
@@ -370,6 +379,15 @@ func (a AIAgentSettings) EffectiveApproval() string {
 	default:
 		return "review"
 	}
+}
+
+// EffectiveChatFontSize returns the configured AI sidebar conversation font size
+// in px, defaulting to DefaultAIChatFontSize (12.5) when unset or out of range.
+func (a AIAgentSettings) EffectiveChatFontSize() float32 {
+	if a.ChatFontSize < MinAIChatFontSize || a.ChatFontSize > MaxAIChatFontSize {
+		return DefaultAIChatFontSize
+	}
+	return a.ChatFontSize
 }
 
 // Default returns confirmed Gode defaults (夜航 Dark / system-aware light+dark pair,
@@ -650,6 +668,7 @@ func Load(path string) Settings {
 	if cfg.FontSize < 10 || cfg.FontSize > 24 {
 		cfg.FontSize = 13
 	}
+	cfg.AI.ChatFontSize = cfg.AI.EffectiveChatFontSize()
 	switch cfg.LineNumbers {
 	case "on", "relative", "off":
 	default:

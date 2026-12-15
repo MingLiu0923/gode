@@ -165,7 +165,7 @@ func (a *App) agentProgressCard(c *ui.Context, p theme.Palette, msg ai.Message, 
 	ui.Column(c.Key("agent-progress-"+key)).FillWidth().Gap(5).Padding(8, 10).
 		Background(p.GroupBg.Alpha(.55)).BorderWidth(1).BorderColor(p.Border).Radius(9).Children(func() {
 		h := ui.Row(c.Key("toggle")).Height(20).FillWidth().Gap(7).AlignItems(ui.Center).Cursor(ui.CursorPointer).
-			Role(ui.RoleButton).Label(label)
+			Role(ui.RoleButton).Label(label).Unselectable()
 		h.Children(func() {
 			color := p.AIViolet
 			if done == total {
@@ -196,8 +196,9 @@ func (a *App) agentProgressCard(c *ui.Context, p theme.Palette, msg ai.Message, 
 		if !expanded {
 			return
 		}
+		stepSize := max(float32(10.5), a.aiChatFontSize()-0.5)
 		for i, s := range steps {
-			ui.Row(c.Key(fmt.Sprintf("step-%d", i))).FillWidth().Gap(7).AlignItems(ui.Center).Children(func() {
+			ui.Row(c.Key(fmt.Sprintf("step-%d", i))).FillWidth().Gap(7).AlignItems(ui.Center).Unselectable().Children(func() {
 				a.progressIcon(c, p, s.Status, live)
 				col := p.TextMuted
 				if s.Status == "in_progress" && live {
@@ -206,7 +207,7 @@ func (a *App) agentProgressCard(c *ui.Context, p theme.Palette, msg ai.Message, 
 					col = p.Error
 				}
 				label := a.progressStatus(s.Status, live)
-				ui.Text(c, s.Title).Grow(1).MinWidth(0).FontSize(12).TextColor(col).Wrap().Tooltip(label)
+				ui.Text(c, s.Title).Grow(1).MinWidth(0).FontSize(stepSize).TextColor(col).Wrap().Tooltip(label)
 				if s.Status == "failed" || s.Status == "cancelled" || s.Status == "interrupted" || s.Status == "in_progress" && !live {
 					ui.Text(c, label).FontSize(10.5).TextColor(col).SingleLine().Shrink(0)
 				}
@@ -235,7 +236,8 @@ func (a *App) subagentRow(c *ui.Context, p theme.Palette, key string, r ai.Subag
 	if detail == "" {
 		detail = r.Detail
 	}
-	row := ui.Row(c.Key(id)).FillWidth().Gap(7).AlignItems(ui.Center).Padding(3, 0)
+	fontSize := max(float32(10.5), a.aiChatFontSize()-1)
+	row := ui.Row(c.Key(id)).FillWidth().Gap(7).AlignItems(ui.Center).Padding(3, 0).Unselectable()
 	if detail != "" {
 		row.Cursor(ui.CursorPointer).Role(ui.RoleButton).Label(title)
 		if row.Hovered() {
@@ -254,7 +256,7 @@ func (a *App) subagentRow(c *ui.Context, p theme.Palette, key string, r ai.Subag
 		if role != "" {
 			ui.Text(c, role).FontSize(10.5).TextColor(p.AIViolet).SingleLine().Shrink(0)
 		}
-		ui.Text(c, title).FontSize(11.5).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Tooltip(strings.TrimSpace(r.Kind + " " + title))
+		ui.Text(c, title).FontSize(fontSize).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Tooltip(strings.TrimSpace(r.Kind + " " + title))
 		hint := a.progressStatus(r.Status, live)
 		if r.Status == "in_progress" && live && r.Detail != "" {
 			hint = r.Detail
@@ -273,7 +275,7 @@ func (a *App) subagentRow(c *ui.Context, p theme.Palette, key string, r ai.Subag
 	}
 	if open && detail != "" {
 		ui.Column(c.Key(id+"-details")).FillWidth().Padding(2, 6, 5, 23).Children(func() {
-			ui.Text(c, detail).FontSize(11.5).TextColor(p.TextMuted).Wrap()
+			ui.Text(c, detail).FontSize(fontSize).TextColor(p.TextMuted).Wrap()
 		})
 	}
 }
