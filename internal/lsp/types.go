@@ -190,38 +190,61 @@ type Hover struct {
 	Range    *Range          `json:"range,omitempty"`
 }
 
+// Markdown preserves MarkupContent and the language of legacy MarkedStrings
+// for the editor. IPC clients can still request the original plain text.
+func (h *Hover) Markdown() string { return h.text(true) }
+
 // PlainText extracts human-readable hover text from any LSP Hover contents variant.
-func (h *Hover) PlainText() string {
+func (h *Hover) PlainText() string { return h.text(false) }
+
+func (h *Hover) text(markdown bool) string {
 	if h == nil || len(h.Contents) == 0 {
 		return ""
 	}
-	var mc MarkupContent
-	if err := json.Unmarshal(h.Contents, &mc); err == nil && mc.Value != "" {
-		return strings.TrimSpace(mc.Value)
+	var items []json.RawMessage
+	if err := json.Unmarshal(h.Contents, &items); err != nil {
+		items = []json.RawMessage{h.Contents}
 	}
-	var s string
-	if err := json.Unmarshal(h.Contents, &s); err == nil {
-		return strings.TrimSpace(s)
-	}
-	var arr []json.RawMessage
-	if err := json.Unmarshal(h.Contents, &arr); err == nil {
-		parts := make([]string, 0, len(arr))
-		for _, item := range arr {
-			var str string
-			if json.Unmarshal(item, &str) == nil && str != "" {
-				parts = append(parts, str)
+	parts := make([]string, 0, len(items))
+	for _, item := range items {
+		var text string
+		if err := json.Unmarshal(item, &text); err != nil {
+			var block struct {
+				MarkupContent
+				Language string `json:"language"`
+			}
+			if json.Unmarshal(item, &block) != nil || strings.TrimSpace(block.Value) == "" {
 				continue
 			}
-			var obj struct {
-				Value string `json:"value"`
-			}
-			if json.Unmarshal(item, &obj) == nil && obj.Value != "" {
-				parts = append(parts, obj.Value)
+			text = block.Value
+			if markdown && (block.Kind == "plaintext" || block.Language != "") {
+				text = hoverCodeBlock(block.Language, text)
 			}
 		}
-		return strings.TrimSpace(strings.Join(parts, "\n\n"))
+		if text != "" {
+			parts = append(parts, text)
+		}
 	}
-	return strings.TrimSpace(string(h.Contents))
+	return strings.TrimSpace(strings.Join(parts, "\n\n"))
+}
+
+// Keep literal text literal, even when the documentation contains its own
+// Markdown examples. Find a longer fence in a single pass.
+func hoverCodeBlock(lang, text string) string {
+	if strings.ContainsAny(lang, "`\r\n") {
+		lang = ""
+	}
+	width, run := 3, 0
+	for _, ch := range text {
+		if ch == '`' {
+			run++
+			width = max(width, run+1)
+		} else {
+			run = 0
+		}
+	}
+	fence := strings.Repeat("`", width)
+	return fence + lang + "\n" + strings.TrimSuffix(text, "\n") + "\n" + fence
 }
 
 // TextEdit replaces Range with NewText.

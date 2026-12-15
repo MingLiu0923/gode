@@ -2154,7 +2154,7 @@ func (e *Engine) HoverAtOffset(ctx context.Context, doc *Document, offset int) (
 	if err != nil || h == nil {
 		return "", 0, 0, err
 	}
-	txt := h.PlainText()
+	txt := h.Markdown()
 	if txt == "" {
 		return "", 0, 0, nil
 	}

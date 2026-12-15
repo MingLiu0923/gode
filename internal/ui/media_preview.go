@@ -19,6 +19,7 @@ import (
 	"github.com/egoist/mygo/ui/markdown"
 
 	"gode/internal/docfmt"
+	"gode/internal/lsp"
 	"gode/internal/theme"
 )
 
@@ -1290,6 +1291,14 @@ func parseLocalFileLink(raw string) (path string, line, col int) {
 	s := strings.TrimSpace(raw)
 	if strings.HasPrefix(strings.ToLower(s), "file://") {
 		if u, err := url.Parse(s); err == nil && u.Path != "" {
+			// gopls links to declarations with a 1-based #line,column.
+			if row, column, ok := strings.Cut(u.Fragment, ","); ok {
+				l, lerr := strconv.Atoi(row)
+				c, cerr := strconv.Atoi(column)
+				if lerr == nil && cerr == nil && l > 0 && c > 0 {
+					return lsp.URIToPath(s), l, c
+				}
+			}
 			s = u.Path
 		} else {
 			s = strings.TrimPrefix(s, "file://")
