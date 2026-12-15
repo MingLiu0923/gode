@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -812,9 +813,9 @@ func TestAISidebarSuggestionsPlanQuestionContextAndImage(t *testing.T) {
 	tt.Advance(300 * time.Millisecond)
 	tt.Frame()
 
-	// Empty session immediately displays the 0% context meter pill in composer footer!
-	if !tt.HasText("0%") {
-		t.Fatalf("expected 0%% context meter visible on fresh AI session; texts=%v", tt.Texts())
+	// The compact meter exposes exact usage to accessibility and hover.
+	if _, ok := tt.Find("上下文用量 0%"); !ok || slices.Contains(tt.Texts(), "0%") {
+		t.Fatalf("expected an icon-only context meter on a fresh session; texts=%v", tt.Texts())
 	}
 
 	// 1. Send initial prompt -> emits PlanSteps, 80% Context Meter, and Native Next-Turn Suggestion!
@@ -842,10 +843,13 @@ func TestAISidebarSuggestionsPlanQuestionContextAndImage(t *testing.T) {
 	}
 
 	// Context Window Usage Meter (80% >= 75% shows 1-click Compact pill, and clicking opens detail popover!)
-	if !tt.HasText("80%") || !tt.HasText("压缩") {
-		t.Fatalf("expected 80%% context meter & Compact button; texts=%v", tt.Texts())
+	if _, ok := tt.Find("上下文用量 80%"); !ok || slices.Contains(tt.Texts(), "80%") {
+		t.Fatalf("expected icon-only 80%% context meter; texts=%v", tt.Texts())
 	}
-	if err := tt.Click("80%"); err != nil {
+	if _, ok := tt.Find("压缩上下文"); !ok {
+		t.Fatal("missing compact context action")
+	}
+	if err := tt.Click("上下文用量 80%"); err != nil {
 		t.Fatalf("click context meter pill: %v", err)
 	}
 	tt.Frame()

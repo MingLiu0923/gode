@@ -209,6 +209,7 @@ type Engine struct {
 	aiEdited      map[string]bool                 // absPath -> modified by AI agent
 	aiBaselines   map[string]*FileSnapshot        // absPath -> pre-AI snapshot baseline for review/undo
 	checkpoints   []*TurnCheckpoint               // chronological per-turn Pre-Turn Checkpoints
+	restoring     map[string]bool                 // files reserved while restoring a checkpoint
 	activeTurnID  string
 	checkpointSeq uint64
 	activeFile    string
@@ -703,8 +704,8 @@ func (e *Engine) startLSPForEntry(ctx context.Context, cfg lsp.ServerConfig, roo
 	}
 
 	// Wire server-initiated workspace/applyEdit so LSP refactors take effect live!
-	client.SetApplyEditHandler(func(edit lsp.WorkspaceEdit) error {
-		_, applyErr := e.ApplyWorkspaceEdit(context.Background(), &edit)
+	client.SetApplyEditContextHandler(func(ctx context.Context, edit lsp.WorkspaceEdit) error {
+		_, applyErr := e.ApplyWorkspaceEdit(ctx, &edit)
 		if applyErr == nil {
 			e.notifyChange()
 		}
@@ -2645,7 +2646,7 @@ func (e *Engine) ReadFile(_ context.Context, path string, startLine, endLine int
 	}, nil
 }
 
-func (e *Engine) EditFile(_ context.Context, req EditRequest) (*EditResult, error) {
+func (e *Engine) EditFile(ctx context.Context, req EditRequest) (*EditResult, error) {
 	if e.IsExternalPath(req.Path) {
 		return nil, ErrReadOnlyExternal
 	}
@@ -2664,7 +2665,9 @@ func (e *Engine) EditFile(_ context.Context, req EditRequest) (*EditResult, erro
 	}
 
 	if req.FullFile {
-		e.CapturePreEditSnapshot(doc.AbsPath)
+		if err := e.captureAgentEdits(ctx, doc.AbsPath); err != nil {
+			return nil, err
+		}
 		doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: req.NewText})
 	} else {
 		if req.OldText == "" {
@@ -2675,7 +2678,9 @@ func (e *Engine) EditFile(_ context.Context, req EditRequest) (*EditResult, erro
 		if idx < 0 {
 			return nil, fmt.Errorf("old_text not found in %s", doc.RelPath)
 		}
-		e.CapturePreEditSnapshot(doc.AbsPath)
+		if err := e.captureAgentEdits(ctx, doc.AbsPath); err != nil {
+			return nil, err
+		}
 		doc.Buffer.EditRemote(editor.Edit{
 			Start: idx,
 			End:   idx + len(req.OldText),
@@ -2702,7 +2707,7 @@ func (e *Engine) EditFile(_ context.Context, req EditRequest) (*EditResult, erro
 	}, nil
 }
 
-func (e *Engine) SaveFile(_ context.Context, path string) error {
+func (e *Engine) SaveFile(ctx context.Context, path string) error {
 	if e.IsExternalPath(path) {
 		return ErrReadOnlyExternal
 	}
@@ -2715,6 +2720,9 @@ func (e *Engine) SaveFile(_ context.Context, path string) error {
 	}
 	if doc.ExternalReadOnly {
 		return ErrReadOnlyExternal
+	}
+	if _, err := e.reserveCheckpointPaths(ctx, doc.AbsPath); err != nil {
+		return err
 	}
 	if err := e.saveDocument(doc); err != nil {
 		return err
@@ -3145,6 +3153,13 @@ func (e *Engine) FormatFile(ctx context.Context, path string) (*EditResult, erro
 	doc, err := e.GetOrOpenDocument(path)
 	if err != nil {
 		return nil, err
+	}
+	cp, err := e.reserveCheckpointPaths(ctx, doc.AbsPath)
+	if err != nil {
+		return nil, err
+	}
+	if cp != nil {
+		e.captureSnapshot(cp, doc.AbsPath)
 	}
 	return e.FormatDocument(ctx, doc)
 }

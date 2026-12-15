@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -21,30 +22,31 @@ import (
 // Session represents one persisted AI conversation scoped to a workspace root
 // (stored under ~/.config/gode/ai_sessions/<wsHash>/<id>.json).
 type Session struct {
-	ID            string         `json:"id"`
-	WorkspaceRoot string         `json:"workspace_root"`
-	Title         string         `json:"title"`
-	Pinned        bool           `json:"pinned,omitempty"`
-	ScopeRoot     string         `json:"scope_root,omitempty"`
-	BackendID     string         `json:"backend_id,omitempty"`
-	BackendKind   BackendKind    `json:"backend_kind,omitempty"`
-	Model         string         `json:"model,omitempty"`
-	Effort        string         `json:"effort,omitempty"`
-	ServiceTier   string         `json:"service_tier,omitempty"`
-	Mode          AgentMode      `json:"mode,omitempty"`
-	Approval      ApprovalPolicy `json:"approval,omitempty"`
-	CLISessionID  string         `json:"cli_session_id,omitempty"`
-	ImportedFrom  string         `json:"imported_from,omitempty"` // "claude", "codex", etc. when imported from local CLI history
-	ExternalID    string         `json:"external_id,omitempty"`   // original external session UUID for idempotent re-import
-	InputTokens   int            `json:"input_tokens,omitempty"`
-	OutputTokens  int            `json:"output_tokens,omitempty"`
-	ContextUsed   int            `json:"context_used,omitempty"`
-	ContextWindow int            `json:"context_window,omitempty"`
-	CostUSD       float64        `json:"cost_usd,omitempty"`
-	PlanSteps     []PlanStep     `json:"plan_steps,omitempty"`
-	CreatedAt     time.Time      `json:"created_at"`
-	UpdatedAt     time.Time      `json:"updated_at"`
-	Messages      []Message      `json:"messages"`
+	ID              string         `json:"id"`
+	WorkspaceRoot   string         `json:"workspace_root"`
+	Title           string         `json:"title"`
+	Pinned          bool           `json:"pinned,omitempty"`
+	ScopeRoot       string         `json:"scope_root,omitempty"`
+	BackendID       string         `json:"backend_id,omitempty"`
+	BackendKind     BackendKind    `json:"backend_kind,omitempty"`
+	Model           string         `json:"model,omitempty"`
+	Effort          string         `json:"effort,omitempty"`
+	ServiceTier     string         `json:"service_tier,omitempty"`
+	Mode            AgentMode      `json:"mode,omitempty"`
+	Approval        ApprovalPolicy `json:"approval,omitempty"`
+	CLISessionID    string         `json:"cli_session_id,omitempty"`
+	ImportedFrom    string         `json:"imported_from,omitempty"` // "claude", "codex", etc. when imported from local CLI history
+	ExternalID      string         `json:"external_id,omitempty"`   // original external session UUID for idempotent re-import
+	InputTokens     int            `json:"input_tokens,omitempty"`
+	OutputTokens    int            `json:"output_tokens,omitempty"`
+	ContextUsed     int            `json:"context_used,omitempty"`
+	ContextWindow   int            `json:"context_window,omitempty"`
+	WindowEstimated bool           `json:"window_estimated,omitempty"`
+	CostUSD         float64        `json:"cost_usd,omitempty"`
+	PlanSteps       []PlanStep     `json:"plan_steps,omitempty"`
+	CreatedAt       time.Time      `json:"created_at"`
+	UpdatedAt       time.Time      `json:"updated_at"`
+	Messages        []Message      `json:"messages"`
 }
 
 // SessionSummary is lightweight metadata used to render the Conversation List
@@ -219,17 +221,17 @@ func (s *Session) Fork(messageIndex int) *Session {
 		messageIndex = len(s.Messages) - 1
 	}
 	now := time.Now()
-	cp := *s
+	cp := cloneSession(s)
+	cp.attachLegacyPlan()
 	cp.ID = fmt.Sprintf("s-%d", now.UnixNano())
 	cp.Title = s.Title + " (分支)"
 	cp.Pinned = false
 	cp.CreatedAt = now
 	cp.UpdatedAt = now
-	if messageIndex >= 0 && len(s.Messages) > 0 {
-		cp.Messages = make([]Message, messageIndex+1)
-		copy(cp.Messages, s.Messages[:messageIndex+1])
-	} else {
-		cp.Messages = nil
+	cp.PlanSteps = nil
+	cp.Messages = cp.Messages[: messageIndex+1 : messageIndex+1]
+	if messageIndex >= 0 {
+		cp.PlanSteps = slices.Clone(cp.Messages[messageIndex].PlanSteps)
 	}
 	return &cp
 }

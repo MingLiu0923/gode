@@ -173,7 +173,7 @@ func TestClaudeStreamParserSuggestionPlanAndContext(t *testing.T) {
 	if gotSuggestion != "Run go test -race ./internal/ai/..." {
 		t.Fatalf("got suggestion %q", gotSuggestion)
 	}
-	if gotCtxUsed != 156000 || gotCtxWin != 200000 {
+	if gotCtxUsed != 156000 || gotCtxWin != 1000000 {
 		t.Fatalf("unexpected context usage: used=%d win=%d", gotCtxUsed, gotCtxWin)
 	}
 }

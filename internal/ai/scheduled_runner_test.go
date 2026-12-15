@@ -3,7 +3,11 @@ package ai
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -258,69 +262,248 @@ func TestScheduledRunnerWaitsForInteractiveChatAndInterruptsOnClose(t *testing.T
 	}
 }
 
+// A real workspace task service shares the editor engine with the foreground
+// chat. Hold the backend open until cancellation so dispatch ordering is exact.
+type scheduledChatFixture struct {
+	manager     *Manager
+	service     *scheduledToolService
+	task        *Session
+	started     chan TurnRequest
+	releaseChat chan struct{}
+	stopTask    func()
+}
+
+func startScheduledChatFixture(t *testing.T, mode AgentMode) *scheduledChatFixture {
+	t.Helper()
+	root := t.TempDir()
+	eng, err := engine.New(root, "gui")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = eng.Close() })
+	eng.SetMCPPolicy("Auto", true)
+	f := &scheduledChatFixture{
+		manager:     NewManager(eng, NewSessionStore(t.TempDir()), nil),
+		started:     make(chan TurnRequest, 3),
+		releaseChat: make(chan struct{}),
+	}
+	t.Cleanup(f.manager.Close)
+	backend := &scheduledBackend{run: func(ctx context.Context, req TurnRequest, emit func(Event)) error {
+		f.started <- req
+		switch req.Prompt {
+		case "scheduled":
+			<-ctx.Done()
+			return ctx.Err()
+		case "foreground":
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-f.releaseChat:
+			}
+		}
+		emit(Event{Kind: EventTextDelta, Text: "reply"})
+		return nil
+	}}
+	f.manager.RegisterBackend(backend)
+	f.task = NewDraftSession(root, backend.ID(), backend.Kind(), "", mode, ApprovalAuto)
+	permission := (ScheduledTask{Mode: mode, Approval: f.task.Approval}).EffectivePermission()
+	f.service = newWorkspaceTaskService(eng, f.manager.broker, TurnRequest{
+		SessionID: f.task.ID, Mode: mode, Approval: f.task.Approval, schedulePermission: permission,
+	})
+	env := &scheduledEnvironment{service: f.service, permission: permission}
+	t.Cleanup(env.close)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	if err := f.manager.sendPrompt(ctx, f.task, backend.ID(), "scheduled", nil, false, done, env); err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	f.stopTask = sync.OnceFunc(func() {
+		cancel()
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("wrong task outcome: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("scheduled task did not stop")
+		}
+	})
+	t.Cleanup(f.stopTask)
+	return f
+}
+
+func (f *scheduledChatFixture) next(t *testing.T, prompt string) TurnRequest {
+	t.Helper()
+	select {
+	case req := <-f.started:
+		if req.Prompt != prompt {
+			t.Fatalf("got %q, want %q", req.Prompt, prompt)
+		}
+		return req
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s did not start", prompt)
+		return TurnRequest{}
+	}
+}
+
+func TestSendPromptWaitDuringScheduledRun(t *testing.T) {
+	f := startScheduledChatFixture(t, ModeAgent)
+	task := f.next(t, "scheduled")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	// A scheduled session cannot complete another blocking caller's channel
+	// or turn its follow-up into an ordinary interactive prompt.
+	if err := f.manager.SendPromptWait(ctx, f.task, f.task.BackendID, "duplicate", nil); err == nil || ctx.Err() != nil {
+		t.Fatalf("reentered active scheduled session: %v", err)
+	}
+	if err := f.manager.SendPrompt(f.task, f.task.BackendID, "duplicate", nil, false); err == nil || f.manager.QueueFollowUp(task.SessionID, "duplicate") {
+		t.Fatal("accepted an interactive prompt on the running scheduled session")
+	}
+	if _, _, queue, _ := f.manager.SnapshotSession(task.SessionID); len(queue) != 0 {
+		t.Fatal("queued a hidden turn on the scheduled session")
+	}
+
+	fg := NewDraftSession(task.PrimaryRoot, f.task.BackendID, BackendOpenAICompat, "", ModeAgent, ApprovalReview)
+	if err := f.manager.SendPromptWait(ctx, fg, fg.BackendID, "workflow", nil); err != nil {
+		t.Fatalf("workflow blocked by unrelated scheduled turn: %v", err)
+	}
+	saved, err := f.manager.Store().Load(task.PrimaryRoot, fg.ID)
+	if err != nil || len(saved.Messages) != 2 || !saved.Messages[1].Done || saved.Messages[1].PlainText() != "reply" || !f.manager.IsRunning(task.SessionID) {
+		t.Fatalf("workflow did not finish independently: %+v, %v", saved, err)
+	}
+}
+
 func TestScheduledCheckpointDoesNotCaptureInteractiveEdits(t *testing.T) {
-	for _, mode := range []AgentMode{ModeAgent, ModeAsk} {
-		t.Run(string(mode), func(t *testing.T) {
-			root := t.TempDir()
-			eng, err := engine.New(root, "gui")
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(func() { _ = eng.Close() })
-			manager := NewManager(eng, NewSessionStore(t.TempDir()), nil)
-			started := make(chan struct{})
-			interactiveDone := make(chan struct{})
-			backend := &scheduledBackend{run: func(ctx context.Context, req TurnRequest, _ func(Event)) error {
-				if req.Prompt == "scheduled" {
-					close(started)
-					<-ctx.Done()
-					return ctx.Err()
-				}
-				close(interactiveDone)
-				return nil
-			}}
-			manager.RegisterBackend(backend)
-			scheduled := NewDraftSession(root, backend.ID(), backend.Kind(), "", mode, ApprovalReview)
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			done := make(chan error, 1)
-			permission := (ScheduledTask{Mode: mode, Approval: ApprovalReview}).EffectivePermission()
-			env := &scheduledEnvironment{service: newWorkspaceTaskService(eng, manager.broker, TurnRequest{schedulePermission: permission}), permission: permission}
-			defer env.close()
-			if err := manager.sendPrompt(ctx, scheduled, backend.ID(), "scheduled", nil, false, done, env); err != nil {
-				t.Fatal(err)
-			}
-			<-started
-			checkpoint := eng.ActiveCheckpointTurnID()
-			fg := NewDraftSession(root, backend.ID(), backend.Kind(), "", ModeAgent, ApprovalReview)
-			err = manager.SendPrompt(fg, backend.ID(), "foreground", nil, false)
-			if mode == ModeAgent {
-				if err == nil || checkpoint == "" || eng.ActiveCheckpointTurnID() != checkpoint || len(fg.Messages) > 0 {
-					t.Fatal("an interactive edit replaced the active scheduled checkpoint")
-				}
-			} else if err != nil || checkpoint != "" {
-				t.Fatalf("read-only scheduled turn blocked an interactive turn: %v", err)
-			}
-			cancel()
-			if err := <-done; !errors.Is(err, context.Canceled) {
-				t.Fatal(err)
-			}
-			if mode == ModeAgent {
-				if err := manager.SendPrompt(fg, backend.ID(), "foreground", nil, false); err != nil {
-					t.Fatalf("interactive turn could not retry: %v", err)
+	for _, tc := range []struct {
+		name      string
+		mode      AgentMode
+		taskFirst bool
+	}{
+		{"task cancelled first", ModeAgent, true},
+		{"chat finishes first", ModeAgent, false},
+		{"read-only task", ModeAsk, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := startScheduledChatFixture(t, tc.mode)
+			task := f.next(t, "scheduled")
+			eng := f.manager.eng
+			files := []string{"task.txt", "chat.txt", "late.txt"}
+			for _, file := range files {
+				if err := os.WriteFile(filepath.Join(task.PrimaryRoot, file), []byte("original"), 0600); err != nil {
+					t.Fatal(err)
 				}
 			}
-			<-interactiveDone
-			// The backend returns before the manager's transcript-save goroutine finishes.
+			// Native MCP requests have fresh contexts, independent of RunTurn.
+			edit := func(svc engine.Service, file, value string) error {
+				_, err := svc.EditFile(context.Background(), engine.EditRequest{Path: file, FullFile: true, NewText: value})
+				return err
+			}
+			if tc.mode == ModeAgent {
+				if err := edit(f.service, "task.txt", "task started"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fg := NewDraftSession(task.PrimaryRoot, f.task.BackendID, BackendOpenAICompat, "", ModeAgent, ApprovalAuto)
+			if err := f.manager.SendPrompt(fg, fg.BackendID, "foreground", nil, false); err != nil {
+				t.Fatalf("chat blocked by running task: %v", err)
+			}
+			defer f.manager.Cancel(fg.ID)
+			chat := f.next(t, "foreground")
+			if !f.manager.IsRunning(task.SessionID) || chat.SessionID != fg.ID || chat.TurnID == task.TurnID || eng.ActiveCheckpointTurnID() != chat.TurnID {
+				t.Fatal("foreground did not start independently")
+			}
+			if err := edit(eng, "chat.txt", "from chat"); err != nil {
+				t.Fatal(err)
+			}
+			if tc.mode == ModeAgent {
+				if err := edit(f.service, "task.txt", "from task"); err != nil {
+					t.Fatal(err)
+				}
+				if err := edit(f.service, "chat.txt", "overwrite"); err == nil {
+					t.Fatal("task overwrote a file owned by active chat")
+				}
+				if err := edit(eng, "task.txt", "overwrite"); err == nil {
+					t.Fatal("chat overwrote a file owned by active task")
+				}
+			} else if err := edit(f.service, "task.txt", "forbidden"); err == nil {
+				t.Fatal("read-only task edited the workspace")
+			}
+
+			chatPaths, taskPaths := []string{"chat.txt"}, []string{"task.txt"}
+			if tc.taskFirst {
+				f.stopTask()
+				if eng.ActiveCheckpointTurnID() != chat.TurnID || !f.manager.IsRunning(fg.ID) {
+					t.Fatal("cancelling the task stopped the active chat")
+				}
+				if err := edit(eng, "late.txt", "chat still running"); err != nil {
+					t.Fatal(err)
+				}
+				chatPaths = append(chatPaths, "late.txt")
+			}
+			att := ContextAttachment{Kind: "file", Label: "test", Content: "chat attachment"}
+			if !f.manager.QueueFollowUp(fg.ID, "follow-up", att) {
+				t.Fatal("could not queue follow-up")
+			}
+			close(f.releaseChat)
+			follow := f.next(t, "follow-up")
+			if follow.SessionID != fg.ID || len(follow.Attachments) != 1 || follow.Attachments[0].Content != att.Content {
+				t.Fatal("queued chat attachment was lost or misrouted")
+			}
+			// Completion of the backend precedes final transcript persistence.
 			deadline := time.Now().Add(5 * time.Second)
-			for time.Now().Before(deadline) {
-				saved, err := manager.Store().Load(root, fg.ID)
-				if err == nil && len(saved.Messages) > 1 && saved.Messages[1].Done {
-					return
+			for {
+				saved, err := f.manager.Store().Load(task.PrimaryRoot, fg.ID)
+				if err == nil && len(saved.Messages) == 4 && saved.Messages[3].Done {
+					if saved.Messages[0].CheckpointID != chat.TurnID || saved.Messages[3].PlainText() != "reply" {
+						t.Fatal("chat transcript lost its own checkpoint or reply")
+					}
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("chat result did not persist: %v", err)
 				}
 				time.Sleep(5 * time.Millisecond)
 			}
-			t.Fatal("interactive result did not persist")
+			if eng.ActiveCheckpointTurnID() != "" {
+				t.Fatal("stale foreground checkpoint")
+			}
+			if !tc.taskFirst {
+				if !f.manager.IsRunning(task.SessionID) {
+					t.Fatal("chat completion stopped the task")
+				}
+				if tc.mode == ModeAgent {
+					if err := edit(f.service, "late.txt", "task still running"); err != nil {
+						t.Fatal(err)
+					}
+					taskPaths = []string{"late.txt", "task.txt"}
+				}
+				f.stopTask()
+			}
+
+			restore := func(id string, want []string) {
+				t.Helper()
+				paths, err := eng.RestoreToCheckpoint(id)
+				if err != nil || !slices.Equal(paths, want) {
+					t.Fatalf("restored %v, want %v: %v", paths, want, err)
+				}
+			}
+			restore(chat.TurnID, chatPaths)
+			if tc.mode == ModeAgent {
+				r, err := eng.ReadFile(context.Background(), "task.txt", 0, 0)
+				if err != nil || r.Content != "from task" {
+					t.Fatalf("chat rollback changed task edits: %v", err)
+				}
+				restore(task.TurnID, taskPaths)
+			} else if len(eng.ListCheckpoints(task.SessionID)) != 0 {
+				t.Fatal("read-only task created a checkpoint")
+			}
+			for _, file := range files {
+				r, err := eng.ReadFile(context.Background(), file, 0, 0)
+				if err != nil || r.Content != "original" {
+					t.Fatalf("failed to restore %s: %v", file, err)
+				}
+			}
 		})
 	}
 }

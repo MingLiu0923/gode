@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 
 	"gode/internal/dap"
 	"gode/internal/engine"
@@ -21,13 +22,21 @@ import (
 // Only an isolated checkout persists edits that would normally stay in the UI.
 type scheduledToolService struct {
 	*engine.Engine
-	host     *engine.Engine
-	broker   *ApprovalBroker
-	req      TurnRequest
-	prompts  chan struct{}
-	life     context.Context
-	stop     context.CancelFunc
-	isolated bool
+	host       *engine.Engine
+	broker     *ApprovalBroker
+	req        TurnRequest
+	prompts    chan struct{}
+	life       context.Context
+	stop       context.CancelFunc
+	isolated   bool
+	checkpoint atomic.Pointer[string] // bound once, after the scheduler has claimed the turn
+}
+
+func (s *scheduledToolService) editContext(ctx context.Context) context.Context {
+	if id := s.checkpoint.Load(); id != nil {
+		return engine.WithCheckpointTurn(ctx, *id)
+	}
+	return engine.WithCheckpointTurn(ctx, "")
 }
 
 func newWorktreeService(eng *engine.Engine, broker *ApprovalBroker, req TurnRequest, host *engine.Engine) *scheduledToolService {
@@ -184,7 +193,7 @@ func (s *scheduledToolService) EditFile(ctx context.Context, req engine.EditRequ
 	if err := s.CheckWorkspaceFileWrite(req.Path); err != nil {
 		return nil, err
 	}
-	return s.Engine.EditFile(ctx, req)
+	return s.Engine.EditFile(s.editContext(ctx), req)
 }
 
 func (s *scheduledToolService) SaveFile(ctx context.Context, path string) error {
@@ -194,7 +203,7 @@ func (s *scheduledToolService) SaveFile(ctx context.Context, path string) error 
 	if err := s.CheckWorkspaceFileWrite(path); err != nil {
 		return err
 	}
-	return s.Engine.SaveFile(ctx, path)
+	return s.Engine.SaveFile(s.editContext(ctx), path)
 }
 
 func (s *scheduledToolService) FormatFile(ctx context.Context, path string) (*engine.EditResult, error) {
@@ -204,11 +213,11 @@ func (s *scheduledToolService) FormatFile(ctx context.Context, path string) (*en
 	if err := s.CheckWorkspaceFileWrite(path); err != nil {
 		return nil, err
 	}
-	result, err := s.Engine.FormatFile(ctx, path)
+	result, err := s.Engine.FormatFile(s.editContext(ctx), path)
 	if err != nil || !s.isolated || !result.Modified {
 		return result, err
 	}
-	if err := s.Engine.SaveFile(ctx, path); err != nil {
+	if err := s.Engine.SaveFile(s.editContext(ctx), path); err != nil {
 		return result, err
 	}
 	result.Modified, result.Saved = false, true
@@ -229,7 +238,7 @@ func (s *scheduledToolService) saveRefactor(ctx context.Context, files []string,
 		doc, err := s.Engine.GetOrOpenDocument(path)
 		if err == nil && doc.Buffer.Modified() {
 			if err = s.CheckWorkspaceFileWrite(path); err == nil {
-				err = s.Engine.SaveFile(ctx, path)
+				err = s.Engine.SaveFile(s.editContext(ctx), path)
 			}
 		}
 		editErr = errors.Join(editErr, err)
@@ -248,7 +257,7 @@ func (s *scheduledToolService) RenameSymbol(ctx context.Context, path string, li
 	if err := s.CheckWorkspaceFileWrite(path); err != nil {
 		return nil, err
 	}
-	files, err := s.Engine.RenameSymbol(ctx, path, line, col, newName)
+	files, err := s.Engine.RenameSymbol(s.editContext(ctx), path, line, col, newName)
 	return s.saveRefactor(ctx, files, err)
 }
 
@@ -266,7 +275,7 @@ func (s *scheduledToolService) ApplyCodeAction(ctx context.Context, action engin
 	if err := s.authorize(ctx, "lsp_apply_code_action", action, paths...); err != nil {
 		return nil, err
 	}
-	files, err := s.Engine.ApplyCodeAction(ctx, action)
+	files, err := s.Engine.ApplyCodeAction(s.editContext(ctx), action)
 	return s.saveRefactor(ctx, files, err)
 }
 
@@ -274,21 +283,21 @@ func (s *scheduledToolService) CreateWorkspaceFile(ctx context.Context, path, co
 	if err := s.authorize(ctx, "workspace_create_file", map[string]string{"path": path, "content": content}, path); err != nil {
 		return "", err
 	}
-	return s.Engine.CreateWorkspaceFile(ctx, path, content)
+	return s.Engine.CreateWorkspaceFile(s.editContext(ctx), path, content)
 }
 
 func (s *scheduledToolService) RenameWorkspacePath(ctx context.Context, oldPath, newPath string) (string, error) {
 	if err := s.authorize(ctx, "workspace_rename_path", map[string]string{"old_path": oldPath, "new_path": newPath}, oldPath, newPath); err != nil {
 		return "", err
 	}
-	return s.Engine.RenameWorkspacePath(ctx, oldPath, newPath)
+	return s.Engine.RenameWorkspacePath(s.editContext(ctx), oldPath, newPath)
 }
 
 func (s *scheduledToolService) DeleteWorkspacePath(ctx context.Context, path string) error {
 	if err := s.authorize(ctx, "workspace_delete_path", map[string]string{"path": path}, path); err != nil {
 		return err
 	}
-	return s.Engine.DeleteWorkspacePath(ctx, path)
+	return s.Engine.DeleteWorkspacePath(s.editContext(ctx), path)
 }
 
 func (s *scheduledToolService) ToggleBreakpoint(ctx context.Context, path string, line int, condition, source string) (bool, error) {

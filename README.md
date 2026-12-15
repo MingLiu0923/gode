@@ -19,6 +19,28 @@ Use the pencil on the conversation header or **Rename** in history to edit the t
 
 After an answer, click a suggested question to edit it in the composer or press **Tab** to insert the first suggestion. Existing action shortcuts such as running tests can still run immediately. **Settings → AI & MCP → Generate follow-up suggestions** optionally sends excerpts of the latest question and answer to the same model for up to three suggestions. This is off by default and may incur additional usage. Local suggestions work without an extra request.
 
+The context ring shows the model's capacity separately from the auto-compaction window. In a Claude Code chat, click the ring to keep your CLI settings, choose **Auto**, or pick a fixed window up to the model's capacity. Gode remembers the choice per model and applies it to the next interactive turn without editing Claude's settings.
+
+### Local skills and rules
+
+Gode checks both `.agents` and `.agent` under the selected workspace roots and your home directory. Put a skill in `skills/<name>/SKILL.md` or `skills/<name>.md`. Include a short YAML `description` so the agent can choose it. Use `/name arguments` to invoke it directly. Workspace skills take precedence over personal skills with the same name.
+
+Interactive chats provide a bounded skill catalog to the model. Claude and ACP agents use their own file tools to read a matching skill. Direct tool-calling models can request it by name. Skills marked `disable-model-invocation: true` or with `policy.allow_implicit_invocation: false` in `agents/openai.yaml` remain available for manual use only in Gode.
+
+When using Claude Code, Gode leaves `CLAUDE.md` and native skills to Claude. If a skill is also linked from `.claude/skills`, Gode forwards the slash command and its arguments to Claude and omits the duplicate catalog entry. Gode still supplies additional `.agent` and `.agents` rules and skills. The IDE provides its editing tools, approval policy and active file context, so model behavior may differ from a standalone terminal session.
+
+Rules in `rule/` and `rules/` load automatically, including nested Markdown, MDC and text files. Single `rule.md` and `rules.md` files also work. Gode includes up to 8 KiB per rule and 16 KiB in total. Click the context ring to inspect the sources.
+
+### Agent plans and delegation
+
+In **Agent** mode, the model can break down multi-step work and delegate independent tasks. To request a specific assignment, type `/delegate Trace the retry path and have another agent inspect the tests`. Use **Shift+Enter** for additional lines. The model decides which tools to call. Subagents can incur additional model usage.
+
+When the backend reports a plan or a delegation, the reply shows a live checklist. Expand a subagent to read its result, or reopen a finished reply’s progress card to review the steps. The square button stops the current turn. The ring beside it shows context usage. Hover for counts or click for details.
+
+- Claude Code uses native research and worker agents. Workers inherit the parent permission mode and use Gode’s editing tools.
+- OpenAI-compatible models with tool calling can delegate up to three tasks per turn. Read-only explorers can run in parallel. Editing workers run sequentially and share the parent’s approvals and checkpoint.
+- ACP uses the connected agent’s native planning and delegation capabilities. Availability and progress events depend on the provider.
+
 ### Voice input on macOS
 
 In the packaged app, click the microphone, then **Stop & transcribe** or **Cancel**. Recording stops automatically after 60 seconds. The transcript is editable and sending is manual. Gode removes the temporary recording after transcription or cancellation.

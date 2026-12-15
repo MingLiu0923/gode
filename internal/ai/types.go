@@ -73,7 +73,18 @@ type ContextAttachment struct {
 // Claude `TodoWrite`, or direct `update_plan` tool).
 type PlanStep struct {
 	Title  string `json:"title"`
-	Status string `json:"status"` // "pending", "in_progress", "done", "failed"
+	Status string `json:"status"` // pending, in_progress, done, failed, cancelled, interrupted
+}
+
+// SubagentRun is one delegated task within a single assistant reply.
+// Progress updates use the same ID and may omit unchanged fields.
+type SubagentRun struct {
+	ID     string `json:"id"`
+	Title  string `json:"title,omitempty"`
+	Kind   string `json:"kind,omitempty"`
+	Status string `json:"status"`
+	Detail string `json:"detail,omitempty"`
+	Result string `json:"result,omitempty"`
 }
 
 // QuestionOption is one clickable choice in an interactive AI follow-up question card.
@@ -104,6 +115,7 @@ const (
 	EventToolStart        EventKind = "tool_start"
 	EventToolDone         EventKind = "tool_done"
 	EventPlanUpdate       EventKind = "plan_update"
+	EventSubagentUpdate   EventKind = "subagent_update"
 	EventPromptSuggestion EventKind = "prompt_suggestion"
 	EventUsage            EventKind = "usage"
 	EventError            EventKind = "error"
@@ -124,6 +136,9 @@ type Event struct {
 	// ThinkingDelta / TextDelta / Error
 	Text string `json:"text,omitempty"`
 	Err  string `json:"err,omitempty"`
+	// Local stream reconciliation. The UI persists only the final block text.
+	textBlock    int
+	textSnapshot string
 
 	// ToolStart / ToolDone
 	ToolCallID   string `json:"tool_call_id,omitempty"`
@@ -140,15 +155,17 @@ type Event struct {
 	DeletedLines int    `json:"deleted_lines,omitempty"`
 
 	// PlanUpdate
-	PlanSteps []PlanStep `json:"plan_steps,omitempty"`
+	PlanSteps []PlanStep   `json:"plan_steps,omitempty"`
+	Subagent  *SubagentRun `json:"subagent,omitempty"`
 
 	// Usage & Context Window
-	InputTokens   int     `json:"input_tokens,omitempty"`
-	OutputTokens  int     `json:"output_tokens,omitempty"`
-	ContextUsed   int     `json:"context_used,omitempty"`
-	ContextWindow int     `json:"context_window,omitempty"`
-	CostUSD       float64 `json:"cost_usd,omitempty"`
-	ManagedByCLI  bool    `json:"managed_by_cli,omitempty"`
+	InputTokens     int     `json:"input_tokens,omitempty"`
+	OutputTokens    int     `json:"output_tokens,omitempty"`
+	ContextUsed     int     `json:"context_used,omitempty"`
+	ContextWindow   int     `json:"context_window,omitempty"`
+	WindowEstimated bool    `json:"window_estimated,omitempty"`
+	CostUSD         float64 `json:"cost_usd,omitempty"`
+	ManagedByCLI    bool    `json:"managed_by_cli,omitempty"`
 
 	// Done
 	StopReason string `json:"stop_reason,omitempty"`
@@ -156,6 +173,9 @@ type Event struct {
 
 // TurnRequest holds all inputs for executing one conversational Agent turn.
 type TurnRequest struct {
+	localSkills        []SlashCommand
+	skillCatalog       string
+	claudeAutoCompact  string
 	schedulePermission SchedulePermission
 	mcpAttachRoot      string                 // per-run IPC identity; independent of provider working directory
 	requireMCPAttach   bool                   // route Gode MCP tools only to the engine that owns this worktree
@@ -177,6 +197,12 @@ type TurnRequest struct {
 	Attachments        []ContextAttachment    `json:"attachments,omitempty"`
 	History            []Message              `json:"history,omitempty"` // prior turns for stateless API backends or cross-backend handoff
 	DisableTools       bool                   `json:"disable_tools,omitempty"`
+}
+
+// Only interactive Agent turns can delegate. Utility prompts, scheduled
+// tasks and subagents never receive the parent's delegation capability.
+func (req TurnRequest) canDelegate() bool {
+	return req.Mode == ModeAgent && !req.DisableTools && !req.interactiveAt.IsZero() && req.schedulePermission == ""
 }
 
 // Backend executes one streaming AI turn and emits unified Events.
@@ -217,10 +243,11 @@ type ToolCallBlock struct {
 // ContentBlock represents one ordered segment of an assistant turn (thinking,
 // tool call, or Markdown prose) so UI renders interleaved steps faithfully.
 type ContentBlock struct {
-	Type     string         `json:"type"` // "thinking", "tool", "text"
-	Text     string         `json:"text,omitempty"`
-	Duration int64          `json:"duration_ms,omitempty"` // for thinking block
-	Tool     *ToolCallBlock `json:"tool,omitempty"`
+	textBlock int            // turn-local, never serialized
+	Type      string         `json:"type"` // "thinking", "tool", "text"
+	Text      string         `json:"text,omitempty"`
+	Duration  int64          `json:"duration_ms,omitempty"` // for thinking block
+	Tool      *ToolCallBlock `json:"tool,omitempty"`
 }
 
 // Message is one user or assistant message in a persisted AI conversation.
@@ -231,6 +258,8 @@ type Message struct {
 	Attachments      []ContextAttachment `json:"attachments,omitempty"`
 	CheckpointID     string              `json:"checkpoint_id,omitempty"` // user message pre-turn checkpoint for "↺ 回到此处"
 	Blocks           []ContentBlock      `json:"blocks,omitempty"`        // ordered assistant blocks
+	PlanSteps        []PlanStep          `json:"plan_steps,omitempty"`
+	Subagents        []SubagentRun       `json:"subagents,omitempty"`
 	Error            string              `json:"error,omitempty"`
 	Done             bool                `json:"done,omitempty"`
 	CreatedAt        time.Time           `json:"created_at"`

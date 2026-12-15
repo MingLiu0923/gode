@@ -2,8 +2,6 @@ package ai
 
 import (
 	"encoding/json"
-	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 )
@@ -20,72 +18,12 @@ var projectRuleRelPaths = []string{
 	filepath.Join(".github", "copilot-instructions.md"),
 }
 
-// LoadProjectRules discovers and loads repository instruction files (AGENTS.md,
-// CLAUDE.md, .cursorrules, .github/copilot-instructions.md) across mounted
-// workspace roots, deduplicating symlink-equivalent files and bounding total size.
-func LoadProjectRules(workspaceRoots []string) (string, []string) {
-	seenReal := make(map[string]bool)
-	var (
-		sb      strings.Builder
-		loaded  []string
-		written int
-	)
-
-	for _, root := range workspaceRoots {
-		root = strings.TrimSpace(root)
-		if root == "" {
-			continue
-		}
-		rootName := filepath.Base(filepath.Clean(root))
-		for _, rel := range projectRuleRelPaths {
-			full := filepath.Join(root, rel)
-			info, err := os.Stat(full)
-			if err != nil || info.IsDir() || info.Size() == 0 {
-				continue
-			}
-			rp := canonicalRealPath(full)
-			if seenReal[rp] {
-				continue
-			}
-			seenReal[rp] = true
-
-			data, err := os.ReadFile(full)
-			if err != nil {
-				continue
-			}
-			text := strings.TrimSpace(string(data))
-			if text == "" {
-				continue
-			}
-			if len(text) > maxSingleRuleBytes {
-				text = text[:maxSingleRuleBytes] + "\n... [truncated]"
-			}
-			if written+len(text) > maxTotalRulesBytes {
-				rem := maxTotalRulesBytes - written
-				if rem < 256 {
-					break
-				}
-				text = text[:rem] + "\n... [truncated]"
-			}
-			label := filepath.ToSlash(rel)
-			if len(workspaceRoots) > 1 {
-				label = rootName + "/" + label
-			}
-			fmt.Fprintf(&sb, "## Project Rule (%s)\n%s\n\n", label, text)
-			written += len(text)
-			loaded = append(loaded, label)
-		}
-	}
-
-	return strings.TrimSpace(sb.String()), loaded
-}
-
 // EstimateContextWindow returns the approximate context window size (in tokens)
 // for a given model ID when a backend doesn't explicitly report one.
 func EstimateContextWindow(model string) int {
 	m := strings.ToLower(strings.TrimSpace(model))
 	switch {
-	case strings.Contains(m, "[1m]") || strings.Contains(m, "1m") || strings.Contains(m, "gemini"):
+	case strings.HasSuffix(m, "[1m]") || strings.Contains(m, "gemini") || nativeClaudeMillion(m):
 		return 1_000_000
 	case strings.Contains(m, "gpt-5") || strings.Contains(m, "gpt-6") || strings.Contains(m, "o3") || strings.Contains(m, "o4"):
 		return 272_000
@@ -134,15 +72,18 @@ func EstimateSessionContextUsed(sess Session) (used int, estimated bool) {
 	return est, true
 }
 
-// NormalizePlanStepStatus maps agent plan/todo statuses onto "pending",
-// "in_progress", "done", or "failed".
+// NormalizePlanStepStatus preserves cancellation separately from failure.
 func NormalizePlanStepStatus(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "completed", "done", "finished", "success", "passed":
 		return "done"
 	case "in_progress", "in-progress", "running", "active", "working":
 		return "in_progress"
-	case "failed", "error", "cancelled", "canceled":
+	case "cancelled", "canceled":
+		return "cancelled"
+	case "interrupted":
+		return "interrupted"
+	case "failed", "error":
 		return "failed"
 	default:
 		return "pending"

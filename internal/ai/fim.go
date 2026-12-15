@@ -282,12 +282,17 @@ func runSingleShotBackend(ctx context.Context, backend Backend, req TurnRequest)
 	}
 	var (
 		sb      strings.Builder
+		reply   Message
 		lastErr string
 	)
 	err := backend.RunTurn(ctx, req, func(ev Event) {
 		switch ev.Kind {
 		case EventTextDelta:
-			sb.WriteString(ev.Text)
+			if ev.textBlock == 0 {
+				sb.WriteString(ev.Text)
+			} else {
+				reply.applyTextDelta(ev)
+			}
 		case EventError:
 			if strings.TrimSpace(ev.Err) != "" {
 				lastErr = strings.TrimSpace(ev.Err)
@@ -300,10 +305,14 @@ func runSingleShotBackend(ctx context.Context, backend Backend, req TurnRequest)
 		}
 		return "", err
 	}
-	if lastErr != "" && strings.TrimSpace(sb.String()) == "" {
+	text := sb.String()
+	if len(reply.Blocks) > 0 {
+		text = reply.PlainText()
+	}
+	if lastErr != "" && strings.TrimSpace(text) == "" {
 		return "", errors.New(lastErr)
 	}
-	return sb.String(), nil
+	return text, nil
 }
 
 // cleanCodeOutput strips outer Markdown fenced code blocks (```lang ... ```) while

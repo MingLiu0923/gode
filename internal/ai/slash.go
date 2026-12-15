@@ -1,10 +1,18 @@
 package ai
 
 import (
+	"bytes"
+	"errors"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"gopkg.in/yaml.v3"
 
 	"gode/internal/config"
 )
@@ -216,14 +224,17 @@ func EffortsForModel(models []ModelOption, backendKind BackendKind, modelID stri
 
 // SlashCommand describes one `/` slash command shown in the AI Composer palette.
 type SlashCommand struct {
-	Name         string   // without leading '/', e.g. "plan", "model", "review"
-	Aliases      []string // optional aliases without leading '/'
-	Category     string   // "内置操作", "快捷任务", "本地命令", "技能 (Skill)", "CLI 命令"
-	Description  string
-	ArgsHint     string // e.g. "[model]", "[task]"
-	Source       string // "builtin", "claude_cmd", "skill", "cli"
-	FilePath     string // backing .md or SKILL.md path if local
-	SendAsPrompt bool   // true if selecting executes/populates a prompt turn
+	Name             string   // without leading '/', e.g. "plan", "model", "review"
+	Aliases          []string // optional aliases without leading '/'
+	Category         string   // "内置操作", "快捷任务", "本地命令", "技能 (Skill)", "CLI 命令"
+	Description      string
+	ArgsHint         string // e.g. "[model]", "[task]"
+	Source           string // "builtin", "claude_cmd", "skill", "cli"
+	FilePath         string // backing .md or SKILL.md path if local
+	SendAsPrompt     bool   // true if selecting executes/populates a prompt turn
+	ManualOnly       bool   // user can invoke explicitly, omit from model-discovered skills
+	localBase        string // containing workspace or home for bounded re-reads
+	skillDescription string // header metadata only, never instructions from the body
 }
 
 // BuiltinSlashCommands returns Gode's built-in IDE slash commands.
@@ -234,6 +245,7 @@ func BuiltinSlashCommands() []SlashCommand {
 		{Name: "fast", Category: "控制", ArgsHint: "[on|off]", Description: "开启/关闭 Fast 低延迟加速模式", Source: "builtin"},
 		{Name: "permission", Aliases: []string{"perm", "mode"}, Category: "控制", ArgsHint: "[review|auto|bypass|dontAsk]", Description: "切换权限策略（缓冲审阅 / 自动放行 / 跳过确认 / 不询问）", Source: "builtin"},
 		{Name: "agent", Category: "模式", Description: "切换到 Agent 编码模式（读写缓冲区、LSP、测试、调试）", Source: "builtin"},
+		{Name: "delegate", Category: "任务", ArgsHint: "<子任务>", Description: "指定子代理任务，由主 Agent 验证和汇总", Source: "builtin", SendAsPrompt: true},
 		{Name: "plan", Category: "模式", ArgsHint: "[任务]", Description: "切换到 Plan 只读规划模式，或直接针对任务制定方案", Source: "builtin", SendAsPrompt: true},
 		{Name: "ask", Category: "模式", ArgsHint: "[问题]", Description: "切换到 Ask 只读问答模式", Source: "builtin", SendAsPrompt: true},
 		{Name: "review", Category: "快捷任务", ArgsHint: "[重点]", Description: "审查当前 Git 未提交改动与潜在风险", Source: "builtin", SendAsPrompt: true},
@@ -251,9 +263,8 @@ func BuiltinSlashCommands() []SlashCommand {
 	}
 }
 
-// DiscoverSlashCommands merges built-in IDE slash commands with local
-// `.claude/commands/*.md`, `.agents/skills/*/SKILL.md` (workspace + user home),
-// and any live slash commands reported by Claude Code CLI's init message.
+// DiscoverSlashCommands keeps built-ins first, then each workspace in
+// order, then user-home commands and skills, then CLI-reported commands.
 func DiscoverSlashCommands(workspaceRoots []string, cliCommands []string) []SlashCommand {
 	out := BuiltinSlashCommands()
 	seen := make(map[string]bool, len(out)+16)
@@ -277,70 +288,38 @@ func DiscoverSlashCommands(workspaceRoots []string, cliCommands []string) []Slas
 
 	var discovered []SlashCommand
 
-	// 1. Scan .claude/commands/*.md
 	for _, base := range searchDirs {
-		cmdDir := filepath.Join(base, ".claude", "commands")
-		entries, err := os.ReadDir(cmdDir)
+		root, err := os.OpenRoot(base)
 		if err != nil {
 			continue
 		}
-		for _, ent := range entries {
-			if ent.IsDir() || !strings.HasSuffix(strings.ToLower(ent.Name()), ".md") {
+		for _, dir := range []string{".claude/commands", ".agents/skills", ".agent/skills", ".claude/skills"} {
+			if !agentDirectory(root, filepath.Dir(dir)) || !agentDirectory(root, dir) {
 				continue
 			}
-			name := strings.TrimSuffix(ent.Name(), filepath.Ext(ent.Name()))
-			key := strings.ToLower(name)
-			if name == "" || seen[key] {
-				continue
-			}
-			seen[key] = true
-			p := filepath.Join(cmdDir, ent.Name())
-			discovered = append(discovered, SlashCommand{
-				Name:         name,
-				Category:     "本地命令",
-				Description:  extractMarkdownSummary(p, "Claude 自定义命令"),
-				Source:       "claude_cmd",
-				FilePath:     p,
-				SendAsPrompt: true,
-			})
-		}
-	}
-
-	// 2. Scan .agents/skills/*/SKILL.md and .claude/skills/*/SKILL.md
-	for _, base := range searchDirs {
-		for _, rel := range []string{filepath.Join(".agents", "skills"), filepath.Join(".claude", "skills")} {
-			skillRoot := filepath.Join(base, rel)
-			entries, err := os.ReadDir(skillRoot)
+			entries, err := fs.ReadDir(root.FS(), dir)
 			if err != nil {
 				continue
 			}
-			for _, ent := range entries {
-				if !ent.IsDir() {
+			for _, entry := range entries {
+				cmd, ok := localSlashCommand(root, dir, entry)
+				if !ok || seen[strings.ToLower(cmd.Name)] {
 					continue
 				}
-				skillFile := filepath.Join(skillRoot, ent.Name(), "SKILL.md")
-				if info, err := os.Stat(skillFile); err != nil || info.IsDir() {
-					continue
+				seen[strings.ToLower(cmd.Name)] = true
+				if len(cmd.Aliases) > 0 {
+					alias := strings.ToLower(cmd.Aliases[0])
+					if seen[alias] {
+						cmd.Aliases = nil
+					}
+					seen[alias] = true
 				}
-				name := ent.Name()
-				key := strings.ToLower(name)
-				if name == "" || seen[key] {
-					continue
-				}
-				seen[key] = true
-				discovered = append(discovered, SlashCommand{
-					Name:         name,
-					Category:     "技能 (Skill)",
-					Description:  extractMarkdownSummary(skillFile, "Agent Skill"),
-					Source:       "skill",
-					FilePath:     skillFile,
-					SendAsPrompt: true,
-				})
+				discovered = append(discovered, cmd)
 			}
 		}
+		root.Close()
 	}
 
-	// 3. Live slash_commands / skills reported by Claude CLI system init
 	for _, raw := range cliCommands {
 		name := strings.TrimPrefix(strings.TrimSpace(raw), "/")
 		key := strings.ToLower(name)
@@ -366,46 +345,187 @@ func DiscoverSlashCommands(workspaceRoots []string, cliCommands []string) []Slas
 	return append(out, discovered...)
 }
 
-func extractMarkdownSummary(path, fallback string) string {
-	data, err := os.ReadFile(path)
+const (
+	maxLocalPromptBytes   = 128 << 10
+	maxLocalMetadataBytes = 8 << 10
+)
+
+type skillHeader struct {
+	Name                   string
+	Description            string
+	ArgsHint               string `yaml:"argument-hint"`
+	DisableModelInvocation bool   `yaml:"disable-model-invocation"`
+	AllowImplicit          *bool  `yaml:"allow_implicit_invocation"`
+}
+
+func (h skillHeader) manualOnly(root *os.Root, rel string) bool {
+	if h.DisableModelInvocation || h.AllowImplicit != nil && !*h.AllowImplicit {
+		return true
+	}
+	if !strings.EqualFold(filepath.Base(rel), "SKILL.md") {
+		return false
+	}
+	// Codex skills can opt out in a sibling policy file. Only an absent
+	// file implies the default policy; unreadable policies stay manual.
+	sidecar := filepath.Join(filepath.Dir(rel), "agents", "openai.yaml")
+	data, err := readSlashFile(root, sidecar, maxLocalMetadataBytes+utf8.UTFMax)
+	if errors.Is(err, fs.ErrNotExist) {
+		return false
+	}
+	var settings struct {
+		Policy struct {
+			AllowImplicit *bool `yaml:"allow_implicit_invocation"`
+		}
+	}
+	if err != nil || len(data) > maxLocalMetadataBytes || yaml.Unmarshal([]byte(data), &settings) != nil {
+		return true
+	}
+	return settings.Policy.AllowImplicit != nil && !*settings.Policy.AllowImplicit
+}
+
+// Parse only the fenced YAML preamble. A malformed or incomplete header
+// must not silently expose a manual-only skill to the model.
+func splitSkillMarkdown(text string) (skillHeader, string) {
+	text = strings.TrimPrefix(text, "\ufeff")
+	first, rest, _ := strings.Cut(text, "\n")
+	if strings.TrimSpace(first) != "---" {
+		return skillHeader{}, text
+	}
+	for remaining := rest; remaining != ""; {
+		line, after, _ := strings.Cut(remaining, "\n")
+		if strings.TrimSpace(line) == "---" {
+			var meta skillHeader
+			if err := yaml.Unmarshal([]byte(rest[:len(rest)-len(remaining)]), &meta); err != nil {
+				meta = skillHeader{DisableModelInvocation: true}
+			}
+			return meta, after
+		}
+		remaining = after
+	}
+	return skillHeader{DisableModelInvocation: true}, text
+}
+
+func validSlashName(name string) bool {
+	if name == "" || strings.HasPrefix(name, ".") || strings.ContainsAny(name, "/\\") {
+		return false
+	}
+	return strings.IndexFunc(name, func(r rune) bool { return unicode.IsControl(r) || unicode.IsSpace(r) }) < 0
+}
+
+func localSlashCommand(root *os.Root, dir string, ent fs.DirEntry) (SlashCommand, bool) {
+	var cmd SlashCommand
+	leaf := ent.Name()
+	if strings.HasPrefix(leaf, ".") {
+		return cmd, false
+	}
+	rel := filepath.Join(dir, leaf)
+	name := strings.TrimSuffix(leaf, filepath.Ext(leaf))
+	isSkill := dir != ".claude/commands"
+	isDir := ent.IsDir()
+	if ent.Type()&os.ModeSymlink != 0 {
+		info, err := root.Stat(rel)
+		if err != nil {
+			return cmd, false
+		}
+		isDir = info.IsDir()
+	}
+	if isSkill && isDir {
+		name = leaf
+		rel = filepath.Join(rel, "SKILL.md")
+	} else if !strings.EqualFold(filepath.Ext(leaf), ".md") || isDir {
+		return cmd, false
+	} else if isSkill {
+		switch strings.ToLower(name) {
+		case "readme", "license", "changelog", "index", "skill":
+			return cmd, false
+		}
+	}
+	raw, err := readSlashFile(root, rel, maxLocalMetadataBytes)
 	if err != nil {
-		return fallback
+		return cmd, false
 	}
-	text := string(data)
-	lines := strings.Split(text, "\n")
-	inFM := false
-	for i, raw := range lines {
-		line := strings.TrimSpace(raw)
-		if i == 0 && line == "---" {
-			inFM = true
-			continue
-		}
-		if inFM {
-			if line == "---" {
-				inFM = false
-				continue
-			}
-			if strings.HasPrefix(strings.ToLower(line), "description:") {
-				desc := strings.TrimSpace(line[len("description:"):])
-				desc = strings.Trim(desc, `"'`)
-				if desc != "" {
-					if r := []rune(desc); len(r) > 52 {
-						return string(r[:52]) + "…"
-					}
-					return desc
-				}
-			}
-			continue
-		}
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		if r := []rune(line); len(r) > 52 {
-			return string(r[:52]) + "…"
-		}
-		return line
+	meta, body := splitSkillMarkdown(raw)
+	cmd = SlashCommand{
+		Name: name, FilePath: filepath.Join(root.Name(), rel), localBase: root.Name(),
+		Source: "claude_cmd", Category: "本地命令", SendAsPrompt: true,
+		ArgsHint: truncatePreview(meta.ArgsHint, 52),
 	}
-	return fallback
+	fallback := "Claude 自定义命令"
+	if isSkill {
+		cmd.Source, cmd.Category, fallback = "skill", "技能 (Skill)", "Agent Skill"
+		cmd.ManualOnly = meta.manualOnly(root, rel)
+		cmd.skillDescription = truncatePreview(meta.Description, 512)
+		if declared := strings.TrimSpace(meta.Name); validSlashName(declared) && !strings.EqualFold(name, declared) {
+			if validSlashName(name) {
+				cmd.Aliases = []string{name}
+			}
+			cmd.Name = declared
+		}
+	}
+	if !validSlashName(cmd.Name) {
+		return SlashCommand{}, false
+	}
+	desc := strings.TrimSpace(meta.Description)
+	if desc == "" {
+		for line := range strings.Lines(body) {
+			line = strings.TrimSpace(line)
+			if line != "" && !strings.HasPrefix(line, "#") && line != "---" {
+				desc = line
+				break
+			}
+		}
+	}
+	if desc == "" {
+		desc = fallback
+	}
+	cmd.Description = truncatePreview(desc, 52)
+	return cmd, true
+}
+
+func agentDirectory(root *os.Root, rel string) bool {
+	info, err := root.Lstat(filepath.FromSlash(rel))
+	return err == nil && info.IsDir()
+}
+
+// Keep discovery and invocation rooted in the original workspace even if
+// a symlink changes between opening the slash menu and selecting a skill.
+func readSlashFile(root *os.Root, rel string, limit int) (string, error) {
+	if limit <= 0 {
+		return "", errors.New("invalid file limit")
+	}
+	// Permit a linked skill directory within the root, but never follow a
+	// file link that disguises an unrelated file as a skill or rule.
+	info, err := root.Lstat(rel)
+	if err != nil {
+		return "", err
+	}
+	if !info.Mode().IsRegular() || info.Size() == 0 {
+		return "", errors.New("expected a non-empty regular command file")
+	}
+	f, err := root.Open(rel)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		return "", errors.New("instruction file changed while opening")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, int64(limit)+1))
+	if err != nil {
+		return "", err
+	}
+	if len(raw) > limit {
+		end := limit
+		for end > limit-utf8.UTFMax && end > 0 && !utf8.RuneStart(raw[end]) {
+			end--
+		}
+		raw = raw[:end]
+	}
+	if !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0 {
+		return "", errors.New("invalid command text")
+	}
+	return string(raw), nil
 }
 
 // ParseSlashInput parses an input starting with `/` into (commandName, args, ok).
@@ -453,19 +573,79 @@ func FilterSlashCommands(all []SlashCommand, query string) []SlashCommand {
 	return append(prefixHits, subHits...)
 }
 
-// ReadLocalCommandPrompt loads a local .claude/commands/*.md or SKILL.md prompt
-// body so Direct OpenAI-compatible API backends can execute custom commands too.
-func ReadLocalCommandPrompt(filePath, userArgs string) string {
-	data, err := os.ReadFile(filePath)
-	if err != nil {
-		return userArgs
+// ReadPrompt reloads a local skill or command and expands its arguments.
+// The caller can preserve the draft if the selected file is no longer valid.
+func (cmd SlashCommand) ReadPrompt(userArgs string) (string, error) {
+	return cmd.readPrompt(userArgs, false)
+}
+
+// Automatic invocation must opt out immediately if the user changed a
+// skill after the provider received its catalog.
+func (cmd SlashCommand) readSkillPrompt(userArgs string) (string, error) {
+	if cmd.Source != "skill" || cmd.ManualOnly || cmd.localBase == "" {
+		return "", errors.New("skill is not available for automatic invocation")
 	}
-	body := strings.TrimSpace(string(data))
-	if strings.Contains(body, "$ARGUMENTS") {
-		return strings.ReplaceAll(body, "$ARGUMENTS", userArgs)
+	return cmd.readPrompt(userArgs, true)
+}
+
+func (cmd SlashCommand) readPrompt(userArgs string, automatic bool) (string, error) {
+	base := cmd.localBase
+	if base == "" {
+		base = filepath.Dir(cmd.FilePath)
+	}
+	rel, err := filepath.Rel(base, cmd.FilePath)
+	if err != nil {
+		return "", err
+	}
+	root, err := os.OpenRoot(base)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	if cmd.localBase != "" {
+		parts := strings.Split(filepath.ToSlash(rel), "/")
+		if len(parts) < 3 || !agentDirectory(root, parts[0]) || !agentDirectory(root, filepath.Join(parts[:2]...)) {
+			return "", errors.New("command directory is unavailable")
+		}
+	}
+	text, err := readSlashFile(root, rel, maxLocalPromptBytes+utf8.UTFMax)
+	if err != nil {
+		return "", err
+	}
+	if len(text) > maxLocalPromptBytes {
+		return "", errors.New("command exceeds 128 KiB")
+	}
+	meta, body := splitSkillMarkdown(text)
+	if automatic && meta.manualOnly(root, rel) {
+		return "", errors.New("skill requires explicit invocation")
+	}
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return "", errors.New("empty command body")
+	}
+	const token = "$ARGUMENTS"
+	if count := strings.Count(body, token); count > 0 {
+		if len(userArgs) > (maxLocalPromptBytes-len(body))/count+len(token) {
+			return "", errors.New("expanded command exceeds 128 KiB")
+		}
+		return strings.ReplaceAll(body, token, userArgs), nil
 	}
 	if strings.TrimSpace(userArgs) != "" {
-		return body + "\n\nUser request:\n" + userArgs
+		const request = "\n\nUser request:\n"
+		if len(userArgs) > maxLocalPromptBytes-len(body)-len(request) {
+			return "", errors.New("expanded command exceeds 128 KiB")
+		}
+		body += request + userArgs
+	}
+	return body, nil
+}
+
+// ReadLocalCommandPrompt preserves the legacy fallback for callers with a
+// plain file path. Prefer SlashCommand.ReadPrompt for a discovered command.
+func ReadLocalCommandPrompt(filePath, userArgs string) string {
+	body, err := (SlashCommand{FilePath: filePath}).ReadPrompt(userArgs)
+	if err != nil {
+		return userArgs
 	}
 	return body
 }

@@ -163,35 +163,14 @@ func (a *App) editorIslandCard(c *ui.Context, p theme.Palette, tab *editorTab) {
 				}
 				ui.Row(c).Height(34).Shrink(0).Padding(0, 12).Gap(8).AlignItems(ui.Center).
 					Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-					ui.Text(c, tabDisplayTitle(tab.doc, tab.doc.AbsPath)).FontSize(12.5).Bold().TextColor(p.Text).SingleLine().Ellipsis("…")
+					ui.Text(c, tabDisplayTitle(tab.doc, tab.doc.AbsPath)).FontSize(12.5).Bold().TextColor(p.Text).MinWidth(0).SingleLine().Ellipsis("…")
 					ui.Row(c).Height(19).Padding(0, 6).Shrink(0).Center().Radius(4).Background(p.Accent.Alpha(0.14)).Children(func() {
 						ui.Text(c, format).FontSize(10).Bold().TextColor(p.Accent).SingleLine()
 					})
 					ui.Textf(c, a.tr("%d 行", "%d lines"), tab.doc.Buffer.LineCount()).
-						FontSize(11).TextColor(p.TextDim).FontFeatures("tnum").SingleLine()
+						FontSize(11).TextColor(p.TextDim).FontFeatures("tnum").SingleLine().Shrink(0)
 					ui.Box(c).Grow(1)
-					if a.mdPreviewMode != 0 && !standalone {
-						if wincPillBtn(c, p, "md-toc-toggle", a.tr("目录", "Outline"), ms.mdTOCOpen) {
-							ms.mdTOCOpen = !ms.mdTOCOpen
-						}
-						widthLbl := a.tr("居中", "Centered")
-						if !a.cfg.MarkdownMaxWidth {
-							widthLbl = a.tr("全宽", "Full Width")
-						}
-						if wincPillBtn(c, p, "md-width-toggle", widthLbl, false) {
-							a.cfg.MarkdownMaxWidth = !a.cfg.MarkdownMaxWidth
-							a.persistSettings()
-						}
-					}
-					if wincPillBtn(c, p, "md-prev", a.tr("预览", "Preview"), a.mdPreviewMode == 1) {
-						a.mdPreviewMode = 1
-					}
-					if wincPillBtn(c, p, "md-split", a.tr("分栏", "Split"), a.mdPreviewMode == 2) {
-						a.mdPreviewMode = 2
-					}
-					if wincPillBtn(c, p, "md-src", a.tr("源码", "Source"), a.mdPreviewMode == 0) {
-						a.mdPreviewMode = 0
-					}
+					a.markdownToolbar(c, p, ms, standalone)
 				})
 				switch a.mdPreviewMode {
 				case 1:
@@ -220,6 +199,39 @@ func (a *App) editorIslandCard(c *ui.Context, p theme.Palette, tab *editorTab) {
 			}
 		} else {
 			a.diffPane(c, p, tab)
+		}
+	})
+}
+
+func (a *App) markdownToolbar(c *ui.Context, p theme.Palette, ms *mediaPreviewState, standalone bool) {
+	const size = 26
+	ui.Row(c.Key("md-toolbar")).Shrink(0).Gap(2).AlignItems(ui.Center).Children(func() {
+		if a.mdPreviewMode != 0 && !standalone {
+			outline := a.tr("显示目录", "Show outline")
+			if ms.mdTOCOpen {
+				outline = a.tr("隐藏目录", "Hide outline")
+			}
+			if wincIconBtn(c, p, "md-toc-toggle", theme.IconOutline, size, ms.mdTOCOpen, false, outline) {
+				ms.mdTOCOpen = !ms.mdTOCOpen
+			}
+			widthIcon, widthTip := theme.IconCenter, a.tr("切换到居中", "Center content")
+			if a.cfg.MarkdownMaxWidth {
+				widthIcon, widthTip = theme.IconFullWidth, a.tr("切换到全宽", "Use full width")
+			}
+			if wincIconBtn(c, p, "md-width-toggle", widthIcon, size, false, false, widthTip) {
+				a.cfg.MarkdownMaxWidth = !a.cfg.MarkdownMaxWidth
+				a.persistSettings()
+			}
+			ui.Box(c).Width(1).Height(15).Background(p.Border)
+		}
+		if wincIconBtn(c, p, "md-prev", theme.IconPreview, size, a.mdPreviewMode == 1, false, a.tr("预览", "Preview")) {
+			a.mdPreviewMode = 1
+		}
+		if wincIconBtn(c, p, "md-split", theme.IconSplit, size, a.mdPreviewMode == 2, false, a.tr("分栏", "Split")) {
+			a.mdPreviewMode = 2
+		}
+		if wincIconBtn(c, p, "md-src", theme.IconCode, size, a.mdPreviewMode == 0, false, a.tr("源码", "Source")) {
+			a.mdPreviewMode = 0
 		}
 	})
 }

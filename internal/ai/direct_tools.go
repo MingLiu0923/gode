@@ -28,6 +28,14 @@ type openAIFunctionDef struct {
 // Gode's in-process engine.Service (filtered strictly by mode: Plan/Ask only get
 // read-only tools; Agent gets the full multi-root IDE toolset).
 func buildDirectToolDefs(mode AgentMode) []openAIToolDef {
+	return directTurnTools(TurnRequest{Mode: mode})
+}
+
+func directTurnTools(req TurnRequest) []openAIToolDef {
+	if req.DisableTools {
+		return nil
+	}
+	mode := req.Mode
 	def := func(name, desc string, props map[string]any, required []string) openAIToolDef {
 		if props == nil {
 			props = map[string]any{}
@@ -146,6 +154,13 @@ func buildDirectToolDefs(mode AgentMode) []openAIToolDef {
 			nil, nil),
 	}
 
+	if len(req.localSkills) > 0 {
+		tools = append(tools, def("load_skill", "Read the instructions of a matching skill from available_skills.", map[string]any{
+			"name":      strProp("Exact skill name, never a path"),
+			"arguments": strProp("Optional user arguments for this skill"),
+		}, []string{"name"}))
+	}
+
 	if mode != ModeAsk {
 		tools = append(tools,
 			def("update_plan",
@@ -187,6 +202,20 @@ func buildDirectToolDefs(mode AgentMode) []openAIToolDef {
 
 	if mode == ModePlan || mode == ModeAsk {
 		return tools
+	}
+
+	if req.canDelegate() {
+		roles := []string{"explorer"}
+		if req.Approval != ApprovalReadOnly {
+			roles = append(roles, "worker")
+		}
+		tools = append(tools, def("delegate_task",
+			"Delegate a self-contained task using the current model. The agent has workspace tools but no conversation history. Independent explorers run in parallel. Workers run serially with your session permissions.",
+			map[string]any{
+				"role":        map[string]any{"type": "string", "enum": roles, "description": "Default explorer for read-only investigation. Choose worker only for an authorized implementation task."},
+				"description": strProp("Short task title for the user's progress view"),
+				"prompt":      strProp("Specific task, scope and evidence to return"),
+			}, []string{"description", "prompt"}))
 	}
 
 	// Mutating / execution tools — only exposed in Agent mode.
@@ -300,6 +329,9 @@ func executeDirectTool(
 
 	// Handle UI-coordinated meta tools that do not depend on engine.Service.
 	switch meta.CanonicalName {
+	case "load_skill":
+		body, failed := req.loadSkill(argsJSON)
+		return body, failed, 0, 0
 	case "update_plan", "TodoWrite", "update_steps":
 		steps, ok := ParsePlanStepsFromJSON([]byte(argsJSON))
 		if !ok {
@@ -452,6 +484,11 @@ func executeDirectTool(
 		return s, false
 	}
 
+	// A stop can arrive after the tool-start event or while the approval
+	// card is visible. Some buffer operations don't inspect the context.
+	if err := ctx.Err(); err != nil {
+		return err.Error(), true, 0, 0
+	}
 	switch meta.CanonicalName {
 	case "workspace_roots":
 		roots, err := svc.ListWorkspaceRoots(ctx)

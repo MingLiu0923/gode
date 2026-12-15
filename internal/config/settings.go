@@ -246,6 +246,7 @@ type CustomACPConfig struct {
 // AIAgentSettings configures Gode's built-in right-hand AI Agent sidebar,
 // intentionally isolated from external Passenger MCP settings (MCPMode).
 type AIAgentSettings struct {
+	ClaudeAutoCompact       map[string]string  `json:"claude_auto_compact,omitempty"`      // per-model CLI overrides for interactive chats
 	DefaultBackend          string             `json:"default_backend,omitempty"`          // "claude_cli", "acp:<id>", or preset ID
 	DefaultMode             string             `json:"default_mode,omitempty"`             // "agent", "plan", "ask"
 	DefaultApproval         string             `json:"default_approval,omitempty"`         // "review", "auto", "bypass", or "dontAsk"

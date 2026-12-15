@@ -1,16 +1,20 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/egoist/mygo/ui/editor"
+
+	"gode/internal/git"
 )
 
 const maxStoredCheckpoints = 60
@@ -25,6 +29,7 @@ type FileSnapshot struct {
 	WasModified   bool      `json:"was_modified"`
 	PreContent    string    `json:"pre_content"`
 	CapturedAt    time.Time `json:"captured_at"`
+	claimPath     string    // stable even if this path is deleted or renamed
 }
 
 // TurnCheckpoint groups all pre-edit file snapshots taken during one AI turn,
@@ -35,6 +40,9 @@ type TurnCheckpoint struct {
 	Label     string                   `json:"label,omitempty"`
 	CreatedAt time.Time                `json:"created_at"`
 	Files     map[string]*FileSnapshot `json:"files"` // clean absPath -> first pre-edit snapshot
+	running   bool
+	task      bool
+	claims    map[string]struct{} // canonical paths, protected by Engine.mu
 }
 
 // AgentHunk represents one contiguous changed block between the pre-AI snapshot
@@ -62,6 +70,16 @@ type AgentFileReview struct {
 // BeginCheckpointTurn starts a new Pre-Turn Checkpoint scope so every subsequent
 // AI file mutation captures its pre-turn buffer/disk state before editing.
 func (e *Engine) BeginCheckpointTurn(sessionID, turnID, label string) string {
+	return e.beginCheckpoint(sessionID, turnID, label, false)
+}
+
+// BeginTaskCheckpoint registers a scheduled turn without making it the
+// default target for foreground tools or the editor.
+func (e *Engine) BeginTaskCheckpoint(sessionID, turnID, label string) string {
+	return e.beginCheckpoint(sessionID, turnID, label, true)
+}
+
+func (e *Engine) beginCheckpoint(sessionID, turnID, label string, task bool) string {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if strings.TrimSpace(turnID) == "" {
@@ -74,23 +92,131 @@ func (e *Engine) BeginCheckpointTurn(sessionID, turnID, label string) string {
 		Label:     strings.TrimSpace(label),
 		CreatedAt: time.Now(),
 		Files:     make(map[string]*FileSnapshot),
+		running:   true,
+		task:      task,
 	}
 	e.checkpoints = append(e.checkpoints, cp)
-	if len(e.checkpoints) > maxStoredCheckpoints {
-		e.checkpoints = e.checkpoints[len(e.checkpoints)-maxStoredCheckpoints:]
+	e.trimCheckpointsLocked()
+	if !task {
+		e.activeTurnID = turnID
 	}
-	e.activeTurnID = turnID
 	return turnID
+}
+
+func (e *Engine) trimCheckpointsLocked() {
+	for len(e.checkpoints) > maxStoredCheckpoints {
+		i := slices.IndexFunc(e.checkpoints, func(cp *TurnCheckpoint) bool { return !cp.running })
+		if i < 0 {
+			return
+		}
+		e.checkpoints = slices.Delete(e.checkpoints, i, i+1)
+	}
 }
 
 // EndCheckpointTurn closes the active turn scope while retaining recorded snapshots
 // so the user can restore to this checkpoint later.
 func (e *Engine) EndCheckpointTurn(turnID string) {
 	e.mu.Lock()
-	if turnID == "" || e.activeTurnID == turnID {
+	if turnID == "" {
+		turnID = e.activeTurnID
+	}
+	for _, cp := range e.checkpoints {
+		if cp.ID == turnID {
+			cp.running = false
+			cp.claims = nil
+			break
+		}
+	}
+	if e.activeTurnID == turnID {
 		e.activeTurnID = ""
 	}
+	e.trimCheckpointsLocked()
 	e.mu.Unlock()
+}
+
+type checkpointTurnKey struct{}
+
+// WithCheckpointTurn binds a tool request to its originating turn. An
+// explicit empty ID opts out of the foreground checkpoint, e.g. a worktree.
+func WithCheckpointTurn(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, checkpointTurnKey{}, id)
+}
+
+func checkpointPath(path string) string {
+	key := git.CanonicalPath(path)
+	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
+		key = strings.ToLower(key)
+	}
+	return key
+}
+
+func pathsOverlap(a, b string) bool {
+	sep := string(filepath.Separator)
+	return a == b || strings.HasPrefix(a, b+sep) || strings.HasPrefix(b, a+sep)
+}
+
+// Reserve the whole write set together so renames and LSP edits cannot
+// partially apply before discovering a conflict. Reads never take a claim.
+func (e *Engine) reserveCheckpointPaths(ctx context.Context, paths ...string) (*TurnCheckpoint, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	id, explicit := ctx.Value(checkpointTurnKey{}).(string)
+	if !explicit {
+		e.mu.RLock()
+		id = e.activeTurnID
+		idle := id == "" && len(e.restoring) == 0 && !slices.ContainsFunc(e.checkpoints, func(cp *TurnCheckpoint) bool { return cp.running })
+		e.mu.RUnlock()
+		if idle {
+			return nil, nil
+		}
+	}
+	keys := make([]string, len(paths))
+	for i, path := range paths {
+		keys[i] = checkpointPath(path)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for restoring := range e.restoring {
+		for i, key := range keys {
+			if pathsOverlap(key, restoring) {
+				return nil, fmt.Errorf("正在恢复 %s，请稍后重试该文件", filepath.Base(paths[i]))
+			}
+		}
+	}
+	var target *TurnCheckpoint
+	if id != "" {
+		for _, cp := range e.checkpoints {
+			if cp.ID == id && cp.running {
+				target = cp
+				break
+			}
+		}
+		if target == nil {
+			return nil, errors.New("编辑检查点已结束，请重试")
+		}
+	}
+	for _, other := range e.checkpoints {
+		if !other.running || other == target || (!other.task && (target == nil || !target.task)) {
+			continue
+		}
+		for claimed := range other.claims {
+			for i, key := range keys {
+				if pathsOverlap(key, claimed) {
+					return nil, fmt.Errorf("另一个任务正在修改 %s，请稍后重试该文件", filepath.Base(paths[i]))
+				}
+			}
+		}
+	}
+	if target != nil {
+		if target.claims == nil {
+			target.claims = make(map[string]struct{})
+		}
+		for _, key := range keys {
+			target.claims[key] = struct{}{}
+		}
+	}
+	return target, nil
 }
 
 // ActiveCheckpointTurnID returns the currently active checkpoint turn ID, if any.
@@ -163,24 +289,26 @@ func (e *Engine) HasCheckpoint(checkpointID string) bool {
 // captured) and the active TurnCheckpoint (if a turn is in progress).
 // Calling this multiple times for the same file in one turn is a no-op so the
 // original pre-turn content (including user's unsaved edits) is preserved intact.
-func (e *Engine) CapturePreEditSnapshot(absPath string) {
-	clean := filepath.Clean(absPath)
-	if clean == "" {
-		return
-	}
+func (e *Engine) CapturePreEditSnapshot(absPath string) error {
+	return e.captureAgentEdits(context.Background(), absPath)
+}
 
-	// Fast check under read lock: do we need to capture for either baseline or active turn?
+func (e *Engine) captureAgentEdits(ctx context.Context, paths ...string) error {
+	cp, err := e.reserveCheckpointPaths(ctx, paths...)
+	if err != nil {
+		return err
+	}
+	for _, path := range paths {
+		e.captureSnapshot(cp, filepath.Clean(path))
+	}
+	return nil
+}
+
+// Use the same owner before and after reading the buffer. A foreground
+// conversation can start or finish while the snapshot is being prepared.
+func (e *Engine) captureSnapshot(activeCP *TurnCheckpoint, clean string) {
 	e.mu.RLock()
 	hasBaseline := e.aiBaselines[clean] != nil
-	var activeCP *TurnCheckpoint
-	if e.activeTurnID != "" {
-		for i := len(e.checkpoints) - 1; i >= 0; i-- {
-			if e.checkpoints[i].ID == e.activeTurnID {
-				activeCP = e.checkpoints[i]
-				break
-			}
-		}
-	}
 	hasTurnSnap := activeCP == nil || activeCP.Files[clean] != nil
 	doc := e.docs[clean]
 	e.mu.RUnlock()
@@ -191,6 +319,7 @@ func (e *Engine) CapturePreEditSnapshot(absPath string) {
 
 	snap := FileSnapshot{
 		AbsPath:    clean,
+		claimPath:  checkpointPath(clean),
 		RelPath:    e.VirtualRelPath(clean),
 		CapturedAt: time.Now(),
 	}
@@ -215,16 +344,9 @@ func (e *Engine) CapturePreEditSnapshot(absPath string) {
 		bCopy := snap
 		e.aiBaselines[clean] = &bCopy
 	}
-	if e.activeTurnID != "" {
-		for i := len(e.checkpoints) - 1; i >= 0; i-- {
-			if e.checkpoints[i].ID == e.activeTurnID {
-				if e.checkpoints[i].Files[clean] == nil {
-					tCopy := snap
-					e.checkpoints[i].Files[clean] = &tCopy
-				}
-				break
-			}
-		}
+	if activeCP != nil && activeCP.Files[clean] == nil {
+		tCopy := snap
+		activeCP.Files[clean] = &tCopy
 	}
 	e.mu.Unlock()
 }
@@ -327,6 +449,10 @@ func (e *Engine) RestoreToCheckpoint(checkpointID string) ([]string, error) {
 	for i := 0; i < len(e.checkpoints); i++ {
 		cp := e.checkpoints[i]
 		inScope := i >= idx && (targetSession == "" || cp.SessionID == targetSession)
+		if inScope && cp.running {
+			e.mu.Unlock()
+			return nil, errors.New("请先停止当前对话的执行，再回退编辑")
+		}
 		if !inScope {
 			kept = append(kept, cp)
 		}
@@ -341,19 +467,38 @@ func (e *Engine) RestoreToCheckpoint(checkpointID string) ([]string, error) {
 			merged[abs] = &sc
 		}
 	}
-	e.checkpoints = kept
-	if e.activeTurnID != "" {
-		stillActive := false
-		for _, cp := range kept {
-			if cp.ID == e.activeTurnID {
-				stillActive = true
-				break
+	// A checkpoint stores a whole file, not just the lines touched by
+	// its owner. Do not erase another session's subsequent edits. Check
+	// first so a refused restore leaves every snapshot available.
+	for _, cp := range kept {
+		if cp.SessionID == targetSession {
+			continue
+		}
+		for _, previous := range merged {
+			for claim := range cp.claims {
+				if pathsOverlap(claim, previous.claimPath) {
+					e.mu.Unlock()
+					return nil, fmt.Errorf("另一个任务正在修改 %s，无法回退", previous.RelPath)
+				}
+			}
+			for _, newer := range cp.Files {
+				if newer.CapturedAt.After(previous.CapturedAt) && pathsOverlap(newer.claimPath, previous.claimPath) {
+					e.mu.Unlock()
+					return nil, fmt.Errorf("%s 已被其他会话修改，请先回退较新的改动", previous.RelPath)
+				}
 			}
 		}
-		if !stillActive {
-			e.activeTurnID = ""
-		}
 	}
+	if len(e.restoring) != 0 {
+		e.mu.Unlock()
+		return nil, errors.New("正在恢复其他检查点，请稍后重试")
+	}
+	e.restoring = make(map[string]bool, len(merged))
+	for _, snap := range merged {
+		e.restoring[snap.claimPath] = true
+	}
+	defer func() { e.mu.Lock(); e.restoring = nil; e.mu.Unlock() }()
+	e.checkpoints = kept
 	e.mu.Unlock()
 
 	absList := make([]string, 0, len(merged))

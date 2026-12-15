@@ -57,6 +57,8 @@ func ClassifyTool(rawName, inputJSON string) ToolMeta {
 
 	switch canon {
 	// --- Read-only workspace / file tools ---
+	case "load_skill":
+		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "读取技能", Target: strArg("name"), ReadOnly: true}
 	case "workspace_roots":
 		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "查看工作区根目录", ReadOnly: true}
 	case "workspace_files", "Glob", "LS":
@@ -201,12 +203,13 @@ func ClassifyTool(rawName, inputJSON string) ToolMeta {
 	case "git_commit":
 		return ToolMeta{CanonicalName: canon, Category: "git_write", Verb: "提交 Git", Target: strArg("message"), ReadOnly: false}
 
+	case "Skill":
+		return ToolMeta{CanonicalName: canon, Category: "exec", Verb: "调用技能", Target: strArg("skill", "name")}
+	case "ToolSearch":
+		return ToolMeta{CanonicalName: canon, Category: "exec", Verb: "查找工具", Target: truncatePreview(strArg("query"), 90)}
 	case "Bash":
 		cmd := strArg("command")
-		if len(cmd) > 64 {
-			cmd = cmd[:64] + "…"
-		}
-		return ToolMeta{CanonicalName: canon, Category: "exec", Verb: "执行命令", Target: cmd, ReadOnly: false}
+		return ToolMeta{CanonicalName: canon, Category: "exec", Verb: "执行命令", Target: truncatePreview(cmd, 64), ReadOnly: false}
 
 	default:
 		return ToolMeta{CanonicalName: canon, Category: "exec", Verb: canon, Target: pathWithLine, FilePath: path, ReadOnly: false}

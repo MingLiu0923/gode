@@ -824,6 +824,7 @@ func loadClaudeExternalSession(ext ExternalSession) (*Session, error) {
 	}
 	if sess.ContextUsed > 0 && sess.ContextWindow <= 0 {
 		sess.ContextWindow = EstimateContextWindow(sess.Model)
+		sess.WindowEstimated = true
 	}
 	if sess.Title == "" {
 		sess.Title = "导入的 Claude 对话"
@@ -1120,6 +1121,7 @@ func loadCodexExternalSession(ext ExternalSession) (*Session, error) {
 	}
 	if sess.ContextUsed > 0 && sess.ContextWindow <= 0 {
 		sess.ContextWindow = EstimateContextWindow(sess.Model)
+		sess.WindowEstimated = true
 	}
 	if sess.Title == "" {
 		sess.Title = "导入的 Codex 对话"
