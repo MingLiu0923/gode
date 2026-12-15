@@ -99,6 +99,30 @@ func TestClaudeReportedWindowSurvivesNextStream(t *testing.T) {
 	}
 }
 
+func TestClaudePersistentSettingsRefresh(t *testing.T) {
+	req := TurnRequest{Mode: ModeAgent, PrimaryRoot: t.TempDir(), Model: "opus", Prompt: "Inspect this", interactiveAt: time.Now()}
+	signature := func(r TurnRequest) string {
+		return claudePersistentConfigSig("claude", r, "", "", "")
+	}
+	initial := signature(req)
+	req.Prompt = "Check the tests too"
+	req.CLISessionID = "resume"
+	if signature(req) != initial {
+		t.Fatal("a normal follow-up should reuse the process")
+	}
+	for _, change := range []func(*TurnRequest){
+		func(r *TurnRequest) { r.claudeAutoCompact = "1000000" },
+		func(r *TurnRequest) { r.Prompt = "每天九点检查构建" },
+		func(r *TurnRequest) { r.ActiveFile = "different.go" },
+	} {
+		next := req
+		change(&next)
+		if signature(next) == initial {
+			t.Error("changed Claude launch arguments reused stale process")
+		}
+	}
+}
+
 func TestClaudeWindowOriginSurvivesUpgradeAndReload(t *testing.T) {
 	root := t.TempDir()
 	store := NewSessionStore(t.TempDir())

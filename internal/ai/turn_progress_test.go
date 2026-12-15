@@ -49,6 +49,25 @@ func TestTurnProgressIsolation(t *testing.T) {
 	}
 }
 
+func TestProgressFollowsMidTurnSteering(t *testing.T) {
+	m := NewManager(nil, NewSessionStore(t.TempDir()), nil)
+	defer m.Close()
+	s := NewDraftSession(t.TempDir(), "fixture", BackendOpenAICompat, "", ModeAgent, ApprovalReview)
+	s.Messages = []Message{{Role: "user", Text: "inspect"}, {Role: "assistant"}}
+	rt := m.PutSession(s)
+	m.applyEvent(rt, 1, Event{Kind: EventPlanUpdate, PlanSteps: []PlanStep{{Title: "Inspect", Status: "in_progress"}}}, nil)
+	m.applyEvent(rt, 1, Event{Kind: EventSubagentUpdate, Subagent: &SubagentRun{ID: "a", Title: "Check tests", Status: "in_progress"}}, nil)
+	index := m.applyEvent(rt, 1, Event{Kind: EventUserInjected, Text: "also check tests"}, nil)
+	m.applyEvent(rt, index, Event{Kind: EventSubagentUpdate, Subagent: &SubagentRun{ID: "a", Status: "done"}}, nil)
+	if index != 3 || !s.Messages[1].Done || len(s.Messages[1].PlanSteps) != 0 || len(s.Messages[1].Subagents) != 0 {
+		t.Fatal("steering duplicated or stranded progress on the previous segment")
+	}
+	last := s.Messages[index]
+	if len(last.PlanSteps) != 1 || len(last.Subagents) != 1 || last.Subagents[0].Title != "Check tests" || last.Subagents[0].Status != "done" {
+		t.Fatal("the continuing message lost the current plan or agent details")
+	}
+}
+
 func TestClaudeInteractiveAgentOnly(t *testing.T) {
 	r := TurnRequest{Mode: ModeAgent, Approval: ApprovalReview, interactiveAt: time.Now()}
 	args := BuildClaudeArgs(r, "config", "")

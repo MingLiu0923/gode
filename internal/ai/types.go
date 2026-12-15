@@ -117,10 +117,21 @@ const (
 	EventPlanUpdate       EventKind = "plan_update"
 	EventSubagentUpdate   EventKind = "subagent_update"
 	EventPromptSuggestion EventKind = "prompt_suggestion"
+	EventUserInjected     EventKind = "user_injected"
 	EventUsage            EventKind = "usage"
 	EventError            EventKind = "error"
 	EventDone             EventKind = "done"
 )
+
+// QueuedPrompt represents one follow-up user message submitted while a turn is
+// actively running, waiting to be folded into the conversation without
+// interrupting in-flight work.
+type QueuedPrompt struct {
+	ID          string              `json:"id"`
+	Text        string              `json:"text"`
+	Attachments []ContextAttachment `json:"attachments,omitempty"`
+	QueuedAt    time.Time           `json:"queued_at"`
+}
 
 // Event is the unified streaming event emitted by every AI backend (Claude CLI,
 // OpenAI-compatible direct API, etc.) to update the session store and MyGo UI.
@@ -133,9 +144,10 @@ type Event struct {
 	SlashCommands []string `json:"slash_commands,omitempty"`
 	Skills        []string `json:"skills,omitempty"`
 
-	// ThinkingDelta / TextDelta / Error
-	Text string `json:"text,omitempty"`
-	Err  string `json:"err,omitempty"`
+	// ThinkingDelta / TextDelta / UserInjected / Error
+	Text        string              `json:"text,omitempty"`
+	Attachments []ContextAttachment `json:"attachments,omitempty"`
+	Err         string              `json:"err,omitempty"`
 	// Local stream reconciliation. The UI persists only the final block text.
 	textBlock    int
 	textSnapshot string
@@ -197,6 +209,10 @@ type TurnRequest struct {
 	Attachments        []ContextAttachment    `json:"attachments,omitempty"`
 	History            []Message              `json:"history,omitempty"` // prior turns for stateless API backends or cross-backend handoff
 	DisableTools       bool                   `json:"disable_tools,omitempty"`
+	// DrainSteer atomically pops any queued follow-up prompts submitted while
+	// this turn is running so multi-step backends (e.g. Direct API tool loops)
+	// can inject them into the active turn at safe boundaries without cancelling.
+	DrainSteer func() []QueuedPrompt `json:"-"`
 }
 
 // Only interactive Agent turns can delegate. Utility prompts, scheduled

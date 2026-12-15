@@ -971,7 +971,7 @@ func (a *App) runGitStageOp(label string, fn func(ctx context.Context) error) {
 	if a.win == nil {
 		if err := execFn(); err != nil {
 			a.statusMsg = label + a.tr("失败: ", " failed: ") + err.Error()
-			a.notifyToast(label+a.tr(" 失败", " Failed"), err.Error(), "error")
+			a.notifyGitOpError(label, err, func() { a.runGitStageOp(label, fn) })
 		} else {
 			a.statusMsg = label
 		}
@@ -984,7 +984,7 @@ func (a *App) runGitStageOp(label string, fn func(ctx context.Context) error) {
 		win.Update(func() {
 			if err != nil {
 				a.statusMsg = label + a.tr("失败: ", " failed: ") + err.Error()
-				a.notifyToast(label+a.tr(" 失败", " Failed"), err.Error(), "error")
+				a.notifyGitOpError(label, err, func() { a.runGitStageOp(label, fn) })
 			} else {
 				a.statusMsg = label
 			}
@@ -992,6 +992,68 @@ func (a *App) runGitStageOp(label string, fn func(ctx context.Context) error) {
 			if dt := a.activeDiffTab(); dt != nil && (dt.Kind == diffTabFile || dt.Kind == diffTabAllChanges) {
 				a.loadGitDiffIntoTab(dt)
 			}
+		})
+	}()
+}
+
+// notifyGitOpError surfaces a failed Git operation toast; when the failure is a
+// stale .git/index.lock conflict, it attaches a 1-click "Unlock & Retry" action.
+func (a *App) notifyGitOpError(label string, err error, retry func()) {
+	title := label + a.tr(" 失败", " Failed")
+	if !git.IsIndexLockError(err) || a.gitRepo == nil || retry == nil {
+		a.notifyToast(title, err.Error(), "error")
+		return
+	}
+	if a.eng != nil {
+		a.eng.Log("error", "IDE", title, err.Error())
+	}
+	a.pendingToasts = append(a.pendingToasts, ui.Toast{
+		Title:       title,
+		Description: a.tr("检测到残留锁文件 .git/index.lock；确认无其他 Git 进程在运行后可一键清理并重试。", "Detected .git/index.lock; if no other Git process is running, click to remove the lock and retry."),
+		Type:        "error",
+		Timeout:     9 * time.Second,
+		Action:      a.tr("清理锁并重试", "Unlock & Retry"),
+		OnAction: func() {
+			a.unlockGitIndexAndRetry(label, retry)
+		},
+	})
+}
+
+func (a *App) unlockGitIndexAndRetry(retryLabel string, retry func()) {
+	repo := a.gitRepo
+	if repo == nil {
+		return
+	}
+	runRemove := func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return repo.RemoveIndexLock(ctx)
+	}
+	onDone := func(err error) {
+		if err != nil {
+			a.statusMsg = a.tr("清理 .git/index.lock 失败: ", "Failed to remove .git/index.lock: ") + err.Error()
+			a.notifyToast(a.tr("清理锁文件失败", "Remove Lock Failed"), err.Error(), "error")
+			a.refreshGit()
+			return
+		}
+		if retry != nil {
+			a.statusMsg = a.tr("已清理 .git/index.lock，正在重试 ", "Removed .git/index.lock, retrying ") + retryLabel
+			retry()
+			return
+		}
+		a.statusMsg = a.tr("已清理 .git/index.lock", "Removed .git/index.lock")
+		a.notifyToast(a.tr("已清理锁文件", "Lock Removed"), ".git/index.lock", "success")
+		a.refreshGit()
+	}
+	if a.win == nil {
+		onDone(runRemove())
+		return
+	}
+	win := a.win
+	go func() {
+		err := runRemove()
+		win.Update(func() {
+			onDone(err)
 		})
 	}()
 }
@@ -1087,7 +1149,7 @@ func (a *App) runGitOp(label string, fn func(ctx context.Context) error) {
 		elapsed := a.endGitOp(opID)
 		if err != nil {
 			a.statusMsg = label + a.tr("失败: ", " failed: ") + err.Error()
-			a.notifyToast(label+a.tr(" 失败", " Failed"), err.Error(), "error")
+			a.notifyGitOpError(label, err, func() { a.runGitOp(label, fn) })
 		} else {
 			a.statusMsg = label + a.tr("完成", " done")
 			a.notifyToast(label+a.tr(" 完成", " Complete"), a.formatGitOpElapsed(elapsed), "success")
@@ -1102,7 +1164,7 @@ func (a *App) runGitOp(label string, fn func(ctx context.Context) error) {
 			elapsed := a.endGitOp(opID)
 			if err != nil {
 				a.statusMsg = label + a.tr("失败: ", " failed: ") + err.Error()
-				a.notifyToast(label+a.tr(" 失败", " Failed"), err.Error(), "error")
+				a.notifyGitOpError(label, err, func() { a.runGitOp(label, fn) })
 			} else {
 				a.statusMsg = label + a.tr("完成", " done")
 				a.notifyToast(label+a.tr(" 完成", " Complete"), a.formatGitOpElapsed(elapsed), "success")
@@ -1722,6 +1784,9 @@ func (a *App) changesSidebarBody(c *ui.Context, p theme.Palette) {
 		if st.OpState.InProgress() {
 			a.gitRepoOpBanner(c, p, st)
 		}
+		if st.OpState.IndexLocked && len(a.activeGitOps()) == 0 {
+			a.gitIndexLockBanner(c, p, st)
+		}
 
 		// Optional compact file filter input when there are many changed files (like IDEA's Commit filter).
 		uiSt := a.gitLogState()
@@ -1873,6 +1938,32 @@ func (a *App) changesSidebarBody(c *ui.Context, p theme.Palette) {
 
 		// 6. Bottom-Pinned Commit Composer (matching Winc!)
 		a.gitSidebarCommitComposer(c, p, st)
+	})
+}
+
+func (a *App) gitIndexLockBanner(c *ui.Context, p theme.Palette, st git.StatusSnapshot) {
+	tip := st.OpState.IndexLockPath
+	if tip == "" {
+		tip = ".git/index.lock"
+	}
+	ui.Row(c.Key("git-index-lock-banner")).FillWidth().Shrink(0).Padding(6, 8).Gap(6).AlignItems(ui.Center).
+		Background(p.Warning.Alpha(0.12)).BorderWidth(0, 0, 1, 0).BorderColor(p.Warning.Alpha(0.35)).Tooltip(tip).Children(func() {
+		theme.DrawIcon(c, theme.IconAlert, 11.5, p.Warning)
+		ui.Text(c, a.tr("检测到锁文件 (.git/index.lock)", "Lock file present (.git/index.lock)")).
+			FontSize(11).Bold().TextColor(p.Warning).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+		btn := ui.Row(c.Key("git-remove-index-lock")).Height(20).Padding(0, 7).Center().Radius(4).
+			Cursor(ui.CursorPointer).Shrink(0).
+			Background(p.Warning.Alpha(0.16)).BorderWidth(1).BorderColor(p.Warning.Alpha(0.35)).
+			Role(ui.RoleButton).Label(a.tr("移除锁", "Remove Lock")).Tooltip(a.tr("确认无其他 Git 进程在运行后移除 .git/index.lock", "Remove stale .git/index.lock if no other Git process is running"))
+		if btn.Hovered() {
+			btn.Background(p.Warning.Alpha(0.28))
+		}
+		btn.Children(func() {
+			ui.Text(c, a.tr("移除锁", "Remove Lock")).FontSize(10.5).Bold().TextColor(p.Warning).SingleLine()
+		})
+		if btn.Clicked() {
+			a.unlockGitIndexAndRetry("", nil)
+		}
 	})
 }
 

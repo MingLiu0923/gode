@@ -413,6 +413,9 @@ func TestScheduledCheckpointDoesNotCaptureInteractiveEdits(t *testing.T) {
 			if !f.manager.IsRunning(task.SessionID) || chat.SessionID != fg.ID || chat.TurnID == task.TurnID || eng.ActiveCheckpointTurnID() != chat.TurnID {
 				t.Fatal("foreground did not start independently")
 			}
+			if task.DrainSteer != nil || chat.DrainSteer == nil {
+				t.Fatal("only the interactive turn may receive mid-turn follow-ups")
+			}
 			if err := edit(eng, "chat.txt", "from chat"); err != nil {
 				t.Fatal(err)
 			}
@@ -442,6 +445,12 @@ func TestScheduledCheckpointDoesNotCaptureInteractiveEdits(t *testing.T) {
 				chatPaths = append(chatPaths, "late.txt")
 			}
 			att := ContextAttachment{Kind: "file", Label: "test", Content: "chat attachment"}
+			if !f.manager.QueueFollowUp(fg.ID, "steer", att) {
+				t.Fatal("could not add a mid-turn message")
+			}
+			if got := chat.DrainSteer(); len(got) != 1 || got[0].Text != "steer" || len(got[0].Attachments) != 1 || got[0].Attachments[0].Content != att.Content {
+				t.Fatalf("misrouted mid-turn message: %+v", got)
+			}
 			if !f.manager.QueueFollowUp(fg.ID, "follow-up", att) {
 				t.Fatal("could not queue follow-up")
 			}

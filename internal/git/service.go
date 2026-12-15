@@ -69,16 +69,19 @@ const (
 )
 
 // RepoOpState reports whether the repository (or linked worktree) is mid-merge,
-// mid-rebase, mid-cherry-pick, or mid-revert.
+// mid-rebase, mid-cherry-pick, mid-revert, or has a present .git/index.lock file.
 type RepoOpState struct {
-	Kind          RepoOpKind
-	Merging       bool
-	Rebasing      bool
-	CherryPicking bool
-	Reverting     bool
-	CurrentStep   int    // For rebase: current step (1-based) when available
-	TotalSteps    int    // For rebase: total steps when available
-	Onto          string // Best-effort label or short SHA of target ref
+	Kind             RepoOpKind
+	Merging          bool
+	Rebasing         bool
+	CherryPicking    bool
+	Reverting        bool
+	CurrentStep      int       // For rebase: current step (1-based) when available
+	TotalSteps       int       // For rebase: total steps when available
+	Onto             string    // Best-effort label or short SHA of target ref
+	IndexLocked      bool      // True when <git-dir>/index.lock currently exists on disk
+	IndexLockPath    string    // Resolved path to <git-dir>/index.lock when IndexLocked is true
+	IndexLockModTime time.Time // Last modification time of <git-dir>/index.lock
 }
 
 // InProgress reports whether any multi-step Git operation is currently active.
@@ -112,6 +115,9 @@ func repoIndexLockChan(root string) chan struct{} {
 	key := filepath.Clean(strings.TrimSpace(root))
 	if abs, err := filepath.Abs(key); err == nil {
 		key = filepath.Clean(abs)
+	}
+	if realPath, err := filepath.EvalSymlinks(key); err == nil {
+		key = filepath.Clean(realPath)
 	}
 	repoIndexLocksMu.Lock()
 	defer repoIndexLocksMu.Unlock()
@@ -215,6 +221,15 @@ func isReadOnlyGitCommand(args []string) bool {
 	default:
 		return false
 	}
+}
+
+// IsIndexLockError reports whether err failed because Git could not acquire
+// .git/index.lock (for example, due to a stale lock file left by a crashed process).
+func IsIndexLockError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return isIndexLockConflict(err.Error())
 }
 
 func isIndexLockConflict(msg string) bool {
@@ -348,8 +363,44 @@ func (r *Repo) gitDir(ctx context.Context) (string, error) {
 	return filepath.Clean(gd), nil
 }
 
+// IndexLockPath returns the resolved <git-dir>/index.lock path for this
+// repository or linked worktree.
+func (r *Repo) IndexLockPath(ctx context.Context) (string, error) {
+	gd, err := r.gitDir(ctx)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(gd, "index.lock"), nil
+}
+
+// RemoveIndexLock deletes a stale <git-dir>/index.lock file after serializing
+// against any in-process index-writing Git command. Returns nil if the lock
+// file is already gone.
+func (r *Repo) RemoveIndexLock(ctx context.Context) error {
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+	}
+	unlock, err := acquireRepoIndexLock(ctx, r.root)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	lockPath, err := r.IndexLockPath(ctx)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(lockPath); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("remove %s: %w", lockPath, err)
+	}
+	return nil
+}
+
 // RepoState inspects the resolved Git dir (supporting both normal repos and linked
-// worktrees) to detect in-progress merge, rebase, cherry-pick, or revert operations.
+// worktrees) to detect in-progress merge, rebase, cherry-pick, or revert operations,
+// as well as any present index.lock file.
 func (r *Repo) RepoState(ctx context.Context) RepoOpState {
 	var state RepoOpState
 	gd, err := r.gitDir(ctx)
@@ -437,6 +488,14 @@ func (r *Repo) RepoState(ctx context.Context) RepoOpState {
 			state.Kind = RepoOpRevert
 			state.Onto = shortSHA(readTrim("REVERT_HEAD"))
 		}
+	}
+
+	// Index lock: <git-dir>/index.lock (works for both main repo and linked worktrees).
+	lockPath := filepath.Join(gd, "index.lock")
+	if info, err := os.Stat(lockPath); err == nil && !info.IsDir() {
+		state.IndexLocked = true
+		state.IndexLockPath = lockPath
+		state.IndexLockModTime = info.ModTime()
 	}
 
 	return state

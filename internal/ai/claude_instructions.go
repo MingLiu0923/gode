@@ -63,6 +63,13 @@ func claudeInstructions(req TurnRequest) string {
 	return strings.TrimSpace(sb.String())
 }
 
+func (b *ClaudeCLIBackend) withPromptRefresh(ctx context.Context, bin string, req TurnRequest, args []string) []string {
+	if req.CLISessionID != "" && !req.interactiveAt.IsZero() && req.schedulePermission == "" && !req.DisableTools && b.BinaryPath == "" && b.supportsPromptRefresh(ctx, bin) {
+		return append(args, "--system-prompt-snapshot", "off")
+	}
+	return args
+}
+
 // Older Claude versions reject --system-prompt-snapshot. Check once per
 // backend, only when resuming a conversation with changing IDE context.
 func (b *ClaudeCLIBackend) supportsPromptRefresh(ctx context.Context, bin string) bool {
