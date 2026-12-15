@@ -89,27 +89,8 @@ func (a *App) pluginDocDetails(c *ui.Context, p theme.Palette, pt *pluginDocTab)
 				})
 			}
 		}
-		if d.Estimate != "" || d.Spent != "" || d.Remaining != "" {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Padding(10, 0, 2, 0).BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
-				ui.Text(c, a.tr("工时", "Time")).Grow(1).FontSize(12.5).Bold().TextColor(p.Text)
-				if d.Estimate != "" {
-					ui.Text(c, a.tr("预估 ", "Estimate ")+d.Estimate).TextColor(p.TextMuted).FontSize(11.5)
-				}
-			})
-			if d.Estimate != "" {
-				ui.Row(c).FillWidth().Height(5).Radius(3).Background(p.Border).Children(func() {
-					ui.Box(c).WidthPercent(min(100, max(0, d.Progress*100))).Height(5).Radius(3).Background(p.Accent)
-				})
-			}
-			ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
-				if d.Spent != "" {
-					ui.Text(c, a.tr("已登记 ", "Logged ")+d.Spent).FontSize(11).TextColor(p.Accent)
-				}
-				ui.Box(c).Grow(1)
-				if d.Remaining != "" {
-					ui.Text(c, a.tr("剩余 ", "Left ")+d.Remaining).FontSize(11).TextColor(p.TextMuted)
-				}
-			})
+		if action := a.pluginTimeDetails(c, p, doc); action != nil {
+			a.executePluginAction(pt.PluginID, godeplugin.ActionExecuteParams{ActionID: action.ID, DocumentURI: doc.URI, Payload: action.Payload})
 		}
 		if len(d.Related) > 0 {
 			ui.Text(c, a.tr("关联工单", "Linked Issues")).Padding(9, 0, 0, 0).FontSize(12.5).Bold().TextColor(p.Text)
@@ -130,4 +111,69 @@ func (a *App) pluginDocDetails(c *ui.Context, p theme.Palette, pt *pluginDocTab)
 			}
 		}
 	})
+}
+
+// The plugin owns the action (including label, payload and confirmation).
+// Bind only to an action already exposed by this document's toolbar.
+func (a *App) pluginTimeDetails(c *ui.Context, p theme.Palette, doc *godeplugin.DocumentView) *godeplugin.ActionButton {
+	d := doc.Details
+	var action *godeplugin.ActionButton
+	if d.ProgressActionID != "" {
+		for i := range doc.Actions {
+			if doc.Actions[i].ID == d.ProgressActionID {
+				action = &doc.Actions[i]
+				break
+			}
+		}
+	}
+	if action == nil && d.Estimate == "" && d.Spent == "" && d.Remaining == "" {
+		return nil
+	}
+
+	var area ui.Element
+	if action != nil {
+		area = ui.ButtonBase(c.Key("pdoc-progress")).Label(a.tr("工时", "Time") + " · " + action.Label).
+			Tooltip(action.Label).Cursor(ui.CursorPointer).Radius(theme.RadiusRow)
+		if area.Hovered() {
+			area.Background(p.Hover)
+		}
+	} else {
+		area = ui.Box(c)
+	}
+	area.FillWidth().BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
+		ui.Column(c).FillWidth().Gap(8).Padding(7, 4).Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(5).Children(func() {
+				ui.Text(c, a.tr("工时", "Time")).FontSize(12.5).Bold().TextColor(p.Text).Shrink(0)
+				if d.Estimate != "" {
+					estimate := a.tr("预估 ", "Estimate ") + d.Estimate
+					ui.Text(c, estimate).MinWidth(0).SingleLine().Ellipsis("…").FontSize(11.5).TextColor(p.TextMuted)
+				}
+				ui.Box(c).Grow(1)
+				if action != nil {
+					ui.Row(c).Height(22).MaxWidthPercent(52).MinWidth(0).Padding(0, 6).Gap(3).Radius(5).AlignItems(ui.Center).Background(p.Accent.Alpha(0.12)).Children(func() {
+						theme.DrawIcon(c, theme.IconPlus, 12, p.Accent)
+						ui.Text(c, action.Label).FontSize(11.5).TextColor(p.Accent).SingleLine().Ellipsis("…").MinWidth(0)
+					})
+				}
+			})
+			if d.Estimate != "" {
+				ui.Row(c).FillWidth().Height(5).Radius(3).Background(p.Border).Children(func() {
+					ui.Box(c).WidthPercent(min(100, max(0, d.Progress*100))).Height(5).Radius(3).Background(p.Accent)
+				})
+			}
+			ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
+				if d.Spent != "" {
+					ui.Text(c, a.tr("已登记 ", "Logged ")+d.Spent).FontSize(11).TextColor(p.Accent)
+				}
+				ui.Box(c).Grow(1)
+				if d.Remaining != "" {
+					ui.Text(c, a.tr("剩余 ", "Left ")+d.Remaining).FontSize(11).TextColor(p.TextMuted)
+				}
+			})
+		})
+	})
+	if action != nil && area.Clicked() {
+		return action
+	}
+	return nil
 }
