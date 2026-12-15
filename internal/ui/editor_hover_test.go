@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
@@ -31,16 +32,24 @@ func TestEditorHoverLongDocumentation(t *testing.T) {
 				a.openInSplit(path)
 				st, pane = a.splitEditor, &a.lastSplitEditorRect
 			}
-			tt := ui.NewTester(a.view, 1020, 520)
-			tt.Frame()
-			tt.Frame()
 			start := strings.Index(src, "ResponseRecorder")
 			body := "```go\ntype ResponseRecorder struct {\n" +
 				strings.Repeat("    // A long field description for a recorded HTTP response.\n", 42) +
 				"    Code int\n}\n```\n\n---\n\n[ResponseWriter](file:///http/server.go#96,6)\n\nEnd of documentation."
-			st.ShowHover(start, start+16, body, nil)
+			st.OnHover = func(request editor.HoverRequest) {
+				if request.Offset >= start && request.Offset < start+len("ResponseRecorder") {
+					st.ShowHover(start, start+len("ResponseRecorder"), body, nil)
+				}
+			}
+			tt := ui.NewTester(a.view, 1020, 520)
 			tt.Frame()
 			tt.Frame()
+			caret, ok := st.Rect(start)
+			if !ok {
+				t.Fatal("hover target not visible")
+			}
+			tt.Move(pane.X+caret.X+4, pane.Y+caret.Y+caret.H/2)
+			tt.Advance(time.Second)
 			label := a.tr("悬浮文档", "Hover documentation")
 			r, ok := tt.Find(label)
 			if !ok || r.W <= 0 || r.H <= 0 || r.X < pane.X-1 || r.X+r.W > pane.X+pane.W+1 || r.Y < 0 || r.Y+r.H > 520 || r.H > pane.H*0.75 {
@@ -51,11 +60,17 @@ func TestEditorHoverLongDocumentation(t *testing.T) {
 			}
 			scroll := st.ScrollY()
 			tt.Move(r.X+25, r.Y+36)
+			tt.Advance(time.Second)
 			tt.Scroll(r.X+25, r.Y+36, 0, 10000)
 			tt.Frame()
 			end, found := tt.Find("End of documentation.")
 			if !found || end.Y < r.Y || end.Y+end.H > r.Y+r.H+1 || st.ScrollY() != scroll {
 				t.Fatalf("cannot reach end inside hover %+v: end %+v (found %t), editor scrolled %v -> %v", r, end, found, scroll, st.ScrollY())
+			}
+			tt.Move(5, 10)
+			tt.Advance(time.Second)
+			if _, shown := tt.Find(label); shown {
+				t.Fatal("hover stayed visible after leaving the editor")
 			}
 			st.ShowHover(0, 4, "Short hover.", nil)
 			tt.Frame()
