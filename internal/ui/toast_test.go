@@ -10,10 +10,10 @@ import (
 
 func TestToastDetailsKeepFullTextAfterTimeout(t *testing.T) {
 	app := chatTestApp(t)
-	title := "格式化失败"
-	detail := strings.Repeat("pkg/very-long-path/", 24) + "main.go\n" + strings.Repeat("more output\n", 80) + "final detail"
+	title := "已应用到缓冲区待审阅"
+	detail := strings.Repeat("docs/very-long-path/", 24) + "technical-spec.md\n" + strings.Repeat("more output\n", 80) + "final detail"
 	app.notifyToast("Earlier notification", "Unrelated", "info")
-	app.notifyToast(title, detail, "error")
+	app.notifyToast(title, detail, "info")
 	tt := ui.NewTester(app.view, 820, 510)
 	tt.Frame()
 	chatClick(t, tt, title)
