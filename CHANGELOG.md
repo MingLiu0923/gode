@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.7.15 (2026-12-15)
+
+### 中文
+
+- **修复**：(editor) render long LSP hover docs in a scrollable popup (#6 by @MingLiu0923)
+- **修复**：(ai) recognize quoted Windows drive paths in command approvals
+- **修复**：(editor) keep long LSP hover documentation inside a scrollable pane
+
+### English
+
+- **Fixed**: (editor) render long LSP hover docs in a scrollable popup (#6 by @MingLiu0923)
+- **Fixed**: (ai) recognize quoted Windows drive paths in command approvals
+- **Fixed**: (editor) keep long LSP hover documentation inside a scrollable pane
+
 ## v0.7.14 (2026-12-15)
 
 ### 中文
