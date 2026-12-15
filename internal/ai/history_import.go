@@ -1275,7 +1275,7 @@ func extractClaudeUserPromptText(raw json.RawMessage) string {
 }
 
 func cleanClaudeUserText(s string) string {
-	s = strings.TrimSpace(s)
+	s = stripGodeInstructions(s)
 	if s == "" {
 		return ""
 	}
@@ -1295,7 +1295,7 @@ func cleanClaudeUserText(s string) string {
 }
 
 func cleanCodexUserMessage(s string) string {
-	s = strings.TrimSpace(s)
+	s = stripGodeInstructions(s)
 	if s == "" {
 		return ""
 	}
@@ -1310,6 +1310,28 @@ func cleanCodexUserMessage(s string) string {
 		if strings.HasPrefix(s, prefix) {
 			return ""
 		}
+	}
+	return s
+}
+
+// Native transcripts store the IDE preamble alongside the user's request.
+// Remove only generated instruction blocks before saving or replaying the
+// message. Keep attachment text, prior conversation and user-authored XML.
+func stripGodeInstructions(s string) string {
+	s = strings.TrimSpace(s)
+	for strings.HasPrefix(s, "<ide_instructions>\n") {
+		header, rest, ok := strings.Cut(s, "\n</ide_instructions>\n\n")
+		if !ok || strings.TrimSpace(rest) == "" {
+			break
+		}
+		header = strings.TrimPrefix(header, "<ide_instructions>\n")
+		if !strings.HasPrefix(header, "<project_rules>\n") &&
+			!strings.Contains(header, "\n<available_skills>\n") &&
+			!strings.HasPrefix(header, "You are running embedded inside the Gode native IDE sidebar.") &&
+			!strings.HasPrefix(header, "Local date/time for this turn:") {
+			break
+		}
+		s = strings.TrimSpace(rest)
 	}
 	return s
 }

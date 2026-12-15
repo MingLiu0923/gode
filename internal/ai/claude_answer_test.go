@@ -81,6 +81,28 @@ func TestClaudeAnswerCleanupAndToolBoundary(t *testing.T) {
 	}
 }
 
+func TestClaudeAnswerCorrectionAfterTools(t *testing.T) {
+	got := parseClaudeAnswer(t,
+		`{"type":"assistant","message":{"content":[{"type":"text","text":"Checking."}]}}`,
+		`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tool","name":"Read","input":{}}]}}`,
+		`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tool","content":"data"}]}}`,
+		`{"type":"assistant","message":{"content":[{"type":"text","text":"Draft."}]}}`,
+		`{"type":"result","subtype":"success","result":"Corrected answer."}`,
+	)
+	if len(got.Blocks) != 3 || got.Blocks[1].Tool == nil || got.PlainText() != "Checking.\nCorrected answer." {
+		t.Fatalf("final answer after tool: %q", got.PlainText())
+	}
+	// When a provider returns the whole multi-block message in result,
+	// the first block should not be duplicated inside the last block.
+	got = parseClaudeAnswer(t,
+		`{"type":"assistant","message":{"content":[{"type":"text","text":"One."},{"type":"text","text":"Two."}]}}`,
+		`{"type":"result","subtype":"success","result":"One.\nTwo."}`,
+	)
+	if got.PlainText() != "One.\nTwo." {
+		t.Fatalf("duplicated combined result: %q", got.PlainText())
+	}
+}
+
 func TestClaudeAnswerFinalAndRepeatedBlocks(t *testing.T) {
 	revised := parseClaudeAnswer(t,
 		`{"type":"assistant","message":{"content":[{"type":"text","text":"Draft"}]}}`,

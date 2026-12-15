@@ -14,7 +14,7 @@ type claudeAnswer struct {
 	current   int
 	byUUID    map[string][]int
 	last      *claudeText
-	afterTool bool
+	firstText int // first text block since the last tool call
 }
 
 type claudeText struct {
@@ -46,7 +46,10 @@ func (p *claudeStreamParser) streamText(index int, delta string) {
 }
 
 func (p *claudeStreamParser) publishText(b *claudeText, delta string) {
-	p.answer.last, p.answer.afterTool = b, false
+	if p.answer.firstText == 0 {
+		p.answer.firstText = b.id
+	}
+	p.answer.last = b
 	p.emit(Event{Kind: EventTextDelta, Text: delta, textBlock: b.id, textSnapshot: b.text.String()})
 }
 
@@ -98,6 +101,9 @@ func (p *claudeStreamParser) beginEnvelope(uuid string, supersedes []string) boo
 		for _, id := range a.byUUID[old] {
 			p.emit(Event{Kind: EventTextDelta, textBlock: id})
 			if a.last != nil && a.last.id == id {
+				if a.firstText == id {
+					a.firstText = 0
+				}
 				a.last = nil
 			}
 		}
@@ -114,12 +120,12 @@ func (p *claudeStreamParser) finalAnswer(text string) {
 		return
 	}
 	switch {
-	case b == nil || p.answer.afterTool:
+	case b == nil || p.answer.firstText == 0:
 		p.finishText(p.newText(), text)
-	case !b.complete || strings.HasPrefix(text, b.text.String()) || p.answer.sequence == 1:
-		// If the provider revised a single answer in the final envelope,
-		// prefer that revision. A combined result for multiple independent
-		// blocks must not duplicate the earlier blocks.
+	case !b.complete || strings.HasPrefix(text, b.text.String()) || p.answer.firstText == b.id:
+		// Only the text after the last tool is the final response. Earlier
+		// progress shouldn't suppress a correction to a single answer.
+		// Avoid replaying an aggregate result over multiple text blocks.
 		p.finishText(b, text)
 	}
 }

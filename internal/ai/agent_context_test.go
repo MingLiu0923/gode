@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -69,6 +71,41 @@ func TestAgentNativeInstructions(t *testing.T) {
 		t.Fatal("leaked into utility prompt")
 	}
 }
+func TestImportedHistoryOmitsInjectedRules(t *testing.T) {
+	req := testAgentContext(t)
+	req.Attachments = []ContextAttachment{{Kind: "file", Label: "notes.txt", Content: "KEEP_ATTACHMENT"}}
+	want := buildPromptWithAttachments(req)
+	for _, source := range []string{ExternalSourceClaude, ExternalSourceCodex} {
+		t.Run(source, func(t *testing.T) {
+			prompt := claudeChatPrompt(req)
+			line := `{"type":"user","message":{"role":"user","content":%s}}`
+			if source == ExternalSourceCodex {
+				prompt = "<ide_instructions>\n" + buildGodeSystemPrompt(req) + "\n</ide_instructions>\n\n" + nativeChatPrompt(req)
+				line = `{"type":"event_msg","payload":{"type":"user_message","message":%s}}`
+			}
+			if !strings.Contains(prompt, "SCOPE_RULE") {
+				t.Fatal("missing local rules in request")
+			}
+			payload, err := json.Marshal(prompt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(t.TempDir(), "history.jsonl")
+			if err := os.WriteFile(path, []byte(fmt.Sprintf(line, payload)+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			ext := ExternalSession{Source: source, FilePath: path, WorkspaceRoot: req.PrimaryRoot}
+			s, err := LoadExternalSession(ext)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(s.Messages) != 1 || s.Messages[0].Text != want {
+				t.Fatal("history retained IDE instructions or lost the attachment or question")
+			}
+		})
+	}
+}
+
 func TestAgentSkillDirectSelection(t *testing.T) {
 	req := testAgentContext(t)
 	calls := 0

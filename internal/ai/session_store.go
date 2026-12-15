@@ -41,7 +41,7 @@ type Session struct {
 	OutputTokens    int            `json:"output_tokens,omitempty"`
 	ContextUsed     int            `json:"context_used,omitempty"`
 	ContextWindow   int            `json:"context_window,omitempty"`
-	WindowEstimated bool           `json:"window_estimated,omitempty"`
+	WindowEstimated bool           `json:"window_estimated"`
 	CostUSD         float64        `json:"cost_usd,omitempty"`
 	PlanSteps       []PlanStep     `json:"plan_steps,omitempty"`
 	CreatedAt       time.Time      `json:"created_at"`
@@ -353,11 +353,28 @@ func (st *SessionStore) Load(workspaceRoot, sessionID string) (*Session, error) 
 	if err != nil {
 		return nil, err
 	}
-	var s Session
-	if err := json.Unmarshal(data, &s); err != nil {
+	return decodeStoredSession(data)
+}
+
+func decodeStoredSession(data []byte) (*Session, error) {
+	// Older versions also wrote 200K for long-context Claude models when
+	// the CLI omitted its capacity. Keep that number until the next usage
+	// event, but don't mistake it for a confirmed limit. Newly saved sessions
+	// always include the flag, even for a confirmed 200K window.
+	var stored struct {
+		Session
+		Estimated *bool `json:"window_estimated"`
+	}
+	if err := json.Unmarshal(data, &stored); err != nil {
 		return nil, err
 	}
-	return &s, nil
+	s := &stored.Session
+	if stored.Estimated != nil {
+		s.WindowEstimated = *stored.Estimated
+	} else if s.BackendKind == BackendClaudeCLI && s.ContextWindow == 200_000 && nativeClaudeMillion(strings.ToLower(s.Model)) {
+		s.WindowEstimated = true
+	}
+	return s, nil
 }
 
 // Historical sessions were keyed by the user's spelling of the workspace. Look
@@ -377,9 +394,8 @@ func (st *SessionStore) aliasSession(workspaceRoot, sessionID, preferredPath str
 		if err != nil {
 			continue
 		}
-		var s Session
-		if json.Unmarshal(raw, &s) == nil && s.ID == sessionID && canonicalSchedulePath(s.WorkspaceRoot) == root {
-			return &s, path
+		if s, err := decodeStoredSession(raw); err == nil && s.ID == sessionID && canonicalSchedulePath(s.WorkspaceRoot) == root {
+			return s, path
 		}
 	}
 	return nil, ""

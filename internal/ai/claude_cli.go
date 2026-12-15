@@ -1243,7 +1243,7 @@ func (p *claudeStreamParser) emitToolStartOnce(id, name, inputJSON string) {
 		return
 	}
 	p.emittedTools[id] = true
-	p.answer.afterTool = true
+	p.answer.firstText = 0
 	st, ok := p.startedTools[id]
 	if !ok {
 		st = claudeToolState{name: name, startedAt: time.Now()}

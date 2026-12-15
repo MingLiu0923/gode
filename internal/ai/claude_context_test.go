@@ -1,6 +1,8 @@
 package ai
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -94,6 +96,45 @@ func TestClaudeReportedWindowSurvivesNextStream(t *testing.T) {
 	m.applyEvent(rt, 0, Event{Kind: EventUsage, ContextWindow: 200000}, nil)
 	if s.ContextWindow != 200000 {
 		t.Fatal("ignored authoritative lower window")
+	}
+}
+
+func TestClaudeWindowOriginSurvivesUpgradeAndReload(t *testing.T) {
+	root := t.TempDir()
+	store := NewSessionStore(t.TempDir())
+	manager := NewManager(nil, store, nil)
+	defer manager.Close()
+	// Old sessions persisted the fallback number without its origin.
+	path := store.sessionFilePath(root, "legacy")
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	data := `{"id":"legacy","backend_kind":"claude_cli","model":"claude-opus-5-5","context_window":200000,"messages":[{"role":"assistant"}]}`
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.Load(root, "legacy")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.WorkspaceRoot = root
+	rt := manager.PutSession(s)
+	estimate := Event{Kind: EventUsage, ContextWindow: 1_000_000, WindowEstimated: true}
+	manager.applyEvent(rt, 0, estimate, nil)
+	if s.ContextWindow != 1_000_000 || !s.WindowEstimated {
+		t.Fatalf("legacy fallback blocked current estimate: %d", s.ContextWindow)
+	}
+	manager.applyEvent(rt, 0, Event{Kind: EventUsage, ContextWindow: 200_000}, nil)
+	if err := store.Save(s); err != nil {
+		t.Fatal(err)
+	}
+	s, err = store.Load(root, s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.applyEvent(manager.PutSession(s), 0, estimate, nil)
+	if s.ContextWindow != 200_000 || s.WindowEstimated {
+		t.Fatal("freshly reported capacity lost on reload")
 	}
 }
 
