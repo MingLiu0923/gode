@@ -62,6 +62,7 @@ type aiUIState struct {
 	filePick         *attachmentPick
 	fileDialog       attachmentDialog
 	images           chatImageState
+	terminalCommand  *chatTerminalCommand
 	voice            *chatVoice
 	voiceRunner      voice.Runner
 	focusComposerEnd bool
@@ -216,6 +217,7 @@ func (a *App) resetAIForWorkspaceSwitch() {
 	a.cancelVoice()
 	a.ai.images.thumbs = nil
 	a.ai.images.full = nil
+	a.ai.terminalCommand = nil
 	a.ai.renamingID = ""
 	a.ai.focusComposerEnd = false
 	a.ai.contextLoad = nil
@@ -1856,7 +1858,7 @@ func (a *App) ensureAIMarkdownOptions(c *ui.Context, p theme.Palette) *markdown.
 						if lang == "" {
 							lang = "code"
 						}
-						ui.Text(bc, lang).FontSize(10.5).Bold().TextColor(pal.TextDim).Grow(1).SingleLine()
+						ui.Text(bc, lang).FontSize(10.5).Bold().TextColor(pal.TextDim).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 
 						copyBtn := ui.Row(bc.Key("cb-copy")).Height(20).Padding(0, 6).Gap(3).AlignItems(ui.Center).
 							Radius(4).Cursor(ui.CursorPointer)
@@ -1873,17 +1875,26 @@ func (a *App) ensureAIMarkdownOptions(c *ui.Context, p theme.Palette) *markdown.
 						}
 
 						if !b.Open && a.ai.popover != "schedules" {
-							applyBtn := ui.Row(bc.Key("cb-apply")).Height(20).Padding(0, 6).Gap(3).AlignItems(ui.Center).
-								Radius(4).Background(pal.AIViolet.Alpha(0.14)).Cursor(ui.CursorPointer)
-							if applyBtn.Hovered() {
-								applyBtn.Background(pal.AIViolet.Alpha(0.24))
+							shell := chatBlockShell(b.Language)
+							icon, label := theme.IconCheck, a.tr("应用", "Apply")
+							if shell != "" {
+								icon, label = theme.IconTerm, a.tr("在终端运行", "Run in Terminal")
 							}
-							applyBtn.Children(func() {
-								theme.DrawIcon(bc, theme.IconCheck, 10, pal.AIViolet)
-								ui.Text(bc, a.tr("应用", "Apply")).FontSize(10.5).Bold().TextColor(pal.AIViolet).SingleLine()
+							action := ui.ButtonBase(bc.Key("cb-apply")).Height(20).Padding(0, 6).Gap(3).AlignItems(ui.Center).
+								Radius(4).Background(pal.AIViolet.Alpha(0.14)).Cursor(ui.CursorPointer)
+							if action.Hovered() {
+								action.Background(pal.AIViolet.Alpha(0.24))
+							}
+							action.Children(func() {
+								theme.DrawIcon(bc, icon, 10, pal.AIViolet)
+								ui.Text(bc, label).FontSize(10.5).Bold().TextColor(pal.AIViolet).SingleLine()
 							})
-							if applyBtn.Clicked() {
-								a.applyMarkdownCodeToActiveEditor(b.Code())
+							if action.Clicked() {
+								if shell != "" {
+									a.requestChatTerminalCommand(shell, b.Code())
+								} else {
+									a.applyMarkdownCodeToActiveEditor(b.Code())
+								}
 							}
 						}
 					})

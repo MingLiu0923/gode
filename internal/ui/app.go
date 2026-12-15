@@ -414,6 +414,7 @@ type App struct {
 	themeImportNote        string
 	newThemeNameInput      string
 	pendingToasts          []ui.Toast
+	toastDetail            *ui.Toast
 	fileDragDropHover      bool
 
 	// In-app update check & SHA256-verified self-updater state
@@ -3465,6 +3466,7 @@ func (a *App) hasBlockingModal() bool {
 	gitLogStateMu.Unlock()
 	return a.quickOpen || a.cmdPaletteOpen || a.symbolPickerOpen || a.renameOpen ||
 		a.clearRecentsOpen || a.ai.renamingID != "" || a.ai.images.full != nil ||
+		a.ai.terminalCommand != nil || a.toastDetail != nil ||
 		a.quickFixOpen || a.projectPickerOpen || a.searchDialogOpen || a.usagesOpen || a.navChoicesOpen ||
 		a.branchPickerOpen || a.newBranchOpen || a.branchRenameOpen || a.conflictsModalOpen || a.ideaMergeOpen ||
 		a.hasGitAdvancedModalOpen() || tagOpen || a.inlineAI.open ||
@@ -4636,7 +4638,9 @@ func (a *App) view(c *ui.Context) {
 					BorderWidth(1).BorderColor(p.Border).Shadow(0, 8, 22, 0, ui.RGBA(0, 0, 0, 0.22))
 				tp.Root.Children(func() {
 					ui.Box(c).Width(3).Height(22).Radius(1.5).Background(accent).Shrink(0)
-					ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+					message := ui.ButtonBase(c).Column().AlignItems(ui.Stretch).Grow(1).Shrink(1).MinWidth(0).Gap(1).
+						Cursor(ui.CursorPointer).Tooltip(a.tr("查看完整通知", "View full notification"))
+					message.Children(func() {
 						if t.Title != "" {
 							ui.Text(c, t.Title).FontSize(11.5).Bold().TextColor(p.Text).SingleLine().Ellipsis("…")
 						}
@@ -4644,13 +4648,18 @@ func (a *App) view(c *ui.Context) {
 							ui.Text(c, t.Description).FontSize(10.5).TextColor(p.TextMuted).SingleLine().Ellipsis("…")
 						}
 					})
+					if message.Clicked() {
+						a.toastDetail = &t
+						c.CloseToast(t.ID)
+					}
 					if t.Action != "" {
 						ab := tp.ActionButton().Padding(3, 8).Radius(theme.RadiusRow).Background(p.CurrentFile).Cursor(ui.CursorPointer)
 						ab.Children(func() {
 							ui.Text(c, t.Action).FontSize(10.5).Bold().TextColor(p.Accent)
 						})
 					}
-					cb := tp.CloseButton().Width(18).Height(18).Center().Radius(4).Cursor(ui.CursorPointer)
+					cb := tp.CloseButton().Width(18).Height(18).Center().Radius(4).Cursor(ui.CursorPointer).
+						Label(a.tr("关闭通知", "Dismiss notification"))
 					if cb.Hovered() {
 						cb.Background(p.Hover)
 					}
@@ -4776,6 +4785,12 @@ func (a *App) view(c *ui.Context) {
 	}
 	if a.ai.images.full != nil {
 		a.chatImageDialog(c, p)
+	}
+	if a.ai.terminalCommand != nil {
+		a.chatTerminalDialog(c, p)
+	}
+	if a.toastDetail != nil {
+		a.toastDetailDialog(c, p)
 	}
 	if a.wsSymbolsOpen {
 		a.workspaceSymbolsModal(c, p)

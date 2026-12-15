@@ -50,6 +50,7 @@ type termSession struct {
 	id                 int
 	name               string
 	shellPath          string
+	scripted           bool
 	venvName           string
 	term               *terminal.Terminal
 	err                string
@@ -70,6 +71,12 @@ type termSession struct {
 type shellProfile struct {
 	Name string
 	Path string
+}
+
+type terminalLaunch struct {
+	shellPath string
+	script    string // Nonempty runs a single script and keeps its output visible on exit.
+	forceVenv bool
 }
 
 type detectedRunConfigsCacheEntry struct {
@@ -427,10 +434,10 @@ func (a *App) spawnTerminalSessionInDir(name, dir string) *termSession {
 }
 
 func (a *App) spawnTerminalSessionWithShell(name, dir, shellPath string) *termSession {
-	return a.spawnTerminalSessionOpts(name, dir, shellPath, false)
+	return a.spawnTerminalSessionOpts(name, dir, terminalLaunch{shellPath: shellPath})
 }
 
-func (a *App) spawnTerminalSessionOpts(name, dir, shellPath string, forceVenv bool) *termSession {
+func (a *App) spawnTerminalSessionOpts(name, dir string, opts terminalLaunch) *termSession {
 	a.nextTermSeq++
 	id := a.nextTermSeq
 	rootDir := ""
@@ -441,11 +448,19 @@ func (a *App) spawnTerminalSessionOpts(name, dir, shellPath string, forceVenv bo
 		dir = rootDir
 	}
 
-	effectiveShell := strings.TrimSpace(shellPath)
-	if effectiveShell == "" {
-		effectiveShell = strings.TrimSpace(a.cfg.DefaultShell)
+	resolvedShell := strings.TrimSpace(opts.shellPath)
+	var cmd []string
+	scripted := opts.script != ""
+	if scripted {
+		// Pass the reviewed script as one argument. Pasting it as keystrokes
+		// would let a login shell reinterpret tabs, comments and newlines.
+		cmd = []string{resolvedShell, "-c", opts.script}
+	} else {
+		if resolvedShell == "" {
+			resolvedShell = strings.TrimSpace(a.cfg.DefaultShell)
+		}
+		resolvedShell, cmd = resolveShellCommand(resolvedShell)
 	}
-	resolvedShell, cmd := resolveShellCommand(effectiveShell)
 
 	baseName := a.defaultShellBaseName()
 	if resolvedShell != "" {
@@ -453,10 +468,13 @@ func (a *App) spawnTerminalSessionOpts(name, dir, shellPath string, forceVenv bo
 			baseName = b
 		}
 	}
+	if scripted {
+		baseName = "AI · " + baseName
+	}
 
 	var extraEnv []string
 	var venvName string
-	if forceVenv || a.cfg.TerminalShellIntegration {
+	if opts.forceVenv || a.cfg.TerminalShellIntegration {
 		if venvDir, binDir, vLabel := detectProjectVenv(dir, rootDir); venvDir != "" {
 			extraEnv = append(extraEnv, buildVenvEnv(venvDir, binDir)...)
 			venvName = vLabel
@@ -467,7 +485,7 @@ func (a *App) spawnTerminalSessionOpts(name, dir, shellPath string, forceVenv bo
 	}
 
 	if name == "" {
-		if forceVenv && venvName != "" {
+		if opts.forceVenv && venvName != "" {
 			name = baseName + " · " + venvName
 		} else {
 			exists := false
@@ -498,6 +516,7 @@ func (a *App) spawnTerminalSessionOpts(name, dir, shellPath string, forceVenv bo
 		id:                 id,
 		name:               name,
 		shellPath:          resolvedShell,
+		scripted:           scripted,
 		venvName:           venvName,
 		appliedTheme:       p.ID,
 		appliedDark:        p.Dark,
@@ -527,11 +546,13 @@ func (a *App) spawnTerminalSessionOpts(name, dir, shellPath string, forceVenv bo
 			}
 		},
 		OnExit: func(int) {
-			if a.win != nil {
-				a.win.Update(func() {
+			a.postUI(func() {
+				if !scripted {
 					a.closeTerminalSession(id)
-				})
-			}
+				} else if a.findTermSession(id) != nil {
+					a.scheduleGitRefreshFromWatcher()
+				}
+			})
 		},
 	})
 	if err != nil {
@@ -838,6 +859,12 @@ func (a *App) resolveSplitSessions() (primary, secondary *termSession, isSplit b
 	return primary, secondary, isSplit
 }
 
+// A completed script keeps its output instead of returning to a prompt. Keep
+// its close button available even when it's the only terminal.
+func (a *App) showTerminalSessionStrip(primary *termSession, split bool) bool {
+	return len(a.termSessions) > 1 || split || primary != nil && primary.scripted
+}
+
 func (a *App) terminalIslandView(c *ui.Context, p theme.Palette, diags []engineDiagnostic, dbg *dap.Snapshot) {
 	primary, secondary, isSplit := a.resolveSplitSessions()
 	searchTarget := a.terminalSearchTarget(c, primary, secondary, isSplit)
@@ -874,8 +901,11 @@ func (a *App) terminalIslandView(c *ui.Context, p theme.Palette, diags []engineD
 	}
 
 	termRoot.Children(func() {
-		if len(a.termSessions) > 1 || isSplit {
+		if a.showTerminalSessionStrip(primary, isSplit) {
 			a.terminalSessionStripView(c, p, primary, secondary, isSplit)
+			if len(a.termSessions) == 0 {
+				return // The last tab closed. Don't spawn another shell this frame.
+			}
 		}
 		a.terminalPanelView(c, p)
 	})
@@ -924,7 +954,7 @@ func (a *App) terminalNewAndShellControls(c *ui.Context, p theme.Palette, primar
 				Subtitle(venvDir).
 				Trailing(a.tr("虚拟环境", "venv")).
 				Chosen() {
-				a.spawnTerminalSessionOpts("", projRoot, "", true)
+				a.spawnTerminalSessionOpts("", projRoot, terminalLaunch{forceVenv: true})
 			}
 		}
 		m.Separator()
@@ -1046,8 +1076,7 @@ func (a *App) terminalActionControls(c *ui.Context, p theme.Palette, searchTarge
 	}
 }
 
-// terminalSessionStripView renders an ultra-slim 26px terminal session strip
-// ONLY when 2+ terminal sessions exist or terminal split is active.
+// terminalSessionStripView renders the terminal tabs and shell controls.
 func (a *App) terminalSessionStripView(c *ui.Context, p theme.Palette, primary, secondary *termSession, isSplit bool) {
 	ui.Row(c.Key("term-hdr")).Height(26).FillWidth().Shrink(0).Padding(0, 8).Gap(4).
 		AlignItems(ui.Center).Background(p.GroupBg).
@@ -1120,7 +1149,8 @@ func (a *App) terminalSessionStripView(c *ui.Context, p theme.Palette, primary, 
 
 					if showClose {
 						cb := ui.Row(c.Key(fmt.Sprintf("tpill-close:%d", sess.id))).Width(14).Height(14).
-							Center().Radius(3.5).Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+							Center().Radius(3.5).Cursor(ui.CursorPointer).Transition(theme.HoverTransition()).
+							Label(a.tr("关闭终端 ", "Close terminal ") + sess.name)
 						cbHovered := cb.Hovered()
 						if cbHovered {
 							cb.Background(p.Hover)
@@ -1378,7 +1408,7 @@ func (a *App) toolDrawerHeaderView(c *ui.Context, p theme.Palette, diags []engin
 			if a.bottomTab == bottomTerminal {
 				primary, secondary, isSplit := a.resolveSplitSessions()
 				searchTarget := a.terminalSearchTarget(c, primary, secondary, isSplit)
-				if len(a.termSessions) <= 1 && !isSplit {
+				if !a.showTerminalSessionStrip(primary, isSplit) {
 					a.terminalNewAndShellControls(c, p, primary, "term-top")
 					wincSep(c, p)
 				}
