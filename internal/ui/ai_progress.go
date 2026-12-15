@@ -30,14 +30,20 @@ func agentContextRing(c *ui.Context, p theme.Palette, color ui.Color, pct int) {
 	})
 }
 
-// Avoid interleaving raw checklist updates with the structured card. Keep
-// failures visible, and leave the original transcript intact for export.
-func visibleProgressBlocks(blocks []ai.ContentBlock) []ai.ContentBlock {
+// Avoid interleaving raw checklist or plan-mode tool updates with their
+// structured cards. Keep failures visible, and leave transcripts intact for export.
+func visibleProgressBlocks(blocks []ai.ContentBlock, hideChecklist, hidePlanTools bool) []ai.ContentBlock {
 	var out []ai.ContentBlock
 	for i, b := range blocks {
 		if t := b.Tool; t != nil && !t.IsError {
+			skip := false
 			switch strings.ToLower(t.Name) {
 			case "taskcreate", "taskupdate", "tasklist", "taskget", "todowrite", "update_plan", "update_steps":
+				skip = hideChecklist
+			case "enterplanmode", "exitplanmode":
+				skip = hidePlanTools
+			}
+			if skip {
 				if out == nil {
 					out = make([]ai.ContentBlock, 0, len(blocks))
 					out = append(out, blocks[:i]...)
@@ -53,6 +59,29 @@ func visibleProgressBlocks(blocks []ai.ContentBlock) []ai.ContentBlock {
 		return out
 	}
 	return blocks
+}
+
+func agentProgressBar(c *ui.Context, p theme.Palette, done, total int, fillColor ui.Color) {
+	if total <= 0 {
+		return
+	}
+	ratio := float32(done) / float32(total)
+	if ratio < 0 {
+		ratio = 0
+	}
+	if ratio > 1 {
+		ratio = 1
+	}
+	ui.Box(c).FillWidth().Height(2.5).Draw(func(pt *ui.Painter, r ui.Rect) {
+		pt.Fill(r, p.Border.Alpha(0.55), 1.25)
+		if ratio > 0 {
+			w := r.W * ratio
+			if w < 4 {
+				w = min(4, r.W)
+			}
+			pt.Fill(ui.Rect{X: r.X, Y: r.Y, W: w, H: r.H}, fillColor, 1.25)
+		}
+	})
 }
 
 func (a *App) progressIcon(c *ui.Context, p theme.Palette, status string, live bool) {
@@ -162,19 +191,19 @@ func (a *App) agentProgressCard(c *ui.Context, p theme.Palette, msg ai.Message, 
 		}
 	}
 	label := fmt.Sprintf("%s %d/%d", title, done, total)
+	barColor := p.AIViolet
+	if done == total {
+		barColor = p.Success
+	}
+	if issue != "" {
+		barColor = p.Warning
+	}
 	ui.Column(c.Key("agent-progress-"+key)).FillWidth().Gap(5).Padding(8, 10).
 		Background(p.GroupBg.Alpha(.55)).BorderWidth(1).BorderColor(p.Border).Radius(9).Children(func() {
 		h := ui.Row(c.Key("toggle")).Height(20).FillWidth().Gap(7).AlignItems(ui.Center).Cursor(ui.CursorPointer).
 			Role(ui.RoleButton).Label(label).Unselectable()
 		h.Children(func() {
-			color := p.AIViolet
-			if done == total {
-				color = p.Success
-			}
-			if issue != "" {
-				color = p.Warning
-			}
-			ui.Text(c, label).FontSize(11).Bold().TextColor(color).SingleLine().Shrink(0)
+			ui.Text(c, label).FontSize(11).Bold().TextColor(barColor).SingleLine().Shrink(0)
 			if !expanded && current != "" {
 				ui.Text(c, current).FontSize(11).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Tooltip(current)
 			} else {
@@ -192,6 +221,9 @@ func (a *App) agentProgressCard(c *ui.Context, p theme.Palette, msg ai.Message, 
 		})
 		if h.Clicked() {
 			a.ai.progressExpanded[key] = !expanded
+		}
+		if total > 0 {
+			agentProgressBar(c, p, done, total, barColor)
 		}
 		if !expanded {
 			return
@@ -278,4 +310,86 @@ func (a *App) subagentRow(c *ui.Context, p theme.Palette, key string, r ai.Subag
 			ui.Text(c, detail).FontSize(fontSize).TextColor(p.TextMuted).Wrap()
 		})
 	}
+}
+
+// aiStickyLivePlanBar renders a compact Claude-Code-style pinned task progress
+// strip above the composer while a turn is actively running with PlanSteps, so
+// multi-step progress remains visible even when long output scrolls past.
+func (a *App) aiStickyLivePlanBar(c *ui.Context, p theme.Palette, steps []ai.PlanStep) {
+	if len(steps) == 0 {
+		return
+	}
+	done := 0
+	current := ""
+	for _, s := range steps {
+		if s.Status == "done" {
+			done++
+		}
+		if s.Status == "in_progress" && current == "" {
+			current = s.Title
+		}
+	}
+	if current == "" {
+		for _, s := range steps {
+			if s.Status != "done" {
+				current = s.Title
+				break
+			}
+		}
+	}
+	if current == "" {
+		current = a.tr("已完成", "Completed")
+	}
+	total := len(steps)
+	barColor := p.AIViolet
+	if done == total {
+		barColor = p.Success
+	}
+	summaryLabel := fmt.Sprintf(a.tr("任务进度 %d/%d", "Tasks %d/%d"), done, total)
+
+	ui.Column(c.Key("ai-sticky-live-plan")).FillWidth().Background(p.GroupBg.Alpha(0.82)).
+		BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Unselectable().Children(func() {
+		hdr := ui.Row(c.Key("toggle")).FillWidth().Height(26).Padding(0, 10).Gap(6).
+			AlignItems(ui.Center).Cursor(ui.CursorPointer).Role(ui.RoleButton).Label(summaryLabel)
+		if hdr.Hovered() {
+			hdr.Background(p.Hover.Alpha(0.55))
+		}
+		hdr.Children(func() {
+			if done < total {
+				loading.Arc(c, loading.Options{Size: 11, Color: p.AIViolet})
+			} else {
+				theme.DrawIcon(c, theme.IconCheck, 11, p.Success)
+			}
+			ui.Text(c, summaryLabel).FontSize(10.5).Bold().TextColor(barColor).SingleLine().Shrink(0)
+			ui.Text(c, current).FontSize(10.5).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Tooltip(current)
+			chev := theme.IconChevR
+			if a.ai.stickyPlanExpanded {
+				chev = theme.IconChevD
+			}
+			theme.DrawIcon(c, chev, 9.5, p.TextMuted)
+		})
+		if hdr.Clicked() {
+			a.ai.stickyPlanExpanded = !a.ai.stickyPlanExpanded
+		}
+		ui.Box(c).FillWidth().Padding(0, 10, 4, 10).Children(func() {
+			agentProgressBar(c, p, done, total, barColor)
+		})
+		if a.ai.stickyPlanExpanded {
+			stepSize := max(float32(10.5), a.aiChatFontSize()-1)
+			ui.Column(c.Key("drawer")).FillWidth().Padding(2, 10, 7, 10).Gap(4).Children(func() {
+				for i, s := range steps {
+					ui.Row(c.Key(fmt.Sprintf("sticky-step-%d", i))).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+						a.progressIcon(c, p, s.Status, true)
+						col := p.TextMuted
+						if s.Status == "in_progress" {
+							col = p.Text
+						} else if s.Status == "failed" {
+							col = p.Error
+						}
+						ui.Text(c, s.Title).Grow(1).MinWidth(0).FontSize(stepSize).TextColor(col).SingleLine().Ellipsis("…").Tooltip(s.Title)
+					})
+				}
+			})
+		}
+	})
 }

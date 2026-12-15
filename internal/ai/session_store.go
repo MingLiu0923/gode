@@ -86,7 +86,13 @@ func (m Message) PlainText() string {
 		}
 	}
 	if sb.Len() == 0 {
-		return m.Text
+		if m.Text != "" {
+			return m.Text
+		}
+		if m.PlanProposal != nil {
+			return m.PlanProposal.Content
+		}
+		return ""
 	}
 	return sb.String()
 }

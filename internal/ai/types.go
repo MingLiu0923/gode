@@ -115,6 +115,7 @@ const (
 	EventToolStart        EventKind = "tool_start"
 	EventToolDone         EventKind = "tool_done"
 	EventPlanUpdate       EventKind = "plan_update"
+	EventPlanProposal     EventKind = "plan_proposal"
 	EventSubagentUpdate   EventKind = "subagent_update"
 	EventPromptSuggestion EventKind = "prompt_suggestion"
 	EventUserInjected     EventKind = "user_injected"
@@ -166,9 +167,10 @@ type Event struct {
 	AddedLines   int    `json:"added_lines,omitempty"`
 	DeletedLines int    `json:"deleted_lines,omitempty"`
 
-	// PlanUpdate
-	PlanSteps []PlanStep   `json:"plan_steps,omitempty"`
-	Subagent  *SubagentRun `json:"subagent,omitempty"`
+	// PlanUpdate / PlanProposal
+	PlanSteps    []PlanStep    `json:"plan_steps,omitempty"`
+	PlanProposal *PlanProposal `json:"plan_proposal,omitempty"`
+	Subagent     *SubagentRun  `json:"subagent,omitempty"`
 
 	// Usage & Context Window
 	InputTokens     int     `json:"input_tokens,omitempty"`
@@ -280,4 +282,5 @@ type Message struct {
 	Done             bool                `json:"done,omitempty"`
 	CreatedAt        time.Time           `json:"created_at"`
 	ScheduleProposal *ScheduleProposal   `json:"schedule_proposal,omitempty"`
+	PlanProposal     *PlanProposal       `json:"plan_proposal,omitempty"`
 }

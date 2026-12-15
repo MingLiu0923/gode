@@ -278,6 +278,7 @@ func (e *Engine) processNativeFileEventsForRoot(rootDir string, batch []mygo.Fil
 	var ch WorkspaceChange
 	var events []lsp.FileEvent
 	reloadedSeen := make(map[string]bool)
+	var touched []string
 
 	for _, ev := range batch {
 		rel := strings.TrimPrefix(ev.Path, "./")
@@ -294,6 +295,9 @@ func (e *Engine) processNativeFileEventsForRoot(rootDir string, batch []mygo.Fil
 		}
 
 		abs := filepath.Clean(filepath.Join(rootDir, filepath.FromSlash(rel)))
+		if !ev.IsDir {
+			touched = append(touched, abs)
+		}
 		switch ev.Op {
 		case mygo.FileCreate:
 			ch.TreeChanged = true
@@ -326,6 +330,7 @@ func (e *Engine) processNativeFileEventsForRoot(rootDir string, batch []mygo.Fil
 			if !ev.IsDir {
 				if ev.OldPath != "" {
 					oldAbs := filepath.Clean(filepath.Join(rootDir, filepath.FromSlash(ev.OldPath)))
+					touched = append(touched, oldAbs)
 					events = append(events, lsp.FileEvent{URI: lsp.PathToURI(oldAbs), Type: lsp.FileDeleted})
 				}
 				events = append(events, lsp.FileEvent{URI: lsp.PathToURI(abs), Type: lsp.FileCreated})
@@ -338,6 +343,9 @@ func (e *Engine) processNativeFileEventsForRoot(rootDir string, batch []mygo.Fil
 			ch.TreeChanged = true
 			ch.GitChanged = true
 		}
+	}
+	if len(touched) > 0 && e.ReconcileAgentEditsOnDisk(touched...) {
+		ch.TreeChanged = true
 	}
 	return ch, events
 }

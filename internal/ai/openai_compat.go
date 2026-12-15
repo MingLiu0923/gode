@@ -402,6 +402,9 @@ func buildDirectSystemPrompt(req TurnRequest) string {
 				sb.WriteString("Use role worker for scoped implementation tasks that require changes. Assign explicit file ownership, avoid overlapping changes and review each result. Workers inherit the current permissions and run one at a time.\n")
 			}
 		}
+		if req.wantsPlanProposal() {
+			sb.WriteString(planProposalInstructions() + "\n")
+		}
 	}
 
 	sb.WriteString(req.localInstructions(BackendOpenAICompat))

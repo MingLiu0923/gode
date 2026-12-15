@@ -49,7 +49,7 @@ func claudeInstructions(req TurnRequest) string {
 	case ModeAsk:
 		sb.WriteString("Answer the question without modifying files or running mutating commands.")
 	case ModePlan:
-		sb.WriteString("Plan only. Do not modify files or run mutating commands.")
+		sb.WriteString("Plan only. Do not modify files or run mutating commands. Keep TaskCreate/TaskUpdate or TodoWrite current for multi-step plans, and present a clear structured Markdown implementation plan.")
 	default:
 		sb.WriteString("Use Gode MCP for edits to preserve unsaved buffers and checkpoint undo. Do not use shell redirection for file edits.")
 	}
@@ -59,6 +59,10 @@ func claudeInstructions(req TurnRequest) string {
 			sb.WriteString(" Assign disjoint files to editing agents; gode-worker edits through Gode.")
 		}
 		sb.WriteString(" Verify delegated results before reporting.")
+	}
+	if req.Mode == ModeAgent && req.wantsPlanProposal() {
+		sb.WriteString(" ")
+		sb.WriteString(planProposalInstructions())
 	}
 	return strings.TrimSpace(sb.String())
 }

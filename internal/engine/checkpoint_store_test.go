@@ -447,3 +447,60 @@ func TestCheckpointStoreDebounceAndCloseFlush(t *testing.T) {
 		t.Fatalf("expected checkpoint %q retained on Close(), got %+v", cp, st.Checkpoints)
 	}
 }
+
+func TestReconcileAgentEditsOnDiskClearsExternallyRevertedAndDeletedFiles(t *testing.T) {
+	ws := t.TempDir()
+	editedPath := filepath.Join(ws, "edited.go")
+	keptPath := filepath.Join(ws, "kept.go")
+	origEdited := "package main\nvar a = 1\n"
+	origKept := "package main\nvar b = 1\n"
+	if err := os.WriteFile(editedPath, []byte(origEdited), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keptPath, []byte(origKept), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	eng, err := New(ws, "gui")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	cp := eng.BeginCheckpointTurn("s-watch", "cp-watch", "edits")
+	if _, err := eng.EditFile(context.Background(), EditRequest{Path: "edited.go", OldText: "a = 1", NewText: "a = 2"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = eng.SaveFile(context.Background(), "edited.go")
+	if _, err := eng.EditFile(context.Background(), EditRequest{Path: "kept.go", OldText: "b = 1", NewText: "b = 2"}); err != nil {
+		t.Fatal(err)
+	}
+	_ = eng.SaveFile(context.Background(), "kept.go")
+	createdPath := filepath.Join(ws, "created.go")
+	if _, err := eng.CreateWorkspaceFile(context.Background(), "created.go", "package main\n"); err != nil {
+		t.Fatal(err)
+	}
+	eng.EndCheckpointTurn(cp)
+	eng.CloseDocument(editedPath)
+
+	// Simulate external git checkout reverting edited.go and external rm deleting created.go.
+	if err := os.WriteFile(editedPath, []byte(origEdited), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(createdPath); err != nil {
+		t.Fatal(err)
+	}
+
+	if !eng.ReconcileAgentEditsOnDisk(editedPath, createdPath, keptPath) {
+		t.Fatalf("expected ReconcileAgentEditsOnDisk to report stale entries cleared")
+	}
+	if eng.IsAgentEdited(editedPath) {
+		t.Fatalf("externally reverted edited.go should be cleared immediately")
+	}
+	if eng.IsAgentEdited(createdPath) {
+		t.Fatalf("externally deleted AI-created created.go should be cleared immediately")
+	}
+	if !eng.IsAgentEdited(keptPath) {
+		t.Fatalf("still-modified kept.go must remain pending review")
+	}
+}

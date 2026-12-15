@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -231,24 +232,66 @@ func (p *claudeStreamParser) handleClaudeProgress(kind, line string) {
 }
 
 type claudePlanTask struct {
-	ID, Subject, Status string
+	ID         string `json:"id"`
+	Subject    string `json:"subject"`
+	Title      string `json:"title"`
+	ActiveForm string `json:"activeForm"`
+	Status     string `json:"status"`
+}
+
+func (t claudePlanTask) label() string {
+	return cmp.Or(strings.TrimSpace(t.Subject), strings.TrimSpace(t.Title), strings.TrimSpace(t.ActiveForm))
 }
 
 type claudePlanResult struct {
-	Task          claudePlanTask
-	Tasks         []claudePlanTask
-	TaskID, Error string
-	Success       *bool
-	StatusChange  struct{ To string }
+	Task              claudePlanTask      `json:"task"`
+	Tasks             []claudePlanTask    `json:"tasks"`
+	TaskID            string              `json:"taskId"`
+	TaskIDSnake       string              `json:"task_id"`
+	Error             string              `json:"error"`
+	Success           *bool               `json:"success"`
+	StatusChange      struct{ To string } `json:"statusChange"`
+	StatusChangeSnake struct{ To string } `json:"status_change"`
+}
+
+func (r claudePlanResult) taskID() string {
+	return cmp.Or(r.TaskID, r.TaskIDSnake, r.Task.ID)
+}
+
+func (r claudePlanResult) statusTo() string {
+	return cmp.Or(r.StatusChange.To, r.StatusChangeSnake.To, r.Task.Status)
 }
 
 // Older CLI versions may expose only the human-readable tool result.
-var claudeCreatedTask = regexp.MustCompile(`(?i)^Task #([0-9]+) created\b`)
+var claudeCreatedTask = regexp.MustCompile(`(?i)\bTask #?([0-9]+)\s+created\b`)
 var claudeListedTask = regexp.MustCompile(`(?m)^#([0-9]+) \[(pending|in_progress|completed)\] (.+)$`)
 
+func (p *claudeStreamParser) syncTodoSteps(steps []PlanStep) {
+	tasks := make([]claudePlanTask, 0, len(steps))
+	for i, s := range steps {
+		tasks = append(tasks, claudePlanTask{
+			ID:      strconv.Itoa(i + 1),
+			Subject: s.Title,
+			Status:  s.Status,
+		})
+	}
+	p.progress.plan = tasks
+}
+
 func (p *claudeStreamParser) updateClaudePlan(st claudeToolState, text string, response claudePlanResult) {
-	var args struct{ TaskID, Subject, Status string }
+	var args struct {
+		TaskID          string `json:"taskId"`
+		TaskIDSnake     string `json:"task_id"`
+		Subject         string `json:"subject"`
+		Title           string `json:"title"`
+		ActiveForm      string `json:"activeForm"`
+		ActiveFormSnake string `json:"active_form"`
+		Status          string `json:"status"`
+	}
 	_ = json.Unmarshal([]byte(st.inputJSON), &args)
+	argTaskID := cmp.Or(args.TaskID, args.TaskIDSnake)
+	argSubject := cmp.Or(strings.TrimSpace(args.Subject), strings.TrimSpace(args.Title), strings.TrimSpace(args.ActiveForm), strings.TrimSpace(args.ActiveFormSnake))
+
 	tasks := p.progress.plan
 	if st.name == "TaskList" {
 		if response.Tasks == nil {
@@ -259,28 +302,43 @@ func (p *claudeStreamParser) updateClaudePlan(st claudeToolState, text string, r
 				return
 			}
 		}
-		if slices.Equal(tasks, response.Tasks) {
+		normalized := make([]claudePlanTask, 0, len(response.Tasks))
+		for _, t := range response.Tasks {
+			t.Subject = t.label()
+			normalized = append(normalized, claudePlanTask{ID: t.ID, Subject: t.Subject, Status: t.Status})
+		}
+		if slices.Equal(tasks, normalized) {
 			return
 		}
-		tasks = response.Tasks
+		tasks = normalized
 	} else {
-		task := response.Task
+		task := claudePlanTask{
+			ID:      response.Task.ID,
+			Subject: response.Task.label(),
+			Status:  response.Task.Status,
+		}
 		switch st.name {
 		case "TaskCreate":
+			if task.ID == "" {
+				task.ID = cmp.Or(response.TaskID, response.TaskIDSnake)
+			}
 			if task.ID == "" {
 				if m := claudeCreatedTask.FindStringSubmatch(strings.TrimSpace(text)); m != nil {
 					task.ID = m[1]
 				}
 			}
-			task.Subject = cmp.Or(task.Subject, args.Subject)
+			task.Subject = cmp.Or(task.Subject, argSubject)
 			task.Status = cmp.Or(task.Status, "pending")
 		case "TaskUpdate":
-			if response.TaskID != "" && args.TaskID != "" && args.TaskID != response.TaskID {
+			resID := cmp.Or(response.TaskID, response.TaskIDSnake)
+			if resID != "" && argTaskID != "" && argTaskID != resID {
 				return
 			}
-			task.ID = cmp.Or(response.TaskID, args.TaskID)
-			task.Subject = args.Subject
-			task.Status = cmp.Or(response.StatusChange.To, args.Status)
+			task.ID = cmp.Or(resID, argTaskID, task.ID)
+			task.Subject = cmp.Or(argSubject, task.Subject)
+			task.Status = cmp.Or(response.statusTo(), args.Status)
+		case "TaskGet":
+			task.ID = cmp.Or(task.ID, response.taskID(), argTaskID)
 		}
 		if task.ID == "" {
 			return

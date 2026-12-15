@@ -477,6 +477,72 @@ func (e *Engine) clearAgentFileState(cleanAbs string) {
 	}
 }
 
+// ReconcileAgentEditsOnDisk inspects paths modified externally on disk (e.g.
+// via `git checkout` or `rm`) and clears stale AI review badges when an
+// AI-created file was removed or an edited file now matches its pre-AI baseline.
+func (e *Engine) ReconcileAgentEditsOnDisk(paths ...string) bool {
+	if len(paths) == 0 {
+		return false
+	}
+	type candidate struct {
+		clean string
+		snap  *FileSnapshot
+		doc   *Document
+	}
+	e.mu.RLock()
+	if len(e.aiEdited) == 0 {
+		e.mu.RUnlock()
+		return false
+	}
+	seen := make(map[string]bool, len(paths))
+	var cands []candidate
+	for _, p := range paths {
+		clean := filepath.Clean(p)
+		if seen[clean] || !e.aiEdited[clean] {
+			continue
+		}
+		seen[clean] = true
+		snap := e.aiBaselines[clean]
+		if snap == nil {
+			continue
+		}
+		cands = append(cands, candidate{clean: clean, snap: snap, doc: e.docs[clean]})
+	}
+	e.mu.RUnlock()
+
+	var stale []string
+	for _, cand := range cands {
+		if !cand.snap.ExistedOnDisk && !cand.snap.HadOpenBuffer {
+			// AI-created file: clear if deleted on disk and not dirty in an open buffer.
+			if _, err := os.Stat(cand.clean); errors.Is(err, os.ErrNotExist) {
+				if cand.doc == nil || !cand.doc.Buffer.Modified() {
+					stale = append(stale, cand.clean)
+				}
+			}
+			continue
+		}
+		var curText string
+		var haveCur bool
+		if cand.doc != nil && !cand.doc.BinaryFile {
+			curText = cand.doc.Buffer.String()
+			haveCur = true
+		} else if data, err := os.ReadFile(cand.clean); err == nil {
+			curText = string(data)
+			haveCur = true
+		}
+		if haveCur && curText == cand.snap.PreContent {
+			stale = append(stale, cand.clean)
+		}
+	}
+	if len(stale) == 0 {
+		return false
+	}
+	for _, clean := range stale {
+		e.clearAgentFileState(clean)
+	}
+	return true
+}
+
 // RestoreToCheckpoint rewinds all files modified in checkpointID and any subsequent
 // turns in the same session back to their exact pre-turn snapshots.
 // Returns the sorted list of virtual relative paths that were restored.

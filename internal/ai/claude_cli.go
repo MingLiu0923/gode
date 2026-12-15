@@ -24,6 +24,8 @@ const (
 	// through Gode's MCP server -> live editor.Buffer + Pre-Turn Checkpoint.
 	claudeAgentDisallowedTools = "Edit,Write,NotebookEdit"
 
+	claudePlanTrackingTools = "TaskCreate,TaskUpdate,TaskList,TaskGet,TodoWrite,EnterPlanMode,ExitPlanMode"
+
 	// Read-only Gode MCP tools allowed in Plan/Ask mode.
 	claudeReadOnlyAllowedTools = "mcp__gode__workspace_roots,mcp__gode__workspace_files,mcp__gode__workspace_search,mcp__gode__editor_context,mcp__gode__editor_read,mcp__gode__lsp_diagnostics,mcp__gode__lsp_hover,mcp__gode__lsp_definition,mcp__gode__lsp_references,mcp__gode__lsp_implementations,mcp__gode__lsp_symbols,mcp__gode__lsp_type_definition,mcp__gode__lsp_workspace_symbols,mcp__gode__lsp_code_actions,mcp__gode__debug_list_breakpoints,mcp__gode__debug_state,mcp__gode__git_status,mcp__gode__git_diff,mcp__gode__git_log,mcp__gode__git_blame,mcp__gode__pr_list,mcp__gode__pr_get"
 
@@ -691,9 +693,13 @@ func BuildClaudeArgs(req TurnRequest, mcpConfigPath, defaultModel string) []stri
 			args = append(args, "--restricted", "--tools", "", "--disable-slash-commands",
 				"--permission-mode", "dontAsk", "--allowedTools", allowed)
 		case mode == ModePlan || mode == ModeAsk:
+			allowed := claudeReadOnlyAllowedTools
+			if mode == ModePlan && !req.interactiveAt.IsZero() {
+				allowed += "," + claudePlanTrackingTools
+			}
 			args = append(args,
 				"--permission-mode", "plan",
-				"--allowedTools", claudeReadOnlyAllowedTools,
+				"--allowedTools", allowed,
 				"--disallowedTools", claudeReadOnlyDisallowedTools,
 			)
 		default:
@@ -716,7 +722,7 @@ func BuildClaudeArgs(req TurnRequest, mcpConfigPath, defaultModel string) []stri
 				if req.Approval != ApprovalReadOnly {
 					allowedTools += ",Agent(gode-worker)"
 				}
-				allowedTools += ",Agent(gode-research),TaskCreate,TaskUpdate,TaskList,TaskGet,TodoWrite"
+				allowedTools += ",Agent(gode-research)," + claudePlanTrackingTools
 			}
 			args = append(args,
 				"--permission-mode", cliPermMode,
@@ -1717,7 +1723,13 @@ func (p *claudeStreamParser) emitToolStartOnce(id, name, inputJSON string) {
 	})
 	if IsPlanToolName(name) {
 		if steps, ok := ParsePlanStepsFromJSON([]byte(inputJSON)); ok {
+			p.syncTodoSteps(steps)
 			p.emit(Event{Kind: EventPlanUpdate, PlanSteps: steps})
+		}
+	}
+	if name == "ExitPlanMode" {
+		if prop := ExtractExitPlanProposal(inputJSON, nil, ""); prop != nil {
+			p.emit(Event{Kind: EventPlanProposal, PlanProposal: prop})
 		}
 	}
 }
@@ -1767,6 +1779,12 @@ func (p *claudeStreamParser) handleUserToolResults(raw, result json.RawMessage) 
 				}
 			} else if !blk.IsError {
 				p.updateClaudePlan(st, outText, plan)
+			}
+		case "ExitPlanMode":
+			if !blk.IsError {
+				if prop := ExtractExitPlanProposal(st.inputJSON, result, outText); prop != nil {
+					p.emit(Event{Kind: EventPlanProposal, PlanProposal: prop})
+				}
 			}
 		}
 		var durMs int64

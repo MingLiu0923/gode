@@ -153,8 +153,8 @@ func wincColoredIconBtn(c *ui.Context, p theme.Palette, key string, ic theme.Ico
 
 // wincPillBtn renders a compact Winc/IDEA-style rounded action button.
 func wincPillBtn(c *ui.Context, p theme.Palette, key, label string, primary bool) bool {
-	btn := ui.Row(c.Key(key)).Height(24).Padding(0, 10).Gap(5).Center().Radius(theme.RadiusRow).
-		Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+	btn := ui.Row(c.Key(key)).Height(24).Padding(0, 10).Gap(5).Center().Shrink(0).Radius(theme.RadiusRow).
+		Cursor(ui.CursorPointer).Role(ui.RoleButton).Label(label).Transition(theme.HoverTransition())
 	fg := p.Text
 	if primary {
 		btn.Background(p.AccentFill)
@@ -494,16 +494,16 @@ func wincSegControl(c *ui.Context, p theme.Palette, key, current string, opts []
 
 // wincDangerBtn renders a compact destructive/deny pill button in Winc style.
 func wincDangerBtn(c *ui.Context, p theme.Palette, key, label string) bool {
-	b := ui.Row(c.Key(key)).Height(26).Padding(0, 11).AlignItems(ui.Center).
+	b := ui.Row(c.Key(key)).Height(24).Padding(0, 10).Center().Shrink(0).
 		Radius(theme.RadiusRow).BorderWidth(1).BorderColor(p.Error.Alpha(0.45)).
-		Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
+		Cursor(ui.CursorPointer).Role(ui.RoleButton).Label(label).Transition(theme.HoverTransition())
 	if b.Hovered() {
 		b.Background(p.Error.Alpha(0.24))
 	} else {
 		b.Background(p.Error.Alpha(0.14))
 	}
 	b.Children(func() {
-		ui.Text(c, label).FontSize(11.5).Bold().TextColor(p.Error)
+		ui.Text(c, label).FontSize(11.5).Bold().TextColor(p.Error).SingleLine()
 	})
 	return b.Clicked()
 }

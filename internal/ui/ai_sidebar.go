@@ -35,11 +35,15 @@ const (
 )
 
 type aiStreamScroll struct {
-	scroll          ui.ScrollState
-	lastStreamSig   string
-	lastScrollSess  string
-	stickyBottom    bool
-	lastScrollYSeen float32
+	scroll         ui.ScrollState
+	lastScrollSess string
+	stickyBottom   bool
+	forceBottom    bool
+}
+
+func (s *aiStreamScroll) pinToBottom() {
+	s.stickyBottom = true
+	s.forceBottom = true
 }
 
 type chatDraft struct {
@@ -72,6 +76,8 @@ type aiUIState struct {
 	popover              string // "", "sessions", "backend", "settings", "slash", "at", "scope"
 	trayExpanded         bool   // collapsed to 1-line summary by default
 	progressExpanded     map[string]bool
+	planExpanded         map[string]bool
+	stickyPlanExpanded   bool
 	questionCustomInput  string // custom free-text reply for AskUserQuestion card
 	projectRulesCache    []string
 	projectRulesRoot     string
@@ -238,6 +244,8 @@ func (a *App) resetAIForWorkspaceSwitch() {
 	a.ai.attachments = nil
 	a.ai.popover = ""
 	a.ai.progressExpanded = nil
+	a.ai.planExpanded = nil
+	a.ai.stickyPlanExpanded = false
 	a.ai.questionCustomInput = ""
 	a.ai.projectRulesCache = nil
 	a.ai.projectRulesRoot = ""
@@ -640,6 +648,8 @@ func (a *App) selectAIConversation(id string) {
 	a.ai.contextLoad = nil
 	a.ai.focusComposerEnd = false
 	a.ai.progressExpanded = nil
+	a.ai.planExpanded = nil
+	a.ai.stickyPlanExpanded = false
 	if old != "" && id != "" && (a.ai.input != "" || len(a.ai.attachments) > 0) {
 		if a.ai.drafts == nil {
 			a.ai.drafts = make(map[string]chatDraft)
@@ -1168,6 +1178,7 @@ func (a *App) sendRawAIPrompt(sess *ai.Session, prompt string) {
 	a.ai.lastObservedInput = ""
 	a.ai.attachments = nil
 	a.ai.popover = ""
+	a.ai.aiStreamScroll.pinToBottom()
 	a.ai.sessionsDirty.Store(true)
 }
 
@@ -1898,9 +1909,21 @@ func assistantMessageCopyText(msg ai.Message) string {
 		}
 	}
 	if len(parts) > 0 {
-		return strings.Join(parts, "\n\n")
+		out := strings.Join(parts, "\n\n")
+		if msg.PlanProposal != nil && msg.PlanProposal.Source != ai.PlanSourceModePlan {
+			if pc := strings.TrimSpace(msg.PlanProposal.Content); pc != "" && !strings.Contains(out, pc) {
+				return out + "\n\n" + pc
+			}
+		}
+		return out
 	}
-	return strings.TrimSpace(msg.Text)
+	if t := strings.TrimSpace(msg.Text); t != "" {
+		return t
+	}
+	if msg.PlanProposal != nil {
+		return strings.TrimSpace(msg.PlanProposal.Content)
+	}
+	return ""
 }
 
 func (a *App) aiCopyActionButton(c *ui.Context, p theme.Palette, btnKey, copyKey, text, label, tooltip, statusLabel string) {
@@ -2111,6 +2134,20 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 			// 4. Interactive AskUserQuestion Card (pinned above Composer!)
 			if pendingQ != nil {
 				a.aiPendingQuestionCard(c, p, pendingQ)
+			}
+
+			// 5. Sticky Live Task Progress Bar (Claude Code style: pinned above composer while running!)
+			if running {
+				liveSteps := sess.PlanSteps
+				if len(liveSteps) == 0 && len(sess.Messages) > 0 {
+					last := sess.Messages[len(sess.Messages)-1]
+					if last.Role == "assistant" {
+						liveSteps = last.PlanSteps
+					}
+				}
+				if len(liveSteps) > 0 {
+					a.aiStickyLivePlanBar(c, p, liveSteps)
+				}
 			}
 
 			// 6. Collapsible 1-line Review Tray (collapsed by default!)
@@ -2393,65 +2430,75 @@ func (a *App) aiConversationStream(c *ui.Context, p theme.Palette, sess ai.Sessi
 		state, key = &a.ai.schedules.transcriptScroll, "ai-scheduled-chat-scroll"
 	}
 
-	// Track sticky-bottom auto-scroll across streaming text, thinking, tool, and error blocks.
+	// Track sticky-bottom auto-scroll using MyGo's native Y=math.MaxFloat32 clamp,
+	// which pins flush to the exact post-layout bottom on the very same frame with
+	// zero animation lag or 1-frame MaxY drift.
 	if state.lastScrollSess != sess.ID {
 		state.lastScrollSess = sess.ID
 		state.stickyBottom = true
-		state.lastStreamSig = ""
-		state.lastScrollYSeen = 0
-		state.scroll.ScrollTo(0, state.scroll.MaxY, ui.Animation{})
-	} else if state.scroll.MaxY > 0 {
-		distFromBottom := state.scroll.MaxY - state.scroll.Y
-		if state.scroll.Y < state.lastScrollYSeen-6 && distFromBottom > 24 {
-			// User explicitly scrolled upward: pause auto-scroll until they return near bottom.
-			state.stickyBottom = false
-		} else if distFromBottom <= 36 {
-			state.stickyBottom = true
-		}
-		state.lastScrollYSeen = state.scroll.Y
-	}
-	var contentLen int
-	if n := len(sess.Messages); n > 0 {
-		last := sess.Messages[n-1]
-		contentLen += len(last.PlanSteps)*32 + len(last.Subagents)*32
-		for _, child := range last.Subagents {
-			contentLen += len(child.Detail) + len(child.Result)
-		}
-		for _, blk := range last.Blocks {
-			contentLen += len(blk.Text)
-			if blk.Tool != nil {
-				contentLen += len(blk.Tool.Output) + len(blk.Tool.InputJSON) + len(blk.Tool.Target)
-			}
-		}
-	}
-	streamSig := fmt.Sprintf("%s:%d:%d:%v", sess.ID, len(sess.Messages), contentLen, running)
-	if streamSig != state.lastStreamSig {
-		state.lastStreamSig = streamSig
-		if state.stickyBottom {
-			state.scroll.ScrollTo(0, state.scroll.MaxY+1000, ui.Animation{})
-		}
+		state.forceBottom = true
 	}
 
-	ui.Scroll(c.Key(key)).Grow(1).FillWidth().MinHeight(0).TrackScroll(&state.scroll).Children(func() {
-		ui.Column(c.Key(key+"-content")).FillWidth().Padding(10, 10, 14, 10).Gap(10).Selectable().Children(func() {
-			if len(sess.Messages) == 0 {
-				a.aiEmptyLaunchpad(c, p, sess)
-				return
+	curY := state.scroll.Y
+	curMaxY := state.scroll.MaxY
+	distFromBottom := curMaxY - curY
+	if !state.forceBottom && curMaxY > 0 {
+		if state.stickyBottom {
+			// At the end of the previous frame, stickyBottom pinned Y == MaxY.
+			// Any gap now means the user scrolled upward between frames.
+			if distFromBottom > 12 {
+				state.stickyBottom = false
 			}
-			for i, msg := range sess.Messages {
-				if msg.Role == "user" {
-					a.aiUserMessageCard(c, p, msg, i)
-				} else {
-					if i == len(sess.Messages)-1 && len(msg.PlanSteps) == 0 {
-						msg.PlanSteps = sess.PlanSteps
-					}
-					a.aiAssistantMessageCard(c, p, msg, i, running && i == len(sess.Messages)-1, mdOpts)
-					if msg.Done && msg.Error == "" && msg.ScheduleProposal != nil && a.ai.popover != "schedules" {
-						a.aiScheduleProposalCard(c, p, sess, msg)
+		} else if distFromBottom <= 24 {
+			state.stickyBottom = true
+		}
+	}
+	if state.stickyBottom {
+		state.scroll.Y = math.MaxFloat32
+		state.forceBottom = false
+	}
+
+	ui.Box(c.Key(key + "-wrap")).Grow(1).FillWidth().MinHeight(0).Children(func() {
+		ui.Scroll(c.Key(key)).Fill().TrackScroll(&state.scroll).Children(func() {
+			ui.Column(c.Key(key+"-content")).FillWidth().Padding(10, 10, 14, 10).Gap(10).Selectable().Children(func() {
+				if len(sess.Messages) == 0 {
+					a.aiEmptyLaunchpad(c, p, sess)
+					return
+				}
+				for i, msg := range sess.Messages {
+					if msg.Role == "user" {
+						a.aiUserMessageCard(c, p, msg, i)
+					} else {
+						if i == len(sess.Messages)-1 && len(msg.PlanSteps) == 0 {
+							msg.PlanSteps = sess.PlanSteps
+						}
+						a.aiAssistantMessageCard(c, p, sess, msg, i, running, running && i == len(sess.Messages)-1, mdOpts)
+						if msg.Done && msg.Error == "" && msg.ScheduleProposal != nil && a.ai.popover != "schedules" {
+							a.aiScheduleProposalCard(c, p, sess, msg)
+						}
 					}
 				}
-			}
+			})
 		})
+
+		if !state.stickyBottom && curMaxY > 0 && distFromBottom > 48 {
+			jumpBtn := ui.Row(c.Key(key+"-jump-bottom")).Absolute().Bottom(10).Right(12).ZIndex(10).
+				Height(24).Padding(0, 9).Gap(4).AlignItems(ui.Center).Radius(12).
+				Background(p.PopupBg.Alpha(0.94)).BorderWidth(1).BorderColor(p.PopupBorder).
+				Shadow(0, 3, 10, 0, ui.RGBA(0, 0, 0, 0.22)).Cursor(ui.CursorPointer).
+				Role(ui.RoleButton).Label(a.tr("回到底部", "Jump to bottom")).Unselectable()
+			if jumpBtn.Hovered() {
+				jumpBtn.Background(p.Hover).BorderColor(p.AIViolet.Alpha(0.6))
+			}
+			jumpBtn.Children(func() {
+				theme.DrawIcon(c, theme.IconChevD, 9.5, p.AIViolet)
+				ui.Text(c, a.tr("回到底部", "Bottom")).FontSize(10.5).Bold().TextColor(p.Text).SingleLine()
+			})
+			if jumpBtn.Clicked() {
+				state.pinToBottom()
+				state.scroll.Y = math.MaxFloat32
+			}
+		}
 	})
 }
 
@@ -2632,15 +2679,17 @@ func groupAssistantBlocks(msgID string, blocks []ai.ContentBlock) []aiDisplaySeg
 	return segs
 }
 
-func (a *App) aiAssistantMessageCard(c *ui.Context, p theme.Palette, msg ai.Message, msgIdx int, isStreaming bool, mdOpts *markdown.Options) {
+func (a *App) aiAssistantMessageCard(c *ui.Context, p theme.Palette, sess ai.Session, msg ai.Message, msgIdx int, sessRunning, isStreaming bool, mdOpts *markdown.Options) {
 	ui.Column(c.Key(fmt.Sprintf("ai-asst-%s-%d", msg.ID, msgIdx))).FillWidth().Gap(6).Children(func() {
 		progress := len(msg.PlanSteps) > 0 || len(msg.Subagents) > 0
+		hasPlanCard := msg.PlanProposal != nil && strings.TrimSpace(msg.PlanProposal.Content) != ""
+		suppressPromotedText := hasPlanCard && msg.PlanProposal.Source == ai.PlanSourceModePlan
 		blocks := msg.Blocks
 		if msg.Text != "" && !slices.ContainsFunc(blocks, func(b ai.ContentBlock) bool { return b.Type == "text" && b.Text != "" }) {
 			blocks = append(slices.Clone(blocks), ai.ContentBlock{Type: "text", Text: msg.Text})
 		}
-		if len(msg.PlanSteps) > 0 {
-			blocks = visibleProgressBlocks(blocks)
+		if len(msg.PlanSteps) > 0 || hasPlanCard {
+			blocks = visibleProgressBlocks(blocks, len(msg.PlanSteps) > 0, hasPlanCard)
 		}
 		segs := groupAssistantBlocks(msg.ID, blocks)
 		if progress && !isStreaming {
@@ -2657,6 +2706,9 @@ func (a *App) aiAssistantMessageCard(c *ui.Context, p theme.Palette, msg ai.Mess
 					a.aiSideEffectToolCard(c, p, fmt.Sprintf("%s-tl-%d", msg.ID, seg.blockIdx), seg.block.Tool)
 				}
 			case "text":
+				if suppressPromotedText {
+					continue
+				}
 				if strings.TrimSpace(seg.block.Text) != "" {
 					blkKey := fmt.Sprintf("ai-md-%s-%d", msg.ID, seg.blockIdx)
 					// Same tree slot for Stream -> View transition per MyGo docs!
@@ -2669,10 +2721,13 @@ func (a *App) aiAssistantMessageCard(c *ui.Context, p theme.Palette, msg ai.Mess
 			}
 		}
 
+		if hasPlanCard {
+			a.aiPlanProposalCard(c, p, sess, msg, sessRunning, mdOpts)
+		}
 		if progress && isStreaming {
 			a.agentProgressCard(c, p, msg, true)
 		}
-		if isStreaming && !progress && len(blocks) == 0 && msg.Error == "" {
+		if isStreaming && !progress && !hasPlanCard && len(blocks) == 0 && msg.Error == "" {
 			ui.Row(c.Key("ai-thinking-init")).Gap(6).AlignItems(ui.Center).Padding(2, 2).Unselectable().Children(func() {
 				loading.Arc(c, loading.Options{Size: 12, Color: p.AIViolet})
 				ui.Text(c, a.tr("正在思考并连接工具…", "Thinking…")).FontSize(11.5).TextColor(p.TextMuted)
@@ -2688,7 +2743,7 @@ func (a *App) aiAssistantMessageCard(c *ui.Context, p theme.Palette, msg ai.Mess
 			})
 		}
 
-		if msg.Done {
+		if msg.Done && !suppressPromotedText {
 			if copyText := assistantMessageCopyText(msg); copyText != "" {
 				ui.Row(c.Key(fmt.Sprintf("ai-asst-actions-%s-%d", msg.ID, msgIdx))).FillWidth().AlignItems(ui.Center).Gap(4).Unselectable().Children(func() {
 					a.aiCopyActionButton(c, p,
@@ -3621,7 +3676,8 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 
 			}
 			ctxUsed, ctxWin, ctxPct, ctxEst := a.aiSessionContextStats(sess)
-			twoRows := a.ai.width < 360 || (a.ai.width < 470 && (running || hasPending || ctxPct >= 75 || a.eng.IsMultiRoot()))
+			hasFollowUpBtn := running && (strings.TrimSpace(a.ai.input) != "" || len(a.ai.attachments) > 0)
+			twoRows := a.ai.width < 360 || (a.ai.width < 470 && (hasFollowUpBtn || hasPending || ctxPct >= 75 || a.eng.IsMultiRoot()))
 			if twoRows {
 				ui.Row(c.Key("ai-toolbar-options")).FillWidth().Height(22).Gap(3).AlignItems(ui.Center).Children(modelControls)
 			}

@@ -941,6 +941,7 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 				}
 				if finished == nil && turnErr == nil && ctx.Err() == nil && session.Messages[curAsstIdx].Error == "" {
 					session.Messages[curAsstIdx].captureScheduleProposal(req, backendID)
+					session.Messages[curAsstIdx].capturePlanProposal(req)
 				}
 				for bi := range session.Messages[curAsstIdx].Blocks {
 					if tb := session.Messages[curAsstIdx].Blocks[bi].Tool; tb != nil {
@@ -1122,6 +1123,13 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 			s.PlanSteps = slices.Clone(msg.PlanSteps)
 		}
 
+	case EventPlanProposal:
+		if ev.PlanProposal != nil && strings.TrimSpace(ev.PlanProposal.Content) != "" {
+			prop := ev.PlanProposal.clone()
+			prop.normalize()
+			msg.PlanProposal = prop
+		}
+
 	case EventSubagentUpdate:
 		if ev.Subagent != nil {
 			msg.updateSubagent(*ev.Subagent)
@@ -1145,8 +1153,8 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 		seq := queuedPromptSeq.Add(1)
 		// Steering splits the transcript, not the turn. Move the live
 		// checklist and agents so later events update the same card.
-		steps, agents := msg.PlanSteps, msg.Subagents
-		msg.PlanSteps, msg.Subagents = nil, nil
+		steps, agents, planProp := msg.PlanSteps, msg.Subagents, msg.PlanProposal
+		msg.PlanSteps, msg.Subagents, msg.PlanProposal = nil, nil, nil
 		s.Messages = append(s.Messages,
 			Message{
 				ID:          fmt.Sprintf("u-steer-%d-%d", now.UnixNano(), seq),
@@ -1157,11 +1165,12 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 				CreatedAt:   now,
 			},
 			Message{
-				ID:        fmt.Sprintf("a-steer-%d-%d", now.UnixNano(), seq),
-				Role:      "assistant",
-				PlanSteps: steps,
-				Subagents: agents,
-				CreatedAt: now,
+				ID:           fmt.Sprintf("a-steer-%d-%d", now.UnixNano(), seq),
+				Role:         "assistant",
+				PlanSteps:    steps,
+				Subagents:    agents,
+				PlanProposal: planProp,
+				CreatedAt:    now,
 			},
 		)
 		asstIdx = len(s.Messages) - 1
@@ -1225,6 +1234,25 @@ func (m *Manager) UpdateSession(sessionID string, fn func(*Session)) {
 		_ = m.store.Save(&snap)
 	}
 	m.notify()
+}
+
+// SetPlanProposalStatus updates the review status ("approved" or "dismissed")
+// of a message's PlanProposal and persists the session cleanly.
+func (m *Manager) SetPlanProposalStatus(sessionID, msgID, status string) bool {
+	if m == nil || sessionID == "" || msgID == "" {
+		return false
+	}
+	updated := false
+	m.UpdateSession(sessionID, func(s *Session) {
+		for i := range s.Messages {
+			if s.Messages[i].ID == msgID && s.Messages[i].PlanProposal != nil {
+				s.Messages[i].PlanProposal.Status = status
+				updated = true
+				break
+			}
+		}
+	})
+	return updated
 }
 
 // CLISlashCommands returns any slash commands / skills reported by Claude CLI or ACP init.
@@ -1459,6 +1487,9 @@ func cloneSession(s *Session) Session {
 			if msg.ScheduleProposal != nil {
 				proposal := *msg.ScheduleProposal
 				mc.ScheduleProposal = &proposal
+			}
+			if msg.PlanProposal != nil {
+				mc.PlanProposal = msg.PlanProposal.clone()
 			}
 			if len(msg.Attachments) > 0 {
 				mc.Attachments = append([]ContextAttachment(nil), msg.Attachments...)

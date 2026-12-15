@@ -26,11 +26,15 @@ func (a *App) aiEditReviewBanner(c *ui.Context, p theme.Palette, tab *editorTab)
 		addedLines += h.NewCount
 		deletedLines += h.OldCount
 	}
-	ui.Row(c.Key("ai-edit-banner")).Height(32).Padding(0, 12).Gap(8).AlignItems(ui.Center).
+	banner := ui.Row(c.Key("ai-edit-banner")).Height(34).Padding(0, 10).Gap(6).AlignItems(ui.Center).
 		Background(p.AIViolet.Alpha(0.11)).
-		BorderWidth(0, 0, 1, 0).BorderColor(p.AIViolet.Alpha(0.28)).Children(func() {
+		BorderWidth(0, 0, 1, 0).BorderColor(p.AIViolet.Alpha(0.28))
+	bannerW := banner.Bounds().W
+	compact := bannerW > 0 && bannerW < 760
+	showHint := bannerW == 0 || bannerW >= 960
+	banner.Children(func() {
 		theme.DrawIcon(c, theme.IconAI, 13, p.AIViolet)
-		title := "AI Agent 已修改此文件"
+		title := "AI 已修改此文件"
 		if len(allEdited) > 1 {
 			pos := 1
 			for i, f := range allEdited {
@@ -39,17 +43,35 @@ func (a *App) aiEditReviewBanner(c *ui.Context, p theme.Palette, tab *editorTab)
 					break
 				}
 			}
-			title = fmt.Sprintf("AI Agent 已修改 %d 个文件 (%d/%d)", len(allEdited), pos, len(allEdited))
+			if compact {
+				title = fmt.Sprintf("AI 已改 %d 文件 (%d/%d)", len(allEdited), pos, len(allEdited))
+			} else {
+				title = fmt.Sprintf("AI Agent 已修改 %d 个文件 (%d/%d)", len(allEdited), pos, len(allEdited))
+			}
+		} else if !compact {
+			title = "AI Agent 已修改此文件"
 		}
-		ui.Text(c, title).FontSize(11.5).Bold().TextColor(p.AIViolet)
+		ui.Text(c, title).FontSize(11.5).Bold().TextColor(p.AIViolet).SingleLine().Ellipsis("…").Shrink(1).MinWidth(72)
 		if len(hunks) > 0 {
-			ui.Textf(c, "%d 处改动块 (+%d -%d)", len(hunks), addedLines, deletedLines).
-				FontSize(10.5).TextColor(p.TextMuted).Shrink(0)
+			if compact {
+				ui.Textf(c, "+%d -%d", addedLines, deletedLines).FontSize(10.5).TextColor(p.TextMuted).SingleLine().Shrink(0)
+			} else {
+				ui.Textf(c, "%d 处改动块 (+%d -%d)", len(hunks), addedLines, deletedLines).
+					FontSize(10.5).TextColor(p.TextMuted).SingleLine().Shrink(0)
+			}
 		}
-		ui.Text(c, "可在代码行右侧逐块 ✓ 接受 / ✕ 撤销").FontSize(11).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+		if showHint {
+			ui.Text(c, "可在代码行右侧逐块 ✓ 接受 / ✕ 撤销").FontSize(11).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+		} else {
+			ui.Box(c).Grow(1)
+		}
 
 		if len(hunks) > 0 {
-			if wincPillBtn(c, p, "ai-rev-next-hunk", "下一改动块", false) {
+			lbl := "下一改动块"
+			if compact {
+				lbl = "下一块"
+			}
+			if wincPillBtn(c, p, "ai-rev-next-hunk", lbl, false) {
 				curLine := tab.editor.CursorPos().Line
 				target := hunks[0].NewStart
 				for _, h := range hunks {
@@ -63,7 +85,7 @@ func (a *App) aiEditReviewBanner(c *ui.Context, p theme.Palette, tab *editorTab)
 		}
 
 		if len(allEdited) > 1 {
-			if wincPillBtn(c, p, "ai-rev-next", "下一个", false) {
+			if wincPillBtn(c, p, "ai-rev-next", "下一文件", false) {
 				nextIdx := 0
 				for i, f := range allEdited {
 					if f == tab.doc.AbsPath {
@@ -73,21 +95,31 @@ func (a *App) aiEditReviewBanner(c *ui.Context, p theme.Palette, tab *editorTab)
 				}
 				a.openFileTab(allEdited[nextIdx])
 			}
-			if wincPillBtn(c, p, "ai-rev-queue", "全部审阅", false) {
-				a.aiReviewOpen = true
+			if !compact {
+				if wincPillBtn(c, p, "ai-rev-queue", "全部审阅", false) {
+					a.aiReviewOpen = true
+				}
 			}
 		}
-		if wincPillBtn(c, p, "ai-rev-diff", "对比差异", false) {
+		diffLbl := "对比差异"
+		acceptLbl := "接受修改"
+		revertLbl := "撤销还原"
+		if compact {
+			diffLbl = "Diff"
+			acceptLbl = "接受"
+			revertLbl = "撤销"
+		}
+		if wincPillBtn(c, p, "ai-rev-diff", diffLbl, false) {
 			a.page = 1
 			if a.gitStatus.IsRepo {
 				a.loadGitDiff(filepath.ToSlash(tab.doc.RelPath), false)
 			}
 		}
-		if wincPillBtn(c, p, "ai-rev-accept", "接受修改", true) {
+		if wincPillBtn(c, p, "ai-rev-accept", acceptLbl, true) {
 			a.eng.ClearAgentEdited(tab.doc.AbsPath)
 			a.statusMsg = "已接受 AI 对 " + tab.doc.RelPath + " 的修改"
 		}
-		if wincDangerBtn(c, p, "ai-rev-revert", "撤销还原") {
+		if wincDangerBtn(c, p, "ai-rev-revert", revertLbl) {
 			if err := a.eng.RevertAgentEdit(tab.doc.AbsPath); err != nil {
 				a.statusMsg = "撤销失败: " + err.Error()
 			} else {

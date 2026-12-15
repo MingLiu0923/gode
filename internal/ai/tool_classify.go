@@ -138,6 +138,16 @@ func ClassifyTool(rawName, inputJSON string) ToolMeta {
 		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "查看调试状态", ReadOnly: true}
 	case "update_plan", "TodoWrite", "update_steps":
 		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "更新任务计划", ReadOnly: true}
+	case "TaskCreate":
+		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "创建任务步骤", Target: strArg("subject", "title"), ReadOnly: true}
+	case "TaskUpdate":
+		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "更新任务进度", Target: strArg("subject", "status"), ReadOnly: true}
+	case "TaskList", "TaskGet":
+		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "查看任务列表", ReadOnly: true}
+	case "EnterPlanMode":
+		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "进入规划模式", ReadOnly: true}
+	case "ExitPlanMode":
+		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "提交实施规划", ReadOnly: true}
 	case "ask_user_question", "AskUserQuestion":
 		return ToolMeta{CanonicalName: canon, Category: "read", Verb: "等待用户回答", Target: strArg("header", "question"), ReadOnly: true}
 

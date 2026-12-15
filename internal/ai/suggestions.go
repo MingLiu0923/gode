@@ -58,10 +58,14 @@ func BuildFollowUpSuggestions(sess Session, nativeSuggestion string, ide IDECont
 		})
 	}
 
-	// 2. Just completed a Plan turn -> offer 1-click transition to implementation!
-	if sess.Mode == ModePlan && len(sess.Messages) >= 2 {
+	// 2. Just completed a Plan turn -> offer 1-click transition to implementation
+	// unless the reply already presents a pending interactive Plan Card with its own Approve button.
+	hasPendingPlanCard := false
+	if len(sess.Messages) >= 2 {
 		last := sess.Messages[len(sess.Messages)-1]
-		if last.Role == "assistant" && last.Done && last.Error == "" {
+		hasPendingPlanCard = last.Role == "assistant" && last.Done && last.Error == "" &&
+			last.PlanProposal != nil && last.PlanProposal.Status == PlanStatusPending
+		if sess.Mode == ModePlan && last.Role == "assistant" && last.Done && last.Error == "" && !hasPendingPlanCard {
 			add(FollowUpSuggestion{
 				Label:         "按此方案开始实施",
 				Prompt:        "这个方案可以，请直接按上述步骤开始实施代码改动并补充测试验证。",
@@ -73,14 +77,20 @@ func BuildFollowUpSuggestions(sess Session, nativeSuggestion string, ide IDECont
 
 	// Show conversational prompts ahead of generic workspace actions. Keep
 	// the Plan handoff and native hints in their original positions.
+	// When a pending interactive Plan Card is already awaiting Approve/Revise,
+	// skip generic conversational fillers so the Plan Card buttons stay the focal CTA.
 	local := conversationPrompts(sess, ide.English)
-	if len(local) != 0 {
+	if len(local) != 0 && !hasPendingPlanCard {
 		for _, prompt := range ide.ModelSuggestions {
 			add(FollowUpSuggestion{Label: truncatePreview(prompt, 26), Prompt: prompt, Source: "model"})
 		}
 		if len(ide.ModelSuggestions) == 0 && sess.Mode != ModePlan && len(out) == 0 {
 			add(local[0])
 		}
+	}
+
+	if hasPendingPlanCard && len(out) == 0 {
+		return nil
 	}
 
 	// 3. Live failing tests or compiler errors (actionable immediate next step!).
