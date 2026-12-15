@@ -172,6 +172,7 @@ type App struct {
 	win                    *mygo.Window
 	initialWindowSize      mygo.Size
 	files                  []engine.FileEntry
+	filePathsVersion       uint64
 	workspaceDirs          []string
 	openOrder              []string // ordered clean absPaths shown in the top tab strip
 	tabMRU                 []string // MRU order for ⌃Tab switcher
@@ -1287,10 +1288,21 @@ func pickInitialFile(files []engine.FileEntry) string {
 	return ""
 }
 
+// File refreshes also deliver diagnostics and dirty flags. Only path changes
+// affect Markdown links, including replacements in the middle of the list.
+func (a *App) setWorkspaceFiles(files []engine.FileEntry) {
+	if !slices.EqualFunc(a.files, files, func(x, y engine.FileEntry) bool {
+		return x.RelPath == y.RelPath && x.AbsPath == y.AbsPath
+	}) {
+		a.filePathsVersion++
+	}
+	a.files = files
+}
+
 func (a *App) refreshFiles() {
 	files, err := a.eng.ListFiles(context.Background(), "")
 	if err == nil {
-		a.files = files
+		a.setWorkspaceFiles(files)
 	}
 	a.workspaceDirs = a.eng.ListWorkspaceDirs()
 	invalidateTreeModTimeCache()
@@ -1329,7 +1341,7 @@ func (a *App) runFilesRefresh(eng *engine.Engine, win *mygo.Window) {
 				return // workspace switched while walking
 			}
 			if err == nil {
-				a.files = files
+				a.setWorkspaceFiles(files)
 			}
 			a.workspaceDirs = dirs
 			invalidateTreeModTimeCache()

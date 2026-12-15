@@ -484,6 +484,19 @@ func TestPluginMarketplaceAndAtlassianEndToEndUI(t *testing.T) {
 			tt.HasText("一键执行任务")
 	})
 
+	// A refresh can redraw the previous view before the new document arrives.
+	// A negative link result from that redraw must not survive the response.
+	issue := app.activePluginTab()
+	previous := issue.View
+	app.openPluginDocument(issue.URI, true)
+	tt.Frame()
+	checkCodeLink(t, issue.mdOpts, "late.txt", "")
+	if err := os.WriteFile(filepath.Join(workDir, "late.txt"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("refreshed Jira document", func() bool { return issue.View != previous && !issue.Loading })
+	checkCodeLink(t, issue.cmOpts, "late.txt", "late.txt")
+
 	// 5. Open linked Confluence doc and verify ResolveAsset + SSRF block
 	if err := tt.Click("技术方案：订单退款幂等设计 V2"); err != nil {
 		t.Fatalf("Click linked Confluence doc failed: %v", err)

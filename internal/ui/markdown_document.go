@@ -12,6 +12,9 @@ type markdownDocument struct {
 	buffer       weak.Pointer[editor.Buffer]
 	version      uint64
 	source       string
+	headings     []mdHeading
+	indexed      bool
+	prose        *markdownProse
 	diagrams     map[int]diagramFence
 	diagramModes map[int]diagramMode
 }

@@ -514,7 +514,7 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 				return
 			}
 			if err == nil {
-				a.files = files
+				a.setWorkspaceFiles(files)
 			}
 			a.workspaceDirs = dirs
 			if len(a.openOrder) == 0 {

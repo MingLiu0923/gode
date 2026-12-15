@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +34,7 @@ type pluginDocTab struct {
 	TOCOpen    bool
 	loadSeq    uint64
 	mdOpts     *markdown.Options
+	mdLinks    markdownLinkCache
 	cmOpts     *markdown.Options
 	mdPalette  string
 	mdDark     bool
@@ -347,7 +349,7 @@ func (a *App) closePluginTab(key string) {
 	if idx < 0 {
 		return
 	}
-	a.plugins.tabs = append(a.plugins.tabs[:idx], a.plugins.tabs[idx+1:]...)
+	a.plugins.tabs = slices.Delete(a.plugins.tabs, idx, idx+1)
 	if a.plugins.activeTabKey == key {
 		if idx < len(a.plugins.tabs) {
 			a.plugins.activeTabKey = a.plugins.tabs[idx].Key
@@ -432,6 +434,7 @@ func (a *App) openPluginDocument(uri string, refresh bool) {
 				return
 			}
 			pt.View = &doc
+			pt.mdLinks = markdownLinkCache{}
 			if doc.TabTitle != "" {
 				pt.Title = doc.TabTitle
 			} else if doc.Title != "" {
@@ -449,6 +452,7 @@ func (a *App) openPluginDocument(uri string, refresh bool) {
 				}
 				if dup != nil {
 					dup.View = &doc
+					dup.mdLinks = markdownLinkCache{}
 					dup.Title = pt.Title
 					dup.Err = ""
 					dup.Loading = false
@@ -506,6 +510,7 @@ func (a *App) clearPluginUIOnDisableOrUninstall(pluginID string, closeTabs bool)
 			}
 			kept = append(kept, pt)
 		}
+		clear(a.plugins.tabs[len(kept):])
 		a.plugins.tabs = kept
 	}
 }

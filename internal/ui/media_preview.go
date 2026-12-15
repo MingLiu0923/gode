@@ -44,6 +44,7 @@ type mediaPreviewState struct {
 	mdOpts      *markdown.Options
 	mdBaseDir   string
 	mdPath      string
+	mdLinks     markdownLinkCache
 	mdDoc       markdownDocument
 	diagrams    diagramCache
 	mdPaletteID theme.ID
@@ -964,14 +965,20 @@ func extractMarkdownHeadings(src string) []mdHeading {
 		if title == "" {
 			continue
 		}
-		slug := markdownHeadingSlug(title)
-		if c := slugCount[slug]; c > 0 {
-			slug = fmt.Sprintf("%s-%d", slug, c)
-		}
-		slugCount[markdownHeadingSlug(title)]++
+		slug := nextMarkdownHeadingSlug(title, slugCount)
 		out = append(out, mdHeading{Level: lvl, Title: title, Slug: slug, Line: i + 1})
 	}
 	return out
+}
+
+func nextMarkdownHeadingSlug(title string, counts map[string]int) string {
+	slug := markdownHeadingSlug(title)
+	n := counts[slug]
+	counts[slug]++
+	if n > 0 {
+		return fmt.Sprintf("%s-%d", slug, n)
+	}
+	return slug
 }
 
 func markdownHeadingSlug(s string) string {
@@ -1036,23 +1043,22 @@ func (a *App) markdownPreviewView(c *ui.Context, p theme.Palette, text, absPath 
 		} else {
 			sc.FillWidth()
 		}
+		body := func() {
+			ms.mdDoc.view(c, viewKey, opts, sc.Bounds())
+		}
 		sc.Children(func() {
 			if a.cfg.MarkdownMaxWidth {
 				ui.Row(c).FillWidth().Justify(ui.Center).Padding(22, 28).Children(func() {
-					ui.Column(c).Grow(1).MaxWidth(780).MinWidth(0).Children(func() {
-						markdown.View(c.Key(viewKey), text, opts).FillWidth()
-					})
+					ui.Column(c).Grow(1).MaxWidth(780).MinWidth(0).Children(body)
 				})
 			} else {
-				ui.Column(c).FillWidth().Padding(20, 28).Children(func() {
-					markdown.View(c.Key(viewKey), text, opts).FillWidth()
-				})
+				ui.Column(c).FillWidth().Padding(20, 28).Children(body)
 			}
 		})
 	}
 
 	if ms.mdTOCOpen && isMarkdownFile(absPath) {
-		headings := extractMarkdownHeadings(text)
+		headings := ms.mdDoc.outline()
 		ui.Row(c).Grow(1).MinHeight(0).FillWidth().AlignItems(ui.Stretch).Clip().Children(func() {
 			renderDoc(true)
 			if len(headings) > 0 {
@@ -1105,6 +1111,7 @@ func (a *App) markdownPreviewView(c *ui.Context, p theme.Palette, text, absPath 
 
 func (a *App) releaseMarkdownPreview(absPath string) {
 	if asset := a.mediaCache[mediaUIStateKey]; asset != nil && asset.uiState != nil && asset.uiState.mdPath == absPath {
+		asset.uiState.mdLinks = markdownLinkCache{}
 		asset.uiState.mdDoc = markdownDocument{}
 		asset.uiState.mdPath = ""
 	}
@@ -1142,21 +1149,11 @@ func (a *App) ensureMarkdownOptions(services ui.Services, p theme.Palette, baseD
 	opts.OnLink = func(rawURL string) {
 		a.handleMarkdownLink(services, baseDir, opts, rawURL)
 	}
-	ms.mdPath = absPath
-	opts.CodeLink = func(code string) (string, bool) {
-		cand := strings.TrimSpace(code)
-		if cand == "" || strings.ContainsAny(cand, " \t\n") || !strings.ContainsAny(cand, "./:") {
-			return "", false
-		}
-		targetPath, _, _ := parseLocalFileLink(cand)
-		if targetPath == "" {
-			return "", false
-		}
-		if resolved := a.resolveMarkdownTarget(baseDir, targetPath); resolved != "" {
-			return cand, true
-		}
-		return "", false
+	if ms.mdPath != absPath {
+		ms.mdPath = absPath
+		ms.mdLinks = markdownLinkCache{}
 	}
+	opts.CodeLink = a.markdownCodeLink(&ms.mdLinks, baseDir)
 	if isMarkdownFile(absPath) {
 		opts.OnTask = func(line int, checked bool) {
 			a.toggleMarkdownTaskLine(absPath, line, checked)

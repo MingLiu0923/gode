@@ -1296,7 +1296,7 @@ func (a *App) switchWorkspace(dir string) {
 			newEng.EnsureLSPForDoc(activeTab.doc)
 		}
 	} else {
-		a.files = nil
+		a.setWorkspaceFiles(nil)
 		a.workspaceDirs = nil
 		invalidateTreeModTimeCache()
 		go func() {
@@ -1307,7 +1307,7 @@ func (a *App) switchWorkspace(dir string) {
 					return
 				}
 				if listErr == nil {
-					a.files = files
+					a.setWorkspaceFiles(files)
 				}
 				a.workspaceDirs = dirs
 				invalidateTreeModTimeCache()

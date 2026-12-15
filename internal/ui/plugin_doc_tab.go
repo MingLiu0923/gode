@@ -382,20 +382,7 @@ func (a *App) ensurePluginMarkdownOptions(services ui.Services, p theme.Palette,
 		}
 		a.handleMarkdownLink(services, baseDir, opts, rawURL)
 	}
-	codeLink := func(code string) (string, bool) {
-		cand := strings.TrimSpace(code)
-		if cand == "" || strings.ContainsAny(cand, " \t\n") || !strings.ContainsAny(cand, "./:") {
-			return "", false
-		}
-		targetPath, _, _ := parseLocalFileLink(cand)
-		if targetPath == "" {
-			return "", false
-		}
-		if resolved := a.resolveMarkdownTarget(baseDir, targetPath); resolved != "" {
-			return cand, true
-		}
-		return "", false
-	}
+	codeLink := a.markdownCodeLink(&pt.mdLinks, baseDir)
 	opts.OnLink = onLink
 	opts.CodeLink = codeLink
 	if cmOpts != nil {
