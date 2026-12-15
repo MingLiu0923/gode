@@ -1,10 +1,10 @@
 # Gode 原生 Mermaid 接入技术方案
 
-2026-12-14 · 自动选择渲染器 · 基于 MyGo v0.11.1 · [打开示例](mermaid-native-examples.md) · [后续图种接入方案](mermaid-native-expansion.md)
+2026-12-15 · 自动选择渲染器 · 基于 MyGo v0.11.1 · [打开示例](mermaid-native-examples.md) · [扩展图种和兼容边界](mermaid-native-expansion.md)
 
-**甘特图、流程图、时序图和思维导图已接入原生渲染。** 四种图共用源码定位、绘制、缩放、拖动和命中检测，各自保留时间、依赖、消息或层级语义。原生路径使用 Go 和 MyGo，离线工作，无需浏览器、Node.js 或 JavaScript 运行时。
+**目前有 11 种图接入原生画布。** 首批包括甘特图、流程图、时序图和思维导图。本次扩展加入饼图、时间线、用户旅程图、类图、实体关系图、状态图和 XY 图。各图种共用源码定位、绘制、缩放、拖动和命中检测。原生路径使用 Go 和 MyGo，离线工作，无需浏览器、Node.js 或 JavaScript 运行时。
 
-**四种图默认使用原生画布。** 单张图出现不支持的语法，或图种未接入原生绘制时，自动使用系统 WebView 和[内置 Mermaid 12.4.1](../internal/ui/mermaid/README.md)。切换仅作用于该图块，适用于独立文件、Markdown、插件文档与 AI 消息。Jira 继续用原有原生工时控件，插件协议和 OAuth 不变。
+**按图选择渲染器。** 单张图出现不支持的语法，或图种未接入原生绘制时，自动使用系统 WebView 和[内置 Mermaid 12.4.1](../internal/ui/mermaid/README.md)。切换仅作用于该图块，适用于独立文件、Markdown、插件文档与 AI 消息。Jira 继续用原有原生工时控件，插件协议和 OAuth 不变。
 
 | 自动选择结果 | 用户看到的内容 |
 | --- | --- |

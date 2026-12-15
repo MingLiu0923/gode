@@ -1,30 +1,28 @@
 # Gode 原生 Mermaid 扩展方案
 
-2026-12-14 · 方案待实施 · [四类图的实现基线](https://github.com/banmashushu/gode/tree/b6fdb3df1526269e7750709ef074f5ba1722f1e9) · [现有架构](mermaid-native-design.md) · [四种已支持图表](mermaid-native-examples.md)
+2026-12-15 · 已接入七种图表的基础语法 · [首批四种图表](https://github.com/banmashushu/gode/tree/b6fdb3df1526269e7750709ef074f5ba1722f1e9) · [渲染架构](mermaid-native-design.md) · [打开完整示例](mermaid-native-examples.md)
 
-**建议下一步先做饼图，单独验收后再接时间线。** 饼图可以复用现有多边形绘制、命中检测和图例文本，适合先验证新图种的接入流程。时间线可以验证同一时间点对应多行源码、长图滚动和宽图浏览。两者都不依赖复杂的连线路由。
-
-当前原生支持流程图、时序图、甘特图和思维导图。下文的七个示例在这套实现中应显示「自动兼容」。这些示例也用作后续验收文档，接入一类后只有对应图块切换到「原生」。点击「兼容预览」可与[内置 Mermaid 12.4.1](../internal/ui/mermaid/README.md) 对照。
+**本页的七张图默认使用原生预览。** 选择「兼容预览」可逐张与[内置 Mermaid 12.4.1](../internal/ui/mermaid/README.md) 对照。选择「恢复自动」或修改图表源码后，Gode 重新判断该图能否原生显示。遇到暂不支持的语法时，兼容引擎接收整份原文，其他图块不受影响。
 
 ## 1. 交付顺序和边界
 
-| 顺序 | 图种 | 首次启用原生的范围 | 先交给 WebView 的情况 |
+| 顺序 | 图种 | 原生支持范围 | 先交给 WebView 的情况 |
 | --- | --- | --- | --- |
 | 1 | [饼图](https://mermaid.js.org/syntax/pie.html) | `pie`、标题、`showData`、唯一标签和有限正数 | 重名、零值、尚未验证的标签转义 |
-| 2 | [时间线](https://mermaid.js.org/syntax/timeline.html) | `timeline`、标题、分组、时期、多事件和续行 | 特殊方向、富文本、分组无法对应原文 |
+| 2 | [时间线](https://mermaid.js.org/syntax/timeline.html) | `timeline`、标题、分组、时期、多事件和续行 | 显式方向、重名分组、富文本、可能拆错的冒号 |
 | 3 | [用户旅程图](https://mermaid.js.org/syntax/userJourney.html) | `journey`、分组、1 到 5 的整数评分、多参与者 | 小数评分、语句分隔符有歧义、复杂标记 |
-| 4 | [类图](https://mermaid.js.org/syntax/classDiagram.html) | `classDiagram`、字段、方法、继承和简单关联 | 命名空间、泛型、双向复合标记、无法布线的关系 |
+| 4 | [类图](https://mermaid.js.org/syntax/classDiagram.html) | `classDiagram`、字段、方法、继承和简单关联 | 命名空间、泛型、多重性、组合与聚合、无法布线的关系 |
 | 5 | [实体关系图](https://mermaid.js.org/syntax/entityRelationshipDiagram.html) | `erDiagram`、属性、键、实虚线、两端基数 | 分组、别名冲突、无法保持标记方向的连线 |
-| 6 | [状态图](https://mermaid.js.org/syntax/stateDiagram.html) | `stateDiagram-v2`、起止状态、带文字的迁移、简单回边 | 复合状态、并发分区、复杂自环。旧版 `stateDiagram` 单独验证后再启用 |
-| 7 | [XY 图](https://mermaid.js.org/syntax/xyChart.html) | `xychart`、`xychart-beta` 的分类横轴、数值纵轴、柱形与折线 | 数量不匹配、缺失点、水平布局、多轴及复杂刻度 |
+| 6 | [状态图](https://mermaid.js.org/syntax/stateDiagram.html) | `stateDiagram-v2`、起止状态、带文字的迁移、简单回边 | 复合状态、并发分区、自环、旧版 `stateDiagram` |
+| 7 | [XY 图](https://mermaid.js.org/syntax/xyChart.html) | `xychart`、`xychart-beta` 的分类横轴、数值纵轴、柱形与折线 | 长度不匹配、重名分类、缺失点、水平布局、多轴及复杂刻度 |
 
-顺序按实现依赖和开发文档的阅读需求安排。前三类验证数值、顺序和源码定位。类图、实体关系图、状态图逐步共用节点布局、端点标记与回边。XY 图需要独立的坐标轴和刻度计算，可以并行开发。每次只启用一个经过对照的语法子集。Git 分支图、象限图、桑基图等继续沿用离线 WebView。
+[饼图](../internal/diagram/pie.go)复用椭圆和多边形。[时间线](../internal/diagram/timeline.go)与[用户旅程](../internal/diagram/journey.go)共用[列布局](../internal/diagram/timeline_columns.go)。[类图](../internal/diagram/class.go)、[实体关系图](../internal/diagram/er.go)和[状态图](../internal/diagram/state.go)共用[关系校验](../internal/diagram/relation.go)和[端点布局](../internal/diagram/relation_layout.go)。[XY 图](../internal/diagram/xychart.go)有独立的[坐标轴与系列布局](../internal/diagram/xychart_layout.go)。Git 分支图、象限图和桑基图等仍使用离线 WebView。
 
 ## 2. 接入点和回退规则
 
 ### 只在解析层选择图种
 
-[parse.go](../internal/diagram/parse.go) 目前分别维护图头白名单和解析分发。先用一个静态查找函数合并两处判断，保留现有的 `graph` 别名与四种解析器。函数接收规范化的小写图头，返回对应的 `func(string) (Model, error)` 或 `nil`。传入适配器的正文保留原始大小写。
+[parse.go](../internal/diagram/parse.go) 的 `parserFor` 按图头选择静态函数，保留 `graph` 别名，`xychart` 和 `xychart-beta` 使用同一个适配器。查找时忽略图头大小写，正文保留原始大小写。
 
 1. 保留字节数、UTF-8、空字节检查。标准化 BOM 和 CRLF 后按物理行扫描，注释和空行仍占行号。只用第一条有效语句识别图头。
 2. 暂存首个不支持的原因，继续检查后续行和语句上限。遇到 `Limit` 立即停止。最后才调用解析器，避免未知图头掩盖超限输入。
@@ -49,7 +47,7 @@
 
 ## 3. 七种图的实现与验证样例
 
-以下解析结果来自对仓库已锁定的 [mermaid-go v0.1.0](https://github.com/f1sherb0y/mermaid-go/tree/v0.1.0/diagrams) 的本地 Go 调用。2026-12-14 从本页提取七段原文逐一验证，v0.7.8 的 `diagram.Parse` 均在第 1 行返回 `Unsupported`，分图种调用 Go 解析库均能读出下述结构。用 macOS WKWebView 加载同版内置页面和脚本，在深浅主题下共得到 14 张宽高有效的 SVG。此项验证覆盖兼容引擎出图，未来的原生画面和点击定位仍需逐张验收。
+以下示例同时用于自动回归和手工验收。适配器调用 [mermaid-go v0.1.0](https://github.com/f1sherb0y/mermaid-go/tree/v0.1.0/diagrams) 后检查解析结果是否完整，避免把库静默丢弃的内容画成缺少数据的图。
 
 ### 3.1 饼图
 
@@ -62,8 +60,8 @@ pie showData title 进度
 `pie.Parse` 返回标题、`ShowData` 和两个分项。这个例子中，完成占 75%，待办占 25%。点击扇区和同一项的图例应分别落到第 2 或第 3 行。
 
 - 用 `float64` 累加，逐个检查有限性和非负性，拒绝非有限总和。重复标签的试验中，库只保留第一项。全零和 `NaN` 也能通过库解析。先在原文检查重复项和数值，重名、零值走兼容预览，明确非法的数值返回 `Invalid`，避免除零。
-- 从正上方顺时针绘制。首版使用现有 `Polygon` 表达圆心和圆弧采样点，最后一项闭合到起点。单项 100% 用 `Ellipse`。按半径和允许的弦高误差决定采样数，对每段和总点数设上限。将不同大小、相同大小以及乱序输入与内置引擎比对，扇区和图例始终共享顺序、颜色、ID。
-- 复用 [Scene.Hit](../internal/diagram/hit.go) 的多边形判断，测试大于半圆、极小扇区、边界和图外空白。扇区放不下百分比时在图例显示，窄栏将图例移到下方。保留数值和文字，避免只靠颜色区分。
+- 从正上方顺时针绘制。首版使用现有 `Polygon` 表达圆心和圆弧采样点，最后一项闭合到起点。单项 100% 用 `Ellipse`。按半径和允许的弦高误差决定采样数，对每段和总点数设上限。扇区与图例按声明顺序显示，共享颜色、ID 和行号。
+- 复用 [Scene.Hit](../internal/diagram/hit.go) 的多边形判断，测试大于半圆、极小扇区、边界和图外空白。小于 1% 的分项与内置引擎一样保留在图例里，其他分项分配圆周。若所有分项都小于 1%，则绘制全部。扇区放不下百分比时为整个图例增加百分比列，窄栏将图例移到下方。保留数值和文字，避免只靠颜色区分。
 
 ### 3.2 时间线
 
@@ -131,7 +129,7 @@ stateDiagram-v2
 
 `state.Parse(src, config.Defaults())` 得到四个状态和四条迁移。起点与终点的原文均为 `[*]`，需保留两个独立 ID。传入 `nil` 配置会在当前依赖中触发空指针异常，统一使用只读默认配置。增加 `Busy --> Busy : wait` 后应保留第五条边，尚无可靠自环路由时整图走兼容预览。
 
-**关系图共用的布局。** 先从[流程图布局](../internal/diagram/flowchart.go)提取按节点尺寸和边标签调用 Dagre 的部分，保留原流程图的循环边检查。类图、实体关系图、状态图各自转换 `render.Data`，以节点 ID、端点和关系出现次序关联原文。按实际端点切线生成独立的多边形、圆和短线作为标记，同时缩短连线，给端点和标签留出空间。标记与边共用命中 ID。状态图还需为反向边预留独立通道，路由失败时返回 `Unsupported`，不能省掉回边。
+**关系图共用的布局。** 复用[流程图布局](../internal/diagram/flowchart.go)按节点尺寸和边标签调用 Dagre 的部分，保留原流程图的循环边检查。类图、实体关系图、状态图各自转换 `render.Data`，以节点 ID、端点和关系出现次序关联原文。按实际端点切线生成独立的多边形、圆和短线作为标记，同时缩短连线，给端点和标签留出空间。标记与边共用命中 ID。状态图为反向边预留独立通道，路由失败时返回 `Unsupported`，不能省掉回边。
 
 ### 3.7 XY 图
 
@@ -151,22 +149,30 @@ xychart
 
 - 所有图使用[同一个画布](../internal/ui/mermaid_canvas.go)和[大图视图](../internal/ui/mermaid_viewer.go)。初始适宽比例下限保持 80%。在正文中让纵向滚动优先交给文档，长图支持展开。独立文件使用可用高度。只有能分离头部的场景才设置 `HeaderItems` 与 `HeaderHeight`。测试宽图拖至最右、长图滚至最下，关闭大图后正文位置不变。
 - 继续使用每窗口两个任务槽位、5 秒截止时间、最多 16 张图和约 8 MiB 的缓存预算。保留 256 KiB、4,096 行、4,096 条语句、1,000 个节点、2,000 条边、32 层嵌套和 32,000 个绘制项的适用上限。图种专属的数量和几何检查要在分配大数组前完成。超时结果不得覆盖新版本，底层同步调用结束前仍占用原槽位。
-- 建议首轮另设 128 个扇区、单图 32,768 个采样点、1,000 个事件或任务、2,000 个数据点的上限。分别测试边界值和超出一个的输入。结合实测分配量再调整，超限返回 `Limit`。现有缓存估算按点数计费，新增持久数组也要计入预算。
+- 额外限制为 128 个扇区、单图 32,768 个采样点、1,000 个事件或任务、2,000 个数据点的上限。超限返回 `Limit`。缓存按输入、模型的 `EstimatedBytes()`、图元、采样点和文字估算占用。
 - 单独记录首次解析、布局、重排和滚动。针对 0、1、10 张图的文档在相同窗口和缩放下采集 240 次滚动，确认滚动位置实际变化。记录中位数、P95、超过 16.7 ms 的次数和分配量。同一已挂载且预热完成的图块在平移、缩放和主题切换时不得重新解析或布局。跨屏卸载与重新挂载单独统计。无窗口处理时间不能直接当作显示帧率。
 
-## 5. 首个改动和验收清单
+## 5. 验收和性能记录
 
-1. **先合并图头分发，保持四类图行为不变。** 表驱动覆盖大小写规范化、`graph` 别名、BOM、CRLF、空行、注释、空文档、未知图头与超限优先级。分发器只存静态函数，不加载文档指定的脚本或解析模块。
-2. **先写饼图的红绿测试。** 在 `internal/diagram/pie_test.go` 固定上面的 3 比 1、单扇区、极小份额、首尾边界、重名、零值、非有限值和超限用例。实现 `parsePie`、模型和布局，校验扇区、图例顺序、提示、点击行号及布局稳定性。每个示例在窄栏、宽屏和两种主题下做一次 WebView 对照，比较数值、文字、关系方向和顺序。
-3. **迁移原来的兼容测试。** [解析测试](../internal/diagram/parse_test.go)、[自动切换测试](../internal/ui/mermaid_auto_test.go)、[只读及缓存测试](../internal/ui/mermaid_native_test.go) 和[示例文档](mermaid-native-examples.md) 目前都用到饼图。将正常饼图移到原生成功组。用未接入的合法图种和含回边的流程图继续检查自动兼容。保留一个未知图头的纯解析用例。对已支持和未支持图头分别测试 4,100 行输入，均不得创建 WebView。
-4. **验证切换和定位。** 同一 Markdown 内放两张相同图、一张需回退的图和一个普通代码块。逐图手动切换、恢复自动、编辑、撤销、改宽、滚出再滚回，验证其他图不受影响。对 `.mmd`、`.mermaid`、带偏移的围栏、只读文档、未闭合围栏和无 WebView 环境重复。加入快速编辑后关页、旧任务晚返回和切换文件时的回归。
-5. **按图种启用。** 原生、兼容、错误、超限四条路径均有自动断言后登记图头。分别在 macOS、Windows 和 Linux 桌面验证字体、输入和离线回退。每次接入更新示例、兼容边界和测量记录。若发现丢失语义或源码定位不可靠，缩小当前图种的自动启用范围。
+- [解析入口测试](../internal/diagram/parse_test.go)覆盖图头别名、BOM、CRLF、注释、行号、未知图头、指令和输入上限。每种适配器另有布局、语义和诊断测试。
+- [自动切换测试](../internal/ui/mermaid_auto_test.go)覆盖七段新语法、旧图种、单图回退、重复图块、未闭合围栏和后台结果晚到。[交互测试](../internal/ui/mermaid_native_test.go)检查点击源码行、只读来源、编辑和撤销、缓存和主题切换。[长图测试](../internal/ui/mermaid_long_test.go)覆盖展开、全图缩放、固定表头和末端导航。
+- 2026-12-15 在 macOS 上通过 MyGo 无窗口渲染检查七张图在 315 和 580 逻辑像素宽度下的布局，分别覆盖深浅主题。另在本机 WKWebView 中加载打包的页面、脚本与 Mermaid 资源，七个样例在两种主题都生成了尺寸有效的 SVG。仍需在 Windows 和 Linux 桌面复核系统字体、实际输入和系统 WebView。
+- [基准测试](../internal/ui/mermaid_benchmark_test.go)分别测量解析、复用模型的布局和滚动。以下为 Apple M4 上一次无窗口采样，使用 960 × 640 视口，预热后每步滚动 40 个逻辑像素，向下 120 次再返回起点。每次检查滚动位移，结束时检查预热图形仍在缓存中。
+
+| 图表数 | 中位耗时 | P95 | 超过 16.67 ms | 平均分配 |
+| --- | --- | --- | --- | --- |
+| 0 | 0.282 ms | 0.343 ms | 0 / 240 | 208 B |
+| 1 | 0.417 ms | 0.484 ms | 0 / 240 | 2,719 B |
+| 10 | 0.557 ms | 0.813 ms | 0 / 240 | 45,029 B |
+
+结果只包含 MyGo 测试窗口的事件处理和绘制，未包含系统合成或 WebView。
 
 在仓库根目录执行以下检查。第一组覆盖图种和预览面板，后一组检查竞态、完整 UI 和跨平台构建。正式发布仍按 [AGENTS.md](../AGENTS.md) 执行。
 
 ```sh
 CGO_ENABLED=0 go test -count=1 ./internal/diagram/...
 CGO_ENABLED=0 go test -count=1 -run 'Test(Mermaid|LocalMermaid)' ./internal/ui/...
+CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkMermaid' -benchtime=240x -benchmem ./internal/ui/...
 go test -race -count=1 ./internal/diagram/...
 CGO_ENABLED=0 go test -count=1 ./internal/ui/...
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build ./...

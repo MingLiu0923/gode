@@ -131,23 +131,33 @@ func parseFlowchart(src string) (Model, error) {
 }
 
 func (m *flowModel) validate() error {
+	sinks, err := validateRanks(len(m.nodes), m.edges)
+	for _, i := range sinks {
+		if m.nodes[i].shape != Diamond {
+			m.nodes[i].fill, m.nodes[i].stroke = SuccessSoft, Success
+		}
+	}
+	return err
+}
+
+func validateRanks(n int, edges []flowEdge) (sinks []int, err error) {
 	// Check acyclicity before layout. Also cap the number of intermediate
 	// ranks spanned by edges: Dagre materializes a dummy node per rank.
 	// Dagre's longest-path ranker works backwards, with all sinks at 0.
-	out := make([]int, len(m.nodes))
-	in := make([][]flowEdge, len(m.nodes))
-	for _, e := range m.edges {
+	out := make([]int, n)
+	in := make([][]flowEdge, n)
+	for _, e := range edges {
 		out[e.from]++
 		in[e.to] = append(in[e.to], e)
 	}
 	queue := []int{}
-	ranks := make([]int, len(m.nodes))
+	ranks := make([]int, n)
 	for i, d := range out {
 		if d == 0 {
 			queue = append(queue, i)
 		}
-		if d == 0 && len(in[i]) != 0 && m.nodes[i].shape != Diamond {
-			m.nodes[i].fill, m.nodes[i].stroke = SuccessSoft, Success
+		if d == 0 && len(in[i]) != 0 {
+			sinks = append(sinks, i)
 		}
 	}
 	for i := 0; i < len(queue); i++ {
@@ -161,43 +171,47 @@ func (m *flowModel) validate() error {
 		}
 	}
 	span := 0
-	for _, e := range m.edges {
+	for _, e := range edges {
 		if out[e.to] > 0 {
-			return problem(Unsupported, e.line, "Use compatibility preview for flowcharts with loops")
+			return nil, problem(Unsupported, e.line, "Use compatibility preview for flowcharts with loops")
 		}
 		span += ranks[e.from] - ranks[e.to]
 		if span > 4096 {
-			return problem(Limit, e.line, "Flowchart has too many edge crossings between ranks")
+			return nil, problem(Limit, e.line, "Flowchart has too many edge crossings between ranks")
 		}
 	}
-	return nil
+	return sinks, nil
 }
 
-func (m *flowModel) Layout(width float32, measure Measure) (*Scene, error) {
+type placedGraph struct {
+	scene    *Scene
+	nodes    []*dagre.Node
+	edges    []*dagre.Edge
+	edgeText [][]string
+}
+
+// Both flowcharts and relationship diagrams reserve space for measured
+// node boxes and wrapped edge labels before asking Dagre for routes.
+func placeGraph(boxes []graphBox, links []flowEdge, width float32, measure Measure, opt dagre.Options) (*placedGraph, error) {
 	g := graph.New[*dagre.Node, *dagre.Edge](graph.Options{Multigraph: true})
-	opt := dagre.DefaultOptions()
-	opt.RankDir, opt.Ranker = m.direction, "longest-path"
-	opt.MarginX, opt.MarginY = 16, 16
-	opt.NodeSep, opt.RankSep = 28, 40
-	if width < 600 {
-		opt.RankSep = 28
-	}
-	boxes := make([]graphBox, len(m.nodes))
-	nodes := make([]*dagre.Node, len(m.nodes))
-	for i, node := range m.nodes {
-		b := node.measure(max(110, min(190, width/4)), measure)
-		boxes[i] = b
+	nodes := make([]*dagre.Node, len(boxes))
+	for i, b := range boxes {
 		nodes[i] = &dagre.Node{Width: float64(b.w), Height: float64(b.h)}
 		// Synthetic keys avoid collisions with Dagre's private rank nodes.
 		g.SetNode(strconv.Itoa(i), nodes[i])
 	}
-	edges := make([]*dagre.Edge, len(m.edges))
-	edgeText := make([][]string, len(m.edges))
-	for i, e := range m.edges {
+	edges := make([]*dagre.Edge, len(links))
+	edgeText := make([][]string, len(links))
+	wrappedLabels := 0
+	for i, e := range links {
 		l := dagre.NewEdge()
 		l.MinLen, l.LabelPos = e.minLen, "c"
 		if e.label != "" {
 			lines, w := graphLines(e.label, max(90, min(160, width/4)), 12, false, measure)
+			wrappedLabels += len(lines)
+			if wrappedLabels > MaxItems || !(w >= 0 && w+16 < MaxDimension) {
+				return nil, problem(Limit, e.line, "Graph edge label exceeds layout limits")
+			}
 			edgeText[i] = lines
 			l.Width, l.Height = float64(w+16), float64(len(lines)*18+4)
 		}
@@ -208,43 +222,85 @@ func (m *flowModel) Layout(width float32, measure Measure) (*Scene, error) {
 	if err != nil || !(w > 0 && h > 0) || math.IsInf(w+h, 0) {
 		return nil, problem(Unsupported, 0, "Could not place flowchart nodes")
 	}
-	s := &Scene{Width: float32(w), Height: float32(h)}
-	center := func(i int) Point { return Point{float32(nodes[i].X), float32(nodes[i].Y)} }
+	return &placedGraph{scene: &Scene{Width: float32(w), Height: float32(h)}, nodes: nodes, edges: edges, edgeText: edgeText}, nil
+}
+
+func (g *placedGraph) center(i int) Point {
+	return Point{float32(g.nodes[i].X), float32(g.nodes[i].Y)}
+}
+
+func (g *placedGraph) route(i int, e flowEdge, boxes []graphBox) ([]Point, error) {
+	l := g.edges[i]
+	if len(l.Points) < 2 {
+		return nil, problem(Unsupported, e.line, "Could not route flowchart edge")
+	}
+	pts := make([]Point, len(l.Points))
+	for j, p := range l.Points {
+		pts[j] = Point{float32(p.X), float32(p.Y)}
+	}
+	pts[0] = boxes[e.from].port(g.center(e.from), pts[1])
+	pts[len(pts)-1] = boxes[e.to].port(g.center(e.to), pts[len(pts)-2])
+	return pts, nil
+}
+
+func (g *placedGraph) labels(i int, e flowEdge, id string) ([]Item, error) {
+	var labels []Item
+	l := g.edges[i]
+	if e.label != "" {
+		if !l.HasXY {
+			return nil, problem(Unsupported, e.line, "Could not place flowchart edge label")
+		}
+		r := Rect{float32(l.X - l.Width/2), float32(l.Y - l.Height/2), float32(l.Width), float32(l.Height)}
+		labels = append(labels, Item{Shape: Box, Bounds: r, Fill: Background, Radius: 5})
+		r.Y += 2
+		r.H = 18
+		for _, line := range g.edgeText[i] {
+			labels = append(labels, Item{Shape: Label, Bounds: r, Fill: Ink, Text: line, FontSize: 12, ID: id, Line: e.line, Tip: e.label})
+			r.Y += r.H
+		}
+	}
+
+	return labels, nil
+}
+
+func (m *flowModel) Layout(width float32, measure Measure) (*Scene, error) {
+	opt := dagre.DefaultOptions()
+	opt.RankDir, opt.Ranker = m.direction, "longest-path"
+	opt.MarginX, opt.MarginY = 16, 16
+	opt.NodeSep, opt.RankSep = 28, 40
+	if width < 600 {
+		opt.RankSep = 28
+	}
+	boxes := make([]graphBox, len(m.nodes))
+	for i, node := range m.nodes {
+		boxes[i] = node.measure(max(110, min(190, width/4)), measure)
+	}
+	g, err := placeGraph(boxes, m.edges, width, measure, opt)
+	if err != nil {
+		return nil, err
+	}
+	s := g.scene
 	var labels []Item
 	for i, e := range m.edges {
-		l := edges[i]
-		if len(l.Points) < 2 {
-			return nil, problem(Unsupported, e.line, "Could not route flowchart edge")
+		pts, err := g.route(i, e, boxes)
+		if err != nil {
+			return nil, err
 		}
-		pts := make([]Point, len(l.Points))
-		for j, p := range l.Points {
-			pts[j] = Point{float32(p.X), float32(p.Y)}
-		}
-		pts[0] = boxes[e.from].port(center(e.from), pts[1])
-		pts[len(pts)-1] = boxes[e.to].port(center(e.to), pts[len(pts)-2])
 		id := "flow/edge/" + strconv.Itoa(i)
 		stroke := float32(1.6)
 		if e.thick {
 			stroke = 3
 		}
 		s.Add(Item{Shape: Polyline, Points: pts, Stroke: Muted, StrokeWidth: stroke, Arrow: e.arrow, StartArrow: e.startArrow, Dashed: e.dashed, ID: id, Line: e.line, Tip: e.label})
-		if e.label != "" {
-			if !l.HasXY {
-				return nil, problem(Unsupported, e.line, "Could not place flowchart edge label")
-			}
-			r := Rect{float32(l.X - l.Width/2), float32(l.Y - l.Height/2), float32(l.Width), float32(l.Height)}
-			labels = append(labels, Item{Shape: Box, Bounds: r, Fill: Background, Radius: 5})
-			r.Y += 2
-			r.H = 18
-			for _, line := range edgeText[i] {
-				labels = append(labels, Item{Shape: Label, Bounds: r, Fill: Ink, Text: line, FontSize: 12, ID: id, Line: e.line, Tip: e.label})
-				r.Y += r.H
-			}
+		items, err := g.labels(i, e, id)
+		if err != nil {
+			return nil, err
 		}
+		labels = append(labels, items...)
 	}
 	s.Add(labels...)
 	for i, b := range boxes {
-		b.draw(s, center(i))
+		b.draw(s, g.center(i))
 	}
 	return s, nil
 }

@@ -27,7 +27,9 @@ Gode requests on-device Apple speech recognition. If it is unavailable, Gode can
 
 ## Mermaid previews
 
-Open a Markdown file with a `mermaid` code fence, or a standalone `.mmd` or `.mermaid` file, and choose **Preview** or **Split**. Gode renders diagrams locally using the [bundled Mermaid engine](internal/ui/mermaid/README.md) and the system WebView. No Atlassian account or plugin is required. Use the diagram toolbar to zoom, fit, or show the source. If a WebView is unavailable, the source remains visible.
+Open a Markdown file with a `mermaid` fence or a standalone `.mmd` or `.mermaid` file and choose **Preview** or **Split**. Gode draws supported flowcharts, sequence diagrams, Gantt charts, mind maps, pie charts, timelines, user journeys, class diagrams, ER diagrams, state diagrams and XY charts on its native canvas. Click an element to jump to its source line. Use the toolbar to zoom, expand long diagrams or open a larger viewer.
+
+When a diagram uses unsupported syntax, Gode automatically switches that diagram to the [bundled offline Mermaid engine](internal/ui/mermaid/README.md) in the system WebView. Editing the source back to supported syntax restores the native canvas. If a WebView is unavailable, the source remains visible. See the [examples](docs/mermaid-native-examples.md) and [syntax coverage](docs/mermaid-native-expansion.md).
 
 ## Quick Start
 

@@ -21,17 +21,22 @@ func Parse(src string) (Model, error) {
 		return nil, problem(Invalid, 0, "Expected UTF-8 text")
 	}
 	src = strings.ReplaceAll(strings.TrimPrefix(src, "\ufeff"), "\r\n", "\n")
-	header, line := "", 0
+	if strings.Count(src, "\n") >= 4096 {
+		return nil, problem(Limit, 4097, "Too many lines")
+	}
+	lines := strings.Split(src, "\n")
+	var parse func(string) (Model, error)
+	hasComments := false
 	statements := 0
 	// Do not hand an oversized input to the compatibility renderer just
 	// because the first line already identified an unsupported feature.
 	var unsupported error
-	for raw := range strings.SplitSeq(src, "\n") {
-		line++
-		s := strings.TrimSpace(raw)
-		if len(s) > 8192 || line > 4096 {
-			return nil, problem(Limit, line, "Too many lines or line too long")
+	for i, raw := range lines {
+		line := i + 1
+		if len(raw) > 8192 {
+			return nil, problem(Limit, line, "Line too long")
 		}
+		s := strings.TrimSpace(raw)
 		if s == "" {
 			continue
 		}
@@ -39,17 +44,18 @@ func Parse(src string) (Model, error) {
 			unsupported = problem(Unsupported, line, "Directive, action or markup")
 		}
 		if strings.HasPrefix(s, "%%") {
+			// Some parsers do not accept comments. Preserve physical lines
+			// in the parser input without changing the original preview text.
+			lines[i], hasComments = "", true
 			continue
 		}
 		statements += 1 + strings.Count(s, ";")
 		if statements > 4096 {
 			return nil, problem(Limit, line, "Too many statements")
 		}
-		if header == "" && unsupported == nil {
-			header = strings.ToLower(strings.TrimSuffix(strings.Fields(s)[0], ";"))
-			switch header {
-			case "gantt", "flowchart", "graph", "sequencediagram", "mindmap":
-			default:
+		if parse == nil && unsupported == nil {
+			parse = parserFor(strings.TrimSuffix(strings.Fields(s)[0], ";"))
+			if parse == nil {
 				unsupported = problem(Unsupported, line, "Unknown diagram type")
 			}
 		}
@@ -57,15 +63,39 @@ func Parse(src string) (Model, error) {
 	if unsupported != nil {
 		return nil, unsupported
 	}
-	switch header {
-	case "gantt":
-		return parseGantt(src)
-	case "flowchart", "graph":
-		return parseFlowchart(src)
-	case "sequencediagram":
-		return parseSequence(src)
-	case "mindmap":
-		return parseMindmap(src)
+	if parse == nil {
+		return nil, problem(Invalid, 0, "Empty diagram")
 	}
-	return nil, problem(Invalid, 0, "Empty diagram")
+	if hasComments {
+		src = strings.Join(lines, "\n")
+	}
+	return parse(src)
+}
+
+func parserFor(header string) func(string) (Model, error) {
+	switch strings.ToLower(header) {
+	case "gantt":
+		return parseGantt
+	case "flowchart", "graph":
+		return parseFlowchart
+	case "sequencediagram":
+		return parseSequence
+	case "mindmap":
+		return parseMindmap
+	case "pie":
+		return parsePie
+	case "timeline":
+		return parseTimeline
+	case "journey":
+		return parseJourney
+	case "classdiagram":
+		return parseClass
+	case "erdiagram":
+		return parseER
+	case "statediagram-v2":
+		return parseState
+	case "xychart", "xychart-beta":
+		return parseXYChart
+	}
+	return nil
 }

@@ -1,6 +1,6 @@
 # Gode Mermaid 自动预览
 
-在 Gode 中打开本文件，选择「预览」或「分栏」。甘特图、流程图、时序图和思维导图默认使用原生画布，不支持的语法或其他图种自动使用离线 WebView。可逐图选择「兼容预览」对照，也可以点「恢复自动」。下列代码都可单独保存为 `.mmd` 或 `.mermaid` 文件。
+在 Gode 中打开本文件，选择「预览」或「分栏」。前 11 张图应显示「原生」，最后两张应显示「自动兼容」。逐图选择「兼容预览」可对照离线 WebView 的效果，点「恢复自动」可重新判断。下列代码都可单独保存为 `.mmd` 或 `.mermaid` 文件。支持范围见[图种扩展说明](mermaid-native-expansion.md)。
 
 ## 长图与宽图
 
@@ -73,6 +73,96 @@ mindmap
             变更历史
 ```
 
+## 饼图
+
+「完成」占 75%。点击扇区或右侧图例，编辑器都应跳到同一行。缩窄预览时图例移到下方。
+
+```mermaid
+pie showData title 验收进度
+    "完成" : 3
+    "待办" : 1
+```
+
+## 时间线
+
+周五有两个事件，点击「测试」应跳到冒号开头的续行。
+
+```mermaid
+timeline
+    title 版本发布
+    section 验收
+    周五 : 打包
+         : 测试
+    周一 : 上线
+```
+
+## 用户旅程图
+
+参与者在不同步骤保持各自的颜色，评分高的标记在上方。
+
+```mermaid
+journey
+    title 预览体验
+    section 阅读
+      打开文档: 5: 开发, 测试
+      查找节点: 3: 测试
+    section 编辑
+      修改图表: 4: 开发
+```
+
+## 类图
+
+空心三角指向父类 Store。点击字段和方法可分别查看对应声明。
+
+```mermaid
+classDiagram
+    class Repo {
+        +String name
+        +save()
+    }
+    Store <|-- Repo
+```
+
+## 实体关系图
+
+一个用户可以拥有零个或多个任务。点击主键或外键检查属性行的定位。
+
+```mermaid
+erDiagram
+    USER ||--o{ TASK : owns
+    USER {
+        int id PK
+    }
+    TASK {
+        int id PK
+        int user_id FK
+    }
+```
+
+## 状态图
+
+从 Idle 到 Busy 的两条连线方向相反。起点与终点在图中彼此独立。
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Busy : start
+    Busy --> Idle : done
+    Idle --> [*]
+```
+
+## XY 图
+
+悬浮在柱形和折线数据点上查看数值。点击可分别定位到 `bar` 和 `line`。
+
+```mermaid
+xychart
+    x-axis [a, b, c]
+    y-axis 0 --> 10
+    bar [2, 3, 4]
+    line [3, 5, 8]
+```
+
 ## 兼容性示例
 
 这张流程图有回边，标题栏会显示「自动兼容」。去掉最后一行回边后会自动恢复原生渲染。
@@ -83,10 +173,13 @@ flowchart LR
     B --> A
 ```
 
-饼图直接使用兼容引擎。点「仅原生」可以查看未支持的原因和源码，点「恢复自动」即可回到图表。如果系统 WebView 不可用，仍能阅读、复制源码。
+Git 分支图直接使用兼容引擎。点「仅原生」可以查看未支持的原因和源码，点「恢复自动」即可回到图表。如果系统 WebView 不可用，仍能阅读、复制源码。
 
 ```mermaid
-pie
-    "完成" : 3
-    "待办" : 1
+gitGraph
+    commit id: "start"
+    branch feature
+    commit id: "preview"
+    checkout main
+    merge feature
 ```

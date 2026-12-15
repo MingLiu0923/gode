@@ -11,9 +11,11 @@ type Model interface {
 }
 
 const (
-	MaxNodes = 1000
-	MaxEdges = 2000
-	MaxDepth = 32
+	MaxNodes     = 1000
+	MaxEdges     = 2000
+	MaxDepth     = 32
+	MaxItems     = 32000
+	MaxDimension = 1_000_000
 )
 
 type Point struct{ X, Y float32 }

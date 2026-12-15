@@ -5,7 +5,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"gode/internal/diagram"
@@ -55,6 +54,9 @@ func (c *diagramCache) remember(res diagramResult) {
 	budget := 8 << 20
 	for i, r := range c.recent {
 		budget -= 2 * len(r.key.source)
+		if model, ok := r.model.(interface{ EstimatedBytes() int }); ok {
+			budget -= model.EstimatedBytes()
+		}
 		for _, it := range r.scene.Items {
 			budget -= 144 + len(it.Points)*8 + len(it.Text) + len(it.Tip) + len(it.ID)
 		}
@@ -80,7 +82,7 @@ func (d *diagramRequest) stop() {
 	d.diagramResult = diagramResult{}
 }
 
-func (d *diagramRequest) start(win *mygo.Window, cache *diagramCache, k diagramKey) {
+func (d *diagramRequest) start(post func(func()), cache *diagramCache, k diagramKey) {
 	// A parser rejection is independent of viewport width and font. Keep
 	// the existing WebView alive across resizes, but retry on source edits.
 	if d.key == k || (d.key.source == k.source && d.model == nil && diagramAuto.useWebView(d.err)) {
@@ -108,7 +110,7 @@ func (d *diagramRequest) start(win *mygo.Window, cache *diagramCache, k diagramK
 		d.diagramResult = r
 		cache.remember(r)
 	}
-	if win == nil {
+	if post == nil {
 		accept(renderNativeDiagram(res))
 		return
 	}
@@ -120,7 +122,7 @@ func (d *diagramRequest) start(win *mygo.Window, cache *diagramCache, k diagramK
 	d.cancel = cancel
 	context.AfterFunc(ctx, func() {
 		if ctx.Err() == context.DeadlineExceeded {
-			win.Update(func() {
+			post(func() {
 				accept(diagramResult{key: k, err: &diagram.Diagnostic{Kind: diagram.Limit, Message: "Diagram render timed out"}})
 			})
 		}
@@ -145,7 +147,7 @@ func (d *diagramRequest) start(win *mygo.Window, cache *diagramCache, k diagramK
 		}
 		result := renderNativeDiagram(res)
 		if ctx.Err() == nil {
-			win.Update(func() { accept(result) })
+			post(func() { accept(result) })
 		}
 	}()
 }
@@ -187,7 +189,7 @@ func renderNativeDiagram(input diagramResult) (result diagramResult) {
 		return width
 	}
 	result.scene, result.err = result.model.Layout(float32(input.key.width), measure)
-	if result.err == nil && (result.scene == nil || !(result.scene.Width > 0 && result.scene.Width < 1e6 && result.scene.Height > 0 && result.scene.Height < 1e6) || len(result.scene.Items) > 32000) {
+	if result.err == nil && (result.scene == nil || !(result.scene.Width > 0 && result.scene.Width < diagram.MaxDimension && result.scene.Height > 0 && result.scene.Height < diagram.MaxDimension) || len(result.scene.Items) > diagram.MaxItems) {
 		result.scene = nil
 		result.err = &diagram.Diagnostic{Kind: diagram.Limit, Message: "Diagram exceeds the drawing limits"}
 	}

@@ -166,7 +166,11 @@ func (a *App) diagramPanel(c *ui.Context, p theme.Palette, src string, origin di
 		d.viewport = diagramViewport{}
 		d.web = nil
 	} else if d.mode != diagramWebOnly && width > 0 {
-		d.request.start(a.win, &ms.diagrams, diagramKey{source: src, width: width, font: c.Theme().Font})
+		var post func(func())
+		if a.win != nil || a.testPostUIHook != nil {
+			post = a.postUI
+		}
+		d.request.start(post, &ms.diagrams, diagramKey{source: src, width: width, font: c.Theme().Font})
 	}
 	native := !d.mode.useWebView(d.request.err)
 	if !native {
