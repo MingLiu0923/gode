@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.7.12 (2026-12-15)
+
+### 中文
+
+- **统一单行顶栏与红绿灯对齐修复**：将侧栏开关、工作区切换器与文件标签栏合并到 44px 单行顶栏，macOS 红绿灯居中落在无边框外框区不再压到侧边栏圆角；下方 Activity Rail、侧边栏、编辑器与 AI 浮岛顶边严格齐平，保留代码区垂直高度；收起侧栏时标签栏自动向左扩宽，点击顶栏标签可退出最大化 Git Log；同时将插件视图与当前子标签的两个图钉图标合并为标题栏单个图钉菜单。
+- **报错通知直达日志与完整通知弹窗**：右下角 `error` / `warning` Toast 支持 2 行摘要展示，去掉冗余按钮改为整卡直接点击一键打开底部「日志 → 错误/警告」并自动关闭；普通通知与带动作通知点击正文可打开可滚动的完整通知详情弹窗（支持一键复制全部）。
+- **AI 对话中安全执行 Shell 命令**：在 AI 聊天代码块的 Bash / Shell 片段中支持先核对命令与工作目录后，在独立终端会话中执行并保留输出，命令结束后自动刷新 Git 状态。
+- **新增七种原生 Mermaid 图表**：在原有四种图基础上，扩展类图、ER 图、状态图、饼图、时间线、用户旅程图和 XY 折线/柱状图的原生画布绘制与逐图兼容回退。
+- **Markdown 预览滚动性能优化**：为本地预览、插件正文与评论引入行内代码路径查询缓存，大工作区滚动不再反复扫描文件；对 1,024 块以上的超长纯文字文档启用分组按需布局与快照复用，显著降低滚动耗时。
+- **插件文档进度条动作联动**：支持插件在文档进度条中声明并一键触发工具栏动作。
+
+### English
+
+- **Unified single-row top bar & macOS traffic-light alignment**: Combined the sidebar toggle, workspace switcher, and file tab strip into a single 44px borderless top bar so macOS traffic lights sit cleanly centered without clipping the sidebar island border. Activity Rail, Sidebar, Editor, and AI islands now align flush at the top while preserving full vertical editor height. Collapsing the sidebar expands the tab strip leftward, clicking any tab exits maximized Git Log, and duplicate plugin/sub-tab pin buttons are merged into one header pin menu.
+- **Clickable error toasts & full notification details**: Error and warning toasts now display up to two lines and open Bottom Logs → Errors directly when clicking the toast body (without a redundant button). Clicking informational or action toasts opens a scrollable full-text notification dialog with one-click Copy All.
+- **Confirm and run shell commands from AI chat**: Review command text and working directory before executing Bash/shell snippets from AI chat in a dedicated terminal session, keeping output visible and refreshing Git status on exit.
+- **Seven more native Mermaid diagram types**: Added native canvas rendering (with per-diagram WebView fallback) for class, ER, state, pie, timeline, user journey, and XY chart diagrams.
+- **Markdown preview scrolling performance**: Added inline code-link path resolution caching across local previews, plugin documents, and comments, plus grouped on-demand layout and snapshot reuse for long plain-prose documents (1,024+ blocks).
+- **Plugin document progress actions**: Allowed plugins to declare and trigger toolbar actions directly from document progress indicators.
+
 ## v0.7.11 (2026-12-14)
 
 - feat: improve AI chat suggestions, attachments, voice input and recent projects (#4 by @MingLiu0923)
