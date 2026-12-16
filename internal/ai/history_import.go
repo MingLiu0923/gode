@@ -1286,6 +1286,7 @@ func cleanClaudeUserText(s string) string {
 		"<local-command-stdout>",
 		"<system-reminder>",
 		"<task-notification>",
+		"<gode-subagent-recovery>",
 	} {
 		if strings.HasPrefix(s, prefix) {
 			return ""

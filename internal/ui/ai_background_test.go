@@ -69,9 +69,19 @@ func TestChatBackgroundActivity(t *testing.T) {
 	if _, ok := tt.Find("停止当前任务"); !ok {
 		t.Fatal("cannot stop the continuation")
 	}
+	msg.BackgroundTasks = nil
+	msg.RecoveryReason = "Claude Code 报告子代理中断"
+	s.PlanSteps = []ai.PlanStep{{Title: "Check implementation", Status: "in_progress"}}
+	tt.Frame()
+	if !tt.HasText("主 Agent 正在恢复 · 1/1") || !tt.HasText("任务进度 0/1") {
+		t.Fatal("no visible recovery during a planned turn")
+	}
 	rt.Running = false
 	msg.Done = true
 	tt.Frame()
+	if tt.HasText("正在恢复") || !tt.HasText("已尝试恢复 1 次") {
+		t.Fatal("wrong recovery status after completion")
+	}
 	if tt.HasText("等待 Claude 汇总") || tt.HasText("后台运行中") || !tt.HasText("本轮已结束") {
 		t.Fatal("historical response text must not imply activity")
 	}

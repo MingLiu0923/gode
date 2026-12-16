@@ -2163,7 +2163,7 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 				if len(liveSteps) > 0 {
 					a.aiStickyLivePlanBar(c, p, liveSteps)
 				}
-				if len(last.BackgroundTasks) > 0 || len(liveSteps) == 0 && pending == nil && pendingQ == nil {
+				if len(last.BackgroundTasks) > 0 || (last.RecoveryReason != "" || len(liveSteps) == 0) && pending == nil && pendingQ == nil {
 					a.aiTurnActivity(c, p, last)
 				}
 			}
@@ -2775,6 +2775,9 @@ func (a *App) aiAssistantMessageCard(c *ui.Context, p theme.Palette, sess ai.Ses
 					if !sessRunning && msgIdx == len(sess.Messages)-1 && msg.Error == "" && a.ai.popover != "schedules" {
 						ui.Text(c, a.tr("本轮已结束", "Turn ended")).FontSize(10.5).TextColor(p.TextDim).
 							Tooltip(a.tr("当前对话没有正在跟踪的任务。", "No tasks are being tracked in this conversation."))
+					}
+					if msg.RecoveryReason != "" && !isStreaming {
+						ui.Text(c, a.tr("已尝试恢复 1 次", "Recovery attempted once")).FontSize(10.5).TextColor(p.TextMuted).SingleLine().Tooltip(msg.RecoveryReason)
 					}
 				})
 			}

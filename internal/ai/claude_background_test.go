@@ -162,7 +162,7 @@ func TestClaudeBackgroundLifecycle(t *testing.T) {
 	launch := tasks
 	p.FeedLine(`{"type":"system","subtype":"task_notification","task_id":"a","run_id":"old","status":"failed"}`)
 	p.FeedLine(`{"type":"system","subtype":"task_progress","task_id":"a","run_id":"one","last_tool_name":"Read"}`)
-	if tasks[0].Status != "in_progress" || tasks[0].Detail != "Read" {
+	if tasks[0].Status != "in_progress" || tasks[0].Detail != "Read" || len(message.Subagents) != 1 || message.Subagents[0].Status != "in_progress" {
 		t.Fatal("stale run masked live progress")
 	}
 	p.FeedLine(`{"type":"system","subtype":"task_notification","task_id":"a","run_id":"one","status":"completed","summary":"Checked"}`)
@@ -170,7 +170,7 @@ func TestClaudeBackgroundLifecycle(t *testing.T) {
 	p.FeedLine(`{"type":"system","subtype":"init","session_id":"s"}`)
 	p.FeedLine(`{"type":"assistant","message":{"content":[{"type":"text","text":"One finished."}]}}`)
 	p.FeedLine(`{"type":"result","result":"One finished."}`)
-	if done != 0 || tasks[0].Status != "done" || tasks[0].Detail != "Checked" || launch[0].Status != "in_progress" || len(message.Subagents) != 1 {
+	if done != 0 || tasks[0].Status != "done" || tasks[0].Detail != "Checked" || launch[0].Status != "in_progress" || len(message.Subagents) != 1 || message.Subagents[0].Status != "done" {
 		t.Fatalf("lost intermediate state: %v", tasks)
 	}
 	p.FeedLine(`{"type":"system","subtype":"task_updated","task_id":"b","patch":{"status":"failed","error":"test failed"}}`)

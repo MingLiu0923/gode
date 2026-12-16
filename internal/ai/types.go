@@ -126,6 +126,7 @@ const (
 	EventPlanProposal     EventKind = "plan_proposal"
 	EventSubagentUpdate   EventKind = "subagent_update"
 	EventBackgroundUpdate EventKind = "background_update"
+	EventAgentRecovery    EventKind = "agent_recovery"
 	EventPromptSuggestion EventKind = "prompt_suggestion"
 	EventUserInjected     EventKind = "user_injected"
 	EventUsage            EventKind = "usage"
@@ -287,6 +288,7 @@ type ContentBlock struct {
 
 // Message is one user or assistant message in a persisted AI conversation.
 type Message struct {
+	RecoveryReason   string              `json:"recovery_reason,omitempty"`
 	ID               string              `json:"id"`
 	Role             string              `json:"role"` // "user" or "assistant"
 	Text             string              `json:"text,omitempty"`

@@ -1202,6 +1202,11 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 	case EventBackgroundUpdate:
 		msg.updateBackgroundTasks(ev.BackgroundTasks)
 
+	case EventAgentRecovery:
+		msg.RecoveryReason = ev.Text
+		msg.finishJobs("interrupted")
+		rt.SuggestedPrompt = ""
+
 	case EventPromptSuggestion:
 		rt.SuggestedPrompt = strings.TrimSpace(ev.Text)
 

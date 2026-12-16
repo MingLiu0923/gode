@@ -15,8 +15,35 @@ import (
 type claudeProgress struct {
 	agents        map[string]SubagentRun
 	background    map[string]bool
+	killed        map[string]bool
 	byRun, byTask map[string]string
+	taskRun       map[string]string // task ID -> latest provider run
 	plan          []claudePlanTask
+}
+
+const claudeTurnLimitReason = "Claude Code 报告已达到执行轮数上限"
+
+func claudeTaskStatus(status string) string {
+	switch status {
+	case "stopped", "killed", "denied", "rejected", "permission_denied":
+		return "cancelled"
+	case "max_turns", "error_max_turns", "timed_out", "timeout":
+		return "interrupted"
+	default:
+		return NormalizePlanStepStatus(status)
+	}
+}
+
+// A "killed" notification alone does not identify who stopped a child.
+// The final result can disambiguate a system termination from a user stop.
+func (c *claudeProgress) agentStatus(id, status string) string {
+	if status == "killed" {
+		if c.killed == nil {
+			c.killed = make(map[string]bool)
+		}
+		c.killed[id] = true
+	}
+	return claudeTaskStatus(status)
 }
 
 // Short child operations can complete between two progress heartbeats.
@@ -49,7 +76,8 @@ func (p *claudeStreamParser) emitClaudeAgent(run SubagentRun) {
 		p.progress.agents = make(map[string]SubagentRun)
 	}
 	old, exists := p.progress.agents[run.ID]
-	if exists && (old == run || (old.Status != "in_progress" && old.Status != run.Status)) {
+	confirmed := old.Status == "interrupted" && run.Status == "done"
+	if exists && (old == run || !confirmed && old.Status != "in_progress" && old.Status != run.Status) {
 		return
 	}
 	p.progress.agents[run.ID] = run
@@ -108,11 +136,17 @@ func (p *claudeStreamParser) finishClaudeAgent(id string, content, raw json.RawM
 	}
 	_ = json.Unmarshal(raw, &result)
 	run := p.progress.agents[id]
+	status := p.progress.agentStatus(id, result.Status)
+	if result.Status == "max_turns" || result.Status == "error_max_turns" {
+		run.Detail = claudeTurnLimitReason
+	}
+	if failed && status != "cancelled" && status != "interrupted" {
+		status = "failed"
+	}
 	switch {
-	case result.Status == "stopped" || result.Status == "cancelled" || result.Status == "killed":
-		run.Status = "cancelled"
-	case failed || result.Status == "failed":
-		run.Status = "failed"
+	case status == "cancelled" || status == "interrupted" || status == "failed":
+		run.Status = status
+		p.trackBackground(claudeTaskEvent{ToolID: id, Status: status}, false)
 	case result.IsAsync || result.Status == "async_launched" || result.Status == "remote_launched" || (p.progress.background[id] && result.Status != "completed"):
 		// A successful launch does not mean that the worker finished.
 		p.progress.bindTask(id, cmp.Or(result.AgentID, result.TaskID), "")
@@ -131,12 +165,16 @@ func (c *claudeProgress) bindTask(id, taskID, runID string) {
 	if c.byTask == nil {
 		c.byTask = make(map[string]string)
 		c.byRun = make(map[string]string)
+		c.taskRun = make(map[string]string)
 	}
 	if taskID != "" {
 		c.byTask[taskID] = id
 	}
 	if runID != "" {
 		c.byRun[runID] = id
+		if taskID != "" {
+			c.taskRun[taskID] = runID
+		}
 	}
 }
 
@@ -164,6 +202,13 @@ func (p *claudeStreamParser) handleClaudeProgress(kind, line string) {
 		return
 	}
 	c := &p.progress
+	// Task IDs can be reused when Claude resumes a child. Filter late
+	// updates before either the transcript or the activity strip sees them.
+	if active := c.taskRun[ev.TaskID]; active != "" && ev.RunID != "" && ev.RunID != active {
+		if kind != "task_started" || c.byRun[ev.RunID] != "" {
+			return
+		}
+	}
 	if kind == "tool_progress" {
 		if run, ok := c.agents[ev.Parent]; ok && run.Status == "in_progress" && ev.Tool != "" {
 			run.Detail = ev.Tool
@@ -192,6 +237,11 @@ func (p *claudeStreamParser) handleClaudeProgress(kind, line string) {
 		if _, ok := c.agents[id]; !ok && ev.TaskType == "" && ev.AgentType == "" {
 			return
 		}
+		// A provider-side resume supersedes the previous interrupted run.
+		// Retain its old run-ID mapping to discard any late notifications.
+		if old := c.byTask[ev.TaskID]; old != "" && old != id && c.agents[old].Status == "interrupted" {
+			delete(c.agents, old)
+		}
 		c.bindTask(id, ev.TaskID, ev.RunID)
 	} else {
 		id = cmp.Or(id, c.byTask[ev.TaskID])
@@ -200,7 +250,7 @@ func (p *claudeStreamParser) handleClaudeProgress(kind, line string) {
 	if !ok && kind != "task_started" {
 		return
 	}
-	if ok && run.Status != "in_progress" && (kind != "task_notification" || run.Result != "") {
+	if ok && run.Status != "in_progress" && (kind != "task_notification" || run.Result != "" && run.Status != "interrupted") {
 		return
 	}
 	switch kind {
@@ -211,13 +261,13 @@ func (p *claudeStreamParser) handleClaudeProgress(kind, line string) {
 	case "task_progress":
 		run.Detail = truncatePreview(cmp.Or(ev.Summary, ev.LastTool, ev.Description, run.Detail), 200)
 	case "task_updated", "task_notification":
-		switch cmp.Or(ev.Status, ev.Patch.Status) {
-		case "completed":
-			run.Status = "done"
-		case "failed":
-			run.Status = "failed"
-		case "stopped", "killed", "cancelled":
-			run.Status = "cancelled"
+		raw := cmp.Or(ev.Status, ev.Patch.Status)
+		if raw == "max_turns" || raw == "error_max_turns" {
+			run.Detail = claudeTurnLimitReason
+		}
+		switch status := c.agentStatus(id, raw); status {
+		case "done", "failed", "cancelled", "interrupted":
+			run.Status = status
 		}
 		if run.Status != "in_progress" {
 			run.Result = truncatePreview(cmp.Or(ev.Summary, ev.Patch.Error), 1200)

@@ -28,8 +28,14 @@ func (m *Message) updateSubagent(change SubagentRun) {
 	}
 	r := &m.Subagents[i]
 	// An out-of-order heartbeat must not reopen a finished agent.
-	if r.Status != "pending" && r.Status != "in_progress" && r.Status != change.Status {
+	// An interruption is provisional until a final task notification.
+	// Only a deliberate recovery can reopen work on a later heartbeat.
+	restarting := r.Status == "interrupted" && (m.RecoveryReason != "" || change.Status == "done")
+	if !restarting && r.Status != "pending" && r.Status != "in_progress" && r.Status != change.Status {
 		return
+	}
+	if restarting {
+		r.Result, r.Detail = "", ""
 	}
 	if change.Title != "" {
 		r.Title = truncatePreview(change.Title, 180)
@@ -85,6 +91,10 @@ func (m *Message) finishProgress(cancelled, failed bool) {
 			m.PlanSteps[i].Status = status
 		}
 	}
+	m.finishJobs(status)
+}
+
+func (m *Message) finishJobs(status string) {
 	for i, r := range m.Subagents {
 		if r.Status == "in_progress" || r.Status == "pending" {
 			m.Subagents[i].Status = status

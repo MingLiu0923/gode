@@ -46,6 +46,14 @@ func (a *App) aiTurnActivity(c *ui.Context, p theme.Palette, msg ai.Message) {
 			label = a.tr("正在思考", "Thinking")
 		}
 	}
+	if msg.RecoveryReason != "" {
+		if len(tasks) > 0 {
+			detail = label
+		} else {
+			detail = msg.RecoveryReason
+		}
+		label = a.tr("主 Agent 正在恢复 · 1/1", "Recovering · 1/1")
+	}
 	key := "activity-" + msg.ID
 	expanded := a.ai.progressExpanded[key]
 	ui.Column(c.Key(key)).FillWidth().Shrink(0).Background(p.GroupBg.Alpha(.82)).

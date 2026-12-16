@@ -97,13 +97,8 @@ func (p *claudeStreamParser) trackBackground(ev claudeTaskEvent, start bool) {
 	if task.Status == "" {
 		task.Status = "in_progress"
 	}
-	rawStatus := cmp.Or(ev.Status, ev.Patch.Status)
-	status := NormalizePlanStepStatus(rawStatus)
-	switch rawStatus {
-	case "stopped", "killed":
-		status = "cancelled"
-	}
-	terminal := status == "done" || status == "failed" || status == "cancelled"
+	status := claudeTaskStatus(cmp.Or(ev.Status, ev.Patch.Status))
+	terminal := status == "done" || status == "failed" || status == "cancelled" || status == "interrupted"
 	if task.Status == "in_progress" || task.Status == "interrupted" && terminal {
 		if terminal {
 			task.Status = status
