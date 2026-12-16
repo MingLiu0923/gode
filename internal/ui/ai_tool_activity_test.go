@@ -1,6 +1,7 @@
 package ui
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -218,5 +219,96 @@ func TestChatLargeOutputPaging(t *testing.T) {
 	chatClick(t, tt, "复制输出")
 	if tt.Clipboard() != result {
 		t.Fatal("only copied one page")
+	}
+}
+
+type unfinishedEditBackend struct {
+	scriptedCapBackend
+	ready chan struct{}
+}
+
+func (b *unfinishedEditBackend) RunTurn(ctx context.Context, _ ai.TurnRequest, emit func(ai.Event)) error {
+	emit(ai.Event{Kind: ai.EventToolStart, ToolCallID: "a", ToolName: "Edit", FilePath: "never-written.go", Target: "never-written.go", DisplayVerb: "编辑缓冲"})
+	close(b.ready)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestChatStopUnconfirmedEdit(t *testing.T) {
+	a := chatTestApp(t)
+	s := a.ensureActiveAISession()
+	b := &unfinishedEditBackend{scriptedCapBackend: scriptedCapBackend{id: "unfinished-edit"}, ready: make(chan struct{})}
+	a.ai.mgr.RegisterBackend(b)
+	s.BackendID = b.ID()
+	s.Mode = ai.ModeAgent
+	s.Approval = ai.ApprovalReview
+	a.ai.input = "test"
+	a.submitAIComposer()
+	defer a.ai.mgr.Cancel(s.ID)
+	select {
+	case <-b.ready:
+	case <-time.After(3 * time.Second):
+		t.Fatal("backend not called")
+	}
+	tt := ui.NewTester(a.view, 1210, 820)
+	tt.Frame()
+	chatClick(t, tt, "停止当前任务")
+	m := waitForSavedChat(t, a, s, 2).Messages[1]
+	tt.Frame()
+	if len(m.Blocks) != 1 || !summarizeActivity(m.Blocks, false).stopped || !tt.HasText("已取消") || tt.HasText("已编辑") {
+		t.Fatalf("unconfirmed edit after stop: %+v", m.Blocks)
+	}
+}
+
+func TestChatActivityFileActions(t *testing.T) {
+	previous := UILocale()
+	defer SetUILocale(previous)
+	for _, tc := range []struct{ name, zh, en string }{
+		{"workspace_delete_path", "已删除 old.go", "Deleted old.go"},
+		{"workspace_rename_path", "已重命名 old.go → new.go", "Renamed old.go → new.go"},
+		{"workspace_create_file", "已创建 old.go", "Created old.go"},
+		{"Edit", "已编辑 old.go", "Edited old.go"},
+	} {
+		meta := ai.ClassifyTool(tc.name, `{"path":"old.go","new_path":"new.go"}`)
+		blocks := []ai.ContentBlock{{Type: "tool", Tool: &ai.ToolCallBlock{ID: "1", Outcome: "done", Name: meta.CanonicalName, FilePath: meta.FilePath, Target: meta.Target, DisplayVerb: meta.Verb}}}
+		for locale, want := range map[string]string{"zh-Hans": tc.zh, "en": tc.en} {
+			SetUILocale(locale)
+			if got := summarizeActivity(blocks, false).label; got != want {
+				t.Errorf("%s: got %q, want %q", tc.name, got, want)
+			}
+		}
+	}
+}
+
+func TestChatActivityKeepsExpansionWithTool(t *testing.T) {
+	app := chatTestApp(t)
+	sess := app.ensureActiveAISession()
+	a := ai.ContentBlock{Type: "tool", Tool: &ai.ToolCallBlock{ID: "plan-tool", Name: "TaskCreate", Target: "step1", DisplayVerb: "创建任务步骤", InputJSON: `{"subject":"step1"}`, ReadOnly: true, Running: true}}
+	b := chatCommand("second-call", "check repo", "echo status", "second-output")
+	sess.Messages = []ai.Message{{ID: "reply", Role: "assistant", Blocks: []ai.ContentBlock{a}}}
+	rt := app.ai.mgr.GetRuntime(sess.WorkspaceRoot, sess.ID)
+	rt.Running = true
+	defer func() { rt.Running = false }()
+	tt := ui.NewTester(app.view, 1200, 820)
+	tt.Frame()
+	chatClick(t, tt, "正在调用工具")
+	chatClick(t, tt, "创建任务步骤 step1")
+	if !tt.HasText("step1") {
+		t.Fatal("cannot expand")
+	}
+	a.Tool.Running = false
+	sess.Messages[0].PlanSteps = []ai.PlanStep{{Title: "step1", Status: "in_progress"}}
+	sess.Messages[0].Blocks = append(sess.Messages[0].Blocks, b)
+	tt.Frame()
+	if tt.HasText("second-output") {
+		t.Error("new Bash content expanded even though only TaskCreate was opened")
+	}
+}
+
+func TestChatLegacyWriteHasNeutralLabel(t *testing.T) {
+	tool := &ai.ToolCallBlock{ID: "call", Name: "Edit", FilePath: "old.go", Target: "old.go"}
+	got := summarizeActivity([]ai.ContentBlock{{Type: "tool", Tool: tool}}, false)
+	if strings.Contains(got.label, "已编辑") || !strings.Contains(got.label, "old.go") {
+		t.Fatalf("no receipt for legacy edit: %q", got.label)
 	}
 }

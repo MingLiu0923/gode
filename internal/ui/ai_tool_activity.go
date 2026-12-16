@@ -1,10 +1,12 @@
 package ui
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"math"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -59,34 +61,104 @@ type activitySummary struct {
 	running, failed, stopped bool
 }
 
+// Disclosure state must follow the call when a newly rendered plan hides
+// a preceding tool. Older imported records may have no call IDs.
+func activityToolKey(t *ai.ToolCallBlock, index int) string {
+	if t.ID != "" {
+		return fmt.Sprintf("id-%q", t.ID)
+	}
+	return fmt.Sprintf("index-%d-%q", index, t.Name)
+}
+
+func activityStatus(t *ai.ToolCallBlock, live bool) string {
+	status := cmp.Or(t.BackgroundStatus, t.Outcome)
+	if status == "cancelled" || status == "interrupted" {
+		return status
+	}
+	if t.IsError {
+		return "failed"
+	}
+	if t.Running || status == "in_progress" {
+		if !live {
+			return "interrupted"
+		}
+		return "in_progress"
+	}
+	return status
+}
+
+type fileActivity struct {
+	verb, target string
+	count        int
+}
+
+func fileActivityLabel(t *ai.ToolCallBlock, name, status string) (string, string) {
+	target := t.FilePath
+	if target != "" {
+		target = filepath.Base(target)
+	}
+	if status == "" && t.AddedLines == 0 && t.DeletedLines == 0 {
+		// A legacy transcript may contain only the request.
+		return tr("文件操作未确认", "Unconfirmed file action"), target
+	}
+	switch name {
+	case "workspace_create_file":
+		return tr("已创建", "Created"), target
+	case "Write":
+		return tr("已写入", "Wrote"), target
+	case "workspace_delete_path":
+		return tr("已删除", "Deleted"), target
+	case "workspace_rename_path":
+		if old, newPath, ok := strings.Cut(t.Target, " → "); ok {
+			target = filepath.Base(old) + " → " + filepath.Base(newPath)
+			if filepath.Base(old) == filepath.Base(newPath) {
+				target = t.Target
+			}
+		}
+		return tr("已重命名", "Renamed"), target
+	case "editor_save":
+		return tr("已保存", "Saved"), target
+	case "lsp_format":
+		return tr("已格式化", "Formatted"), target
+	}
+	return tr("已编辑", "Edited"), target
+}
+
 func summarizeActivity(blocks []ai.ContentBlock, live bool) activitySummary {
 	var s activitySummary
 	var commands, edits, running, failed, interrupted, cancelled int
-	var editedFile string
+	var changes []fileActivity
 	var current *ai.ToolCallBlock
 	var reads []*ai.ToolCallBlock
 	for _, b := range blocks {
 		t := b.Tool
-		switch {
-		case t.BackgroundStatus == "cancelled":
+		status := activityStatus(t, live)
+		switch status {
+		case "cancelled":
 			cancelled++
-		case t.BackgroundStatus == "interrupted" || (t.Running || t.BackgroundStatus == "in_progress") && !live:
+		case "interrupted":
 			interrupted++
-		case t.IsError || t.BackgroundStatus == "failed":
+		case "failed":
 			failed++
-		case t.Running:
+		case "in_progress":
 			running++
 			if current == nil || b.StartedAt.After(s.started) {
 				s.started, current = b.StartedAt, t
 			}
-		case t.IsCommand():
-			commands++
-		case t.ReadOnly:
-			reads = append(reads, t)
-		case ai.ClassifyTool(t.Name, "").Category == "edit":
-			edits++
-			if t.FilePath != "" {
-				editedFile = filepath.Base(t.FilePath)
+		default:
+			if t.IsCommand() {
+				commands++
+			} else if t.ReadOnly {
+				reads = append(reads, t)
+			} else if meta := ai.ClassifyTool(t.Name, ""); meta.Category == "edit" {
+				edits++
+				verb, target := fileActivityLabel(t, meta.CanonicalName, status)
+				at := slices.IndexFunc(changes, func(f fileActivity) bool { return f.verb == verb })
+				if at < 0 {
+					changes = append(changes, fileActivity{verb, target, 1})
+				} else {
+					changes[at].count++
+				}
 			}
 		}
 	}
@@ -133,13 +205,16 @@ func summarizeActivity(blocks []ai.ContentBlock, live bool) activitySummary {
 			s.label = ai.SummarizeReadOnlyTools(reads)
 		}
 	case commands+edits > 0:
-		if edits == 1 && editedFile != "" {
-			s.label = tr("已编辑 ", "Edited ") + editedFile
-		} else if edits == 1 {
-			s.label = tr("已编辑 1 次", "Made 1 edit")
-		} else if edits > 0 {
-			s.label = fmt.Sprintf(tr("已编辑 %d 次", "Made %d edits"), edits)
+		for _, action := range changes {
+			label := action.verb
+			if action.count > 1 {
+				label += fmt.Sprintf(tr(" %d 次", " %d times"), action.count)
+			} else if action.target != "" {
+				label += " " + action.target
+			}
+			parts = append(parts, label)
 		}
+		s.label = strings.Join(parts, tr("、", ", "))
 		if commands > 0 {
 			verb := tr("已执行 ", "Ran ")
 			if edits > 0 {
@@ -281,7 +356,7 @@ func (a *App) aiToolActivity(c *ui.Context, p theme.Palette, key string, blocks 
 					if i > 0 {
 						ui.Box(c).FillWidth().Height(1).Background(p.Border.Alpha(.7))
 					}
-					rowKey := fmt.Sprintf("%s-%d", key, i)
+					rowKey := key + "-row-" + activityToolKey(b.Tool, i)
 					a.toolActivityRow(c, p, rowKey, b.Tool, live)
 				}
 			})
@@ -291,7 +366,8 @@ func (a *App) aiToolActivity(c *ui.Context, p theme.Palette, key string, blocks 
 
 func (a *App) toolActivityRow(c *ui.Context, p theme.Palette, key string, t *ai.ToolCallBlock, live bool) {
 	open := a.ai.expandedActivities[key]
-	running := t.Running && live
+	status := activityStatus(t, live)
+	running := status == "in_progress"
 	hasOutput := running && t.LiveOutput != ""
 	fs := max(float32(10.5), a.aiChatFontSize()-1)
 	item := ui.Column(c.Key(key)).FillWidth().Padding(0, 10).Gap(2)
@@ -327,9 +403,9 @@ func (a *App) toolActivityRow(c *ui.Context, p theme.Palette, key string, t *ai.
 			}
 			row.Children(func() {
 				switch {
-				case t.BackgroundStatus == "cancelled" || t.BackgroundStatus == "interrupted" || t.Running && !live:
+				case status == "cancelled" || status == "interrupted":
 					theme.DrawIcon(c, theme.IconStop, 11, p.Warning)
-				case t.IsError || t.BackgroundStatus == "failed":
+				case status == "failed":
 					theme.DrawIcon(c, theme.IconErrorCircle, 12, p.Error)
 					col = p.Error
 				case running:
@@ -352,8 +428,8 @@ func (a *App) toolActivityRow(c *ui.Context, p theme.Palette, key string, t *ai.
 					a.ai.expandedActivities[key] = true
 					row.ScrollIntoView()
 				}
-			} else if t.BackgroundStatus != "" {
-				label := a.progressStatus(t.BackgroundStatus, running)
+			} else if t.BackgroundStatus != "" || status == "cancelled" || status == "interrupted" {
+				label := a.progressStatus(status, running)
 				ui.Text(c, label).FontSize(10.5).TextColor(p.TextMuted).SingleLine().Shrink(0)
 			}
 			if t.AddedLines > 0 {

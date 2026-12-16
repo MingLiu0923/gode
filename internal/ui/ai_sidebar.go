@@ -2654,7 +2654,7 @@ func (a *App) aiAssistantMessageCard(c *ui.Context, p theme.Palette, sess ai.Ses
 				key := fmt.Sprintf("%s-%s-%d-th-%d", sess.ID, msg.ID, msgIdx, seg.blockIdx)
 				a.aiThinkingAccordion(c, p, key, seg.block, isStreaming && !msg.Done && i == len(segs)-1)
 			case "tool":
-				key := fmt.Sprintf("%s-%s-%d-tl-%d", sess.ID, msg.ID, msgIdx, seg.blockIdx)
+				key := fmt.Sprintf("%s-%s-%d-tl-%s", sess.ID, msg.ID, msgIdx, activityToolKey(seg.tools[0].Tool, seg.blockIdx))
 				a.aiToolActivity(c, p, key, seg.tools, isStreaming && !msg.Done)
 			case "text":
 				if suppressPromotedText {

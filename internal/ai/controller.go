@@ -1016,12 +1016,6 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 					session.Messages[curAsstIdx].captureScheduleProposal(req, backendID)
 					session.Messages[curAsstIdx].capturePlanProposal(req)
 				}
-				for bi := range session.Messages[curAsstIdx].Blocks {
-					if tb := session.Messages[curAsstIdx].Blocks[bi].Tool; tb != nil {
-						tb.Running = false
-						tb.LiveOutput = ""
-					}
-				}
 			}
 			session.UpdatedAt = time.Now()
 			rt.Running = false
@@ -1173,27 +1167,28 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 					t.ToolKind = ev.toolKind
 				}
 				if ev.Kind == EventToolProgress {
-					if ev.Output != "" {
+					if ev.outputSet || ev.Output != "" {
 						t.LiveOutput = ev.Output
 					}
 					break
 				}
-				t.Running = false
+				t.DurationMs = ev.DurationMs
+				// A fast job's terminal notification can precede its tool's
+				// launch acknowledgement. Keep the terminal details in history.
+				if t.BackgroundStatus != "" && !ev.IsError {
+					if t.BackgroundStatus == "in_progress" {
+						t.Output = ev.Output
+					}
+					break
+				}
 				t.Output = ev.Output
 				// A status-only completion follows the last ACP output snapshot.
 				// Keep that output visible without treating the call as still live.
-				if t.Output == "" {
+				if !ev.outputSet && t.Output == "" {
 					t.Output = t.LiveOutput
 				}
-				t.LiveOutput = ""
+				t.finish(ev.toolOutcome, ev.IsError)
 				t.BlockedCommand = ev.blocked
-				t.IsError = ev.IsError
-				t.DurationMs = ev.DurationMs
-				// A background launch acknowledgement is not a completed command.
-				if t.BackgroundStatus != "" && !ev.IsError {
-					t.Running = t.BackgroundStatus == "in_progress"
-					t.IsError = t.BackgroundStatus == "failed"
-				}
 				if ev.AddedLines > 0 || ev.DeletedLines > 0 {
 					t.AddedLines = ev.AddedLines
 					t.DeletedLines = ev.DeletedLines
@@ -1259,12 +1254,7 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 		// in exact chronological order, and open a fresh continuing assistant bubble.
 		rt.thinkStart = time.Time{}
 		msg.Done = true
-		for bi := range msg.Blocks {
-			if tb := msg.Blocks[bi].Tool; tb != nil {
-				tb.Running = false
-				tb.LiveOutput = ""
-			}
-		}
+		msg.finishTools("interrupted")
 		now := time.Now()
 		seq := queuedPromptSeq.Add(1)
 		// Steering splits the transcript, not the turn. Move the live

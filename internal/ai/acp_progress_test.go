@@ -128,3 +128,49 @@ func TestUnfinishedTurnStatuses(t *testing.T) {
 		}
 	}
 }
+
+func TestACPExplicitEmptyCommandOutput(t *testing.T) {
+	for _, tc := range []struct{ name, update, final string }{
+		{"cleared during run", `{"toolCallId":"x","content":[]}`, `{"toolCallId":"x","status":"completed"}`},
+		{"cleared at completion", "", `{"toolCallId":"x","status":"completed","rawOutput":""}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &Manager{}
+			rt := &SessionRuntime{Session: &Session{Messages: []Message{{Role: "assistant"}}}}
+			turn := acpTurnState{tools: make(map[string]*acpToolTracker), emit: func(e Event) { m.applyEvent(rt, 0, e, nil) }}
+			feed := func(line string) { turn.handleToolUpdate(json.RawMessage(line)) }
+			feed(`{"toolCallId":"x","name":"Bash","status":"in_progress","rawOutput":"partial"}`)
+			tool := rt.Session.Messages[0].Blocks[0].Tool
+			feed(`{"toolCallId":"x","rawInput":{"command":"example"}}`)
+			if tool.LiveOutput != "partial" {
+				t.Fatal("input-only update cleared output")
+			}
+			if tc.update != "" {
+				feed(tc.update)
+				if tool.LiveOutput != "" {
+					t.Fatal("live output still visible after clearing")
+				}
+			}
+			feed(tc.final)
+			if tool.Output != "" || tool.Running {
+				t.Fatalf("unexpected final tool: %+v", tool)
+			}
+		})
+	}
+}
+
+func TestACPToolOutcomeRequiresTerminalEvent(t *testing.T) {
+	m := &Manager{}
+	rt := &SessionRuntime{Session: &Session{Messages: []Message{{Role: "assistant"}}}}
+	turn := acpTurnState{tools: make(map[string]*acpToolTracker), emit: func(e Event) { m.applyEvent(rt, 0, e, nil) }}
+	turn.handleToolUpdate(json.RawMessage(`{"toolCallId":"one","name":"Edit","status":"completed"}`))
+	turn.handleToolUpdate(json.RawMessage(`{"toolCallId":"two","name":"Edit","status":"cancelled"}`))
+	turn.handleToolUpdate(json.RawMessage(`{"toolCallId":"three","name":"Edit","status":"in_progress"}`))
+	turn.finalizePendingTools()
+	blocks := rt.Session.Messages[0].Blocks
+	for i, want := range []string{"done", "cancelled", "interrupted"} {
+		if i >= len(blocks) || blocks[i].Tool.Running || blocks[i].Tool.Outcome != want {
+			t.Fatalf("tool %d: want %s, got %+v", i, want, blocks)
+		}
+	}
+}

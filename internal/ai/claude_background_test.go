@@ -269,3 +269,108 @@ echo '{"type":"result","result":"Started."}'
 		})
 	}
 }
+
+func TestClaudeBackgroundOutOfOrder(t *testing.T) {
+	const (
+		start     = `{"type":"system","subtype":"task_started","task_type":"local_agent","task_id":"a","run_id":"r1","tool_use_id":"one","description":"Review","is_backgrounded":true}`
+		restart   = `{"type":"system","subtype":"task_started","task_type":"local_agent","task_id":"a","run_id":"r2","tool_use_id":"two","description":"Review","is_backgrounded":true}`
+		interrupt = `{"type":"system","subtype":"task_updated","task_id":"a","run_id":"r1","patch":{"status":"interrupted"}}`
+		resumed   = `{"type":"system","subtype":"task_notification","task_id":"a","run_id":"r2","status":"completed","summary":"Checked"}`
+		shell     = `{"type":"system","subtype":"task_started","task_type":"local_bash","task_id":"b","run_id":"rb","is_backgrounded":true}`
+		shellDone = `{"type":"system","subtype":"task_notification","task_id":"b","run_id":"rb","status":"completed"}`
+		empty     = `{"type":"system","subtype":"background_tasks_changed","tasks":[]}`
+		assistant = `{"type":"assistant","uuid":"same","message":{"content":[{"type":"text","text":"Waiting."}]}}`
+		partial   = `{"type":"result","result":"Waiting."}`
+		final     = `{"type":"result","result":"Final answer."}`
+	)
+	for _, tc := range []struct {
+		name        string
+		lines       []string
+		agentStatus string
+		timeout     bool
+	}{
+		{"late cancellation", []string{start, partial, interrupt, `{"type":"system","subtype":"task_notification","task_id":"a","run_id":"r1","status":"cancelled"}`, final}, "cancelled", false},
+		{"late denial", []string{start, partial, interrupt, `{"type":"system","subtype":"task_notification","task_id":"a","run_id":"r1","status":"denied"}`, final}, "cancelled", false},
+		{"late failure", []string{start, partial, interrupt, `{"type":"system","subtype":"task_notification","task_id":"a","run_id":"r1","status":"failed"}`, final}, "failed", false},
+		{"new run before old terminal", []string{start, partial, restart, interrupt, resumed, final}, "done", false},
+		{"old launch reply after restart", []string{
+			`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"one","name":"Agent","input":{"run_in_background":true}}]}}`,
+			start, partial, restart,
+			`{"type":"user","tool_use_result":{"status":"async_launched","agentId":"a"},"message":{"content":[{"type":"tool_result","tool_use_id":"one","content":"Started"}]}}`,
+			`{"type":"system","subtype":"task_notification","task_id":"a","status":"completed"}`, final,
+		}, "done", false},
+		{"restart without background flag", []string{start, partial, strings.Replace(restart, `,"is_backgrounded":true`, "", 1), interrupt, resumed, final}, "done", false},
+		{"cancelled in snapshot", []string{start, partial, interrupt, `{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a","task_type":"local_agent","run_id":"r1","status":"cancelled"}]}`, final}, "cancelled", false},
+		{"old terminal before new run", []string{start, partial, interrupt, restart, resumed, final}, "done", false},
+		{"same tool in new run", []string{start, partial, interrupt, strings.Replace(restart, "two", "one", 1), resumed, final}, "done", false},
+		{"empty snapshot before first result", []string{shell, empty, partial, shellDone, final}, "", false},
+		{"empty snapshot without summary", []string{shell, empty, partial}, "", true},
+		{"replayed envelope", []string{shell, assistant, partial, shellDone, assistant}, "", true},
+		{"empty envelope", []string{shell, partial, shellDone, `{"type":"assistant","message":{"content":[]}}`}, "", true},
+		{"empty delta", []string{shell, partial, shellDone, `{"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}}}`}, "", true},
+		{"invalid control", []string{shell, partial, shellDone, `{"type":"control_request"}`}, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				req := TurnRequest{SessionID: "s", CLISessionID: "existing", Mode: ModeAgent, interactiveAt: time.Now(), Prompt: "check"}
+				proc := &claudeSessionProc{
+					stdin: backgroundTestInput{io.Discard}, linesCh: make(chan string, 16),
+					doneCh: make(chan struct{}), stopCh: make(chan struct{}),
+					configSig: claudePersistentConfigSig("test", req, "", "", ""),
+				}
+				b := &ClaudeCLIBackend{procs: map[string]*claudeSessionProc{"s": proc}}
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				var msg Message
+				var retries int
+				done := make(chan error, 1)
+				go func() {
+					done <- b.runPersistentTurn(ctx, "test", req, func(ev Event) {
+						switch ev.Kind {
+						case EventAgentRecovery:
+							retries++
+						case EventSubagentUpdate:
+							msg.updateSubagent(*ev.Subagent)
+						case EventTextDelta:
+							msg.applyTextDelta(ev)
+						}
+					})
+				}()
+				synctest.Wait()
+				for _, line := range tc.lines {
+					proc.linesCh <- line
+					time.Sleep(100 * time.Millisecond)
+				}
+				err := <-done
+				if retries != 0 {
+					t.Fatalf("unexpected recovery attempts: %d", retries)
+				}
+				if tc.timeout {
+					if !errors.Is(err, errClaudeNoSummary) {
+						t.Fatalf("lost bounded wait for summary: %v", err)
+					}
+				} else if err != nil || !strings.HasSuffix(msg.PlainText(), "Final answer.") {
+					t.Fatalf("final reply %q, err=%v", msg.PlainText(), err)
+				}
+				if tc.agentStatus != "" && (len(msg.Subagents) != 1 || msg.Subagents[0].Status != tc.agentStatus) {
+					t.Fatalf("expected one %s agent, got %+v", tc.agentStatus, msg.Subagents)
+				}
+			})
+		})
+	}
+}
+
+func TestClaudeBackgroundCompletionBeforeLaunchReply(t *testing.T) {
+	m := &Manager{}
+	rt := &SessionRuntime{Session: &Session{Messages: []Message{{Role: "assistant"}}}}
+	p := newClaudeStreamParser(func(e Event) { m.applyEvent(rt, 0, e, nil) })
+	p.background = &claudeBackground{}
+	p.FeedLine(`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"shell","name":"Bash","input":{"command":"example","run_in_background":true}}]}}`)
+	p.FeedLine(`{"type":"system","subtype":"task_started","task_id":"job","tool_use_id":"shell","task_type":"local_bash","is_backgrounded":true}`)
+	p.FeedLine(`{"type":"system","subtype":"task_notification","task_id":"job","tool_use_id":"shell","status":"failed","summary":"Compile failed"}`)
+	p.FeedLine(`{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"shell","content":"Started job"}]},"tool_use_result":{"backgroundTaskId":"job"}}`)
+	tbl := rt.Session.Messages[0].Blocks[0].Tool
+	if !tbl.IsError || tbl.Running || tbl.Output != "Compile failed" {
+		t.Fatalf("lost terminal result: %+v", tbl)
+	}
+}

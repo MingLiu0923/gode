@@ -1553,11 +1553,8 @@ func (p *claudeStreamParser) FeedLine(line string) {
 		return
 	}
 	if env.Type == "control_request" || env.Type == "control_cancel_request" {
-		if env.Type == "control_request" && p.background != nil && p.background.paused {
+		if p.permissions != nil && p.permissions.control(line) {
 			p.background.resume()
-		}
-		if p.permissions != nil {
-			p.permissions.control(line)
 		}
 		return
 	}
@@ -1582,7 +1579,7 @@ func (p *claudeStreamParser) FeedLine(line string) {
 		}
 		// A resumed process may initialize and then never request a reply.
 		// Only an active provider request or real content ends the quiet gap.
-		if p.background != nil && p.background.paused && env.Subtype == "status" && env.Status == "requesting" {
+		if env.Subtype == "status" && env.Status == "requesting" {
 			p.background.resume()
 		}
 		if strings.HasPrefix(env.Subtype, "task_") {
@@ -1618,9 +1615,6 @@ func (p *claudeStreamParser) FeedLine(line string) {
 		p.handleStreamEvent(env.Event)
 
 	case "assistant":
-		if p.background != nil && p.background.paused {
-			p.background.resume()
-		}
 		if p.beginEnvelope(env.UUID, env.Supersedes) {
 			p.handleAssistantMessage(env.Message, env.UUID)
 		}
@@ -1730,14 +1724,9 @@ func (p *claudeStreamParser) handleStreamEvent(raw json.RawMessage) {
 		return
 	}
 
-	if p.background != nil && p.background.paused {
-		switch ev.Type {
-		case "message_start", "content_block_start", "content_block_delta":
-			p.background.resume()
-		}
-	}
 	switch ev.Type {
 	case "message_start":
+		p.background.resume()
 		if ev.Message.Model != "" && !strings.HasPrefix(ev.Message.Model, "<") {
 			p.observeModel(ev.Message.Model)
 		}
@@ -1759,7 +1748,8 @@ func (p *claudeStreamParser) handleStreamEvent(raw json.RawMessage) {
 			p.blockToolIDs[ev.Index] = ev.ContentBlock.ID
 			p.blockToolNames[ev.Index] = ev.ContentBlock.Name
 			p.blockToolInput[ev.Index] = &strings.Builder{}
-			if !p.emittedTools[ev.ContentBlock.ID] {
+			if ev.ContentBlock.ID != "" && !p.emittedTools[ev.ContentBlock.ID] {
+				p.background.resume()
 				p.startedTools[ev.ContentBlock.ID] = claudeToolState{
 					name:      ev.ContentBlock.Name,
 					startedAt: time.Now(),
@@ -1773,6 +1763,7 @@ func (p *claudeStreamParser) handleStreamEvent(raw json.RawMessage) {
 			p.streamText(ev.Index, ev.Delta.Text)
 		case "thinking_delta":
 			if ev.Delta.Thinking != "" {
+				p.background.resume()
 				p.streamedThinkingThisMsg = true
 				p.emit(Event{Kind: EventThinkingDelta, Text: ev.Delta.Thinking})
 			}
@@ -1818,14 +1809,18 @@ func (p *claudeStreamParser) handleAssistantMessage(raw json.RawMessage, uuid st
 		p.observeModel(msg.Model)
 	}
 	p.emitLiveContextUsage(msg.Usage)
+	// A replayed UUID or an empty envelope doesn't start a continuation.
+	// Only resume after deduplication and accepting actual content.
 	for index, blk := range msg.Content {
 		switch blk.Type {
 		case "thinking":
 			if !p.streamedThinkingThisMsg && blk.Thinking != "" {
+				p.background.resume()
 				p.emit(Event{Kind: EventThinkingDelta, Text: blk.Thinking})
 			}
 		case "text":
 			if blk.Text != "" {
+				p.background.resume()
 				p.assistantText(uuid, index, len(msg.Content) == 1, blk.Text)
 			}
 		case "tool_use":
@@ -1840,6 +1835,7 @@ func (p *claudeStreamParser) emitToolStartOnce(id, name, inputJSON string) {
 	if id == "" || p.emittedTools[id] {
 		return
 	}
+	p.background.resume()
 	p.emittedTools[id] = true
 	p.answer.firstText = 0
 	st, ok := p.startedTools[id]

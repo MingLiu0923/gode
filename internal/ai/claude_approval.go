@@ -48,10 +48,11 @@ func (p *claudePermissions) cancelAll() {
 	}
 }
 
-func (p *claudePermissions) control(line string) {
+// Report only fresh permission requests that can pause a live response.
+func (p *claudePermissions) control(line string) bool {
 	var msg claudeControl
 	if json.Unmarshal([]byte(line), &msg) != nil || msg.ID == "" {
-		return
+		return false
 	}
 	cancel, seen := p.requests[msg.ID]
 	if msg.Type == "control_cancel_request" {
@@ -60,10 +61,10 @@ func (p *claudePermissions) control(line string) {
 			cancel()
 		}
 		p.requests[msg.ID] = nil
-		return
+		return false
 	}
 	if seen {
-		return
+		return false
 	}
 	ctx, cancel := context.WithCancel(p.ctx)
 	p.requests[msg.ID] = cancel
@@ -71,10 +72,11 @@ func (p *claudePermissions) control(line string) {
 	if r.ToolID != "" {
 		p.seen[r.ToolID] = true
 	}
+	valid := r.Subtype == "can_use_tool" && r.Name != "" && r.ToolID != "" && len(r.Input) > 0 && r.Input[0] == '{'
 	go func() {
 		denied := true
 		response := map[string]any{"request_id": msg.ID, "subtype": "error", "error": "Unsupported Claude Code control request"}
-		if r.Subtype == "can_use_tool" && r.Name != "" && r.ToolID != "" && len(r.Input) > 0 && r.Input[0] == '{' {
+		if valid {
 			decision := map[string]any{"toolUseID": r.ToolID, "behavior": "deny", "message": "Permission denied. Stop and wait for new instructions."}
 			if p.broker != nil && p.req.claudeInteractivePermissions() {
 				pending := p.req.nativeApproval("Claude Code", r.Name, "", string(r.Input), "")
@@ -92,6 +94,7 @@ func (p *claudePermissions) control(line string) {
 		case <-ctx.Done():
 		}
 	}()
+	return valid
 }
 
 func (p *claudePermissions) reply(proc *claudeSessionProc, answer claudePermissionAnswer) error {

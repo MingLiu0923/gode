@@ -29,6 +29,9 @@ func (b *claudeBackground) running() bool {
 }
 
 func (b *claudeBackground) resume() {
+	if b == nil || !b.paused {
+		return
+	}
 	b.paused = false
 	b.awaitingResume = false
 }
@@ -54,7 +57,7 @@ func (p *claudeStreamParser) publishBackground() {
 
 func (p *claudeStreamParser) trackBackground(ev claudeTaskEvent, start bool) {
 	b := p.background
-	if b == nil || ev.Ambient || (ev.TaskID == "" && ev.ToolID == "" && ev.RunID == "") {
+	if b == nil || (ev.TaskID == "" && ev.ToolID == "" && ev.RunID == "") {
 		return
 	}
 	// Do not wait for watch/monitor services or ordinary foreground tools.
@@ -84,10 +87,10 @@ func (p *claudeStreamParser) trackBackground(ev claudeTaskEvent, start bool) {
 	if task.runID != "" && ev.RunID != "" && task.runID != ev.RunID {
 		// A resumed agent may reuse its task ID. Late notifications from
 		// the old run must never finish the new one.
-		if !start || task.Status == "in_progress" {
+		if p.progress.taskRun[task.ID] != ev.RunID {
 			return
 		}
-		*task = BackgroundTask{}
+		*task = BackgroundTask{Kind: task.Kind, Title: cmp.Or(ev.Description, task.Title)}
 	}
 	task.ID = cmp.Or(ev.TaskID, task.ID)
 	task.ToolID = cmp.Or(ev.ToolID, task.ToolID)
@@ -118,7 +121,9 @@ func (p *claudeStreamParser) backgroundSnapshot(tasks []claudeTaskEvent) {
 		return
 	}
 	for _, t := range tasks {
-		p.trackBackground(t, true)
+		// Apply explicit terminal states to the agent and task together.
+		t.Background = true
+		p.applyClaudeProgress("task_updated", t)
 	}
 	// A disappearing task without a terminal notification is unconfirmed.
 	// Never turn an empty snapshot into a successful exit code.
@@ -126,6 +131,9 @@ func (p *claudeStreamParser) backgroundSnapshot(tasks []claudeTaskEvent) {
 	for i, t := range p.background.tasks {
 		if t.Status == "in_progress" && !slices.ContainsFunc(tasks, func(v claudeTaskEvent) bool { return v.TaskID == t.ID }) {
 			p.background.tasks[i].Status = "interrupted"
+			// The snapshot may precede both the first result and the real
+			// terminal notification. Give Claude the same bounded grace period.
+			p.background.awaitingResume = true
 			changed = true
 		}
 	}

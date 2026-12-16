@@ -79,12 +79,13 @@ type PlanStep struct {
 // SubagentRun is one delegated task within a single assistant reply.
 // Progress updates use the same ID and may omit unchanged fields.
 type SubagentRun struct {
-	ID     string `json:"id"`
-	Title  string `json:"title,omitempty"`
-	Kind   string `json:"kind,omitempty"`
-	Status string `json:"status"`
-	Detail string `json:"detail,omitempty"`
-	Result string `json:"result,omitempty"`
+	replacesID string // one event only: this provider run supersedes an earlier row
+	ID         string `json:"id"`
+	Title      string `json:"title,omitempty"`
+	Kind       string `json:"kind,omitempty"`
+	Status     string `json:"status"`
+	Detail     string `json:"detail,omitempty"`
+	Result     string `json:"result,omitempty"`
 }
 
 // BackgroundTask is an observed, finite job owned by a live provider turn.
@@ -167,6 +168,8 @@ type Event struct {
 	// ToolStart / ToolDone
 	blocked           *CommandContext
 	toolKind          string
+	toolOutcome       string // explicit cancellation or a tool left unfinished by ACP
+	outputSet         bool   // provider supplied an output snapshot, including an empty one
 	permissionHandled bool   // the provider already sent a permission request
 	ToolCallID        string `json:"tool_call_id,omitempty"`
 	ToolName          string `json:"tool_name,omitempty"`
@@ -274,6 +277,7 @@ type ToolCallBlock struct {
 	Output           string `json:"output,omitempty"`
 	ReadOnly         bool   `json:"read_only,omitempty"`
 	Running          bool   `json:"running,omitempty"`
+	Outcome          string `json:"outcome,omitempty"` // terminal tool result, absent in legacy histories
 	BackgroundStatus string `json:"background_status,omitempty"`
 	IsError          bool   `json:"is_error,omitempty"`
 	DurationMs       int64  `json:"duration_ms,omitempty"`
