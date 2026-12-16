@@ -9,12 +9,13 @@ import (
 	"strings"
 	"testing"
 
+	"gode/internal/buildinfo"
 	gp "gode/pkg/godeplugin"
 )
 
 func testDevInspect(t *testing.T, dir string) *DevelopmentBuild {
 	t.Helper()
-	b, err := InspectDevelopment(t.Context(), dir, "0.7.12", DesktopCapabilities(true))
+	b, err := InspectDevelopment(t.Context(), dir, buildinfo.DefaultVersion, DesktopCapabilities(true))
 	if err != nil {
 		t.Fatal(err)
 	}
