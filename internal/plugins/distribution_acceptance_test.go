@@ -8,8 +8,15 @@ import (
 	"slices"
 	"testing"
 
+	"gode/internal/buildinfo"
 	gp "gode/pkg/godeplugin"
 )
+
+// Use the real host version for the public examples, including rediscovery
+// after installation. Tests simulating older hosts keep their own versions.
+type distributionConfig struct{ stubConfigProvider }
+
+func (*distributionConfig) GodeVersion() string { return buildinfo.DefaultVersion }
 
 // The caller supplies trusted local builds. The test never downloads an
 // archive or changes the real user's installation or enablement settings.
@@ -50,13 +57,14 @@ func TestPlatformDistributionLifecycle(t *testing.T) {
 			if prev.ID != id || CompareSemver(prev.Version, mf.Version) >= 0 {
 				t.Fatal("invalid baseline", prev.ID, prev.Version)
 			}
-			cfg := &stubConfigProvider{enabled: map[string]bool{}}
+			cfg := &distributionConfig{}
+			cfg.enabled = make(map[string]bool)
 			m := NewManager(ManagerOptions{UserPluginsDir: t.TempDir(), AssetCacheDir: t.TempDir(), HostCapabilities: DesktopCapabilities(true), ConfigProvider: cfg})
 			defer m.Close()
 			ins := NewInstaller(m.UserPluginsDir(), m)
 			entry := MarketplaceEntry{RegistryID: "local", Plugin: RegistryPlugin{ID: id}}
 			install := func(v RegistryVersion) error {
-				_, err := ins.InstallFromRegistry(t.Context(), entry, v, v.Permissions, "dev", nil)
+				_, err := ins.InstallFromRegistry(t.Context(), entry, v, v.Permissions, cfg.GodeVersion(), nil)
 				return err
 			}
 			if m.PluginCount() != 0 || len(ins.LoadInstalled().Plugins) != 0 {
@@ -165,7 +173,14 @@ func readDistribution(t *testing.T, path string) (gp.Manifest, RegistryVersion) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	return mf, RegistryVersion{Version: mf.Version, ProtocolVersion: mf.Engines.Protocol, Permissions: mf.Permissions, CapabilityProfile: mf.CapabilityProfile(), Artifacts: map[string]RegistryArtifact{PlatformKey("", ""): {URL: path, SHA256: digest(raw)}}}
+	return mf, RegistryVersion{
+		Version:           mf.Version,
+		MinGodeVersion:    mf.Engines.Gode,
+		ProtocolVersion:   mf.Engines.Protocol,
+		Permissions:       mf.Permissions,
+		CapabilityProfile: mf.CapabilityProfile(),
+		Artifacts:         map[string]RegistryArtifact{PlatformKey("", ""): {URL: path, SHA256: digest(raw)}},
+	}
 }
 
 func distributionBaseline(t *testing.T, path string) string {

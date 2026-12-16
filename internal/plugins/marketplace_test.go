@@ -12,6 +12,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -228,16 +229,31 @@ func TestMarketplaceRegistryInstallVerifyUpgradeAndUninstall(t *testing.T) {
 	}
 }
 
+// A Windows drive belongs in the URL path, and a literal # must not start
+// a fragment. Check the round trip before testing the archive contents.
+func testArchiveURL(t *testing.T, path string) string {
+	t.Helper()
+	p := filepath.ToSlash(path)
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	u := (&url.URL{Scheme: "file", Path: p}).String()
+	if got, err := fileURLToPath(u); err != nil || got != path {
+		t.Fatalf("archive URL %q resolved to %q, want %q: %v", u, got, path, err)
+	}
+	return u
+}
+
 func TestInstallerRejectsZipSlipTraversal(t *testing.T) {
 	evilZip, sha := buildTestZip(t, map[string][]byte{
 		"../../escaped.txt": []byte("pwned"),
 	})
-	archivePath := filepath.Join(t.TempDir(), "evil.zip")
+	archivePath := filepath.Join(t.TempDir(), "evil #1.zip")
 	if err := os.WriteFile(archivePath, evilZip, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	ins := NewInstaller(t.TempDir(), nil)
-	_, err := ins.InstallFromURL(context.Background(), "file://"+archivePath, sha, "", nil, nil)
+	_, err := ins.InstallFromURL(context.Background(), testArchiveURL(t, archivePath), sha, "", nil, nil)
 	if err == nil || !strings.Contains(err.Error(), "traversal") {
 		t.Fatalf("expected path traversal rejection, got %v", err)
 	}
@@ -263,21 +279,22 @@ func TestRegistryBlocksRemoteLocalFileAndPermissionEscalation(t *testing.T) {
 		"gode-plugin.json": mfBytes,
 		"bin/p":            []byte("#!/bin/sh\n"),
 	})
-	archivePath := filepath.Join(t.TempDir(), "esc.tar.gz")
+	archivePath := filepath.Join(t.TempDir(), "esc #1.tar.gz")
 	if err := os.WriteFile(archivePath, tgz, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	ins := NewInstaller(t.TempDir(), nil)
+	archiveURL := testArchiveURL(t, archivePath)
 	entry := MarketplaceEntry{
 		RegistryID:  "local",
-		RegistryURL: "file://" + archivePath,
+		RegistryURL: archiveURL,
 		Plugin:      RegistryPlugin{ID: "demo.escalate", Name: "Escalate", Latest: "0.1.0"},
 	}
 	ver := RegistryVersion{
 		Version:         "0.1.0",
 		ProtocolVersion: 1,
 		Permissions:     []string{"mcp:register"},
-		Artifacts:       map[string]RegistryArtifact{plat: {URL: "file://" + archivePath, SHA256: sha}},
+		Artifacts:       map[string]RegistryArtifact{plat: {URL: archiveURL, SHA256: sha}},
 	}
 	if _, err := ins.InstallFromRegistry(context.Background(), entry, ver, []string{"mcp:register"}, "0.7.0", nil); err == nil || !strings.Contains(err.Error(), "未经授权") {
 		t.Fatalf("expected permission escalation rejection, got %v", err)
