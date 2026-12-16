@@ -299,6 +299,13 @@ func TestClaudeBackgroundOutOfOrder(t *testing.T) {
 			`{"type":"user","tool_use_result":{"status":"async_launched","agentId":"a"},"message":{"content":[{"type":"tool_result","tool_use_id":"one","content":"Started"}]}}`,
 			`{"type":"system","subtype":"task_notification","task_id":"a","status":"completed"}`, final,
 		}, "done", false},
+		{"new launch reply before restart", []string{
+			start, partial,
+			`{"type":"assistant","message":{"content":[{"type":"tool_use","id":"two","name":"Agent","input":{"description":"Resume","run_in_background":true}}]}}`,
+			`{"type":"user","tool_use_result":{"status":"async_launched","agentId":"a"},"message":{"content":[{"type":"tool_result","tool_use_id":"two","content":"Started"}]}}`,
+			// task_started may omit tool_use_id after the launch reply.
+			strings.Replace(restart, `"tool_use_id":"two",`, "", 1), interrupt, partial, resumed, final,
+		}, "done", false},
 		{"restart without background flag", []string{start, partial, strings.Replace(restart, `,"is_backgrounded":true`, "", 1), interrupt, resumed, final}, "done", false},
 		{"cancelled in snapshot", []string{start, partial, interrupt, `{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"a","task_type":"local_agent","run_id":"r1","status":"cancelled"}]}`, final}, "cancelled", false},
 		{"old terminal before new run", []string{start, partial, interrupt, restart, resumed, final}, "done", false},

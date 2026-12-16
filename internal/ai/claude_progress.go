@@ -167,10 +167,10 @@ func (p *claudeStreamParser) finishClaudeAgent(id string, content, raw json.RawM
 
 // Only task_started can supersede an active run. Select it before updating
 // either the background strip or the child list, even if the previous
-// notification has not yet arrived.
-func (c *claudeProgress) startRun(taskID, runID string) bool {
+// notification has not yet arrived. Return the superseded agent ID.
+func (c *claudeProgress) startRun(taskID, runID string) string {
 	if taskID == "" || runID == "" || c.taskRun[taskID] == runID {
-		return false
+		return ""
 	}
 	if c.taskRun == nil {
 		c.taskRun = make(map[string]string)
@@ -178,14 +178,17 @@ func (c *claudeProgress) startRun(taskID, runID string) bool {
 	old := c.taskRun[taskID]
 	c.taskRun[taskID] = runID
 	if old == "" {
-		return false
+		return ""
 	}
 	if c.retiredRuns == nil {
 		c.retiredRuns = make(map[string]bool)
 	}
 	c.retiredRuns[old] = true
+	// A new async launch may already have changed byTask. Only the old
+	// run's own binding still identifies the row to retire.
+	agent := c.byRun[old]
 	delete(c.byRun, old)
-	return true
+	return agent
 }
 
 func (c *claudeProgress) bindTask(id, taskID, runID string) {
@@ -233,7 +236,15 @@ func (p *claudeStreamParser) applyClaudeProgress(kind string, ev claudeTaskEvent
 	if ev.Ambient || c.retiredRuns[ev.RunID] {
 		return
 	}
-	replacing := kind == "task_started" && c.startRun(ev.TaskID, ev.RunID)
+	var replacesID string
+	if kind == "task_started" {
+		replacesID = c.startRun(ev.TaskID, ev.RunID)
+		// The launch result can precede task_started. Use its binding for
+		// both the background strip and the agent if the tool ID is omitted.
+		if launch := c.byTask[ev.TaskID]; ev.ToolID == "" && c.agents[launch].Status == "in_progress" {
+			ev.ToolID = launch
+		}
+	}
 	if active := c.taskRun[ev.TaskID]; active != "" && ev.RunID != "" && ev.RunID != active {
 		return
 	}
@@ -254,13 +265,7 @@ func (p *claudeStreamParser) applyClaudeProgress(kind string, ev claudeTaskEvent
 		return
 	}
 	id := cmp.Or(c.byRun[ev.RunID], ev.ToolID)
-	var replacesID string
 	if kind == "task_started" {
-		// An asynchronous launch result may already have linked this task
-		// to the tool call, even when the later notification omits tool_use_id.
-		if launch := c.byTask[ev.TaskID]; id == "" && c.agents[launch].Status == "in_progress" {
-			id = launch
-		}
 		// Resuming a task can create a new run under the same task_id.
 		id = cmp.Or(id, ev.RunID, ev.TaskID)
 		if id == "" {
@@ -269,8 +274,10 @@ func (p *claudeStreamParser) applyClaudeProgress(kind string, ev claudeTaskEvent
 		if _, ok := c.agents[id]; !ok && ev.TaskType == "" && ev.AgentType == "" {
 			return
 		}
-		if old := c.byTask[ev.TaskID]; old != "" && (replacing || old != id && c.agents[old].Status == "interrupted") {
+		if old := c.byTask[ev.TaskID]; replacesID == "" && old != id && c.agents[old].Status == "interrupted" {
 			replacesID = old
+		}
+		if old := replacesID; old != "" {
 			// A delayed async launch reply carries a task ID, but no run
 			// ID. Retire the old tool too so it cannot reclaim the binding.
 			if tool, ok := p.startedTools[old]; ok && old != id {
