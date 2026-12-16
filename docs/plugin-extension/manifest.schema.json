@@ -1,0 +1,149 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Gode surface/1 manifest overlay",
+  "description": "Validate extensions in addition to the existing v1 manifest checks. Legacy manifests do not need this overlay.",
+  "type": "object",
+  "required": ["id", "name", "version", "engines", "runtime", "contributes"],
+  "properties": {
+    "id": { "type": "string", "pattern": "^[a-z0-9][a-z0-9._-]{1,63}$" },
+    "name": { "$ref": "#/$defs/title" },
+    "version": { "type": "string", "minLength": 1 },
+    "engines": {
+      "type": "object",
+      "required": ["protocol"],
+      "properties": {
+        "protocol": { "const": 1 },
+        "gode": { "type": "string", "pattern": "^(|(?:>= *)?[vV]?[0-9]+\\.[0-9]+\\.[0-9]+)$" }
+      }
+    },
+    "runtime": {
+      "type": "object",
+      "required": ["kind", "entry"],
+      "properties": {
+        "kind": { "const": "stdio-rpc" },
+        "entry": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": { "pattern": "^(any|[a-z][a-z0-9]*-[a-z0-9]+)$" },
+          "additionalProperties": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "permissions": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
+    "contributes": {
+      "type": "object",
+      "anyOf": [{ "required": ["editors"] }, { "required": ["panels"] }],
+      "properties": {
+        "editors": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/editor" } },
+        "panels": { "type": "array", "minItems": 1, "items": { "$ref": "#/$defs/panel" } },
+        "menus": { "type": "array", "items": { "$ref": "#/$defs/menu" } },
+        "keybindings": { "type": "array", "items": { "$ref": "#/$defs/keybinding" } },
+        "subscriptions": { "type": "array", "uniqueItems": true, "items": { "$ref": "#/$defs/subscription" } }
+      }
+    }
+  },
+  "$defs": {
+    "localId": { "type": "string", "pattern": "^[a-zA-Z][a-zA-Z0-9._-]{0,63}$" },
+    "title": { "type": "string", "minLength": 1, "maxLength": 128 },
+    "capabilities": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^[a-z][a-z0-9.-]*/[1-9][0-9]*$" }
+    },
+    "renderers": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 2,
+      "allOf": [
+        { "contains": { "properties": { "kind": { "const": "native" } } }, "minContains": 0, "maxContains": 1 },
+        { "contains": { "properties": { "kind": { "const": "webview" } } }, "minContains": 0, "maxContains": 1 }
+      ],
+      "uniqueItems": true,
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": ["kind"],
+            "properties": { "kind": { "const": "native" }, "requires": { "$ref": "#/$defs/capabilities" } },
+            "additionalProperties": false
+          },
+          {
+            "type": "object",
+            "required": ["kind", "entry"],
+            "properties": {
+              "kind": { "const": "webview" },
+              "entry": { "type": "string", "maxLength": 256, "pattern": "^ui/([A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\\.html$" },
+              "resources": {
+                "type": "array", "maxItems": 127, "uniqueItems": true,
+                "items": { "type": "string", "maxLength": 256, "pattern": "^ui/([A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+([.][A-Za-z0-9_-]+)*[.](css|js|mjs|json|png|jpe?g|webp|gif|woff2)$" }
+              },
+              "requires": { "$ref": "#/$defs/capabilities" }
+            },
+            "additionalProperties": false
+          }
+        ]
+      }
+    },
+    "editor": {
+      "type": "object",
+      "required": ["id", "title", "extensions", "source", "access", "renderers"],
+      "properties": {
+        "id": { "$ref": "#/$defs/localId" },
+        "title": { "$ref": "#/$defs/title" },
+        "extensions": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^\\.[a-z0-9][a-z0-9_+-]*(\\.[a-z0-9][a-z0-9_+-]*)*$" }
+        },
+        "source": { "enum": ["text", "bytes"] },
+        "access": { "enum": ["read", "edit"] },
+        "renderers": { "$ref": "#/$defs/renderers" }
+      },
+      "additionalProperties": false
+    },
+    "panel": {
+      "type": "object",
+      "required": ["id", "title", "location", "renderers"],
+      "properties": {
+        "id": { "$ref": "#/$defs/localId" },
+        "title": { "$ref": "#/$defs/title" },
+        "location": { "enum": ["sidebar", "bottom", "tab"] },
+        "renderers": { "$ref": "#/$defs/renderers" }
+      },
+      "additionalProperties": false
+    },
+    "menu": {
+      "type": "object",
+      "required": ["location", "target", "command"],
+      "properties": {
+        "location": { "enum": ["editor.title", "editor.context", "panel.title", "files.context"] },
+        "target": { "$ref": "#/$defs/localId" },
+        "command": { "$ref": "#/$defs/localId" }
+      },
+      "additionalProperties": false
+    },
+    "subscription": {
+      "type": "object",
+      "required": ["topic", "scope"],
+      "properties": {
+        "topic": { "type": "string" },
+        "scope": { "type": "string" }
+      },
+      "oneOf": [
+        { "properties": { "topic": { "enum": ["document.saved", "document.externalChange"] }, "scope": { "const": "session" } } },
+        { "properties": { "topic": { "enum": ["theme.changed", "locale.changed"] }, "scope": { "const": "window" } } },
+        { "properties": { "topic": { "const": "workspace.filesChanged" }, "scope": { "const": "workspace" } } }
+      ],
+      "additionalProperties": false
+    },
+    "keybinding": {
+      "type": "object",
+      "required": ["target", "command", "key"],
+      "properties": {
+        "target": { "$ref": "#/$defs/localId" },
+        "command": { "$ref": "#/$defs/localId" },
+        "key": { "type": "string", "minLength": 1, "maxLength": 64 }
+      },
+      "additionalProperties": false
+    }
+  }
+}

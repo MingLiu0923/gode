@@ -106,8 +106,14 @@ func TestAtlassianWorkbenchRPC(t *testing.T) {
 	a.syncPluginConfigSnapshot()
 	events := make(chan func(), 128)
 	a.testPostUIHook = func(fn func()) { events <- fn }
+	// Model an unchanged v1 installation, including the absence of a v2
+	// approval record. Raw development folders now need per-window consent.
+	installed := t.TempDir()
+	if err := os.CopyFS(filepath.Join(installed, id), os.DirFS(dir)); err != nil {
+		t.Fatal(err)
+	}
 	a.plugins.mgr = plugins.NewManager(plugins.ManagerOptions{
-		UserPluginsDir: t.TempDir(), DevDirs: []string{dir}, ConfigProvider: appPluginConfigProvider{st: &a.plugins}, AssetCacheDir: t.TempDir(),
+		UserPluginsDir: installed, ConfigProvider: appPluginConfigProvider{st: &a.plugins}, AssetCacheDir: t.TempDir(),
 		OnPersistState: func(plugin string, st godeplugin.HostPersistStateParams) {
 			a.postUI(func() { a.applyPluginPersistedState(plugin, st) })
 		},

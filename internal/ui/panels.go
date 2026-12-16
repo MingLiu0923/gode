@@ -39,6 +39,8 @@ const (
 	bottomUsages    = 7
 	bottomLogs      = 8
 	bottomHierarchy = 9
+	bottomPlugin    = 10
+	bottomDeveloper = 11
 )
 
 type evalHistoryItem struct {
@@ -823,6 +825,10 @@ func (a *App) bottomDrawerView(c *ui.Context, p theme.Palette) {
 		a.toolDrawerHeaderView(c, p, diags, dbg)
 
 		switch a.bottomTab {
+		case bottomDeveloper:
+			a.developerPanel(c, p)
+		case bottomPlugin:
+			a.surfacePanelView(c, p, a.plugins.bottomPanel)
 		case bottomTerminal:
 			a.terminalIslandView(c, p, diags, dbg)
 		case bottomGitLog:
@@ -1295,6 +1301,12 @@ func (a *App) toolDrawerHeaderView(c *ui.Context, p theme.Palette, diags []engin
 				termBadge = fmt.Sprintf("%d", len(a.termSessions))
 			}
 			tabBtn(bottomTerminal, "term", theme.IconTerm, a.tr("终端", "Terminal"), termBadge, p.TextMuted, false)
+			if d := a.plugins.developer; d != nil {
+				tabBtn(bottomDeveloper, "plugin-development", theme.IconPluginCenter, a.tr("插件开发", "Plugin Development"), "", p.Accent, d.busy)
+			}
+			if panel := a.plugins.panels[a.plugins.bottomPanel]; panel != nil {
+				tabBtn(bottomPlugin, "user-panel", theme.IconPluginCenter, panel.reg.Value.Title, "", p.Accent, false)
+			}
 
 			if a.bottomTab == bottomGitLog {
 				gitBadge := ""

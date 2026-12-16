@@ -30,6 +30,7 @@ type SavedBreakpoint struct {
 // PluginShortcut identifies a view, its optional sub-tab, or an explicitly
 // selected command. Never persist query strings, plugin results or credentials.
 type PluginShortcut struct {
+	PanelID   string `json:"panel_id,omitempty"`
 	PluginID  string `json:"plugin_id"`
 	ViewID    string `json:"view_id,omitempty"`
 	TabID     string `json:"tab_id,omitempty"`
@@ -40,6 +41,7 @@ type PluginShortcut struct {
 // split editor tabs, and Hot Exit unsaved buffer snapshots per workspace root
 // at ~/.config/gode/sessions/<hash>.json.
 type WorkspaceSession struct {
+	EditorDefaults        map[string]string    `json:"editor_defaults,omitempty"`
 	SidebarPins           []PluginShortcut     `json:"sidebar_pins"`
 	RecentPluginTools     []PluginShortcut     `json:"recent_plugin_tools,omitempty"`
 	ExtraRoots            []string             `json:"extra_roots,omitempty"`

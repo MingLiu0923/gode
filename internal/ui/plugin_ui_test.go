@@ -366,6 +366,14 @@ func TestPluginMarketplaceAndAtlassianEndToEndUI(t *testing.T) {
 	defer eng.Close()
 
 	t.Setenv("GODE_TEST_ATLASSIAN_E2E_TOKEN", "secret-demo-token")
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	// This exercises installed v1 settings with a mock process. Developer
+	// directories have a separate, per-window trust decision.
+	if err := os.CopyFS(filepath.Join(plugins.DefaultUserPluginsDir(), mf.ID), os.DirFS(pluginDir)); err != nil {
+		t.Fatal(err)
+	}
 	cfgPath := filepath.Join(t.TempDir(), "settings.json")
 	app := NewApp(eng, "", cfgPath)
 	defer app.closePlugins()
@@ -393,8 +401,6 @@ func TestPluginMarketplaceAndAtlassianEndToEndUI(t *testing.T) {
 		}
 	}
 
-	app.cfg.Plugins.DevPluginDirs = []string{pluginDir}
-	app.plugins.mgr.SetDevDirs([]string{pluginDir})
 	inst, ok := app.plugins.mgr.Instance("gode.atlassian")
 	if !ok {
 		t.Fatal("expected gode.atlassian plugin instance discovered")

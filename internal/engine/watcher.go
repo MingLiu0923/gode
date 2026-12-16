@@ -616,7 +616,15 @@ func (e *Engine) hotReloadCleanBuffer(absPath string) string {
 	e.mu.RLock()
 	doc, ok := e.docs[absPath]
 	e.mu.RUnlock()
-	if !ok || doc == nil || doc.BinaryFile || doc.Buffer.Modified() {
+	if !ok || doc == nil {
+		return ""
+	}
+	release, err := e.reserveSourceWrite(absPath)
+	if err != nil {
+		return ""
+	}
+	defer release()
+	if doc.Meta().BinaryFile || doc.Buffer.Modified() {
 		return ""
 	}
 	verBefore := doc.Buffer.Version()
@@ -636,10 +644,7 @@ func (e *Engine) hotReloadCleanBuffer(absPath string) string {
 	if normDisk == doc.Buffer.String() {
 		return ""
 	}
-	doc.mu.Lock()
-	doc.SizeBytes = int64(len(data))
-	doc.LargeFile = IsLargeFile(doc.SizeBytes)
-	doc.mu.Unlock()
+	doc.setFileMeta(int64(len(data)), false)
 	doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: diskText})
 	doc.Buffer.MarkSaved()
 	doc.Original.Reset(diskText)

@@ -280,6 +280,7 @@ type PluginRegistryConfig struct {
 // PluginSettings stores non-secret plugin configuration, enabled state,
 // local development plugin directories, and marketplace registry sources.
 type PluginSettings struct {
+	EditorDefaults      map[string]string            `json:"editor_defaults,omitempty"`
 	Disabled            map[string]bool              `json:"disabled,omitempty"`
 	Configs             map[string]map[string]string `json:"configs,omitempty"`
 	SecretRefs          map[string]map[string]string `json:"secret_refs,omitempty"`

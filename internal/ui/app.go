@@ -29,6 +29,7 @@ import (
 	"gode/internal/keymap"
 	"gode/internal/lsp"
 	"gode/internal/mcpserver"
+	"gode/internal/plugins"
 	"gode/internal/theme"
 )
 
@@ -45,6 +46,9 @@ const (
 )
 
 type editorTab struct {
+	surface                *fileEditor
+	editorChosen           bool
+	editorRecovery         *engine.EditorRecovery
 	doc                    *engine.Document
 	editor                 *editor.State
 	diff                   *editor.DiffState
@@ -925,6 +929,7 @@ func newAppWithOptions(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit, 
 
 func (a *App) restoreSession(sess *config.WorkspaceSession) bool {
 	a.restorePluginNavigation(sess)
+	a.restoreEditorDefaults(sess)
 	if sess == nil {
 		return false
 	}
@@ -952,6 +957,9 @@ func (a *App) restoreSession(sess *config.WorkspaceSession) bool {
 				restoredExtra = true
 			}
 		}
+	}
+	if restoredExtra {
+		a.syncPluginConfigSnapshot()
 	}
 	if a.eng.IsMultiRoot() {
 		for _, r := range a.eng.WorkspaceRoots() {
@@ -1086,6 +1094,7 @@ func (a *App) saveSession() {
 	showAI := a.ai.show
 	dbgWatches, _ := a.eng.DebugWatches(context.Background())
 	sess := config.WorkspaceSession{
+		EditorDefaults:        a.plugins.editorDefaults,
 		ExtraRoots:            a.eng.ExtraRootDirs(),
 		PinnedGitRoot:         a.pinnedGitRoot,
 		Cursors:               make(map[string]config.CursorPos, len(a.openOrder)),
@@ -1123,7 +1132,7 @@ func (a *App) saveSession() {
 			if abs == a.activeAbs {
 				sess.ActiveFile = rel
 			}
-			if a.cfg.HotExit && tab.doc.Buffer.Modified() && !tab.doc.LargeFile && !tab.doc.BinaryFile {
+			if a.cfg.HotExit && tab.doc.Buffer.Modified() && !tab.doc.Meta().LargeFile && !tab.doc.Meta().BinaryFile {
 				sess.UnsavedBuffers[rel] = tab.doc.Buffer.String()
 			}
 		}
@@ -1195,6 +1204,15 @@ func (a *App) bindEngineHooks(eng *engine.Engine) {
 			return
 		}
 		a.win.Update(func() {
+			if a.eng != eng {
+				return
+			}
+			if ch.TreeChanged || ch.GitChanged {
+				a.checkFileEditors()
+				if a.plugins.mgr != nil {
+					a.plugins.mgr.NotifyFilesChanged()
+				}
+			}
 			if ch.TreeChanged {
 				a.requestFilesRefresh()
 			}
@@ -1213,6 +1231,7 @@ func (a *App) bindEngineHooks(eng *engine.Engine) {
 
 // RunOptions configures optional initial target file/line and workspace lifecycle hooks.
 type RunOptions struct {
+	PluginDevelopment        *plugins.DevelopmentLaunch
 	OnOpenDocument           func(path string)
 	InitialFile              string
 	InitialLine              int
@@ -1242,7 +1261,16 @@ func Run(eng *engine.Engine, mcpLabel string, onSwitch ...func(*engine.Engine)) 
 // RunWithOptions launches the MyGo desktop application with full startup options.
 func RunWithOptions(eng *engine.Engine, mcpLabel string, opts RunOptions) error {
 	windowSessionDisabled.Store(opts.SkipWindowSessionPersist)
-	mygo.App.OnBeforeQuit(func(_ *mygo.QuitEvent) {
+	mygo.App.OnBeforeQuit(func(event *mygo.QuitEvent) {
+		if !event.SessionEnding {
+			for _, app := range snapshotWindowApps() {
+				if app.preventFileEditorExit() {
+					event.PreventDefault()
+					clearAppQuitting()
+					return
+				}
+			}
+		}
 		MarkAppQuitting()
 	})
 	mygo.App.OnWillQuit(func(_ *mygo.QuitEvent) {
@@ -1594,6 +1622,7 @@ func (a *App) openFileTab(path string) {
 		a.openOrder = append(a.openOrder, tab.doc.AbsPath)
 	}
 	a.recordTabVisit(tab.doc.AbsPath)
+	a.maybeOpenFileEditor(tab)
 	if a.cfg.AutoFollowTree {
 		a.revealFileInTree(tab.doc.RelPath)
 	} else {
@@ -1625,6 +1654,7 @@ func (a *App) openFilePreview(path string) {
 	if slices.Contains(a.openOrder, abs) {
 		if a.provisionalAbs == abs && a.activeAbs == abs {
 			a.provisionalAbs = ""
+			a.maybeOpenFileEditor(tab)
 		}
 		a.activeAbs = abs
 		a.recordTabVisit(abs)
@@ -1634,7 +1664,7 @@ func (a *App) openFilePreview(path string) {
 	// replaced document in Engine/LSP so single-clicking files never leaks gopls buffers.
 	if a.provisionalAbs != "" {
 		oldProv := a.provisionalAbs
-		if prev, ok := a.tabs[oldProv]; ok && !prev.doc.Buffer.Modified() {
+		if prev, ok := a.tabs[oldProv]; ok && prev.surface == nil && !prev.modified() {
 			if idx := slices.Index(a.openOrder, oldProv); idx >= 0 {
 				a.openOrder[idx] = abs
 				if oldProv != abs && oldProv != a.splitAbs && !slices.Contains(a.splitOpenOrder, oldProv) {
@@ -1682,6 +1712,11 @@ func (a *App) openInSplit(path string) {
 		a.splitOpenOrder = append(a.splitOpenOrder, tab.doc.AbsPath)
 	}
 	a.splitOpen = true
+	if a.provisionalAbs == tab.doc.AbsPath {
+		a.provisionalAbs = ""
+	}
+	a.maybeOpenFileEditor(tab)
+	a.ensureSplitFileEditor(tab)
 	a.activeDiffKey = ""
 	a.plugins.activeTabKey = ""
 	a.pr.activeTabKey = ""
@@ -1723,6 +1758,13 @@ func (a *App) closeTab(absPath string) {
 			a.syncEditingTarget()
 		}
 	}()
+	if t := a.tabs[absPath]; t != nil && t.surface != nil {
+		if t.modified() || t.surface.busy && t.surface.session != nil {
+			a.requestCloseTab(absPath)
+			return
+		}
+		a.releaseFileEditor(t, "clean")
+	}
 	if a.provisionalAbs == absPath {
 		a.provisionalAbs = ""
 	}
@@ -1791,9 +1833,14 @@ func (a *App) openFileTabDeferredLSP(path string) {
 	a.pr.activeTabKey = ""
 	a.activeAbs = tab.doc.AbsPath
 	a.recordTabVisit(tab.doc.AbsPath)
+	a.maybeOpenFileEditor(tab)
 }
 
 func (a *App) ensureTabWithMode(path string, deferLSP bool) (*editorTab, error) {
+	if !deferLSP && a.plugins.mgr != nil && (len(a.cfg.Plugins.EditorDefaults) > 0 || len(a.plugins.editorDefaults) > 0) {
+		choice, _ := a.resolveEditor(path, "")
+		deferLSP = choice.Value.Source == "bytes"
+	}
 	var (
 		doc *engine.Document
 		err error
@@ -2561,7 +2608,7 @@ func (a *App) scheduleLSPSync(doc *engine.Document) {
 		t.Stop()
 		delete(a.autoSaveTimers, doc.AbsPath)
 	}
-	if mode == "afterDelay" && !doc.BinaryFile && !doc.LargeFile {
+	if mode == "afterDelay" && !doc.Meta().BinaryFile && !doc.Meta().LargeFile {
 		a.autoSaveTimers[doc.AbsPath] = time.AfterFunc(delay, func() {
 			a.autoSaveDocument(doc, scheduledVer)
 		})
@@ -2754,19 +2801,19 @@ func (a *App) maybeAutoSaveOnFocusLeave(absPath string) {
 	}
 	var docs []*engine.Document
 	if absPath != "" {
-		if tab, ok := a.tabs[absPath]; ok && tab != nil && tab.doc != nil && tab.doc.Buffer.Modified() && !tab.doc.BinaryFile && !tab.doc.LargeFile {
+		if tab, ok := a.tabs[absPath]; ok && tab != nil && tab.doc != nil && tab.doc.Buffer.Modified() && !tab.doc.Meta().BinaryFile && !tab.doc.Meta().LargeFile {
 			docs = append(docs, tab.doc)
 		}
 	} else {
 		seen := make(map[string]bool, len(a.openOrder)+len(a.diffTabs))
 		for _, abs := range a.openOrder {
-			if tab, ok := a.tabs[abs]; ok && tab != nil && tab.doc != nil && tab.doc.Buffer.Modified() && !tab.doc.BinaryFile && !tab.doc.LargeFile {
+			if tab, ok := a.tabs[abs]; ok && tab != nil && tab.doc != nil && tab.doc.Buffer.Modified() && !tab.doc.Meta().BinaryFile && !tab.doc.Meta().LargeFile {
 				docs = append(docs, tab.doc)
 				seen[tab.doc.AbsPath] = true
 			}
 		}
 		for _, dt := range a.diffTabs {
-			if dt != nil && dt.EditDoc != nil && dt.EditDoc.Buffer.Modified() && !dt.EditDoc.BinaryFile && !dt.EditDoc.LargeFile && !seen[dt.EditDoc.AbsPath] {
+			if dt != nil && dt.EditDoc != nil && dt.EditDoc.Buffer.Modified() && !dt.EditDoc.Meta().BinaryFile && !dt.EditDoc.Meta().LargeFile && !seen[dt.EditDoc.AbsPath] {
 				docs = append(docs, dt.EditDoc)
 				seen[dt.EditDoc.AbsPath] = true
 			}
@@ -2790,7 +2837,7 @@ func (a *App) maybeAutoSaveOnFocusLeave(absPath string) {
 }
 
 func (a *App) autoSaveDocument(doc *engine.Document, expectedVer uint64) {
-	if doc == nil || doc.BinaryFile || doc.LargeFile || !doc.Buffer.Modified() {
+	if doc == nil || doc.Meta().BinaryFile || doc.Meta().LargeFile || !doc.Buffer.Modified() {
 		return
 	}
 	if expectedVer != 0 && doc.Buffer.Version() != expectedVer {
@@ -3657,7 +3704,15 @@ func (a *App) jumpMethod(tab *editorTab, dir int) {
 }
 
 func (a *App) warnExternalReadOnly(doc *engine.Document) bool {
-	if doc == nil || !doc.ExternalReadOnly {
+	if doc == nil {
+		return false
+	}
+	if a.sourceLocked(doc.AbsPath) {
+		a.statusMsg = a.tr("该文件由插件编辑器管理。请先切换到内置编辑器。", "This file is managed by a plugin editor. Switch to the built-in editor first.")
+		a.notifyToast(a.tr("文件编辑器", "File editor"), a.statusMsg, "warning")
+		return true
+	}
+	if !doc.ExternalReadOnly {
 		return false
 	}
 	name := filepath.Base(doc.AbsPath)
@@ -4009,7 +4064,8 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	//    Note: We intentionally do NOT register window c.Shortcut(⌘Z/⇧⌘Z) while a code editor is
 	//    focused because MyGo's rt.claimed(k) would intercept keys before editor.View's HandleInput;
 	//    instead, st.OnInput handles editor-focused fallback seamlessly when !Buffer.CanUndo()/CanRedo().
-	if !a.hasBlockingModal() {
+	fileTab, _ := a.visibleFileEditor(c, tab)
+	if fileTab == nil && !a.hasBlockingModal() {
 		editorFocused := (tab != nil && tab.editor != nil && tab.editor.Focused()) ||
 			(a.splitOpen && a.splitEditor != nil && a.splitEditor.Focused()) ||
 			a.isDiffTabEditableActive(a.activeDiffTab())
@@ -4028,7 +4084,7 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 		}
 	}
 	// Save All modified tabs (⇧⌘S) & Reopen Last Closed Tab (⌥⇧⌘T)
-	if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyS) {
+	if fileTab == nil && c.Shortcut(ui.Cmd|ui.Shift, ui.KeyS) {
 		a.saveAllTabs()
 	}
 	if c.Shortcut(ui.Alt|ui.Cmd|ui.Shift, ui.KeyT) {
@@ -4056,12 +4112,12 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	if triggered(keymap.ActionInlineAIEdit) {
 		a.openInlineAIEdit(c)
 	}
-	if triggered(keymap.ActionGotoLine) && !virtualTabFocused && tab != nil {
+	if triggered(keymap.ActionGotoLine) && !virtualTabFocused && tab != nil && fileTab == nil && tab.surface == nil {
 		a.gotoLineOpen = true
 		pos := tab.editor.CursorPos()
 		a.gotoLineInput = fmt.Sprintf("%d", pos.Line+1)
 	}
-	if c.Shortcut(ui.Cmd, ui.KeyW) {
+	if fileTab == nil && c.Shortcut(ui.Cmd, ui.KeyW) {
 		if a.activeDiffKey != "" {
 			a.closeDiffTab(a.activeDiffKey)
 		} else if a.plugins.activeTabKey != "" {
@@ -4073,7 +4129,7 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 			tab = a.currentTab()
 		}
 	}
-	if c.Shortcut(ui.Cmd, ui.KeyS) {
+	if fileTab == nil && c.Shortcut(ui.Cmd, ui.KeyS) {
 		if dt := a.activeDiffTab(); a.isDiffTabEditableActive(dt) {
 			a.saveEditableDiffTab(dt)
 		} else if !virtualTabFocused && tab != nil {
@@ -4083,7 +4139,9 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 					saveTab = stTab
 				}
 			}
-			if a.cfg.FmtOnSave && a.win != nil {
+			if saveTab.surface != nil {
+				a.saveFileEditor(saveTab, "", false)
+			} else if a.cfg.FmtOnSave && a.win != nil {
 				go a.formatAndSaveTab(saveTab)
 			} else {
 				if err := a.eng.SaveFile(context.Background(), saveTab.doc.AbsPath); err != nil {
@@ -4096,7 +4154,7 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 			}
 		}
 	}
-	if !virtualTabFocused && tab != nil {
+	if !virtualTabFocused && tab != nil && tab.surface == nil && fileTab == nil {
 		if triggered(keymap.ActionReformatCode) || triggered(keymap.ActionOptimizeImports) {
 			go a.formatTab(tab)
 		}
@@ -4475,6 +4533,7 @@ func (a *App) openCompareDiffTab(leftPath, rightPath string) {
 }
 
 func (a *App) view(c *ui.Context) {
+	defer a.finishGridFrame()
 	if a.pendingClipboard != "" {
 		c.WriteClipboard(a.pendingClipboard)
 		a.pendingClipboard = ""
@@ -4486,6 +4545,16 @@ func (a *App) view(c *ui.Context) {
 		a.pendingToasts = a.pendingToasts[:0]
 	}
 	p := a.activePalette(c)
+	if m := a.plugins.mgr; m != nil {
+		if a.plugins.lastDark != p.Dark {
+			a.plugins.lastDark = p.Dark
+			m.NotifyTheme(p.Dark)
+		}
+		if a.plugins.lastLocale != a.cfg.Locale {
+			a.plugins.lastLocale = a.cfg.Locale
+			m.NotifyLocale(a.cfg.Locale)
+		}
+	}
 	c.SetTheme(p.BuildUITheme())
 	c.SetMenuPresentation(ui.PopoverMenus)
 
@@ -4667,6 +4736,12 @@ func (a *App) view(c *ui.Context) {
 			// Winc recessed 26px status bar
 			a.statusBarView(c, p, tab)
 		})
+
+		// MyGo updates input bindings while the control tree is built.
+		// A key can arrive in the same frame as the final text input.
+		if t, pane := a.visibleFileEditor(c, tab); t != nil && !a.hasBlockingModal() {
+			a.fileEditorShortcuts(c, t, pane)
+		}
 
 		// Finder file/folder drag-over frosted glass drop overlay
 		if a.fileDragDropHover {

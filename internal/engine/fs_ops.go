@@ -164,6 +164,15 @@ func (e *Engine) CheckWorkspaceFileWrite(path string) error {
 	if err != nil {
 		return err
 	}
+	if e.EditorFileOwned(abs) {
+		return ErrEditorFileOwned
+	}
+	e.mu.RLock()
+	doc := e.docs[abs]
+	e.mu.RUnlock()
+	if doc != nil && doc.sourceStale.Load() {
+		return fmt.Errorf("%w: reopen the file before editing", ErrEditorFileConflict)
+	}
 	info, err := os.Lstat(abs)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil // an unsaved buffer may have no file yet
@@ -195,6 +204,11 @@ func (e *Engine) CreateFile(relPath string) (string, error) {
 	if _, statErr := os.Lstat(abs); statErr == nil {
 		return "", fmt.Errorf("已存在同名文件或目录: %s", filepath.Base(abs))
 	}
+	release, err := e.reserveSourceWrite(abs)
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return "", err
 	}
@@ -379,6 +393,11 @@ func (e *Engine) RenamePath(oldRel, newRel string) (string, error) {
 	if oldAbs == newAbs {
 		return newAbs, nil
 	}
+	release, err := e.reserveSourceWrite(oldAbs, newAbs)
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	if _, statErr := os.Lstat(newAbs); statErr == nil {
 		return "", fmt.Errorf("目标已存在: %s", filepath.Base(newAbs))
 	}
@@ -486,6 +505,11 @@ func (e *Engine) DeletePath(relPath string) error {
 	if err != nil {
 		return err
 	}
+	release, err := e.reserveSourceWrite(abs)
+	if err != nil {
+		return err
+	}
+	defer release()
 	// Missing paths are fine here: the GUI still needs to close stale tabs and refresh
 	// the tree when a file was removed outside Gode.
 	if err := os.RemoveAll(abs); err != nil {
@@ -564,6 +588,11 @@ func (e *Engine) ClearAgentEdited(absPath string) {
 // and clears the AI badge. Falls back to doc.Original if no snapshot was captured.
 func (e *Engine) RevertAgentEdit(absPath string) error {
 	clean := filepath.Clean(absPath)
+	release, err := e.reserveSourceWrite(clean)
+	if err != nil {
+		return err
+	}
+	defer release()
 	e.mu.RLock()
 	snap := e.aiBaselines[clean]
 	doc, ok := e.docs[clean]
@@ -627,7 +656,9 @@ func (e *Engine) RevertAllAgentEdits() (int, error) {
 	for _, abs := range files {
 		if err := e.RevertAgentEdit(abs); err != nil {
 			lastErr = err
-			e.ClearAgentEdited(abs)
+			if !errors.Is(err, ErrEditorFileOwned) {
+				e.ClearAgentEdited(abs)
+			}
 		} else {
 			reverted++
 		}

@@ -536,7 +536,7 @@ func (e *Engine) SelectionRangesAtOffset(ctx context.Context, doc *Document, off
 // DocumentHighlightsAtOffset queries textDocument/documentHighlight at byte offset in doc
 // and returns symbol occurrences ordered by byte offset.
 func (e *Engine) DocumentHighlightsAtOffset(ctx context.Context, doc *Document, offset int) ([]HighlightSpan, error) {
-	if doc == nil || doc.Buffer == nil || doc.LargeFile || doc.BinaryFile {
+	if doc == nil || doc.Buffer == nil || !doc.smallText() {
 		return nil, nil
 	}
 	client := e.getLSPForDoc(doc)
@@ -583,7 +583,7 @@ func (e *Engine) DocumentHighlightsAtOffset(ctx context.Context, doc *Document, 
 }
 
 func docSupportsCodeLens(doc *Document) bool {
-	if doc == nil || doc.Buffer == nil || doc.LargeFile || doc.BinaryFile {
+	if doc == nil || doc.Buffer == nil || !doc.smallText() {
 		return false
 	}
 	switch doc.LanguageID {

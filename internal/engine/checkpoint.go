@@ -338,7 +338,7 @@ func (e *Engine) captureSnapshot(activeCP *TurnCheckpoint, clean string) {
 	if info, err := os.Stat(clean); err == nil && !info.IsDir() {
 		snap.ExistedOnDisk = true
 	}
-	if doc != nil && !doc.BinaryFile {
+	if doc != nil && !doc.Meta().BinaryFile {
 		snap.HadOpenBuffer = true
 		snap.WasModified = doc.Buffer.Modified()
 		snap.PreContent = doc.Buffer.String()
@@ -435,7 +435,7 @@ func (e *Engine) restoreFileSnapshot(snap *FileSnapshot) error {
 		}
 	}
 
-	if open && doc != nil && !doc.BinaryFile {
+	if open && doc != nil && !doc.Meta().BinaryFile {
 		// A save may have replaced the saved version beneath another
 		// turn's pending edit. Re-establish that version before the draft.
 		if snap.WasModified && snap.savedHash != nil && snap.diskBefore != nil {
@@ -523,7 +523,7 @@ func (e *Engine) ReconcileAgentEditsOnDisk(paths ...string) bool {
 		}
 		var curText string
 		var haveCur bool
-		if cand.doc != nil && !cand.doc.BinaryFile {
+		if cand.doc != nil && !cand.doc.Meta().BinaryFile {
 			curText = cand.doc.Buffer.String()
 			haveCur = true
 		} else if data, err := os.ReadFile(cand.clean); err == nil {
@@ -633,7 +633,17 @@ func (e *Engine) RestoreToCheckpoint(checkpointID string) ([]string, error) {
 	defer func() { e.mu.Lock(); e.restoring = nil; e.mu.Unlock() }()
 	e.mu.Unlock()
 
+	// Reserve every path before checking disk hashes or restoring the
+	// first file. Refusal must keep all checkpoints and their saved hashes.
 	absList := make([]string, 0, len(merged))
+	for abs := range merged {
+		absList = append(absList, abs)
+	}
+	release, err := e.reserveSourceWrite(absList...)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	for abs, snap := range merged {
 		if snap.savedHash != nil {
 			data, err := os.ReadFile(abs)
@@ -644,7 +654,6 @@ func (e *Engine) RestoreToCheckpoint(checkpointID string) ([]string, error) {
 				return nil, fmt.Errorf("%s 在保存后已变更，无法回退", snap.RelPath)
 			}
 		}
-		absList = append(absList, abs)
 	}
 	sort.Strings(absList)
 
@@ -854,6 +863,11 @@ func (e *Engine) AcceptAgentHunk(absPath string, hunkIndex int) error {
 // to its pre-AI OldLines while preserving all other hunks and user edits.
 func (e *Engine) RejectAgentHunk(absPath string, hunkIndex int) error {
 	clean := filepath.Clean(absPath)
+	release, err := e.reserveSourceWrite(clean)
+	if err != nil {
+		return err
+	}
+	defer release()
 	hunks := e.AgentFileHunks(clean)
 	if hunkIndex < 0 || hunkIndex >= len(hunks) {
 		return fmt.Errorf("hunk index %d out of range (have %d)", hunkIndex, len(hunks))

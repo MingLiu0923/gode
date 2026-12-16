@@ -20,6 +20,11 @@ func (e *Engine) CreateWorkspaceFile(ctx context.Context, relPath, content strin
 	if err != nil {
 		return "", err
 	}
+	release, err := e.reserveSourceWrite(targetAbs)
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	cp, err := e.captureAgentEdits(ctx, targetAbs)
 	if err != nil {
 		return "", err
@@ -50,6 +55,9 @@ func (e *Engine) RenameWorkspacePath(ctx context.Context, oldRel, newRel string)
 	if err != nil {
 		return "", err
 	}
+	if e.EditorFileOwned(oldAbs) || e.EditorFileOwned(newAbs) {
+		return "", ErrEditorFileOwned
+	}
 	if _, err := e.captureAgentEdits(ctx, oldAbs, newAbs); err != nil {
 		return "", err
 	}
@@ -74,6 +82,9 @@ func (e *Engine) DeleteWorkspacePath(ctx context.Context, relPath string) error 
 			return fmt.Errorf("路径不存在: %s", rel)
 		}
 		return err
+	}
+	if e.EditorFileOwned(abs) {
+		return ErrEditorFileOwned
 	}
 	if _, err := e.captureAgentEdits(ctx, abs); err != nil {
 		return err

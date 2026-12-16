@@ -1,0 +1,19 @@
+{
+  "id": "example.properties",
+  "name": "Properties Inspector",
+  "description": "Edit .properties files as native forms. Uses only the selected document.",
+  "version": "0.1.0",
+  "engines": { "protocol": 1 },
+  "runtime": { "kind": "stdio-rpc", "entry": { "any": "bin/properties.exe" } },
+  "permissions": ["document:read", "document:write"],
+  "contributes": {
+    "editors": [{
+      "id": "properties",
+      "title": "Properties",
+      "extensions": [".properties"],
+      "source": "text",
+      "access": "edit",
+      "renderers": [{ "kind": "native" }]
+    }]
+  }
+}

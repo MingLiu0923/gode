@@ -176,6 +176,7 @@ type FileMeta struct {
 
 // ReadResult holds live buffer text (including unsaved GUI edits).
 type ReadResult struct {
+	EditorSnapshot   bool   `json:"editor_snapshot,omitempty"` // Content reflects the last committed version while a plugin owns edits.
 	Path             string `json:"path"`
 	RelPath          string `json:"rel_path"`
 	Content          string `json:"content"`

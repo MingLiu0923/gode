@@ -56,8 +56,17 @@ jobs:
       - name: Check initial AppKit keyboard focus
         run: CGO_ENABLED=0 python3 scripts/go-macos.py run scripts/check-macos-focus.go
 
-      - name: Run UI tests
-        run: CGO_ENABLED=0 python3 scripts/go-macos.py test -count=1 ./internal/ui/...
+      - name: Check AppKit scroll scheduling and Metal resume
+        run: |
+          CGO_ENABLED=0 python3 scripts/go-macos.py test -count=1 \
+            -run '^Test(GodeScrollLink|DeferredFrames|DrawSoon|GodeMetalResume|TrimDrawables|PrefetchedFrames|PendingFrames)$' \
+            github.com/egoist/mygo/internal/darwin github.com/egoist/mygo/internal/gpu/metal
+
+      - name: Run UI tests with a packaged editor
+        run: |
+          export GODE_TEST_PROPERTIES_ZIP="$RUNNER_TEMP/properties.zip"
+          ./scripts/package-properties-plugin.sh "$GODE_TEST_PROPERTIES_ZIP"
+          GODE_TEST_LARGE_SURFACE=1 CGO_ENABLED=0 python3 scripts/go-macos.py test -count=1 ./internal/ui/...
 
       - name: Run core tests with race detector
         run: |
@@ -75,6 +84,9 @@ jobs:
             ./internal/keymap/... \
             ./internal/lsp/... \
             ./internal/mcpserver/... \
+            ./internal/plugins/... \
+            ./pkg/godeplugin/... \
+            ./examples/plugins/properties/... \
             ./internal/theme/... \
             .
 
@@ -96,6 +108,9 @@ jobs:
             ./internal/keymap/... \
             ./internal/lsp/... \
             ./internal/mcpserver/... \
+            ./internal/plugins/... \
+            ./pkg/godeplugin/... \
+            ./examples/plugins/properties/... \
             ./internal/theme/... \
             .
 
@@ -126,8 +141,10 @@ jobs:
 
       - name: Run UI & core tests
         run: |
+          export GODE_TEST_PROPERTIES_ZIP="$RUNNER_TEMP/properties.zip"
+          ./scripts/package-properties-plugin.sh "$GODE_TEST_PROPERTIES_ZIP"
           CGO_ENABLED=0 go test -count=1 ./internal/ui/...
-          go test -race -count=1 ./internal/ai/... ./internal/buildinfo/... ./internal/config/... ./internal/docfmt/... ./internal/engine/... ./internal/git/... ./internal/ipc/... ./internal/keymap/... ./internal/mcpserver/...
+          go test -race -count=1 ./internal/ai/... ./internal/buildinfo/... ./internal/config/... ./internal/docfmt/... ./internal/engine/... ./internal/git/... ./internal/ipc/... ./internal/keymap/... ./internal/mcpserver/... ./internal/plugins/... ./pkg/godeplugin/... ./examples/plugins/properties/...
 
       - name: Verify MyGo Linux build
         run: go tool mygo build -platform linux/amd64
@@ -155,7 +172,7 @@ jobs:
         shell: pwsh
         run: |
           $env:CGO_ENABLED = "0"
-          go test -count=1 ./internal/ai/... ./internal/buildinfo/... ./internal/config/... ./internal/docfmt/... ./internal/keymap/... ./internal/theme/... ./internal/ui/...
+          go test -count=1 ./internal/ai/... ./internal/buildinfo/... ./internal/config/... ./internal/docfmt/... ./internal/keymap/... ./internal/plugins/... ./pkg/godeplugin/... ./examples/plugins/properties/... ./internal/theme/... ./internal/ui/...
 
       - name: Verify MyGo Windows build
         shell: pwsh

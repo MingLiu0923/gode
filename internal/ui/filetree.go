@@ -905,7 +905,7 @@ func (a *App) unsavedTabsAffectedByDelete(relPaths []string) int {
 	}
 	count := 0
 	for abs, tab := range a.tabs {
-		if tab == nil || tab.doc == nil || !tab.doc.Buffer.Modified() {
+		if !tab.modified() {
 			continue
 		}
 		for _, rel := range relPaths {
@@ -1412,6 +1412,10 @@ func (a *App) sidebarView(c *ui.Context, p theme.Palette) {
 			return
 		}
 		if a.sidebarTab == sidebarPlugins {
+			if key := a.plugins.sidePanel; key != "" {
+				a.surfacePanelView(c, p, key)
+				return
+			}
 			a.pluginCenter(c, p)
 			return
 		}
@@ -2291,7 +2295,6 @@ func (a *App) renderTreeFileRow(c *ui.Context, p theme.Palette, n *treeNode, dep
 
 	row := ui.Row(c.Key("file:"+n.relPath)).Height(24).Padding(0, 10, 0, indent).Gap(6).
 		AlignItems(ui.Center).Radius(theme.RadiusRow).Cursor(ui.CursorPointer).
-		Transition(theme.HoverTransition()).
 		Drag(a.makeTreeDragItem(n, flat))
 	if a.isTreeCutPath(n.relPath) {
 		row.Opacity(0.5)
@@ -2307,8 +2310,12 @@ func (a *App) renderTreeFileRow(c *ui.Context, p theme.Palette, n *treeNode, dep
 		}
 	} else if activeEditor {
 		row.Background(p.CurrentFile)
-	} else if row.Hovered() {
-		row.Background(p.Hover)
+	} else {
+		// A document switch changes selection immediately, like the tab strip.
+		row.Transition(theme.HoverTransition())
+		if row.Hovered() {
+			row.Background(p.Hover)
+		}
 	}
 	if a.pendingTreeFocusScroll == n.relPath {
 		row.ScrollIntoView()
@@ -2355,6 +2362,8 @@ func (a *App) renderTreeFileRow(c *ui.Context, p theme.Palette, n *treeNode, dep
 		if m.Item("打开文件").Chosen() {
 			a.openFileTab(n.entry.AbsPath)
 		}
+		a.openWithMenu(m, n.entry.AbsPath)
+		a.surfaceFileMenu(m, n.entry.AbsPath)
 		if m.Item("在右侧分屏打开").Chosen() {
 			a.openInSplit(n.entry.AbsPath)
 		}

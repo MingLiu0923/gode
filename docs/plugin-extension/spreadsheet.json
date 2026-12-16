@@ -1,0 +1,31 @@
+{
+  "id": "example.spreadsheet",
+  "name": "Spreadsheet",
+  "version": "0.1.0",
+  "engines": { "protocol": 1 },
+  "runtime": {
+    "kind": "stdio-rpc",
+    "entry": { "darwin-arm64": "bin/spreadsheet", "linux-amd64": "bin/spreadsheet", "windows-amd64": "bin/spreadsheet.exe" }
+  },
+  "permissions": ["document:read", "document:write"],
+  "contributes": {
+    "editors": [
+      {
+        "id": "delimited",
+        "title": "分隔文本表格",
+        "extensions": [".csv", ".tsv"],
+        "source": "text",
+        "access": "edit",
+        "renderers": [{ "kind": "native", "requires": ["ui.grid/1"] }]
+      },
+      {
+        "id": "workbook",
+        "title": "工作簿",
+        "extensions": [".xlsx"],
+        "source": "bytes",
+        "access": "edit",
+        "renderers": [{ "kind": "native", "requires": ["ui.grid/1"] }]
+      }
+    ]
+  }
+}

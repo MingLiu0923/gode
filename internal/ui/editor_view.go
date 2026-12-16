@@ -148,45 +148,21 @@ func (a *App) editorIslandCard(c *ui.Context, p theme.Palette, tab *editorTab) {
 		} else if tab == nil {
 			a.welcomeEmptyView(c, p)
 		} else if a.page == 0 {
-			if isMediaPreviewFile(tab.doc.AbsPath) {
-				a.mediaPreviewPane(c, p, tab)
-			} else if isMarkdownFile(tab.doc.AbsPath) {
-				ms := a.mediaState()
-				standalone := isMermaidFile(tab.doc.AbsPath)
-				format := "Markdown"
-				if standalone {
-					format = "Mermaid"
+			a.maybeOpenFileEditor(tab)
+			if a.splitOpen {
+				a.maybeOpenFileEditor(a.tabs[a.splitAbs])
+			}
+			a.editorRecoveryBanner(c, p, tab)
+			if a.splitOpen && a.splitEditor != nil && a.splitAbs != "" && a.tabs[a.splitAbs] != nil && (tab.surface != nil || a.tabs[a.splitAbs].surface != nil) {
+				if a.plugins.splitPercent == 0 {
+					a.plugins.splitPercent = 50
 				}
-				var mdText string
-				if a.mdPreviewMode != 0 {
-					mdText = ms.mdDoc.text(tab.doc.Buffer)
-				}
-				ui.Row(c).Height(34).Shrink(0).Padding(0, 12).Gap(8).AlignItems(ui.Center).
-					Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-					ui.Text(c, tabDisplayTitle(tab.doc, tab.doc.AbsPath)).FontSize(12.5).Bold().TextColor(p.Text).MinWidth(0).SingleLine().Ellipsis("…")
-					ui.Row(c).Height(19).Padding(0, 6).Shrink(0).Center().Radius(4).Background(p.Accent.Alpha(0.14)).Children(func() {
-						ui.Text(c, format).FontSize(10).Bold().TextColor(p.Accent).SingleLine()
+				ui.SplitPercent(c, &a.plugins.splitPercent, func() {
+					ui.Column(c).Fill().MinWidth(0).MinHeight(0).Clip().Children(func() {
+						a.primaryEditorContent(c, p, tab)
 					})
-					ui.Textf(c, a.tr("%d 行", "%d lines"), tab.doc.Buffer.LineCount()).
-						FontSize(11).TextColor(p.TextDim).FontFeatures("tnum").SingleLine().Shrink(0)
-					ui.Box(c).Grow(1)
-					a.markdownToolbar(c, p, ms, standalone)
-				})
-				switch a.mdPreviewMode {
-				case 1:
-					a.markdownPreviewScroll(c, p, mdText)
-				case 2:
-					ui.Split(c, &a.splitWidth, func() {
-						ui.Column(c).Fill().MinHeight(0).Clip().Children(func() { a.editorPane(c, p, tab) })
-					}, func() {
-						ui.Column(c).Fill().MinHeight(0).Clip().BorderWidth(0, 0, 0, 1).BorderColor(p.Border).Children(func() {
-							a.markdownPreviewScroll(c, p, mdText)
-						})
-					}).Grow(1).MinHeight(0).FillWidth()
-				default:
-					a.editorPane(c, p, tab)
-				}
-			} else if a.splitOpen && a.splitEditor != nil && a.splitAbs != "" {
+				}, func() { a.splitEditorPane(c, p) }).SplitLimits(ui.SplitLimits{FirstMin: 220, SecondMin: 220}).SplitReset(50).Grow(1).MinHeight(0).FillWidth()
+			} else if a.splitOpen && a.splitEditor != nil && a.splitAbs != "" && !isMediaPreviewFile(tab.doc.AbsPath) && !isMarkdownFile(tab.doc.AbsPath) {
 				ui.Split(c, &a.splitWidth, func() {
 					ui.Column(c).Fill().Children(func() {
 						a.editorPane(c, p, tab)
@@ -195,12 +171,58 @@ func (a *App) editorIslandCard(c *ui.Context, p theme.Palette, tab *editorTab) {
 					a.splitEditorPane(c, p)
 				}).Grow(1).FillWidth()
 			} else {
-				a.editorPane(c, p, tab)
+				a.primaryEditorContent(c, p, tab)
 			}
 		} else {
 			a.diffPane(c, p, tab)
 		}
 	})
+}
+
+func (a *App) primaryEditorContent(c *ui.Context, p theme.Palette, tab *editorTab) {
+	if tab.surface != nil {
+		a.fileEditorPane(c, p, tab, 0)
+	} else if isMediaPreviewFile(tab.doc.AbsPath) {
+		a.mediaPreviewPane(c, p, tab)
+	} else if isMarkdownFile(tab.doc.AbsPath) {
+		ms := a.mediaState()
+		standalone := isMermaidFile(tab.doc.AbsPath)
+		format := "Markdown"
+		if standalone {
+			format = "Mermaid"
+		}
+		var mdText string
+		if a.mdPreviewMode != 0 {
+			mdText = ms.mdDoc.text(tab.doc.Buffer)
+		}
+		ui.Row(c).Height(34).Shrink(0).Padding(0, 12).Gap(8).AlignItems(ui.Center).
+			Background(p.GroupBg).BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
+			ui.Text(c, tabDisplayTitle(tab.doc, tab.doc.AbsPath)).FontSize(12.5).Bold().TextColor(p.Text).MinWidth(0).SingleLine().Ellipsis("…")
+			ui.Row(c).Height(19).Padding(0, 6).Shrink(0).Center().Radius(4).Background(p.Accent.Alpha(0.14)).Children(func() {
+				ui.Text(c, format).FontSize(10).Bold().TextColor(p.Accent).SingleLine()
+			})
+			ui.Textf(c, a.tr("%d 行", "%d lines"), tab.doc.Buffer.LineCount()).
+				FontSize(11).TextColor(p.TextDim).FontFeatures("tnum").SingleLine().Shrink(0)
+			ui.Box(c).Grow(1)
+			a.markdownToolbar(c, p, ms, standalone)
+		})
+		switch a.mdPreviewMode {
+		case 1:
+			a.markdownPreviewScroll(c, p, mdText)
+		case 2:
+			ui.Split(c, &a.splitWidth, func() {
+				ui.Column(c).Fill().MinHeight(0).Clip().Children(func() { a.editorPane(c, p, tab) })
+			}, func() {
+				ui.Column(c).Fill().MinHeight(0).Clip().BorderWidth(0, 0, 0, 1).BorderColor(p.Border).Children(func() {
+					a.markdownPreviewScroll(c, p, mdText)
+				})
+			}).Grow(1).MinHeight(0).FillWidth()
+		default:
+			a.editorPane(c, p, tab)
+		}
+	} else {
+		a.editorPane(c, p, tab)
+	}
 }
 
 func (a *App) markdownToolbar(c *ui.Context, p theme.Palette, ms *mediaPreviewState, standalone bool) {
@@ -470,7 +492,7 @@ func (a *App) binaryFilePlaceholder(c *ui.Context, p theme.Palette, tab *editorT
 			Background(p.GroupBg).BorderWidth(1).BorderColor(p.Border).Children(func() {
 			theme.DrawIcon(c, theme.IconFile, 26, p.TextMuted)
 			ui.Text(c, tabDisplayTitle(tab.doc, tab.doc.AbsPath)).FontSize(14).Bold().TextColor(p.Text)
-			ui.Textf(c, "%s · %s", a.tr("二进制文件", "Binary file"), humanFileSize(tab.doc.SizeBytes)).
+			ui.Textf(c, "%s · %s", a.tr("二进制文件", "Binary file"), humanFileSize(tab.doc.Meta().SizeBytes)).
 				FontSize(12).TextColor(p.Accent).FontFeatures("tnum")
 			ui.Text(c, a.tr("该文件包含二进制内容，已跳过文本编辑器渲染以避免损坏文件。", "This file contains binary data and is not displayed in the text editor.")).
 				FontSize(11.5).TextColor(p.TextMuted).TextAlign(ui.Center)
@@ -494,7 +516,7 @@ func (a *App) largeFileBanner(c *ui.Context, p theme.Palette, tab *editorTab) {
 		theme.DrawIcon(c, theme.IconAlert, 12.5, p.Warning)
 		ui.Textf(c, "%s (%s) · %s",
 			a.tr("大文件 (>2MB)", "Large file (>2MB)"),
-			humanFileSize(tab.doc.SizeBytes),
+			humanFileSize(tab.doc.Meta().SizeBytes),
 			a.tr("已自动关闭 LSP 以保持流畅", "LSP disabled automatically for smooth performance"),
 		).FontSize(11).TextColor(p.Warning).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 	})
@@ -688,7 +710,7 @@ func (a *App) finishManifestSyncOnUI(cleanPath, modDir, provID, baseName, diskTe
 		)
 		return
 	}
-	if tab, exists := a.tabs[cleanPath]; exists && tab != nil && tab.doc != nil && tab.doc.Buffer != nil && !tab.doc.BinaryFile && !tab.doc.Buffer.Modified() {
+	if tab, exists := a.tabs[cleanPath]; exists && tab != nil && tab.doc != nil && tab.doc.Buffer != nil && !a.sourceLocked(cleanPath) && !tab.doc.Meta().BinaryFile && !tab.doc.Buffer.Modified() {
 		if diskLoaded {
 			normDisk := strings.ReplaceAll(diskText, "\r\n", "\n")
 			if normDisk != tab.doc.Buffer.String() {
@@ -764,7 +786,7 @@ func (a *App) editorPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 }
 
 func (a *App) editorPaneWithDebug(c *ui.Context, p theme.Palette, tab *editorTab, dbg *dap.Snapshot) {
-	if tab.doc.BinaryFile {
+	if tab.doc.Meta().BinaryFile {
 		a.binaryFilePlaceholder(c, p, tab)
 		return
 	}
@@ -772,7 +794,7 @@ func (a *App) editorPaneWithDebug(c *ui.Context, p theme.Palette, tab *editorTab
 	a.loadHeadDiffBase(tab)
 	st := tab.editor
 	a.applyEditorSettings(st, p, tab.doc.AbsPath)
-	st.ReadOnly = tab.doc.ExternalReadOnly
+	st.ReadOnly = tab.doc.ExternalReadOnly || a.eng.EditorFileOwned(tab.doc.AbsPath)
 
 	edDiags := a.eng.EditorDiagnostics(tab.doc)
 	st.SetDiagnostics(tab.doc.Buffer.Version(), edDiags)
@@ -862,7 +884,7 @@ func (a *App) editorPaneWithDebug(c *ui.Context, p theme.Palette, tab *editorTab
 	if !tab.doc.ExternalReadOnly && a.manifestDirtyPaths[tab.doc.AbsPath] {
 		a.manifestSyncBanner(c, p, tab)
 	}
-	if tab.doc.LargeFile {
+	if tab.doc.Meta().LargeFile {
 		a.largeFileBanner(c, p, tab)
 	}
 	// Passenger AI-Native Edit Review Banner when an MCP Agent modified this file!
@@ -2169,7 +2191,7 @@ func (a *App) scheduleInterfaceGutterMarksForPane(tab *editorTab, st *editor.Sta
 		ifaceGutterSchedMu.Unlock()
 	}
 
-	if tab.doc.LanguageID != "go" || tab.doc.LargeFile || tab.doc.BinaryFile || tab.doc.Buffer.LineCount() > engine.MaxIfaceGutterFileLines {
+	if tab.doc.LanguageID != "go" || tab.doc.Meta().LargeFile || tab.doc.Meta().BinaryFile || tab.doc.Buffer.LineCount() > engine.MaxIfaceGutterFileLines {
 		if tab.ifaceMarksTimer != nil {
 			tab.ifaceMarksTimer.Stop()
 			tab.ifaceMarksTimer = nil
@@ -2715,7 +2737,7 @@ func (a *App) applyPostfixCompletion(tab *editorTab, st *editor.State, compVer u
 	if tab == nil || tab.doc == nil || tab.doc.Buffer == nil || st == nil || a.eng == nil {
 		return false
 	}
-	if tab.doc.LanguageID != "go" || tab.doc.BinaryFile {
+	if tab.doc.LanguageID != "go" || tab.doc.Meta().BinaryFile {
 		return false
 	}
 	if !strings.HasPrefix(detail, "postfix ·") {
@@ -3115,7 +3137,7 @@ func (a *App) scheduleDocumentHighlight(tab *editorTab, st *editor.State) {
 	if tab == nil || tab.doc == nil || tab.doc.Buffer == nil || st == nil {
 		return
 	}
-	if tab.doc.LargeFile || tab.doc.BinaryFile {
+	if tab.doc.Meta().LargeFile || tab.doc.Meta().BinaryFile {
 		if tab.docHighlightTimer != nil {
 			tab.docHighlightTimer.Stop()
 			tab.docHighlightTimer = nil
@@ -3232,7 +3254,7 @@ func (a *App) extendASTSelection(tab *editorTab, st *editor.State) {
 	a.selRangeDocVer = 0
 	a.selRangeIdx = -1
 
-	if a.eng == nil || tab.doc.LargeFile || tab.doc.BinaryFile || !a.eng.IsLSPReadyForDoc(tab.doc) {
+	if a.eng == nil || tab.doc.Meta().LargeFile || tab.doc.Meta().BinaryFile || !a.eng.IsLSPReadyForDoc(tab.doc) {
 		st.Run(editor.SelectLarger)
 		return
 	}
@@ -3330,7 +3352,7 @@ func (a *App) shrinkASTSelection(tab *editorTab, st *editor.State) {
 }
 
 func tabSupportsCodeLens(tab *editorTab) bool {
-	if tab == nil || tab.doc == nil || tab.doc.Buffer == nil || tab.doc.LargeFile || tab.doc.BinaryFile {
+	if tab == nil || tab.doc == nil || tab.doc.Buffer == nil || tab.doc.Meta().LargeFile || tab.doc.Meta().BinaryFile {
 		return false
 	}
 	base := strings.ToLower(filepath.Base(tab.doc.AbsPath))
@@ -3729,37 +3751,40 @@ func (a *App) splitEditorPane(c *ui.Context, p theme.Palette) {
 		a.splitOpenOrder = append(a.splitOpenOrder, a.splitAbs)
 	}
 
-	a.loadHeadDiffBase(splitTab)
-	a.applyEditorSettings(st, p, splitTab.doc.AbsPath)
-	st.ReadOnly = splitTab.doc.ExternalReadOnly
-	st.DiffBase = splitTab.editor.DiffBase
-	st.SetDiagnostics(splitTab.doc.Buffer.Version(), a.eng.EditorDiagnostics(splitTab.doc))
+	var bps []engine.Breakpoint
+	if splitTab.surface == nil {
+		a.loadHeadDiffBase(splitTab)
+		a.applyEditorSettings(st, p, splitTab.doc.AbsPath)
+		st.ReadOnly = splitTab.doc.ExternalReadOnly || a.eng.EditorFileOwned(splitTab.doc.AbsPath)
+		st.DiffBase = splitTab.editor.DiffBase
+		st.SetDiagnostics(splitTab.doc.Buffer.Version(), a.eng.EditorDiagnostics(splitTab.doc))
 
-	// Full parity with primary editor: breakpoints, bookmarks, paused debug marker, AI line highlights & coverage
-	bps := a.eng.BreakpointsForFile(splitTab.doc.AbsPath)
-	bpMuted := a.eng.BreakpointsMuted()
-	marks := make([]editor.GutterMark, 0, len(bps)+2)
-	for _, bp := range bps {
-		if !bpMuted && bp.IsEnabled() && bp.LogMessage == "" {
-			marks = append(marks, editor.GutterMark{Line: bp.Line - 1, Color: p.Error})
+		// Full parity with primary editor: breakpoints, bookmarks, paused debug marker, AI line highlights & coverage
+		bps = a.eng.BreakpointsForFile(splitTab.doc.AbsPath)
+		bpMuted := a.eng.BreakpointsMuted()
+		marks := make([]editor.GutterMark, 0, len(bps)+2)
+		for _, bp := range bps {
+			if !bpMuted && bp.IsEnabled() && bp.LogMessage == "" {
+				marks = append(marks, editor.GutterMark{Line: bp.Line - 1, Color: p.Error})
+			}
 		}
+		for _, bmLn := range a.bookmarksForFile(splitTab.doc.AbsPath) {
+			marks = append(marks, editor.GutterMark{Line: bmLn - 1, Color: p.Accent})
+		}
+		var bgs []editor.LineBackground
+		if dbg, _ := a.eng.DebugState(context.Background()); dbg != nil && dbg.State == "paused" &&
+			dbg.CurrentPath == splitTab.doc.AbsPath && dbg.CurrentLine > 0 {
+			line0 := dbg.CurrentLine - 1
+			marks = append(marks, editor.GutterMark{Line: line0, Color: p.Warning})
+			bgs = append(bgs, editor.LineBackground{First: line0, Last: line0, Color: p.Warning.Alpha(0.18)})
+		}
+		for _, span := range a.eng.AgentEditedLineRanges(splitTab.doc.AbsPath) {
+			bgs = append(bgs, editor.LineBackground{First: span[0], Last: span[1], Color: p.AIViolet.Alpha(0.11)})
+		}
+		st.GutterMarks = marks
+		st.LineBackgrounds = bgs
+		st.TextBackgrounds = buildDocumentHighlightBackgrounds(splitTab.docHighlights, splitTab.doc.Buffer.Len(), p)
 	}
-	for _, bmLn := range a.bookmarksForFile(splitTab.doc.AbsPath) {
-		marks = append(marks, editor.GutterMark{Line: bmLn - 1, Color: p.Accent})
-	}
-	var bgs []editor.LineBackground
-	if dbg, _ := a.eng.DebugState(context.Background()); dbg != nil && dbg.State == "paused" &&
-		dbg.CurrentPath == splitTab.doc.AbsPath && dbg.CurrentLine > 0 {
-		line0 := dbg.CurrentLine - 1
-		marks = append(marks, editor.GutterMark{Line: line0, Color: p.Warning})
-		bgs = append(bgs, editor.LineBackground{First: line0, Last: line0, Color: p.Warning.Alpha(0.18)})
-	}
-	for _, span := range a.eng.AgentEditedLineRanges(splitTab.doc.AbsPath) {
-		bgs = append(bgs, editor.LineBackground{First: span[0], Last: span[1], Color: p.AIViolet.Alpha(0.11)})
-	}
-	st.GutterMarks = marks
-	st.LineBackgrounds = bgs
-	st.TextBackgrounds = buildDocumentHighlightBackgrounds(splitTab.docHighlights, splitTab.doc.Buffer.Len(), p)
 
 	ui.Column(c).Fill().BorderWidth(0, 0, 0, 1).BorderColor(p.Border).Children(func() {
 		// Compact 30px Multi-Tab Strip for Right Split Pane
@@ -3795,7 +3820,7 @@ func (a *App) splitEditorPane(c *ui.Context, p theme.Palette) {
 						if t.doc.ExternalReadOnly {
 							ui.Text(c, "🔒").FontSize(9.5).TextColor(p.TextDim).Shrink(0)
 						}
-						dirty := t.doc.Buffer.Modified()
+						dirty := t.modified()
 						cBtn := ui.Row(c.Key("stab-close:" + abs)).Width(14).Height(14).Center().Radius(3)
 						if cBtn.Hovered() {
 							cBtn.Background(p.Hover)
@@ -3841,14 +3866,18 @@ func (a *App) splitEditorPane(c *ui.Context, p theme.Palette) {
 			}
 		})
 
-		if splitTab.doc.BinaryFile {
+		if splitTab.surface != nil {
+			a.fileEditorPane(c, p, splitTab, 1)
+			return
+		}
+		if splitTab.doc.Meta().BinaryFile {
 			a.binaryFilePlaceholder(c, p, splitTab)
 			return
 		}
 		if splitTab.doc.ExternalReadOnly {
 			a.externalReadOnlyBanner(c, p, splitTab)
 		}
-		if splitTab.doc.LargeFile {
+		if splitTab.doc.Meta().LargeFile {
 			a.largeFileBanner(c, p, splitTab)
 		}
 		if splitTab.doc.AbsPath != a.activeAbs {
@@ -3869,6 +3898,9 @@ func (a *App) splitEditorPane(c *ui.Context, p theme.Palette) {
 		})
 	})
 
+	if splitTab.surface != nil {
+		return
+	}
 	if ver := splitTab.doc.Buffer.Version(); ver != splitTab.lastVersion {
 		splitTab.lastVersion = ver
 		if splitTab.doc.AbsPath != a.activeAbs && splitTab.compOpen && splitTab.compSelLabel != "" && (!splitTab.compSeenThisTick || ver != splitTab.compVer) {
@@ -3893,6 +3925,9 @@ func (a *App) splitEditorPane(c *ui.Context, p theme.Palette) {
 }
 
 func (a *App) closeSplitTab(absPath string) {
+	if !a.detachSplitFileEditor(a.tabs[absPath]) {
+		return
+	}
 	idx := slices.Index(a.splitOpenOrder, absPath)
 	if idx >= 0 {
 		a.splitOpenOrder = slices.Delete(a.splitOpenOrder, idx, idx+1)
@@ -3923,6 +3958,8 @@ func (a *App) diffPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 		return
 	}
 	d := tab.diff
+	d.Editable = tab.surface == nil && !a.eng.EditorFileOwned(tab.doc.AbsPath)
+	d.HunkActions = d.Editable
 	d.Wrap = a.cfg.SoftWrap
 	d.Layout = editor.DiffLayout(a.diffLayout)
 	d.Inline = editor.DiffInlineWordAlt
@@ -3951,7 +3988,7 @@ func (a *App) diffPane(c *ui.Context, p theme.Palette, tab *editorTab) {
 			}
 			a.persistSettings()
 		}
-		if wincPillBtn(c, p, "diff-save", a.tr("保存修改", "Save"), true) {
+		if d.Editable && wincPillBtn(c, p, "diff-save", a.tr("保存修改", "Save"), true) {
 			if err := a.eng.SaveFile(context.Background(), tab.doc.AbsPath); err == nil {
 				a.markManifestDirtyIfApplicable(tab.doc.AbsPath)
 				a.statusMsg = a.tr("已保存 ", "Saved ") + tab.doc.RelPath
