@@ -491,8 +491,8 @@ func TestACPBackendEndToEndStdioAndPermissionBroker(t *testing.T) {
 	if pending.Category != "exec" {
 		t.Fatalf("expected pending approval category exec, got %+v", pending)
 	}
-	if !broker.Resolve("gode-sess-1", DecisionAllowSession) {
-		t.Fatal("expected broker.Resolve to succeed")
+	if !broker.RememberCommand("gode-sess-1", pending.ID, false) {
+		t.Fatal("expected a local session grant for go test")
 	}
 
 	if err := <-errCh; err != nil {
@@ -536,7 +536,7 @@ func TestACPBackendEndToEndStdioAndPermissionBroker(t *testing.T) {
 		t.Fatalf("missing ACP events: init=%v think=%v toolStart=%v toolDone=%v usage=%v done=%v events=%+v",
 			gotInit, gotThink, gotToolStart, gotToolDone, gotUsage, gotDone, events)
 	}
-	if !strings.Contains(gotText.String(), "mcp=1") || !strings.Contains(gotText.String(), "perm=selected:opt-always") {
+	if !strings.Contains(gotText.String(), "mcp=1") || !strings.Contains(gotText.String(), "perm=selected:opt-once") {
 		t.Fatalf("unexpected assistant response: %q", gotText.String())
 	}
 	if len(gotCommands) == 0 || gotCommands[0] != "acp-review" {

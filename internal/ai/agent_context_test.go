@@ -146,3 +146,21 @@ func TestSkillToolOnlyUsesCatalog(t *testing.T) {
 		t.Fatal("unknown scope inherited data")
 	}
 }
+
+func TestChatCommitMessageFenceInstructions(t *testing.T) {
+	r := TurnRequest{interactiveAt: time.Now(), Mode: ModeAgent, Approval: ApprovalReview, Prompt: "拟一条提交说明"}
+	check := func(want bool) {
+		t.Helper()
+		for name, instructions := range map[string]string{"ACP": buildGodeSystemPrompt(r), "Claude": claudeInstructions(r), "Direct": buildDirectSystemPrompt(r)} {
+			if strings.Contains(instructions, "gitcommit") != want {
+				t.Errorf("unexpected commit draft instructions for %s", name)
+			}
+		}
+	}
+	check(true)
+	r.DisableTools = true
+	check(false)
+	r.DisableTools = false
+	r.schedulePermission = ScheduleRequireApproval
+	check(false)
+}

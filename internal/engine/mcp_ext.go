@@ -40,7 +40,7 @@ func (e *Engine) CreateWorkspaceFile(ctx context.Context, relPath, content strin
 		}
 	}
 	e.recordCheckpointSave(cp, abs, data)
-	e.MarkAgentEdited(abs)
+	e.markTurnEdit(abs, cp)
 	e.notifyChange()
 	return e.VirtualRelPath(abs), nil
 }
@@ -109,7 +109,7 @@ func (e *Engine) RenameSymbol(ctx context.Context, path string, line, col int, n
 	}
 	for _, f := range files {
 		if abs, _, rErr := e.ResolvePath(f); rErr == nil {
-			e.MarkAgentEdited(abs)
+			e.MarkAgentEditedContext(ctx, abs)
 		}
 	}
 	return files, nil

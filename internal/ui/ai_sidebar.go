@@ -16,7 +16,6 @@ import (
 	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/plugins/loading"
 	"github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/editor"
 	"github.com/egoist/mygo/ui/markdown"
 
 	"gode/internal/ai"
@@ -67,6 +66,7 @@ type aiUIState struct {
 	fileDialog       attachmentDialog
 	images           chatImageState
 	terminalCommand  *chatTerminalCommand
+	blockPreview     *chatBlockPreview
 	commands         commandApprovalUI
 	voice            *chatVoice
 	voiceRunner      voice.Runner
@@ -75,7 +75,9 @@ type aiUIState struct {
 
 	// Interactive UI toggles
 	popover              string // "", "sessions", "backend", "settings", "slash", "at", "scope"
-	trayExpanded         bool   // collapsed to 1-line summary by default
+	reviewTrayExpanded   map[string]bool
+	reviewNames          map[string]string
+	reviewConfirm        *workspaceReviewDecision
 	progressExpanded     map[string]bool
 	planExpanded         map[string]bool
 	stickyPlanExpanded   bool
@@ -226,7 +228,12 @@ func (a *App) resetAIForWorkspaceSwitch() {
 	a.ai.images.thumbs = nil
 	a.ai.images.full = nil
 	a.ai.terminalCommand = nil
+	a.ai.blockPreview = nil
 	a.ai.commands = commandApprovalUI{}
+	a.ai.reviewTrayExpanded = nil
+	a.ai.reviewNames = nil
+	a.ai.reviewConfirm = nil
+	a.aiReviewOpen = false
 	a.ai.renamingID = ""
 	a.ai.focusComposerEnd = false
 	a.ai.contextLoad = nil
@@ -643,6 +650,8 @@ func (a *App) selectAIConversation(id string) {
 	if old == id {
 		return
 	}
+	a.ai.blockPreview = nil
+	a.ai.commands.dialog = nil
 	a.cancelAttachmentPick()
 	a.cancelVoice()
 	a.ai.images.full = nil
@@ -1762,46 +1771,6 @@ func (a *App) restoreAICheckpoint(checkpointID string) {
 	)
 }
 
-// applyMarkdownCodeToActiveEditor applies a Markdown code block to the active
-// editor buffer protected by a Pre-Turn Checkpoint so the user gets full Hunk
-// ✓ / ✕ review rather than destructive blind cursor insertion.
-func (a *App) applyMarkdownCodeToActiveEditor(code string) {
-	tab := a.currentTab()
-	if tab == nil || tab.doc == nil {
-		a.notifyToast(a.tr("无法应用代码", "Cannot Apply Code"), a.tr("请先在编辑器中打开目标文件", "Open a target file in the editor first"), "warning")
-		return
-	}
-	if a.warnExternalReadOnly(tab.doc) {
-		return
-	}
-	doc := tab.doc
-	if err := a.eng.CapturePreEditSnapshot(doc.AbsPath); err != nil {
-		a.notifyToast(a.tr("无法应用代码", "Cannot Apply Code"), err.Error(), "warning")
-		return
-	}
-	sel := tab.editor.Selection()
-	if !sel.Empty() {
-		doc.Buffer.Edit(editor.Edit{Start: sel.Start(), End: sel.End(), Text: code})
-	} else {
-		// Replace whole buffer when snippet looks like a full Go/source file;
-		// otherwise insert at current cursor line cleanly.
-		trimmed := strings.TrimSpace(code)
-		if strings.HasPrefix(trimmed, "package ") || strings.HasPrefix(trimmed, "<!DOCTYPE") || strings.HasPrefix(trimmed, "{") && doc.Buffer.Len() < 4096 {
-			doc.Buffer.Edit(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: code})
-		} else {
-			cur := tab.editor.Cursor()
-			doc.Buffer.Edit(editor.Edit{Start: cur, End: cur, Text: code})
-		}
-	}
-	a.eng.MarkAgentEdited(doc.AbsPath)
-	a.scheduleLSPSync(doc)
-	a.notifyToast(
-		a.tr("已应用到缓冲区待审阅", "Applied to Buffer for Review"),
-		fmt.Sprintf("%s · %s", doc.RelPath, a.tr("可在编辑区逐块 ✓ 接受或 ✕ 撤销", "Review hunks inline with ✓ / ✕")),
-		"info",
-	)
-}
-
 var aiCodeLinkRe = regexp.MustCompile(`^([A-Za-z0-9_./@-]+\.[A-Za-z0-9]+)(?::(\d+)(?::(\d+))?)?$`)
 
 func (a *App) resolveAICodeLink(code string) (string, bool) {
@@ -2011,7 +1980,7 @@ func (a *App) ensureAIMarkdownOptions(c *ui.Context, p theme.Palette) *markdown.
 						Background(pal.FrameBg.Alpha(0.55)).BorderWidth(0, 0, 1, 0).BorderColor(pal.Border).Unselectable().Children(func() {
 						lang := b.Language
 						if lang == "" {
-							lang = "code"
+							lang = a.tr("文本", "Text")
 						}
 						ui.Text(bc, lang).FontSize(10.5).Bold().TextColor(pal.TextDim).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 
@@ -2030,27 +1999,7 @@ func (a *App) ensureAIMarkdownOptions(c *ui.Context, p theme.Palette) *markdown.
 						}
 
 						if !b.Open && a.ai.popover != "schedules" {
-							shell := chatBlockShell(b.Language)
-							icon, label := theme.IconCheck, a.tr("应用", "Apply")
-							if shell != "" {
-								icon, label = theme.IconTerm, a.tr("在终端运行", "Run in Terminal")
-							}
-							action := ui.ButtonBase(bc.Key("cb-apply")).Height(20).Padding(0, 6).Gap(3).AlignItems(ui.Center).
-								Radius(4).Background(pal.AIViolet.Alpha(0.14)).Cursor(ui.CursorPointer)
-							if action.Hovered() {
-								action.Background(pal.AIViolet.Alpha(0.24))
-							}
-							action.Children(func() {
-								theme.DrawIcon(bc, icon, 10, pal.AIViolet)
-								ui.Text(bc, label).FontSize(10.5).Bold().TextColor(pal.AIViolet).SingleLine()
-							})
-							if action.Clicked() {
-								if shell != "" {
-									a.requestChatTerminalCommand(shell, b.Code())
-								} else {
-									a.applyMarkdownCodeToActiveEditor(b.Code())
-								}
-							}
+							a.chatBlockAction(bc, pal, b)
 						}
 					})
 					ui.Box(bc).FillWidth().Padding(6, 8).Children(func() {
@@ -2103,7 +2052,7 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 		caps = backend.Capabilities()
 		backendName = backend.Name()
 	}
-	reviews := a.eng.AgentEditedReviews()
+	reviews := a.eng.AgentEditedReviewsForSession(sess.ID)
 	var suggestions []ai.FollowUpSuggestion
 	var generatingSuggestions bool
 	if !running && failure == nil && pending == nil && pendingQ == nil && a.ai.input == "" && len(a.ai.attachments) == 0 &&
@@ -2117,8 +2066,8 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 	} else if a.ai.voice != nil && c.Shortcut(0, ui.KeyEscape) {
 		a.cancelVoice()
 	} else if pending != nil {
-		if c.Shortcut(ui.Cmd, ui.KeyEnter) && (pending.Command == nil || pending.Command.Complete()) {
-			a.ai.mgr.ResolveApprovalRequest(pending, ai.DecisionAllowOnce)
+		if c.Shortcut(ui.Cmd, ui.KeyEnter) && a.ai.commands.checkingID != pending.ID && (pending.Command == nil || pending.Command.Complete()) {
+			a.allowChatCommand(pending, ai.DecisionAllowOnce, false)
 		}
 		if c.Shortcut(0, ui.KeyEscape) {
 			a.ai.mgr.ResolveApprovalRequest(pending, ai.DecisionDeny)
@@ -2174,7 +2123,7 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 
 			// 6. Collapsible 1-line Review Tray (collapsed by default!)
 			if len(reviews) > 0 {
-				a.aiReviewTray(c, p, reviews)
+				a.aiReviewTray(c, p, sess.ID, reviews)
 			}
 
 			// 7. Pending Follow-Up Stack (Claude Code style: add without interrupting,
@@ -2209,6 +2158,7 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 				a.aiFollowUpBar(c, p, sess, suggestions, generatingSuggestions)
 			}
 
+			a.chatGrantBar(c, p, sess.ID)
 			// 10. Composer Card (Chips + TextArea + / @ 🖼 Settings ⚡ Scope · Context% · Send/Stop)
 			a.aiComposerView(c, p, sess, running, pending != nil || pendingQ != nil, caps, suggestions)
 		})
@@ -2999,16 +2949,18 @@ func (a *App) aiStickyApprovalCard(c *ui.Context, p theme.Palette, req *ai.Pendi
 
 			ui.Box(c).Grow(1)
 
-			sessBtn := ui.Row(c.Key("ai-appr-sess")).Height(24).Padding(0, 8).Center().
-				Radius(theme.RadiusRow).Background(p.CardBg).BorderWidth(1).BorderColor(p.Border).Cursor(ui.CursorPointer)
-			if sessBtn.Hovered() {
-				sessBtn.Background(p.Hover)
-			}
-			sessBtn.Children(func() {
-				ui.Text(c, a.tr("本会话允许", "Allow Session")).FontSize(10.5).TextColor(p.Text).SingleLine()
-			})
-			if sessBtn.Clicked() {
-				a.ai.mgr.ResolveApprovalRequest(req, ai.DecisionAllowSession)
+			if req.AllowsCategoryGrant() {
+				sessBtn := ui.Row(c.Key("ai-appr-sess")).Height(24).Padding(0, 8).Center().
+					Radius(theme.RadiusRow).Background(p.CardBg).BorderWidth(1).BorderColor(p.Border).Cursor(ui.CursorPointer)
+				if sessBtn.Hovered() {
+					sessBtn.Background(p.Hover)
+				}
+				sessBtn.Children(func() {
+					ui.Text(c, a.tr("本会话允许", "Allow Session")).FontSize(10.5).TextColor(p.Text).SingleLine()
+				})
+				if sessBtn.Clicked() {
+					a.ai.mgr.ResolveApprovalRequest(req, ai.DecisionAllowSession)
+				}
 			}
 
 			allowBtn := ui.Row(c.Key("ai-appr-allow")).Height(24).Padding(0, 10).Center().
@@ -3025,139 +2977,6 @@ func (a *App) aiStickyApprovalCard(c *ui.Context, p theme.Palette, req *ai.Pendi
 			}
 		})
 	})
-}
-
-// aiReviewTray renders the collapsible 1-line multi-file review summary tray
-// (collapsed by default per Reviewer #4 & v2 spec).
-func (a *App) aiReviewTray(c *ui.Context, p theme.Palette, reviews []engine.AgentFileReview) {
-	totalAdd, totalDel := 0, 0
-	for _, r := range reviews {
-		totalAdd += r.Added
-		totalDel += r.Deleted
-	}
-	ui.Column(c.Key("ai-review-tray")).FillWidth().Background(p.AIViolet.Alpha(0.08)).
-		BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
-		ui.Row(c.Key("ai-tray-bar")).FillWidth().Height(30).Padding(0, 8).Gap(5).AlignItems(ui.Center).Children(func() {
-			toggle := ui.Row(c.Key("ai-tray-toggle")).Height(24).Padding(0, 4).Gap(4).AlignItems(ui.Center).
-				Grow(1).MinWidth(0).Radius(4).Cursor(ui.CursorPointer)
-			if toggle.Hovered() {
-				toggle.Background(p.Hover)
-			}
-			toggle.Children(func() {
-				ic := theme.IconChevR
-				if a.ai.trayExpanded {
-					ic = theme.IconChevD
-				}
-				theme.DrawIcon(c, ic, 9, p.AIViolet)
-				theme.DrawIcon(c, theme.IconAI, 11, p.AIViolet)
-				ui.Textf(c, a.tr("%d 文件待审阅", "%d file(s) to review"), len(reviews)).
-					FontSize(11).Bold().TextColor(p.Text).SingleLine().Ellipsis("…")
-				if totalAdd > 0 {
-					ui.Textf(c, "+%d", totalAdd).FontSize(10.5).Bold().TextColor(p.GitAdd).Shrink(0)
-				}
-				if totalDel > 0 {
-					ui.Textf(c, "-%d", totalDel).FontSize(10.5).Bold().TextColor(p.GitDel).Shrink(0)
-				}
-			})
-			if toggle.Clicked() {
-				a.ai.trayExpanded = !a.ai.trayExpanded
-			}
-
-			revAll := ui.Row(c.Key("ai-tray-revert-all")).Height(21).Padding(0, 7).Center().
-				Radius(4).Background(p.CardBg).BorderWidth(1).BorderColor(p.Border).Cursor(ui.CursorPointer)
-			if revAll.Hovered() {
-				revAll.Background(p.Error.Alpha(0.14))
-			}
-			revAll.Children(func() {
-				ui.Text(c, a.tr("全部撤销", "Revert All")).FontSize(10.5).TextColor(p.TextMuted).SingleLine()
-			})
-			if revAll.Clicked() {
-				a.revertAllAIEdits(reviews)
-			}
-
-			accAll := ui.Row(c.Key("ai-tray-accept-all")).Height(21).Padding(0, 7).Center().
-				Radius(4).Background(p.Success.Alpha(0.18)).Cursor(ui.CursorPointer)
-			if accAll.Hovered() {
-				accAll.Background(p.Success.Alpha(0.28))
-			}
-			accAll.Children(func() {
-				ui.Text(c, a.tr("全部接受", "Accept All")).FontSize(10.5).Bold().TextColor(p.Success).SingleLine()
-			})
-			if accAll.Clicked() {
-				a.acceptAllAIEdits(reviews)
-			}
-		})
-
-		if a.ai.trayExpanded {
-			ui.Column(c).FillWidth().Padding(0, 8, 6, 8).Gap(2).Children(func() {
-				for _, r := range reviews {
-					row := ui.Row(c.Key("ai-tray-f-"+r.AbsPath)).FillWidth().Height(24).Padding(0, 6).Gap(5).
-						AlignItems(ui.Center).Radius(4).Cursor(ui.CursorPointer)
-					if row.Hovered() {
-						row.Background(p.Hover)
-					}
-					actionClicked := false
-					row.Children(func() {
-						ui.Text(c, r.RelPath).FontSize(11).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-						if r.Added > 0 {
-							ui.Textf(c, "+%d", r.Added).FontSize(10).TextColor(p.GitAdd).Shrink(0)
-						}
-						if r.Deleted > 0 {
-							ui.Textf(c, "-%d", r.Deleted).FontSize(10).TextColor(p.GitDel).Shrink(0)
-						}
-						rej := ui.Row(c.Key("ai-tf-rej-" + r.AbsPath)).Width(19).Height(19).Center().Radius(4).Cursor(ui.CursorPointer)
-						if rej.Hovered() {
-							rej.Background(p.Error.Alpha(0.16))
-						}
-						rej.Children(func() { theme.DrawIcon(c, theme.IconClose, 9.5, p.Error) })
-						if rej.Clicked() {
-							actionClicked = true
-							if err := a.eng.RevertAgentEdit(r.AbsPath); err == nil {
-								if tab, ok := a.tabs[r.AbsPath]; ok && tab.doc != nil {
-									a.scheduleLSPSync(tab.doc)
-								}
-								a.requestFilesRefresh()
-							}
-						}
-						acc := ui.Row(c.Key("ai-tf-acc-" + r.AbsPath)).Width(19).Height(19).Center().Radius(4).Cursor(ui.CursorPointer)
-						if acc.Hovered() {
-							acc.Background(p.Success.Alpha(0.16))
-						}
-						acc.Children(func() { theme.DrawIcon(c, theme.IconCheck, 9.5, p.Success) })
-						if acc.Clicked() {
-							actionClicked = true
-							a.eng.ClearAgentEdited(r.AbsPath)
-							a.refreshGit()
-							a.requestFilesRefresh()
-						}
-					})
-					if !actionClicked && row.Clicked() {
-						a.openFileTab(r.AbsPath)
-					}
-				}
-			})
-		}
-	})
-}
-
-func (a *App) acceptAllAIEdits(reviews []engine.AgentFileReview) {
-	n := a.eng.AcceptAllAgentEdits()
-	a.refreshGit()
-	a.requestFilesRefresh()
-	a.statusMsg = fmt.Sprintf(a.tr("已接受 %d 个文件的 AI 改动", "Accepted %d AI-edited file(s)"), n)
-}
-
-func (a *App) revertAllAIEdits(reviews []engine.AgentFileReview) {
-	for _, r := range reviews {
-		if err := a.eng.RevertAgentEdit(r.AbsPath); err == nil {
-			if tab, ok := a.tabs[r.AbsPath]; ok && tab.doc != nil {
-				a.scheduleLSPSync(tab.doc)
-			}
-		}
-	}
-	a.requestFilesRefresh()
-	a.refreshGit()
-	a.statusMsg = fmt.Sprintf(a.tr("已撤销 %d 个文件的 AI 改动（保留未保存编辑）", "Reverted %d AI-edited file(s) to pre-AI snapshot"), len(reviews))
 }
 
 func (a *App) aiPendingQuestionCard(c *ui.Context, p theme.Palette, q *ai.PendingQuestion) {

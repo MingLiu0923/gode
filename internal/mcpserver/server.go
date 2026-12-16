@@ -28,6 +28,7 @@ type PluginToolProvider interface {
 // ServerOptions configures an MCP server's caller identity, permission policy,
 // and optional multi-window registry for dynamic project routing.
 type ServerOptions struct {
+	ReviewSource           string             // optional native client identifier for the review queue only
 	Source                 string             // "external", "builtin", "builtin-claude", "builtin-acp", etc.
 	SkipExternalPermission bool               // true only for authenticated internal Gode AI sidebar callers
 	Windows                *WindowRegistry    // when non-nil, registers workspace_windows & workspace_select
@@ -39,6 +40,7 @@ type ServerOptions struct {
 
 type policyWrappedService struct {
 	engine.Service
+	reviewSource           string
 	source                 string
 	skipExternalPermission bool
 }
@@ -76,6 +78,7 @@ func NewWithOptions(svc engine.Service, opts ServerOptions) *mcp.Server {
 	}
 	wrapped := &policyWrappedService{
 		Service:                svc,
+		reviewSource:           opts.ReviewSource,
 		source:                 src,
 		skipExternalPermission: opts.SkipExternalPermission,
 	}
@@ -136,6 +139,9 @@ func addGuardedTool[In any](
 			}
 		}
 
+		if pw, ok := svc.(*policyWrappedService); ok {
+			ctx = engine.WithReviewSource(ctx, pw.reviewSource)
+		}
 		res, err := fn(ctx, args)
 		rec := engine.MCPCallRecord{
 			Tool:       tool.Name,
@@ -1103,11 +1109,11 @@ func registerGoTools(srv *mcp.Server, svc engine.Service) {
 			if err == nil {
 				if marker, ok := rawSvc.(interface {
 					ResolvePath(string) (string, string, error)
-					MarkAgentEdited(string)
+					MarkAgentEditedContext(context.Context, string)
 				}); ok {
 					for _, f := range touched {
 						if abs, _, rErr := marker.ResolvePath(f); rErr == nil {
-							marker.MarkAgentEdited(abs)
+							marker.MarkAgentEditedContext(ctx, abs)
 						}
 					}
 				}

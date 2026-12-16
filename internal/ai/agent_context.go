@@ -114,6 +114,15 @@ func (req *TurnRequest) discoverExtraSkills(claude bool) {
 	req.skillCatalog = catalog.String()
 }
 
+// This is a display hint for chat. Non-interactive utilities (including
+// automatic commit message generation) consume raw output.
+func (req TurnRequest) chatFenceInstructions() string {
+	if req.DisableTools || req.interactiveAt.IsZero() || req.schedulePermission != "" {
+		return ""
+	}
+	return "When proposing a Git commit message in chat, put only the draft in a Markdown fence labelled gitcommit so Gode can offer to fill the Git draft.\n"
+}
+
 // Each native CLI request gets fresh instructions on stdin. This also works
 // with resumed sessions whose system prompt is cached, and keeps rule text
 // out of process arguments. Direct API providers receive a system message.

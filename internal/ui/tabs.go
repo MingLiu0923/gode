@@ -713,23 +713,21 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 			if a.eng.CurrentAgentTool() != "" || a.eng.PendingPermission() != nil {
 				a.agentTopBarPill(c, p)
 			}
-			// Multi-File AI Edit Review Queue Pill appears ONLY when unreviewed AI edits exist
-			// AND the built-in AI sidebar (which has its own collapsible Review Tray) is closed.
-			if !a.ai.show {
-				if aiFiles := a.eng.AgentEditedFiles(); len(aiFiles) > 0 {
-					btn := ui.Row(c.Key("top-ai-queue")).Height(24).Padding(0, 8).Gap(5).AlignItems(ui.Center).
-						Radius(theme.RadiusTab).Background(p.AIViolet.Alpha(0.14)).BorderWidth(1).BorderColor(p.AIViolet.Alpha(0.32)).
-						Cursor(ui.CursorPointer)
-					if btn.Hovered() {
-						btn.Background(p.AIViolet.Alpha(0.22))
-					}
-					btn.Children(func() {
-						theme.DrawIcon(c, theme.IconAI, 11.5, p.AIViolet)
-						ui.Textf(c, "AI 改动 (%d)", len(aiFiles)).FontSize(11).Bold().TextColor(p.AIViolet).SingleLine()
-					})
-					if btn.Clicked() {
-						a.aiReviewOpen = true
-					}
+			// Keep workspace review accessible even in a chat with no edits.
+			if n := a.eng.PendingReviewCount(); n > 0 {
+				btn := ui.ButtonBase(c.Key("top-ai-queue")).Height(24).Padding(0, 8).Gap(5).AlignItems(ui.Center).
+					Radius(theme.RadiusTab).Background(p.AIViolet.Alpha(.14)).BorderWidth(1).BorderColor(p.AIViolet.Alpha(.32)).
+					Cursor(ui.CursorPointer).Label(a.tr("工作区审阅", "Workspace review")).
+					Tooltip(a.tr("按对话查看工作区内的全部 AI 改动", "View AI changes across conversations"))
+				if btn.Hovered() {
+					btn.Background(p.AIViolet.Alpha(.22))
+				}
+				btn.Children(func() {
+					theme.DrawIcon(c, theme.IconAI, 11.5, p.AIViolet)
+					ui.Textf(c, a.tr("工作区审阅 (%d)", "Workspace review (%d)"), n).FontSize(11).Bold().TextColor(p.AIViolet).SingleLine()
+				})
+				if btn.Clicked() {
+					a.openWorkspaceReview()
 				}
 			}
 

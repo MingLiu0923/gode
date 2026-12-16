@@ -273,7 +273,7 @@ type Engine struct {
 	diags         map[string][]lsp.Diagnostic     // keyed by clean abs path
 	compCache     map[string][]lsp.CompletionItem // keyed by clean abs path
 	breakpoints   map[string]map[int]Breakpoint   // absPath -> 1-based line -> Breakpoint
-	aiEdited      map[string]bool                 // absPath -> modified by AI agent
+	aiEdited      map[string]*agentReview         // absPath -> pending review and conversations
 	aiBaselines   map[string]*FileSnapshot        // absPath -> pre-AI snapshot baseline for review/undo
 	checkpoints   []*TurnCheckpoint               // chronological per-turn Pre-Turn Checkpoints
 	restoring     map[string]bool                 // files reserved while restoring a checkpoint
@@ -412,7 +412,7 @@ func New(rootDir string, mode string) (*Engine, error) {
 		goIfaceCache:         make(map[string]goIfaceCacheEntry),
 		editorCfgCache:       make(map[string]editorConfigCacheEntry),
 		breakpoints:          make(map[string]map[int]Breakpoint),
-		aiEdited:             make(map[string]bool),
+		aiEdited:             make(map[string]*agentReview),
 		aiBaselines:          make(map[string]*FileSnapshot),
 		lspConfigs:           make(map[string]lsp.ServerConfig),
 		lspLangToKey:         make(map[string]string),
@@ -2916,7 +2916,7 @@ func (e *Engine) EditFile(ctx context.Context, req EditRequest) (*EditResult, er
 	}
 	doc.Buffer.EditRemote(edit)
 	e.syncDocToLSP(doc)
-	e.MarkAgentEdited(doc.AbsPath)
+	e.markTurnEdit(doc.AbsPath, cp)
 	saved := false
 	if req.Save {
 		if err := e.saveDocumentInTurn(doc, cp); err != nil {
@@ -3321,10 +3321,11 @@ func (e *Engine) formatDocument(ctx context.Context, doc *Document, fromTool boo
 			return nil, err
 		}
 	}
+	captured := false
 	beforeChange := func() {
-		if cp != nil {
+		if cp != nil && !captured {
 			e.captureSnapshot(cp, doc.AbsPath)
-			cp = nil
+			captured = true
 		}
 	}
 	replaceText := func(src, out string) {
@@ -3457,6 +3458,9 @@ func (e *Engine) formatDocument(ctx context.Context, doc *Document, fromTool boo
 	}
 
 	if doc.Buffer.Version() != startVer {
+		if captured {
+			e.markTurnEdit(doc.AbsPath, cp)
+		}
 		e.syncDocToLSP(doc)
 		e.notifyChange()
 	}

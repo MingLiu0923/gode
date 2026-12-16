@@ -63,7 +63,7 @@ func TestPowerFeaturesEndToEnd(t *testing.T) {
 	pngAbs := filepath.Clean(filepath.Join(ws, "sample.png"))
 	svgAbs := filepath.Clean(filepath.Join(ws, "logo.svg"))
 
-	// 1. Multi-File AI Review Queue + AI-edited line highlights + Accept All
+	// 1. Workspace review includes unassigned files and per-file actions.
 	app.openFileTab(aAbs)
 	app.openFileTab(bAbs)
 	app.tabs[aAbs].doc.Buffer.EditRemote(editor.Edit{Start: 0, End: 0, Text: "// AI edited A\n"})
@@ -74,22 +74,24 @@ func TestPowerFeaturesEndToEnd(t *testing.T) {
 	if spans := eng.AgentEditedLineRanges(aAbs); len(spans) == 0 {
 		t.Fatalf("expected non-empty AI edited line spans for a.go")
 	}
-	if !tt.HasText("AI 改动 (2)") {
-		t.Fatalf("expected topbar AI 改动 (2) queue pill")
+	if !tt.HasText("工作区审阅 (2)") {
+		t.Fatalf("expected topbar 工作区审阅 (2) queue pill")
 	}
-	if err := tt.Click("AI 改动 (2)"); err != nil {
+	if err := tt.Click("工作区审阅 (2)"); err != nil {
 		t.Fatalf("Click AI queue pill: %v", err)
 	}
 	tt.Frame()
-	if !app.aiReviewOpen || !tt.HasText("全部接受 (Accept All)") {
-		t.Fatalf("expected Multi-File AI Review Queue modal open")
+	if !app.aiReviewOpen || !tt.HasText("未关联对话") {
+		t.Fatal("missing unassigned edits in workspace review")
 	}
-	if err := tt.Click("全部接受 (Accept All)"); err != nil {
-		t.Fatalf("Click Accept All: %v", err)
+	for _, name := range []string{"a.go", "b.go"} {
+		chatClick(t, tt, "接受 "+name)
 	}
-	tt.Frame()
 	if len(eng.AgentEditedFiles()) != 0 {
-		t.Fatalf("expected 0 remaining AI-edited files after Accept All")
+		t.Fatal("per-file acceptance did not clear pending reviews")
+	}
+	if app.aiReviewOpen {
+		chatClick(t, tt, "完成")
 	}
 
 	// 2. Bookmarks (toggle + show modal via active platform keymap)

@@ -445,7 +445,7 @@ func executeDirectTool(
 	}
 	_, taskServiceGuardsOperations := svc.(*scheduledToolService)
 	if needAppr && broker != nil && !taskServiceGuardsOperations {
-		if err := broker.Request(ctx, PendingApproval{
+		pending := PendingApproval{
 			SessionID: req.SessionID,
 			ToolName:  meta.CanonicalName,
 			Category:  meta.Category,
@@ -454,7 +454,11 @@ func executeDirectTool(
 			Reason:    reason,
 			InputJSON: argsJSON,
 			Preview:   formatApprovalPreview(meta, argsJSON),
-		}); err != nil {
+		}
+		if eng, ok := svc.(*engine.Engine); ok {
+			req.scopeDirectCommand(eng, &pending, raw)
+		}
+		if err := broker.Request(ctx, pending); err != nil {
 			return err.Error(), true, 0, 0
 		}
 	}

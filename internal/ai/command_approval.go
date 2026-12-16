@@ -11,13 +11,15 @@ import (
 // Git pin and the settings of subsequent turns. Directory is the launch
 // directory. A literal leading cd changes TargetDir, never Directory.
 type CommandContext struct {
-	Text             string `json:"text"`
-	Directory        string `json:"directory,omitempty"`
-	TargetDir        string `json:"target_dir,omitempty"`
-	Project          string `json:"project,omitempty"`
-	ScopeRoot        string `json:"scope_root,omitempty"`
-	OutsideWorkspace bool   `json:"outside_workspace,omitempty"`
-	Replayable       bool   `json:"replayable,omitempty"`
+	args                      []string // structured argv is never converted into a shell script
+	workspaceRoot, launchPath string   // trusted roots captured with the turn
+	Text                      string   `json:"text"`
+	Directory                 string   `json:"directory,omitempty"`
+	TargetDir                 string   `json:"target_dir,omitempty"`
+	Project                   string   `json:"project,omitempty"`
+	ScopeRoot                 string   `json:"scope_root,omitempty"`
+	OutsideWorkspace          bool     `json:"outside_workspace,omitempty"`
+	Replayable                bool     `json:"replayable,omitempty"`
 }
 
 func isCommandTool(name, kind string) bool {
@@ -50,6 +52,9 @@ func commandTarget(dir, cmd string) string {
 		return ""
 	}
 	cmd = strings.TrimSpace(cmd)
+	if target, gitC := gitCommandDir(dir, cmd); gitC {
+		return target
+	}
 	if cmd != "cd" && !strings.HasPrefix(cmd, "cd ") && !strings.HasPrefix(cmd, "cd\t") {
 		return dir
 	}
@@ -119,6 +124,7 @@ func (req TurnRequest) commandContext(input string) *CommandContext {
 		var argv []string
 		if json.Unmarshal(raw, &argv) == nil && len(argv) > 0 {
 			c.Text = string(raw)
+			c.args = argv
 		}
 	}
 	if arg("args", "argv") != nil {
@@ -126,20 +132,28 @@ func (req TurnRequest) commandContext(input string) *CommandContext {
 		script = false
 	}
 	c.TargetDir = commandTarget(c.Directory, c.Text)
+	if c.Directory != "" && len(c.args) > 1 && c.args[0] == "git" && strings.HasPrefix(c.args[1], "-C") {
+		c.TargetDir = gitCwd(c.Directory, c.args)
+	}
 	if c.TargetDir == "" {
 		return c
 	}
 	c.Replayable = script && c.Complete() && arg("env", "environment", "shell", "stdin") == nil
 	target := realCommandPath(c.TargetDir)
+	launch := realCommandPath(c.Directory)
 	best := 0
 	consider := func(dir, name string) {
 		if dir == "" {
 			return
 		}
 		dir = realCommandPath(dir)
+		if localTo(dir, launch) {
+			c.launchPath = launch
+		}
 		rel, err := filepath.Rel(dir, target)
 		if err == nil && filepath.IsLocal(rel) && len(dir) > best {
 			c.Project = name
+			c.workspaceRoot = dir
 			best = len(dir)
 		}
 	}
@@ -184,6 +198,8 @@ func (req TurnRequest) nativeApproval(provider, name, kind, input, title string)
 	case isCommandTool(name, "") || hasCommandInput(input) || kind == "execute" && meta.Category == "exec":
 		p.Category = "exec"
 		p.Command = req.commandContext(input)
+		p.backendID = req.approvalBackendID
+		p.canRemember = isCommandTool(name, kind) && !req.DisableTools && req.schedulePermission == "" && !req.requireMCPAttach && req.Mode != ModePlan && req.Mode != ModeAsk && req.Approval != ApprovalReadOnly && req.Approval != ApprovalBypass
 		var data struct {
 			Description string `json:"description"`
 		}
@@ -191,7 +207,9 @@ func (req TurnRequest) nativeApproval(provider, name, kind, input, title string)
 			p.Reason = data.Description
 			p.ReasonEN = data.Description
 		}
-	case kind == "edit" || kind == "delete":
+	case kind == "delete":
+		p.Category = "delete"
+	case kind == "edit" && meta.Category != "git_write":
 		p.Category = "edit"
 	}
 	return p
