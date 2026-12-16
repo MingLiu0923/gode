@@ -59,7 +59,7 @@ func (t pluginTool) tint(p theme.Palette) ui.Color {
 }
 
 func toolKey(ref toolRef) string {
-	return fmt.Sprintf("%q/%q/%q/%q", ref.PluginID, ref.ViewID, ref.TabID, ref.CommandID)
+	return fmt.Sprintf("%q/%q/%q/%q/%q", ref.PluginID, ref.ViewID, ref.TabID, ref.CommandID, ref.PanelID)
 }
 
 type pluginNavigation struct {
@@ -80,6 +80,7 @@ type toolCatalog struct {
 	byRef      map[toolRef]pluginTool
 	tools      []pluginTool
 	primary    []pluginTool // one per plugin, even with several views
+	editorOnly map[string][]godeplugin.EditorContribution
 	groups     map[string][]pluginTool
 	categories []string
 }
@@ -88,7 +89,7 @@ func validShortcuts(refs []toolRef) []toolRef {
 	seen := make(map[toolRef]bool, len(refs))
 	valid := make([]toolRef, 0, len(refs))
 	for _, ref := range refs {
-		if ref.PluginID == "" || seen[ref] || (ref.TabID != "" && ref.ViewID == "") || (ref.ViewID != "" && ref.CommandID != "") {
+		if ref.PluginID == "" || seen[ref] || (ref.TabID != "" && ref.ViewID == "") || (ref.ViewID != "" && ref.CommandID != "") || ref.PanelID != "" && (ref.CommandID != "" || ref.ViewID != "") {
 			continue
 		}
 		seen[ref] = true
@@ -133,8 +134,10 @@ func (a *App) toolCatalog() *toolCatalog {
 	if m == nil {
 		return cat
 	}
-	for _, snap := range m.List() {
-		if !snap.Enabled {
+	registry := m.Registry()
+	cat.version = registry.Version
+	for _, snap := range registry.List() {
+		if !snap.Enabled || !snap.Trusted {
 			continue
 		}
 		mf := snap.Manifest
@@ -143,7 +146,22 @@ func (a *App) toolCatalog() *toolCatalog {
 			group = "other"
 		}
 		base := pluginTool{ref: toolRef{PluginID: mf.ID}, name: mf.Name, plugin: mf.Name, keywords: strings.ToLower(strings.Join([]string{mf.ID, mf.Name, mf.Description, strings.Join(mf.Tags, " "), group, a.toolCategory(group)}, " "))}
-		if len(mf.Contributes.SidebarViews) != 1 {
+		views := len(mf.Contributes.SidebarViews) + len(mf.Contributes.Panels)
+		if editors := mf.Contributes.Editors; views == 0 && len(mf.Contributes.Commands) == 0 && len(editors) != 0 {
+			// A file editor is discoverable without a command or sidebar. Its
+			// details list file types, never implicitly open a user's document.
+			if cat.editorOnly == nil {
+				cat.editorOnly = make(map[string][]godeplugin.EditorContribution)
+			}
+			cat.editorOnly[mf.ID] = editors
+			var words strings.Builder
+			words.WriteString(base.keywords)
+			for _, editor := range editors {
+				words.WriteString(" " + strings.ToLower(editor.Title+" "+editor.ID+" "+strings.Join(editor.Extensions, " ")))
+			}
+			base.keywords = words.String()
+		}
+		if views != 1 {
 			// A plugin without a single default view gets its own list of entries.
 			cat.add(base)
 		}
@@ -155,7 +173,7 @@ func (a *App) toolCatalog() *toolCatalog {
 			t.ref.ViewID = view.ID
 			t.icon = view.Icon
 			t.keywords += " " + strings.ToLower(view.Title+" "+view.ID)
-			if len(mf.Contributes.SidebarViews) == 1 {
+			if views == 1 {
 				if view.Title != "" {
 					t.name = view.Title
 				}
@@ -180,6 +198,16 @@ func (a *App) toolCatalog() *toolCatalog {
 					child.keywords = strings.ToLower(tab.Label + " " + tab.ID + " " + mf.Name)
 					cat.add(child)
 				}
+			}
+		}
+		for _, panel := range mf.Contributes.Panels {
+			t := base
+			t.ref = toolRef{PluginID: mf.ID, PanelID: panel.ID}
+			t.name, t.icon = panel.Title, "cube"
+			t.keywords += " " + strings.ToLower(panel.Title+" "+panel.ID+" "+panel.Location)
+			cat.add(t)
+			if views == 1 {
+				base = t
 			}
 		}
 		for _, cmd := range mf.Contributes.Commands {
@@ -300,6 +328,7 @@ func (n *pluginNavigation) movePin(ref, target toolRef) {
 }
 
 func (a *App) focusSidebar(tab int) {
+	a.plugins.sidePanel = ""
 	a.plugins.activeSidebarKey = ""
 	a.sidebarTab = tab
 	a.gitLogMax = false
@@ -327,9 +356,12 @@ func (a *App) openTool(ref toolRef) {
 	a.navigation.remember(ref)
 	a.gitLogMax = false
 	switch {
+	case ref.PanelID != "":
+		a.openSurfacePanel(ref.PluginID, ref.PanelID)
 	case ref.CommandID != "":
 		a.executePluginAction(ref.PluginID, godeplugin.ActionExecuteParams{ActionID: ref.CommandID})
 	case ref.ViewID != "":
+		a.plugins.sidePanel = ""
 		a.showSidebar = true
 		a.plugins.activeSidebarKey = ref.PluginID + ":" + ref.ViewID
 		if ref.TabID != "" {
@@ -349,6 +381,9 @@ func (a *App) openTool(ref toolRef) {
 func (a *App) currentRailPin() toolRef {
 	if !a.showSidebar {
 		return toolRef{}
+	}
+	if panel := a.plugins.panels[a.plugins.sidePanel]; panel != nil && a.sidebarTab == sidebarPlugins && a.plugins.activeSidebarKey == "" {
+		return toolRef{PluginID: panel.reg.PluginID, PanelID: panel.reg.ID}
 	}
 	pid, vid, ok := strings.Cut(a.plugins.activeSidebarKey, ":")
 	if !ok {

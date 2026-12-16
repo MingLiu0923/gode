@@ -28,6 +28,7 @@ type PluginToolProvider interface {
 // ServerOptions configures an MCP server's caller identity, permission policy,
 // and optional multi-window registry for dynamic project routing.
 type ServerOptions struct {
+	ReviewSource           string             // optional native client identifier for the review queue only
 	Source                 string             // "external", "builtin", "builtin-claude", "builtin-acp", etc.
 	SkipExternalPermission bool               // true only for authenticated internal Gode AI sidebar callers
 	Windows                *WindowRegistry    // when non-nil, registers workspace_windows & workspace_select
@@ -39,6 +40,7 @@ type ServerOptions struct {
 
 type policyWrappedService struct {
 	engine.Service
+	reviewSource           string
 	source                 string
 	skipExternalPermission bool
 }
@@ -76,6 +78,7 @@ func NewWithOptions(svc engine.Service, opts ServerOptions) *mcp.Server {
 	}
 	wrapped := &policyWrappedService{
 		Service:                svc,
+		reviewSource:           opts.ReviewSource,
 		source:                 src,
 		skipExternalPermission: opts.SkipExternalPermission,
 	}
@@ -136,6 +139,9 @@ func addGuardedTool[In any](
 			}
 		}
 
+		if pw, ok := svc.(*policyWrappedService); ok {
+			ctx = engine.WithReviewSource(ctx, pw.reviewSource)
+		}
 		res, err := fn(ctx, args)
 		rec := engine.MCPCallRecord{
 			Tool:       tool.Name,
@@ -280,7 +286,11 @@ func registerWorkspaceTools(srv *mcp.Server, svc engine.Service) {
 		if err != nil {
 			return nil, err
 		}
-		return textResult(fmt.Sprintf("Opened %s (%d lines, modified=%v)", res.RelPath, res.LineCount, res.Modified)), nil
+		label := fmt.Sprintf("Opened %s (%d lines, modified=%v)", res.RelPath, res.LineCount, res.Modified)
+		if res.EditorSnapshot {
+			label += " (committed snapshot, plugin editor active)"
+		}
+		return textResult(label), nil
 	})
 
 	type readArgs struct {
@@ -290,7 +300,7 @@ func registerWorkspaceTools(srv *mcp.Server, svc engine.Service) {
 	}
 	addGuardedTool(srv, svc, &mcp.Tool{
 		Name:        "editor_read",
-		Description: "Read live editor buffer contents from any mounted workspace root (including unsaved edits in the GUI) with line numbers.",
+		Description: "Read a live text buffer with line numbers. Files owned by plugin editors return the last committed snapshot.",
 	}, "", func(ctx context.Context, args readArgs) (*mcp.CallToolResult, error) {
 		res, err := svc.ReadFile(ctx, args.Path, args.StartLine, args.EndLine)
 		if err != nil {
@@ -303,6 +313,9 @@ func registerWorkspaceTools(srv *mcp.Server, svc engine.Service) {
 		lines := strings.Split(res.Content, "\n")
 		var sb strings.Builder
 		fmt.Fprintf(&sb, "// %s (lines=%d, modified=%v, version=%d)\n", res.RelPath, res.LineCount, res.Modified, res.Version)
+		if res.EditorSnapshot {
+			sb.WriteString("// Committed snapshot, plugin editor active. Unsaved plugin edits are excluded.\n")
+		}
 		for i, line := range lines {
 			fmt.Fprintf(&sb, "%4d | %s\n", start+i, line)
 		}
@@ -1096,11 +1109,11 @@ func registerGoTools(srv *mcp.Server, svc engine.Service) {
 			if err == nil {
 				if marker, ok := rawSvc.(interface {
 					ResolvePath(string) (string, string, error)
-					MarkAgentEdited(string)
+					MarkAgentEditedContext(context.Context, string)
 				}); ok {
 					for _, f := range touched {
 						if abs, _, rErr := marker.ResolvePath(f); rErr == nil {
-							marker.MarkAgentEdited(abs)
+							marker.MarkAgentEditedContext(ctx, abs)
 						}
 					}
 				}

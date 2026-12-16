@@ -280,13 +280,11 @@ func (a *App) ensureXLSXState(absPath string) *xlsxViewerState {
 				}
 			}
 			st.mu.Unlock()
-			if a.win != nil {
-				a.win.Update(func() {})
-			}
+			a.postUI(func() {})
 		}
-		if a.win == nil {
+		if a.isHeadless() {
 			loadFn()
-		} else {
+		} else if !a.winClosed.Load() {
 			go loadFn()
 		}
 	}
@@ -593,13 +591,11 @@ func (a *App) ensureDOCXState(absPath string) *docxViewerState {
 				st.doc = doc
 			}
 			st.mu.Unlock()
-			if a.win != nil {
-				a.win.Update(func() {})
-			}
+			a.postUI(func() {})
 		}
-		if a.win == nil {
+		if a.isHeadless() {
 			loadFn()
-		} else {
+		} else if !a.winClosed.Load() {
 			go loadFn()
 		}
 	}
@@ -770,13 +766,11 @@ func (a *App) ensurePDFState(absPath string) *pdfViewerState {
 				}
 			}
 			st.mu.Unlock()
-			if a.win != nil {
-				a.win.Update(func() {})
-			}
+			a.postUI(func() {})
 		}
-		if a.win == nil {
+		if a.isHeadless() {
 			loadFn()
-		} else {
+		} else if !a.winClosed.Load() {
 			go loadFn()
 		}
 	}
@@ -818,15 +812,16 @@ func (a *App) ensurePDFPageBitmap(absPath string, st *pdfViewerState, page int, 
 
 	req.Done = func(img *image.RGBA, err error) {
 		st.storePDFPage(gen, key, img, err)
-		if a.win != nil {
-			a.win.Update(func() {})
-		}
+		a.postUI(func() {})
 	}
-	if a.win == nil {
+	if a.isHeadless() {
 		a.pdfRenderer().Render(req)
 		st.mu.Lock()
 		defer st.mu.Unlock()
 		return st.pages[key], false, st.pageErrs[key]
+	}
+	if a.winClosed.Load() {
+		return nil, false, ""
 	}
 	a.pdfRenderer().Submit(req)
 	return nil, true, ""

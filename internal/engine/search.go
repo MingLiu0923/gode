@@ -1013,26 +1013,8 @@ func (e *Engine) WorkspaceReplace(ctx context.Context, req SearchRequest, replac
 			continue
 		}
 
-		e.mu.RLock()
-		doc, isOpen := e.docs[abs]
-		e.mu.RUnlock()
-		if isOpen && doc != nil {
-			wasDirty := doc.Buffer.Modified()
-			doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: updated})
-			if !wasDirty {
-				_ = e.saveDocument(doc)
-			}
-			e.syncDocToLSP(doc)
-		} else {
-			if wErr := os.WriteFile(abs, []byte(updated), 0o644); wErr != nil {
-				return filesChanged, totalReplaced, wErr
-			}
-			if client := e.getLSPForPath(abs); client != nil {
-				_ = client.DidChangeWatchedFiles([]lsp.FileEvent{{
-					URI:  lsp.PathToURI(abs),
-					Type: lsp.FileChanged,
-				}})
-			}
+		if err := e.applySearchReplacement(abs, content, updated); err != nil {
+			return filesChanged, totalReplaced, err
 		}
 		filesChanged++
 		totalReplaced += len(matches)
@@ -1043,21 +1025,61 @@ func (e *Engine) WorkspaceReplace(ctx context.Context, req SearchRequest, replac
 	return filesChanged, totalReplaced, nil
 }
 
-func (e *Engine) readFileTextForSearch(absPath string) string {
+func (e *Engine) applySearchReplacement(abs, original, updated string) error {
+	if err := e.CheckWorkspaceFileWrite(abs); err != nil {
+		return err
+	}
+	release, err := e.reserveSourceWrite(abs)
+	if err != nil {
+		return err
+	}
+	defer release()
+	// A plugin may have committed and closed between matching and reservation.
+	if e.readFileTextForSearch(abs) != original {
+		return ErrEditorFileConflict
+	}
 	e.mu.RLock()
-	doc, ok := e.docs[absPath]
+	doc := e.docs[abs]
+	e.mu.RUnlock()
+	if doc != nil {
+		wasDirty := doc.Buffer.Modified()
+		doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: updated})
+		if !wasDirty {
+			if err := e.saveDocument(doc); err != nil {
+				return err
+			}
+		}
+		e.syncDocToLSP(doc)
+		return nil
+	}
+	if err := os.WriteFile(abs, []byte(updated), 0o644); err != nil {
+		return err
+	}
+	if client := e.getLSPForPath(abs); client != nil {
+		_ = client.DidChangeWatchedFiles([]lsp.FileEvent{{
+			URI:  lsp.PathToURI(abs),
+			Type: lsp.FileChanged,
+		}})
+	}
+	return nil
+}
+
+func (e *Engine) readFileTextForSearch(absPath string) string {
+	clean := filepath.Clean(absPath)
+	e.mu.RLock()
+	doc, ok := e.docs[clean]
 	e.mu.RUnlock()
 	if ok && doc != nil && doc.Buffer != nil {
-		if doc.BinaryFile {
+		if !doc.smallText() || int64(doc.Buffer.Len()) > MaxLSPFileBytes {
 			return ""
 		}
 		return doc.Buffer.String()
 	}
-	info, err := os.Stat(absPath)
+	info, err := os.Stat(clean)
 	if err != nil || info.IsDir() || info.Size() > MaxLSPFileBytes {
 		return ""
 	}
-	data, err := os.ReadFile(absPath)
+	data, err := os.ReadFile(clean)
 	if err != nil {
 		return ""
 	}
@@ -1109,13 +1131,27 @@ func (e *Engine) DocumentOutline(ctx context.Context, path string) []SymbolEntry
 	if err != nil || len(lspSyms) == 0 {
 		return nil
 	}
-	lines := strings.Split(text, "\n")
+	var lines []string
+	var openSnap *editor.Snapshot
+	e.mu.RLock()
+	openDoc := e.docs[filepath.Clean(abs)]
+	e.mu.RUnlock()
+	if openDoc != nil && openDoc.Buffer != nil && !openDoc.Meta().BinaryFile {
+		snap := openDoc.Buffer.Snapshot()
+		openSnap = &snap
+	} else if text != "" {
+		lines = strings.Split(text, "\n")
+	}
 	out := make([]SymbolEntry, 0, len(lspSyms))
 	for _, s := range lspSyms {
 		sl := s.Range.Start.Line + 1
 		el := s.Range.End.Line + 1
 		sig := s.Name
-		if sl >= 1 && sl <= len(lines) {
+		if openSnap != nil {
+			if sl >= 1 && sl <= openSnap.LineCount() {
+				sig = strings.TrimRight(openSnap.Line(sl-1), "\r")
+			}
+		} else if sl >= 1 && sl <= len(lines) {
 			sig = strings.TrimRight(lines[sl-1], "\r")
 		}
 		kind, tag := mapLSPSymbolKind(s.Kind)
@@ -1131,6 +1167,27 @@ func (e *Engine) DocumentOutline(ctx context.Context, path string) []SymbolEntry
 	return out
 }
 
+func lineSliceAt(src string, offset int) string {
+	if len(src) == 0 || offset < 0 {
+		return ""
+	}
+	if offset > len(src) {
+		offset = len(src)
+	}
+	start := offset
+	for start > 0 && src[start-1] != '\n' {
+		start--
+	}
+	end := offset
+	for end < len(src) && src[end] != '\n' {
+		end++
+	}
+	if end > start && src[end-1] == '\r' {
+		end--
+	}
+	return src[start:end]
+}
+
 func parseGoOutline(src string) []SymbolEntry {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "file.go", src, parser.SkipObjectResolution)
@@ -1138,19 +1195,13 @@ func parseGoOutline(src string) []SymbolEntry {
 		_ = err
 		return nil
 	}
-	lines := strings.Split(src, "\n")
-	lineAt := func(ln int) string {
-		if ln >= 1 && ln <= len(lines) {
-			return strings.TrimRight(lines[ln-1], "\r")
-		}
-		return ""
-	}
 
 	var out []SymbolEntry
 	for _, decl := range file.Decls {
 		switch d := decl.(type) {
 		case *ast.FuncDecl:
-			start := fset.Position(d.Pos()).Line
+			startPos := fset.Position(d.Pos())
+			start := startPos.Line
 			end := fset.Position(d.End()).Line
 			name := d.Name.Name
 			kind, tag := "fn", "F"
@@ -1164,7 +1215,7 @@ func parseGoOutline(src string) []SymbolEntry {
 				Name:      name,
 				Kind:      kind,
 				Tag:       tag,
-				Signature: lineAt(start),
+				Signature: lineSliceAt(src, startPos.Offset),
 				StartLine: start,
 				EndLine:   end,
 			})
@@ -1174,7 +1225,8 @@ func parseGoOutline(src string) []SymbolEntry {
 				if !ok {
 					continue
 				}
-				start := fset.Position(ts.Pos()).Line
+				startPos := fset.Position(ts.Pos())
+				start := startPos.Line
 				end := fset.Position(ts.End()).Line
 				kind, tag := "ty", "T"
 				switch ts.Type.(type) {
@@ -1187,7 +1239,7 @@ func parseGoOutline(src string) []SymbolEntry {
 					Name:      ts.Name.Name,
 					Kind:      kind,
 					Tag:       tag,
-					Signature: lineAt(start),
+					Signature: lineSliceAt(src, startPos.Offset),
 					StartLine: start,
 					EndLine:   end,
 				})
@@ -1249,7 +1301,34 @@ func (e *Engine) PreviewLinesAt(absPath string, line1, before, after int) []Sear
 	if absPath == "" || line1 < 1 {
 		return nil
 	}
-	text := e.readFileTextForSearch(filepath.Clean(absPath))
+	clean := filepath.Clean(absPath)
+	e.mu.RLock()
+	doc, isOpen := e.docs[clean]
+	e.mu.RUnlock()
+	if isOpen && doc != nil && doc.Buffer != nil {
+		if doc.Meta().BinaryFile {
+			return nil
+		}
+		snap := doc.Buffer.Snapshot()
+		total := snap.LineCount()
+		hitIdx := line1 - 1
+		if hitIdx >= total {
+			return nil
+		}
+		start := max(0, hitIdx-before)
+		end := min(total, hitIdx+after+1)
+		out := make([]SearchPreviewLine, 0, end-start)
+		for i := start; i < end; i++ {
+			out = append(out, SearchPreviewLine{
+				Line:  i + 1,
+				Text:  strings.TrimRight(snap.Line(i), "\r"),
+				IsHit: i == hitIdx,
+			})
+		}
+		return out
+	}
+
+	text := e.readFileTextForSearch(clean)
 	if text == "" {
 		return nil
 	}
@@ -1276,7 +1355,7 @@ func (e *Engine) ReferencesAtOffset(ctx context.Context, doc *Document, offset i
 func (e *Engine) ReferencesAtOffsetWithDefs(ctx context.Context, doc *Document, offset int, includeDecl bool, knownDefs []LocationInfo) (*UsageResult, error) {
 	pos := offsetToLSPPos(doc.Buffer, offset)
 	line, col := pos.Line+1, pos.Character+1
-	sym := wordAtOffset(doc.Buffer.String(), offset)
+	sym := wordAtBufferOffset(doc.Buffer, offset)
 
 	var (
 		defCh     chan []LocationInfo
@@ -1346,6 +1425,61 @@ func (e *Engine) ReferencesAtOffsetWithDefs(ctx context.Context, doc *Document, 
 	items = append(items, tests...)
 	items = append(items, decls...)
 	return &UsageResult{Symbol: sym, Items: items}, nil
+}
+
+func wordAtBufferOffset(buf *editor.Buffer, offset int) string {
+	if buf == nil {
+		return ""
+	}
+	snap := buf.Snapshot()
+	n := snap.Len()
+	if n == 0 {
+		return ""
+	}
+	if offset < 0 {
+		offset = 0
+	}
+	if offset > n {
+		offset = n
+	}
+	pos := snap.Pos(offset)
+	if pos.Line < 0 || pos.Line >= snap.LineCount() {
+		return ""
+	}
+	line := snap.Line(pos.Line)
+	if len(line) == 0 {
+		return ""
+	}
+	col := pos.Col
+	if col < 0 {
+		col = 0
+	}
+	if col > len(line) {
+		col = len(line)
+	}
+	isIdent := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+	}
+	if col == len(line) {
+		if !isIdent(line[col-1]) {
+			return ""
+		}
+		col--
+	} else if !isIdent(line[col]) {
+		if col > 0 && isIdent(line[col-1]) {
+			col--
+		} else {
+			return ""
+		}
+	}
+	start, end := col, col
+	for start > 0 && isIdent(line[start-1]) {
+		start--
+	}
+	for end < len(line) && isIdent(line[end]) {
+		end++
+	}
+	return line[start:end]
 }
 
 func wordAtOffset(src string, offset int) string {

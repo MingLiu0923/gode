@@ -9,6 +9,7 @@ import (
 	"io"
 	"os/exec"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -54,14 +55,26 @@ type rpcResult struct {
 	err error
 }
 
+var errInstanceRetired = errors.New("plugin instance has been retired")
+
 // Instance supervises one out-of-process stdio-rpc plugin subprocess.
 type Instance struct {
-	Manifest godeplugin.Manifest
-	Dir      string
-	Source   PluginSource
+	recentRPC    []RPCSample
+	waiters      atomic.Int32
+	exitCategory string
+	debugAttach  bool
+	privateHome  string
+	invalidate   func(*exec.Cmd, godeplugin.Invalidation) bool
+	Manifest     godeplugin.Manifest
+	Dir          string
+	Source       PluginSource
 
-	onNotify       func(pluginID string, n godeplugin.HostNotifyParams)
-	onPersistState func(pluginID string, st godeplugin.HostPersistStateParams)
+	onNotify         func(pluginID string, n godeplugin.HostNotifyParams)
+	onPersistState   func(pluginID string, st godeplugin.HostPersistStateParams)
+	postNotification func(func()) // optional scheduler, set before publication
+	authorizeStart   func() error // set by Manager before publishing the instance
+	pinStart         func() (func(), error)
+	retired          atomic.Bool
 
 	lifecycleMu   sync.Mutex
 	mu            sync.Mutex
@@ -69,9 +82,11 @@ type Instance struct {
 	lastErr       string
 	statusText    string
 	connected     bool
+	capabilities  []string
+	providers     map[string]godeplugin.SurfaceOptions
 	cmd           *exec.Cmd
 	stdin         io.WriteCloser
-	wmu           sync.Mutex
+	writer        chan struct{} // serialize frames, with deadlines for queued calls
 	pending       map[int64]*rpcPending
 	nextID        atomic.Int64
 	stderrLines   []string
@@ -86,6 +101,70 @@ type Instance struct {
 	stoppingClean bool
 }
 
+// retire invalidates outstanding references during a catalog swap. The
+// manager stops the process separately, after releasing its catalog lock.
+func (p *Instance) retire() { p.retired.Store(true) }
+
+// Capabilities returns the exact versions agreed for the current process.
+func (p *Instance) Capabilities() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.retired.Load() || p.state != StateRunning || p.stoppingClean {
+		return nil
+	}
+	return append([]string(nil), p.capabilities...)
+}
+
+func (p *Instance) providerCapabilities(ref ExtensionRef) []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.providerCapabilitiesLocked(ref)
+}
+
+// The process-wide capability union is not proof that this particular
+// provider registered a renderer or even exists. Older peers omit the
+// inventory and continue to validate the binding on surface/open.
+func (p *Instance) providerCapabilitiesLocked(ref ExtensionRef) []string {
+	if p.retired.Load() || p.state != StateRunning || p.stoppingClean {
+		return nil
+	}
+	caps := slices.Clone(p.capabilities)
+	if !slices.Contains(caps, godeplugin.CapabilityProviders) {
+		return caps
+	}
+	provider, ok := p.providers[ref.ID]
+	if !ok || provider.Panel != (ref.Point == "panels") {
+		return nil
+	}
+	return slices.DeleteFunc(caps, func(c string) bool {
+		switch c {
+		case godeplugin.CapabilityNative:
+			return !provider.Native
+		case godeplugin.CapabilityWebView:
+			return !provider.WebView
+		case godeplugin.CapabilityGrid:
+			return !provider.Grid || !provider.Native
+		}
+		return false
+	})
+}
+
+func (p *Instance) checkAccess() error {
+	if p.retired.Load() {
+		return errInstanceRetired
+	}
+	if p.authorizeStart != nil {
+		return p.authorizeStart()
+	}
+	return nil
+}
+
+// The command pointer identifies one process generation. A restart can
+// publish a new generation before a slow reader finishes draining the old one.
+func (p *Instance) activeLocked(cmd *exec.Cmd) bool {
+	return p.cmd == cmd && !p.stoppingClean && !p.retired.Load()
+}
+
 // NewInstance constructs an unstarted Instance for manifest located in dir.
 func NewInstance(m godeplugin.Manifest, dir string, src PluginSource, initFn func() godeplugin.InitParams, onNotify func(string, godeplugin.HostNotifyParams)) *Instance {
 	return &Instance{
@@ -94,6 +173,7 @@ func NewInstance(m godeplugin.Manifest, dir string, src PluginSource, initFn fun
 		Source:       src,
 		state:        StateStopped,
 		pending:      make(map[int64]*rpcPending),
+		writer:       make(chan struct{}, 1),
 		initParamsFn: initFn,
 		onNotify:     onNotify,
 	}
@@ -119,6 +199,9 @@ func (p *Instance) SetTestCommand(cmd string, args, extraEnv []string) {
 func (p *Instance) State() (InstanceState, string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.privateHome != "" && p.lastErr != "" {
+		return p.state, p.exitCategory
+	}
 	return p.state, p.lastErr
 }
 
@@ -150,6 +233,9 @@ func (p *Instance) ResetCircuitBreaker() {
 }
 
 func (p *Instance) appendLog(line string) {
+	if p.privateHome != "" {
+		return
+	} // A developer process can echo a file or secret on stderr.
 	line = strings.TrimRight(line, "\r\n")
 	if line == "" {
 		return
@@ -166,6 +252,9 @@ func (p *Instance) appendLog(line string) {
 
 // EnsureStarted lazily launches the subprocess and runs plugin/initialize if not already running.
 func (p *Instance) EnsureStarted(ctx context.Context) error {
+	if err := p.checkAccess(); err != nil {
+		return err
+	}
 	if p.Manifest.Runtime.Kind != "stdio-rpc" {
 		return nil
 	}
@@ -179,6 +268,9 @@ func (p *Instance) EnsureStarted(ctx context.Context) error {
 	p.lifecycleMu.Lock()
 	defer p.lifecycleMu.Unlock()
 
+	if p.retired.Load() {
+		return errInstanceRetired
+	}
 	p.mu.Lock()
 	if p.state == StateRunning && p.cmd != nil {
 		p.mu.Unlock()
@@ -190,12 +282,16 @@ func (p *Instance) EnsureStarted(ctx context.Context) error {
 		return fmt.Errorf("插件 %s 连续崩溃已熔断，请在设置中查看日志并手动重启: %s", p.Manifest.ID, errMsg)
 	}
 	p.state = StateStarting
+	p.exitCategory = ""
+	p.capabilities = nil
+	p.providers = nil
 	p.lastErr = ""
 	p.stoppingClean = false
 	p.mu.Unlock()
 
 	if err := p.startLocked(ctx); err != nil {
 		p.mu.Lock()
+		p.exitCategory = "initialization-" + outcome(err)
 		if p.state != StateFaulted {
 			p.recordCrashLocked(err.Error())
 		} else {
@@ -226,13 +322,37 @@ func (p *Instance) recordCrashLocked(reason string) {
 	}
 }
 
+// Extensions get the runtime paths and locale needed to launch a local
+// program. Keep arbitrary shell variables, cloud credentials and workspace
+// metadata out of the child. This is hygiene, not a system sandbox.
+func extensionEnvironment(environ []string) []string {
+	env := make([]string, 0, 16)
+	for _, entry := range environ {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		switch strings.ToUpper(key) {
+		case "HOME", "PATH", "TMP", "TEMP", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TZ",
+			"SYSTEMROOT", "WINDIR", "PATHEXT", "COMSPEC", "USERPROFILE", "LOCALAPPDATA", "APPDATA":
+			env = append(env, entry)
+		}
+	}
+	return env
+}
+
 func (p *Instance) startLocked(ctx context.Context) error {
-	var exePath string
-	var args []string
-	if p.overrideCmd != "" {
-		exePath = p.overrideCmd
-		args = append([]string(nil), p.overrideArgs...)
-	} else {
+	if p.pinStart != nil {
+		unpin, err := p.pinStart()
+		if err != nil {
+			return err
+		}
+		defer unpin()
+	}
+	p.mu.Lock()
+	exePath, args, extraEnv := p.overrideCmd, p.overrideArgs, p.extraEnv
+	p.mu.Unlock()
+	if exePath == "" {
 		var err error
 		exePath, err = ResolveEntry(p.Manifest, p.Dir, runtime.GOOS, runtime.GOARCH)
 		if err != nil {
@@ -244,11 +364,18 @@ func (p *Instance) startLocked(ctx context.Context) error {
 	cmd := exec.Command(exePath, args...)
 	cmd.Dir = p.Dir
 	cmd.WaitDelay = 500 * time.Millisecond
-	if len(p.extraEnv) > 0 {
-		cmd.Env = append(cmd.Environ(), p.extraEnv...)
+	if p.privateHome != "" {
+		cmd.Env = developmentEnvironment(cmd.Environ(), p.privateHome, p.debugAttach)
+	} else if p.Manifest.Contributes.HasExtensions() {
+		cmd.Env = append(extensionEnvironment(cmd.Environ()), extraEnv...)
+	} else if len(extraEnv) > 0 {
+		cmd.Env = append(cmd.Environ(), extraEnv...)
 	}
 	configureCmdProcGroup(cmd)
 
+	if p.retired.Load() {
+		return errInstanceRetired
+	}
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
 		return fmt.Errorf("stdin pipe: %w", err)
@@ -294,14 +421,37 @@ func (p *Instance) startLocked(ctx context.Context) error {
 	initCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	var initRes godeplugin.InitResult
-	if err := p.callRaw(initCtx, godeplugin.MethodInitialize, initParams, &initRes); err != nil {
+	if err := p.callRaw(initCtx, godeplugin.MethodInitialize, initParams, &initRes, nil); err != nil {
 		p.abortStartLocked(cmd, stdin, doneCh)
 		return fmt.Errorf("initialize plugin %s: %w", p.Manifest.ID, err)
 	}
 
+	// A missing version is accepted only for legacy v1 functionality.
+	var capabilities []string
+	switch initRes.ProtocolVersion {
+	case 0:
+	case godeplugin.ProtocolVersion:
+		capabilities = godeplugin.NegotiateCapabilities(initParams.HostCapabilities, initRes.Capabilities)
+	default:
+		p.abortStartLocked(cmd, stdin, doneCh)
+		return fmt.Errorf("initialize plugin %s: unsupported protocol version %d", p.Manifest.ID, initRes.ProtocolVersion)
+	}
 	p.mu.Lock()
+	if p.cmd != cmd {
+		p.mu.Unlock()
+		return fmt.Errorf("plugin %s exited during initialization", p.Manifest.ID)
+	}
+	if p.retired.Load() {
+		p.mu.Unlock()
+		p.abortStartLocked(cmd, stdin, doneCh)
+		return errInstanceRetired
+	}
 	p.state = StateRunning
-	p.statusText = initRes.StatusText
+	p.capabilities = capabilities
+	p.providers = initRes.SurfaceProviders
+	if p.privateHome == "" {
+		p.statusText = initRes.StatusText
+	}
 	p.connected = initRes.Connected
 	p.lastErr = ""
 	p.mu.Unlock()
@@ -316,6 +466,68 @@ func (p *Instance) stderrLoop(r io.Reader) {
 	}
 }
 
+func (p *Instance) receiveNotification(cmd *exec.Cmd, method string, params json.RawMessage) {
+	var n *godeplugin.HostNotifyParams
+	var st *godeplugin.HostPersistStateParams
+	switch method {
+	case godeplugin.MethodSurfaceInvalidate:
+		if p.invalidate == nil || len(params) > 4096 {
+			return
+		}
+		var request godeplugin.Invalidation
+		var fields struct{ Revision *uint64 }
+		if json.Unmarshal(params, &fields) == nil && fields.Revision != nil && json.Unmarshal(params, &request) == nil {
+			p.invalidate(cmd, request)
+		}
+		return
+	case godeplugin.MethodHostNotify:
+		if p.onNotify == nil || json.Unmarshal(params, &n) != nil || n == nil {
+			return
+		}
+	case godeplugin.MethodHostPersistState:
+		if p.privateHome != "" || json.Unmarshal(params, &st) != nil || st == nil {
+			return
+		}
+	default:
+		return
+	}
+
+	// A UI queue can outlive the sending process. Check its identity at
+	// delivery too, before changing status or invoking any application code.
+	deliver := func() {
+		p.mu.Lock()
+		if !p.activeLocked(cmd) {
+			p.mu.Unlock()
+			return
+		}
+		if st != nil {
+			if st.StatusText != "" {
+				p.statusText = st.StatusText
+			}
+			if st.Connected != nil {
+				p.connected = *st.Connected
+			}
+		}
+		cb := p.onPersistState
+		p.mu.Unlock()
+		if n != nil {
+			p.onNotify(p.Manifest.ID, *n)
+		} else if cb != nil {
+			cb(p.Manifest.ID, *st)
+		}
+	}
+	if p.postNotification == nil {
+		deliver()
+		return
+	}
+	p.mu.Lock()
+	active := p.activeLocked(cmd)
+	p.mu.Unlock()
+	if active {
+		p.postNotification(deliver)
+	}
+}
+
 func (p *Instance) readLoop(r io.Reader, stdin io.WriteCloser, cmd *exec.Cmd, stderrDone, doneCh chan struct{}) {
 	defer close(doneCh)
 	br := bufio.NewReaderSize(r, 64*1024)
@@ -326,59 +538,53 @@ func (p *Instance) readLoop(r io.Reader, stdin io.WriteCloser, cmd *exec.Cmd, st
 			readErr = err
 			break
 		}
-		var msg godeplugin.RPCMessage
+		// Keep field presence: method:"" is still a method, error:null
+		// cannot accompany a result, and result:null is a valid response.
+		var msg struct {
+			JSONRPC                           string
+			ID, Method, Params, Result, Error json.RawMessage
+		}
 		if err := json.Unmarshal(raw, &msg); err != nil {
 			p.appendLog("host: invalid JSON-RPC message: " + err.Error())
 			continue
 		}
-		// Notification from plugin to host.
-		if len(msg.ID) == 0 && msg.Method != "" {
-			switch msg.Method {
-			case godeplugin.MethodHostNotify:
-				if p.onNotify != nil {
-					var n godeplugin.HostNotifyParams
-					if json.Unmarshal(msg.Params, &n) == nil {
-						p.onNotify(p.Manifest.ID, n)
-					}
-				}
-			case godeplugin.MethodHostPersistState:
-				var st godeplugin.HostPersistStateParams
-				if json.Unmarshal(msg.Params, &st) == nil {
-					p.mu.Lock()
-					if st.StatusText != "" {
-						p.statusText = st.StatusText
-					}
-					if st.Connected != nil {
-						p.connected = *st.Connected
-					}
-					cb := p.onPersistState
-					p.mu.Unlock()
-					if cb != nil {
-						cb(p.Manifest.ID, st)
-					}
-				}
+		if msg.JSONRPC != "2.0" {
+			continue
+		}
+		// Only the host issues requests. Never let an inbound method take
+		// a pending slot, even when it carries a matching request ID.
+		if msg.Method != nil {
+			var method string
+			if msg.ID == nil && msg.Result == nil && msg.Error == nil && json.Unmarshal(msg.Method, &method) == nil {
+				p.receiveNotification(cmd, method, msg.Params)
 			}
 			continue
 		}
-		// Response to a pending request.
+		// A response has exactly one of result (including null) or error.
+		if msg.Params != nil || (msg.Result == nil) == (msg.Error == nil) {
+			continue
+		}
 		id, err := parseRPCID(msg.ID)
 		if err != nil {
 			continue
 		}
+		res := rpcResult{raw: msg.Result}
+		if msg.Error != nil {
+			var rpcErr struct {
+				Code    *int
+				Message *string
+			}
+			if json.Unmarshal(msg.Error, &rpcErr) != nil || rpcErr.Code == nil || rpcErr.Message == nil {
+				continue
+			}
+			res.err = &godeplugin.RPCError{Code: *rpcErr.Code, Message: *rpcErr.Message}
+		}
 		p.mu.Lock()
-		pend, ok := p.pending[id]
-		if ok {
+		if pend := p.pending[id]; p.cmd == cmd && pend != nil {
 			delete(p.pending, id)
+			pend.ch <- res
 		}
 		p.mu.Unlock()
-		if !ok {
-			continue
-		}
-		if msg.Error != nil {
-			pend.ch <- rpcResult{err: msg.Error}
-		} else {
-			pend.ch <- rpcResult{raw: msg.Result}
-		}
 	}
 
 	// If framing broke while process is still alive, terminate it before Wait so we never deadlock.
@@ -396,29 +602,47 @@ func (p *Instance) readLoop(r io.Reader, stdin io.WriteCloser, cmd *exec.Cmd, st
 	waitErr := cmd.Wait()
 
 	p.mu.Lock()
-	clean := p.stoppingClean
-	// Fail all in-flight RPC calls.
+	defer p.mu.Unlock()
+	if p.cmd != cmd {
+		return
+	}
 	errReason := "plugin process exited"
 	if waitErr != nil {
 		errReason = fmt.Sprintf("plugin process exited: %v", waitErr)
 	} else if readErr != nil && !errors.Is(readErr, io.EOF) {
 		errReason = fmt.Sprintf("plugin read error: %v", readErr)
 	}
-	for id, pend := range p.pending {
-		pend.ch <- rpcResult{err: errors.New(errReason)}
-		delete(p.pending, id)
+	p.clearProcessLocked(errors.New(errReason))
+	p.exitCategory = "process-exit"
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		p.exitCategory = "transport-error"
 	}
-	if p.cmd == cmd {
-		p.cmd = nil
-		p.stdin = nil
+	if waitErr != nil {
+		var exit *exec.ExitError
+		if errors.As(waitErr, &exit) {
+			p.exitCategory = fmt.Sprintf("exit %d", exit.ExitCode())
+		}
 	}
-	if clean {
+	if p.stoppingClean {
+		p.exitCategory = "stopped"
 		p.state = StateStopped
 	} else if p.state == StateRunning {
 		// Post-initialize unexpected crash; startup crashes are accounted by EnsureStarted.
 		p.recordCrashLocked(errReason)
 	}
-	p.mu.Unlock()
+}
+
+func (p *Instance) clearProcessLocked(reason error) {
+	for id, pend := range p.pending {
+		pend.ch <- rpcResult{err: reason}
+		delete(p.pending, id)
+	}
+	p.cmd = nil
+	p.providers = nil
+	p.stdin = nil
+	p.capabilities = nil
+	p.toolsLoaded = false
+	p.cachedTools = nil
 }
 
 func (p *Instance) abortStartLocked(cmd *exec.Cmd, stdin io.WriteCloser, doneCh chan struct{}) {
@@ -434,8 +658,7 @@ func (p *Instance) abortStartLocked(cmd *exec.Cmd, stdin io.WriteCloser, doneCh 
 	}
 	p.mu.Lock()
 	if p.cmd == cmd {
-		p.cmd = nil
-		p.stdin = nil
+		p.clearProcessLocked(errors.New("plugin initialization aborted"))
 	}
 	p.mu.Unlock()
 }
@@ -448,13 +671,30 @@ func parseRPCID(raw json.RawMessage) (int64, error) {
 
 // Call invokes a JSON-RPC method on the plugin, lazily starting it first.
 func (p *Instance) Call(ctx context.Context, method string, params any, out any) error {
+	return p.call(ctx, method, params, out, nil)
+}
+
+func (p *Instance) call(ctx context.Context, method string, params any, out any, applyLocked func()) error {
 	if err := p.EnsureStarted(ctx); err != nil {
 		return err
 	}
-	return p.callRaw(ctx, method, params, out)
+	return p.callRaw(ctx, method, params, out, applyLocked)
 }
 
-func (p *Instance) callRaw(ctx context.Context, method string, params any, out any) error {
+// applyLocked commits process-local state under p.mu after decoding a response
+// and verifying that the same process is still in charge.
+func (p *Instance) callRaw(ctx context.Context, method string, params any, out any, applyLocked func()) error {
+	return p.callProcess(ctx, nil, method, params, out, applyLocked)
+}
+
+// A surface belongs to one subprocess. It must never be restarted or rebound
+// by an ordinary RPC, even when the same Instance is used after a crash.
+func (p *Instance) callProcess(ctx context.Context, expected *exec.Cmd, method string, params any, out any, applyLocked func()) (callError error) {
+	started := time.Now()
+	defer func() { p.recordRPC(method, started, callError) }()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, defaultRPCTimeout)
@@ -465,19 +705,16 @@ func (p *Instance) callRaw(ctx context.Context, method string, params any, out a
 	pend := &rpcPending{ch: make(chan rpcResult, 1)}
 
 	p.mu.Lock()
-	stdin := p.stdin
-	if stdin == nil {
-		p.mu.Unlock()
-		return fmt.Errorf("plugin %s is not running", p.Manifest.ID)
-	}
-	p.pending[id] = pend
+	cmd := p.cmd
 	p.mu.Unlock()
+	if expected != nil && cmd != expected {
+		return errInstanceRetired
+	}
 
 	var rawParams json.RawMessage
 	if params != nil {
 		b, err := json.Marshal(params)
 		if err != nil {
-			p.removePending(id)
 			return err
 		}
 		rawParams = b
@@ -489,9 +726,32 @@ func (p *Instance) callRaw(ctx context.Context, method string, params any, out a
 		Params:  rawParams,
 	}
 
-	p.wmu.Lock()
-	writeErr := godeplugin.WriteMessage(stdin, req)
-	p.wmu.Unlock()
+	// Encoding and waiting for the writer can both outlive this process.
+	// Register the call only when it is ready to go to that same process.
+	p.waiters.Add(1)
+	select {
+	case p.writer <- struct{}{}:
+	case <-ctx.Done():
+		p.waiters.Add(-1)
+		return ctx.Err()
+	}
+	p.waiters.Add(-1)
+	if err := ctx.Err(); err != nil {
+		<-p.writer
+		return err
+	}
+	p.mu.Lock()
+	shutdown := p.stoppingClean && method == godeplugin.MethodShutdown
+	stdin := p.stdin
+	if stdin == nil || p.cmd != cmd || (!shutdown && (p.stoppingClean || p.retired.Load())) {
+		p.mu.Unlock()
+		<-p.writer
+		return fmt.Errorf("plugin %s is not running", p.Manifest.ID)
+	}
+	p.pending[id] = pend
+	p.mu.Unlock()
+	writeErr := p.writeFrame(ctx, cmd, stdin, req)
+	<-p.writer
 	if writeErr != nil {
 		p.removePending(id)
 		return fmt.Errorf("write rpc %s to %s: %w", method, p.Manifest.ID, writeErr)
@@ -500,18 +760,79 @@ func (p *Instance) callRaw(ctx context.Context, method string, params any, out a
 	select {
 	case <-ctx.Done():
 		p.removePending(id)
+		if expected != nil {
+			go p.cancelSurfaceCall(cmd, id)
+		}
 		return fmt.Errorf("plugin %s rpc %s: %w", p.Manifest.ID, method, ctx.Err())
 	case res := <-pend.ch:
 		if res.err != nil {
 			return res.err
+		}
+		if expected != nil {
+			if err := validateEditorReply(method, res.raw); err != nil {
+				return err
+			}
 		}
 		if out != nil && len(res.raw) > 0 && string(res.raw) != "null" {
 			if err := json.Unmarshal(res.raw, out); err != nil {
 				return fmt.Errorf("decode rpc %s response: %w", method, err)
 			}
 		}
+		if !shutdown {
+			p.mu.Lock()
+			defer p.mu.Unlock()
+			if !p.activeLocked(cmd) {
+				return fmt.Errorf("plugin %s rpc %s: process is no longer active", p.Manifest.ID, method)
+			}
+			if applyLocked != nil {
+				applyLocked()
+			}
+		}
 		return nil
 	}
+}
+
+// A hung child may stop reading in the middle of a frame. The stream cannot
+// be reused in that case. Bound the write itself as well as the reply wait.
+func (p *Instance) writeFrame(ctx context.Context, cmd *exec.Cmd, stdin io.Writer, msg godeplugin.RPCMessage) error {
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		// A canceled tab must not take down other documents just because
+		// one small frame was in the middle of being encoded or written.
+		select {
+		case <-done:
+			return
+		case <-time.After(250 * time.Millisecond):
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if cmd != nil && cmd.Process != nil && p.cmd == cmd {
+			killCmdProcGroup(cmd)
+		}
+	})
+	err := godeplugin.WriteMessage(stdin, msg)
+	close(done)
+	stop()
+	return err
+}
+
+func (p *Instance) cancelSurfaceCall(cmd *exec.Cmd, id int64) {
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownGraceTimeout)
+	defer cancel()
+	select {
+	case p.writer <- struct{}{}:
+		defer func() { <-p.writer }()
+	case <-ctx.Done():
+		return
+	}
+	p.mu.Lock()
+	stdin, active := p.stdin, p.activeLocked(cmd)
+	p.mu.Unlock()
+	if !active || stdin == nil {
+		return
+	}
+	params, _ := json.Marshal(map[string]int64{"id": id})
+	_ = p.writeFrame(ctx, cmd, stdin, godeplugin.RPCMessage{JSONRPC: "2.0", Method: godeplugin.MethodCancelRequest, Params: params})
 }
 
 func (p *Instance) removePending(id int64) {
@@ -540,7 +861,9 @@ func (p *Instance) Stop() error {
 
 	// Best-effort plugin/shutdown RPC.
 	shutCtx, cancel := context.WithTimeout(context.Background(), shutdownGraceTimeout)
-	_ = p.callRaw(shutCtx, godeplugin.MethodShutdown, nil, nil)
+	if err := p.callRaw(shutCtx, godeplugin.MethodShutdown, nil, nil, nil); errors.Is(err, context.DeadlineExceeded) {
+		killCmdProcGroup(cmd)
+	}
 	cancel()
 
 	if stdin != nil {
@@ -564,8 +887,7 @@ func (p *Instance) Stop() error {
 	p.mu.Lock()
 	if p.cmd == cmd {
 		p.state = StateStopped
-		p.cmd = nil
-		p.stdin = nil
+		p.clearProcessLocked(errors.New("plugin stopped"))
 	}
 	p.mu.Unlock()
 	return nil
@@ -573,6 +895,9 @@ func (p *Instance) Stop() error {
 
 // PushConfig sends updated config + secrets if the plugin is already running.
 func (p *Instance) PushConfig(ctx context.Context, cfg, sec map[string]string) error {
+	if err := p.checkAccess(); err != nil {
+		return err
+	}
 	p.mu.Lock()
 	running := p.state == StateRunning
 	p.mu.Unlock()
@@ -582,33 +907,29 @@ func (p *Instance) PushConfig(ctx context.Context, cfg, sec map[string]string) e
 	return p.callRaw(ctx, godeplugin.MethodConfigChanged, godeplugin.ConfigChangedParams{
 		Config:  cfg,
 		Secrets: sec,
-	}, nil)
+	}, nil, nil)
 }
 
 // TestConnection invokes plugin/testConnection.
 func (p *Instance) TestConnection(ctx context.Context) (godeplugin.TestConnectionResult, error) {
 	var res godeplugin.TestConnectionResult
-	err := p.Call(ctx, godeplugin.MethodTestConn, nil, &res)
-	if err == nil {
-		p.mu.Lock()
+	err := p.call(ctx, godeplugin.MethodTestConn, nil, &res, func() {
 		p.connected = res.OK
 		if res.Account != "" {
 			p.statusText = res.Account
 		}
-		p.mu.Unlock()
-	}
+	})
 	return res, err
 }
 
 // QueryView invokes view/query.
 func (p *Instance) QueryView(ctx context.Context, params godeplugin.ViewQueryParams) (godeplugin.ViewQueryResult, error) {
 	var res godeplugin.ViewQueryResult
-	err := p.Call(ctx, godeplugin.MethodViewQuery, params, &res)
-	if err == nil && res.StatusText != "" {
-		p.mu.Lock()
-		p.statusText = res.StatusText
-		p.mu.Unlock()
-	}
+	err := p.call(ctx, godeplugin.MethodViewQuery, params, &res, func() {
+		if res.StatusText != "" {
+			p.statusText = res.StatusText
+		}
+	})
 	return res, err
 }
 
@@ -633,24 +954,35 @@ func (p *Instance) ExecuteAction(ctx context.Context, params godeplugin.ActionEx
 	return res, err
 }
 
+func cloneMCPTools(tools []godeplugin.MCPToolDef) []godeplugin.MCPToolDef {
+	out := slices.Clone(tools)
+	for i := range out {
+		out[i].InputSchema = slices.Clone(out[i].InputSchema)
+	}
+	return out
+}
+
 // ListMCPTools invokes mcp/listTools and caches the tool declarations per process lifecycle.
 func (p *Instance) ListMCPTools(ctx context.Context) ([]godeplugin.MCPToolDef, error) {
+	if err := p.EnsureStarted(ctx); err != nil {
+		return nil, err
+	}
 	p.mu.Lock()
 	if p.toolsLoaded && p.state == StateRunning {
-		out := append([]godeplugin.MCPToolDef(nil), p.cachedTools...)
+		out := cloneMCPTools(p.cachedTools)
 		p.mu.Unlock()
 		return out, nil
 	}
 	p.mu.Unlock()
 
 	var res godeplugin.MCPListToolsResult
-	if err := p.Call(ctx, godeplugin.MethodMCPListTools, nil, &res); err != nil {
+	err := p.callRaw(ctx, godeplugin.MethodMCPListTools, nil, &res, func() {
+		p.cachedTools = cloneMCPTools(res.Tools)
+		p.toolsLoaded = true
+	})
+	if err != nil {
 		return nil, err
 	}
-	p.mu.Lock()
-	p.cachedTools = append([]godeplugin.MCPToolDef(nil), res.Tools...)
-	p.toolsLoaded = true
-	p.mu.Unlock()
 	return res.Tools, nil
 }
 

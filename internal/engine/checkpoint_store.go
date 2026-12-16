@@ -58,16 +58,19 @@ func (l CheckpointStoreLimits) normalized() CheckpointStoreLimits {
 }
 
 type persistedFileSnapshot struct {
-	AbsPath       string    `json:"abs_path"`
-	RelPath       string    `json:"rel_path,omitempty"`
-	ExistedOnDisk bool      `json:"existed_on_disk,omitempty"`
-	HadOpenBuffer bool      `json:"had_open_buffer,omitempty"`
-	WasModified   bool      `json:"was_modified,omitempty"`
-	HasDiskBefore bool      `json:"has_disk_before,omitempty"`
-	PreBlob       string    `json:"pre_blob,omitempty"`
-	DiskBlob      string    `json:"disk_blob,omitempty"`
-	SavedHash     string    `json:"saved_hash,omitempty"`
-	CapturedAt    time.Time `json:"captured_at"`
+	// Baselines store the current owners. A checkpoint stores the owners
+	// that would remain pending if that turn were rolled back.
+	ReviewSessions []string  `json:"review_sessions,omitempty"`
+	AbsPath        string    `json:"abs_path"`
+	RelPath        string    `json:"rel_path,omitempty"`
+	ExistedOnDisk  bool      `json:"existed_on_disk,omitempty"`
+	HadOpenBuffer  bool      `json:"had_open_buffer,omitempty"`
+	WasModified    bool      `json:"was_modified,omitempty"`
+	HasDiskBefore  bool      `json:"has_disk_before,omitempty"`
+	PreBlob        string    `json:"pre_blob,omitempty"`
+	DiskBlob       string    `json:"disk_blob,omitempty"`
+	SavedHash      string    `json:"saved_hash,omitempty"`
+	CapturedAt     time.Time `json:"captured_at"`
 }
 
 type persistedCheckpoint struct {
@@ -276,8 +279,8 @@ func (e *Engine) buildPersistedCheckpointState(limits CheckpointStoreLimits, now
 	// Snapshot references under read lock, copying immutable values cleanly.
 	e.mu.RLock()
 	editedPaths := make([]string, 0, len(e.aiEdited))
-	for p, ok := range e.aiEdited {
-		if ok {
+	for p, state := range e.aiEdited {
+		if state != nil {
 			editedPaths = append(editedPaths, filepath.Clean(p))
 		}
 	}
@@ -286,7 +289,9 @@ func (e *Engine) buildPersistedCheckpointState(limits CheckpointStoreLimits, now
 	baselines := make(map[string]FileSnapshot, len(editedPaths))
 	for _, p := range editedPaths {
 		if snap := e.aiBaselines[p]; snap != nil {
-			baselines[p] = *snap
+			baseline := *snap
+			baseline.priorSessions = e.aiEdited[p].sessions
+			baselines[p] = baseline
 		}
 	}
 
@@ -370,16 +375,17 @@ func (e *Engine) buildPersistedCheckpointState(limits CheckpointStoreLimits, now
 			savedHex = hex.EncodeToString(snap.savedHash[:])
 		}
 		return &persistedFileSnapshot{
-			AbsPath:       filepath.Clean(snap.AbsPath),
-			RelPath:       snap.RelPath,
-			ExistedOnDisk: snap.ExistedOnDisk,
-			HadOpenBuffer: snap.HadOpenBuffer,
-			WasModified:   snap.WasModified,
-			HasDiskBefore: hasDiskBefore,
-			PreBlob:       preKey,
-			DiskBlob:      diskKey,
-			SavedHash:     savedHex,
-			CapturedAt:    snap.CapturedAt,
+			ReviewSessions: snap.priorSessions,
+			AbsPath:        filepath.Clean(snap.AbsPath),
+			RelPath:        snap.RelPath,
+			ExistedOnDisk:  snap.ExistedOnDisk,
+			HadOpenBuffer:  snap.HadOpenBuffer,
+			WasModified:    snap.WasModified,
+			HasDiskBefore:  hasDiskBefore,
+			PreBlob:        preKey,
+			DiskBlob:       diskKey,
+			SavedHash:      savedHex,
+			CapturedAt:     snap.CapturedAt,
 		}, preDelta + diskDelta, true
 	}
 
@@ -558,7 +564,7 @@ func (e *Engine) loadCheckpointStateFrom(path string, limits CheckpointStoreLimi
 	}
 
 	// Reconcile pending review baselines against current open buffers or disk.
-	restoredEdited := make(map[string]bool)
+	restoredEdited := make(map[string]*agentReview)
 	restoredBaselines := make(map[string]*FileSnapshot)
 
 	e.mu.RLock()
@@ -590,7 +596,7 @@ func (e *Engine) loadCheckpointStateFrom(path string, limits CheckpointStoreLimi
 			// Existing file: drop stale review if content already equals pre-AI baseline.
 			var curText string
 			var haveCur bool
-			if doc != nil && !doc.BinaryFile {
+			if doc != nil && !doc.Meta().BinaryFile {
 				curText = doc.Buffer.String()
 				haveCur = true
 			} else if diskBytes, err := os.ReadFile(clean); err == nil {
@@ -601,7 +607,7 @@ func (e *Engine) loadCheckpointStateFrom(path string, limits CheckpointStoreLimi
 				continue
 			}
 		}
-		restoredEdited[clean] = true
+		restoredEdited[clean] = &agentReview{sessions: ps.ReviewSessions}
 		restoredBaselines[clean] = snap
 	}
 
@@ -621,8 +627,11 @@ func (e *Engine) loadCheckpointStateFrom(path string, limits CheckpointStoreLimi
 				continue
 			}
 			clean := filepath.Clean(rawP)
-			if base := restoredBaselines[clean]; base != nil && base.PreContent != snap.PreContent {
-				snap.priorReview = base
+			if base := restoredBaselines[clean]; base != nil && base.CapturedAt.Before(snap.CapturedAt) {
+				if len(pfs.ReviewSessions) > 0 || base.PreContent != snap.PreContent {
+					snap.priorReview = base
+					snap.priorSessions = pfs.ReviewSessions
+				}
 			}
 			files[clean] = snap
 		}
@@ -639,15 +648,43 @@ func (e *Engine) loadCheckpointStateFrom(path string, limits CheckpointStoreLimi
 		})
 	}
 
+	// Old stores did not record owners. Match a baseline to the original
+	// snapshot by capture time, then account for later conversations. Never
+	// guess an owner from the active tab or an unrelated historical edit.
+	for path, review := range restoredEdited {
+		if len(review.sessions) > 0 {
+			continue
+		}
+		var owners *agentReview
+		base := restoredBaselines[path]
+		for _, cp := range restoredCPs {
+			snap := cp.Files[path]
+			if snap == nil || snap.CapturedAt.Before(base.CapturedAt) {
+				continue
+			}
+			if owners == nil && (base.CapturedAt.IsZero() || !snap.CapturedAt.Equal(base.CapturedAt)) {
+				continue
+			}
+			if owners != nil && snap.priorReview != nil {
+				snap.priorSessions = owners.sessions
+			}
+			owners = owners.withSession(cp.SessionID)
+		}
+		if owners == nil {
+			owners = owners.withSession("")
+		}
+		restoredEdited[path] = owners
+	}
+
 	e.mu.Lock()
 	if e.aiEdited == nil {
-		e.aiEdited = make(map[string]bool)
+		e.aiEdited = make(map[string]*agentReview)
 	}
 	if e.aiBaselines == nil {
 		e.aiBaselines = make(map[string]*FileSnapshot)
 	}
 	for clean, snap := range restoredBaselines {
-		if !e.aiEdited[clean] {
+		if e.aiEdited[clean] == nil {
 			e.aiEdited[clean] = restoredEdited[clean]
 		}
 		if e.aiBaselines[clean] == nil {

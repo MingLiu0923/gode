@@ -50,17 +50,19 @@ func (a *App) pickAIAttachments() {
 		return
 	}
 	open := a.ai.fileDialog
+	win := a.windowSnapshot()
 	if open == nil {
-		if a.win == nil {
+		if win == nil {
 			return
 		}
 		open = mygo.Dialog.Open
 	}
 	opts := mygo.OpenDialogOptions{
-		Parent: a.win, Multiple: true,
+		Parent: win, Multiple: true,
 		Title:       a.tr("选择图片或文件", "Attach images or files"),
 		ButtonLabel: a.tr("添加", "Attach"),
 	}
+	eng := a.eng
 	ctx, cancel := context.WithCancel(context.Background())
 	pick := &attachmentPick{session: a.ai.activeID, cancel: cancel}
 	a.ai.filePick = pick
@@ -93,13 +95,13 @@ func (a *App) pickAIAttachments() {
 				return
 			}
 			a.ai.filePick = nil
-			if a.ai.activeID != pick.session || !a.ai.show {
+			if a.eng != eng || a.ai.activeID != pick.session || !a.ai.show {
 				return
 			}
 			for _, att := range selected {
-				if att.Kind == "file" {
-					if _, _, ok := a.eng.RootForAbsPath(att.Path); ok {
-						att.Label = a.eng.VirtualRelPath(att.Path)
+				if att.Kind == "file" && eng != nil {
+					if _, _, ok := eng.RootForAbsPath(att.Path); ok {
+						att.Label = eng.VirtualRelPath(att.Path)
 					}
 				}
 				a.addAIAttachment(att)

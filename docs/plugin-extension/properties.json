@@ -1,0 +1,27 @@
+{
+  "id": "example.properties",
+  "name": "Properties Inspector",
+  "version": "0.1.0",
+  "engines": { "protocol": 1 },
+  "runtime": { "kind": "stdio-rpc", "entry": { "any": "bin/properties" } },
+  "permissions": ["document:read", "document:write"],
+  "contributes": {
+    "editors": [{
+      "id": "properties",
+      "title": "配置编辑器",
+      "extensions": [".properties"],
+      "source": "text",
+      "access": "edit",
+      "renderers": [{ "kind": "native" }]
+    }],
+    "panels": [{
+      "id": "help",
+      "title": "配置参考",
+      "location": "sidebar",
+      "renderers": [{ "kind": "native" }]
+    }],
+    "commands": [{ "id": "properties.reference", "title": "显示配置参考" }],
+    "menus": [{ "location": "editor.title", "target": "properties", "command": "properties.reference" }],
+    "subscriptions": [{ "topic": "document.saved", "scope": "session" }]
+  }
+}

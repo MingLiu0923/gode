@@ -65,7 +65,7 @@ func (a *App) checkForUpdatesAsync(manual bool) {
 		repoDir = a.eng.RootDir()
 	}
 
-	go func() {
+	run := func(publish func(func())) {
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 		defer cancel()
 		check := buildinfo.CheckForUpdates
@@ -73,7 +73,7 @@ func (a *App) checkForUpdatesAsync(manual bool) {
 			check = buildinfo.CheckForUpdatesOnStartup
 		}
 		res, err := check(ctx, curVer, repoDir)
-		apply := func() {
+		publish(func() {
 			a.updateChecking = false
 			a.updateChecked = err == nil
 			if err != nil {
@@ -90,13 +90,13 @@ func (a *App) checkForUpdatesAsync(manual bool) {
 			} else if manual {
 				a.statusMsg = fmt.Sprintf("当前已是最新版本 (%s)", res.Current)
 			}
-		}
-		if a.win != nil {
-			a.win.Update(apply)
-		} else {
-			apply()
-		}
-	}()
+		})
+	}
+	if a.isHeadless() {
+		run(func(fn func()) { fn() })
+		return
+	}
+	go run(a.postUI)
 }
 
 // startSelfUpdateAsync downloads the platform release archive, verifies its SHA256
@@ -111,7 +111,7 @@ func (a *App) startSelfUpdateAsync() {
 	a.updateDLText = "正在连接 GitHub Releases..."
 	res := a.updateResult
 
-	go func() {
+	run := func(publish func(func())) {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 		defer cancel()
 		needsRelaunch, err := buildinfo.DownloadAndApplyUpdate(ctx, res, func(done, total int64) {
@@ -129,17 +129,12 @@ func (a *App) startSelfUpdateAsync() {
 					int(pct*100),
 				)
 			}
-			applyProg := func() {
+			publish(func() {
 				a.updateDLProgress = pct
 				a.updateDLText = label
-			}
-			if a.win != nil {
-				a.win.Update(applyProg)
-			} else {
-				applyProg()
-			}
+			})
 		})
-		finish := func() {
+		publish(func() {
 			a.updateDownloading = false
 			if err != nil {
 				a.updateActionErr = err.Error()
@@ -171,13 +166,13 @@ func (a *App) startSelfUpdateAsync() {
 				a.updateDLText = fmt.Sprintf("已启动 %s 安装程序", res.Latest)
 				a.statusMsg = a.updateDLText
 			}
-		}
-		if a.win != nil {
-			a.win.Update(finish)
-		} else {
-			finish()
-		}
-	}()
+		})
+	}
+	if a.isHeadless() {
+		run(func(fn func()) { fn() })
+		return
+	}
+	go run(a.postUI)
 }
 
 func stopRelaunchWatchdog() {
@@ -208,6 +203,9 @@ func cancelPendingRelaunchUI() {
 // post-exit updater/relaunch helper, and triggers a graceful application quit
 // off the current UI render frame so AppKit/MyGo never deadlocks on restart.
 func (a *App) relaunchAfterUpdate() {
+	if a.winClosed.Load() {
+		return
+	}
 	if !relaunchStarted.CompareAndSwap(false, true) {
 		return
 	}
@@ -226,9 +224,7 @@ func (a *App) relaunchAfterUpdate() {
 		})
 	}
 
-	a.winMu.RLock()
-	hasWin := a.win != nil
-	a.winMu.RUnlock()
+	hasWin := a.windowSnapshot() != nil
 
 	doRelaunch := func() {
 		// Freeze open_windows.json with every open window before quitting.
@@ -281,8 +277,10 @@ func (a *App) relaunchAfterUpdate() {
 
 	if hasWin {
 		a.postUI(doRelaunch)
-	} else {
+	} else if a.isHeadless() {
 		doRelaunch()
+	} else {
+		cancelPendingRelaunchUI()
 	}
 }
 

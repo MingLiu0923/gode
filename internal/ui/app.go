@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -29,6 +30,7 @@ import (
 	"gode/internal/keymap"
 	"gode/internal/lsp"
 	"gode/internal/mcpserver"
+	"gode/internal/plugins"
 	"gode/internal/theme"
 )
 
@@ -45,6 +47,9 @@ const (
 )
 
 type editorTab struct {
+	surface                *fileEditor
+	editorChosen           bool
+	editorRecovery         *engine.EditorRecovery
 	doc                    *engine.Document
 	editor                 *editor.State
 	diff                   *editor.DiffState
@@ -52,6 +57,20 @@ type editorTab struct {
 	outline                []engine.SymbolEntry
 	outlineVersion         uint64
 	outlineLoaded          bool
+	outlineLoading         bool
+	outlineSeq             uint64
+	outlinePendingVer      uint64
+	appliedInlays          []editor.Inlay
+	appliedInlaysInit      bool
+	appliedDiags           []editor.Diagnostic
+	appliedDiagsVer        uint64
+	appliedDiagsInit       bool
+	editorCfg              engine.EditorConfig
+	editorCfgGen           uint64
+	editorCfgLoaded        bool
+	supportsCodeLensVer    uint64
+	supportsCodeLensVal    bool
+	supportsCodeLensInit   bool
 	headLoaded             bool
 	compOpen               bool
 	compSeenThisTick       bool
@@ -163,11 +182,18 @@ type App struct {
 	onWindowClosed      func()
 	onInstallCLI        func() (string, error)
 
-	cfgPath              string
-	cfg                  config.Settings
-	bindings             []keymap.Binding
-	editorBindingsSig    string
-	cachedEditorBindings []editor.Binding
+	cfgPath                 string
+	cfg                     config.Settings
+	bindings                []keymap.Binding
+	editorBindingsGen       uint64
+	editorBindingsCachedGen uint64
+	editorBindingsSig       string
+	cachedEditorBindings    []editor.Binding
+	editorConfigGen         uint64
+	splitAppliedDiags       []editor.Diagnostic
+	splitAppliedDiagsVer    uint64
+	splitAppliedDiagsAbs    string
+	splitAppliedDiagsInit   bool
 
 	win                    *mygo.Window
 	initialWindowSize      mygo.Size
@@ -218,6 +244,7 @@ type App struct {
 	sidebarWidth    float32
 	draggingSidebar bool
 	outlineOpen     bool
+	outlineScroll   ui.ScrollState
 	showBottom      bool
 	panelMax        bool
 	bottomHeight    float32
@@ -244,6 +271,11 @@ type App struct {
 	symbolPickerOpen       bool
 	symbolPickerQuery      string
 	symbolPickerIdx        int
+	symbolPickerScroll     ui.ScrollState
+	symbolPickerCacheAbs   string
+	symbolPickerCacheVer   uint64
+	symbolPickerCacheQuery string
+	symbolPickerCacheItems []engine.SymbolEntry
 	findBarOpen            bool
 	findReplaceOpen        bool
 	findQuery              string
@@ -789,7 +821,10 @@ type App struct {
 	ideaMergeFocusIdx  int
 
 	syncMu                sync.Mutex
+	engMu                 sync.RWMutex
 	winMu                 sync.RWMutex
+	winClosed             atomic.Bool
+	hasLiveWindow         atomic.Bool
 	testPostUIHook        func(func())
 	startupUpdateTimer    *time.Timer
 	syncTimers            map[string]*time.Timer
@@ -925,6 +960,7 @@ func newAppWithOptions(eng *engine.Engine, mcpLabel, cfgPath string, asyncInit, 
 
 func (a *App) restoreSession(sess *config.WorkspaceSession) bool {
 	a.restorePluginNavigation(sess)
+	a.restoreEditorDefaults(sess)
 	if sess == nil {
 		return false
 	}
@@ -952,6 +988,9 @@ func (a *App) restoreSession(sess *config.WorkspaceSession) bool {
 				restoredExtra = true
 			}
 		}
+	}
+	if restoredExtra {
+		a.syncPluginConfigSnapshot()
 	}
 	if a.eng.IsMultiRoot() {
 		for _, r := range a.eng.WorkspaceRoots() {
@@ -1086,6 +1125,7 @@ func (a *App) saveSession() {
 	showAI := a.ai.show
 	dbgWatches, _ := a.eng.DebugWatches(context.Background())
 	sess := config.WorkspaceSession{
+		EditorDefaults:        a.plugins.editorDefaults,
 		ExtraRoots:            a.eng.ExtraRootDirs(),
 		PinnedGitRoot:         a.pinnedGitRoot,
 		Cursors:               make(map[string]config.CursorPos, len(a.openOrder)),
@@ -1123,7 +1163,7 @@ func (a *App) saveSession() {
 			if abs == a.activeAbs {
 				sess.ActiveFile = rel
 			}
-			if a.cfg.HotExit && tab.doc.Buffer.Modified() && !tab.doc.LargeFile && !tab.doc.BinaryFile {
+			if a.cfg.HotExit && tab.doc.Buffer.Modified() && !tab.doc.Meta().LargeFile && !tab.doc.Meta().BinaryFile {
 				sess.UnsavedBuffers[rel] = tab.doc.Buffer.String()
 			}
 		}
@@ -1175,15 +1215,18 @@ func (a *App) onEngineChanged() {
 func (a *App) bindEngineHooks(eng *engine.Engine) {
 	eng.SetHooks(
 		func() {
-			if a.win != nil {
-				a.win.Update(a.onEngineChanged)
-			}
+			a.postUI(func() {
+				if a.eng != eng {
+					return
+				}
+				a.onEngineChanged()
+			})
 		},
 		func(absPath string, line, col int) {
-			if a.win == nil {
-				return
-			}
-			a.win.Update(func() {
+			a.postUI(func() {
+				if a.eng != eng {
+					return
+				}
 				if a.cfg.FollowAgent {
 					a.navigateTo(absPath, line, col)
 				}
@@ -1191,10 +1234,17 @@ func (a *App) bindEngineHooks(eng *engine.Engine) {
 		},
 	)
 	eng.SetWorkspaceChangeHook(func(ch engine.WorkspaceChange) {
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
+		a.postUI(func() {
+			if a.eng != eng {
+				return
+			}
+			a.editorConfigGen++
+			if ch.TreeChanged || ch.GitChanged {
+				a.checkFileEditors()
+				if a.plugins.mgr != nil {
+					a.plugins.mgr.NotifyFilesChanged()
+				}
+			}
 			if ch.TreeChanged {
 				a.requestFilesRefresh()
 			}
@@ -1213,6 +1263,7 @@ func (a *App) bindEngineHooks(eng *engine.Engine) {
 
 // RunOptions configures optional initial target file/line and workspace lifecycle hooks.
 type RunOptions struct {
+	PluginDevelopment        *plugins.DevelopmentLaunch
 	OnOpenDocument           func(path string)
 	InitialFile              string
 	InitialLine              int
@@ -1242,7 +1293,16 @@ func Run(eng *engine.Engine, mcpLabel string, onSwitch ...func(*engine.Engine)) 
 // RunWithOptions launches the MyGo desktop application with full startup options.
 func RunWithOptions(eng *engine.Engine, mcpLabel string, opts RunOptions) error {
 	windowSessionDisabled.Store(opts.SkipWindowSessionPersist)
-	mygo.App.OnBeforeQuit(func(_ *mygo.QuitEvent) {
+	mygo.App.OnBeforeQuit(func(event *mygo.QuitEvent) {
+		if !event.SessionEnding {
+			for _, app := range snapshotWindowApps() {
+				if app.preventFileEditorExit() {
+					event.PreventDefault()
+					clearAppQuitting()
+					return
+				}
+			}
+		}
 		MarkAppQuitting()
 	})
 	mygo.App.OnWillQuit(func(_ *mygo.QuitEvent) {
@@ -1334,7 +1394,10 @@ const filesRefreshDebounce = 120 * time.Millisecond
 // a large repo takes 100ms+, so running it synchronously on every engine change froze the
 // UI on each breakpoint toggle or debugger event. Without a window (tests) it is synchronous.
 func (a *App) requestFilesRefresh() {
-	if a.win == nil || a.eng == nil {
+	if a.eng == nil || a.winClosed.Load() {
+		return
+	}
+	if a.isHeadless() {
 		a.refreshFiles()
 		return
 	}
@@ -1346,15 +1409,22 @@ func (a *App) requestFilesRefresh() {
 	}
 	a.filesRefreshRunning = true
 	a.filesRefreshMu.Unlock()
-	go a.runFilesRefresh(a.eng, a.win)
+	go a.runFilesRefresh(a.eng)
 }
 
-func (a *App) runFilesRefresh(eng *engine.Engine, win *mygo.Window) {
+func (a *App) runFilesRefresh(eng *engine.Engine) {
 	for {
 		time.Sleep(filesRefreshDebounce)
+		if a.winClosed.Load() {
+			a.filesRefreshMu.Lock()
+			a.filesRefreshRunning = false
+			a.filesRefreshPending = false
+			a.filesRefreshMu.Unlock()
+			return
+		}
 		files, err := eng.ListFiles(context.Background(), "")
 		dirs := eng.ListWorkspaceDirs()
-		win.Update(func() {
+		a.postUI(func() {
 			if a.eng != eng {
 				return // workspace switched while walking
 			}
@@ -1594,6 +1664,7 @@ func (a *App) openFileTab(path string) {
 		a.openOrder = append(a.openOrder, tab.doc.AbsPath)
 	}
 	a.recordTabVisit(tab.doc.AbsPath)
+	a.maybeOpenFileEditor(tab)
 	if a.cfg.AutoFollowTree {
 		a.revealFileInTree(tab.doc.RelPath)
 	} else {
@@ -1625,6 +1696,7 @@ func (a *App) openFilePreview(path string) {
 	if slices.Contains(a.openOrder, abs) {
 		if a.provisionalAbs == abs && a.activeAbs == abs {
 			a.provisionalAbs = ""
+			a.maybeOpenFileEditor(tab)
 		}
 		a.activeAbs = abs
 		a.recordTabVisit(abs)
@@ -1634,7 +1706,7 @@ func (a *App) openFilePreview(path string) {
 	// replaced document in Engine/LSP so single-clicking files never leaks gopls buffers.
 	if a.provisionalAbs != "" {
 		oldProv := a.provisionalAbs
-		if prev, ok := a.tabs[oldProv]; ok && !prev.doc.Buffer.Modified() {
+		if prev, ok := a.tabs[oldProv]; ok && prev.surface == nil && !prev.modified() {
 			if idx := slices.Index(a.openOrder, oldProv); idx >= 0 {
 				a.openOrder[idx] = abs
 				if oldProv != abs && oldProv != a.splitAbs && !slices.Contains(a.splitOpenOrder, oldProv) {
@@ -1682,6 +1754,11 @@ func (a *App) openInSplit(path string) {
 		a.splitOpenOrder = append(a.splitOpenOrder, tab.doc.AbsPath)
 	}
 	a.splitOpen = true
+	if a.provisionalAbs == tab.doc.AbsPath {
+		a.provisionalAbs = ""
+	}
+	a.maybeOpenFileEditor(tab)
+	a.ensureSplitFileEditor(tab)
 	a.activeDiffKey = ""
 	a.plugins.activeTabKey = ""
 	a.pr.activeTabKey = ""
@@ -1723,6 +1800,13 @@ func (a *App) closeTab(absPath string) {
 			a.syncEditingTarget()
 		}
 	}()
+	if t := a.tabs[absPath]; t != nil && t.surface != nil {
+		if t.modified() || t.surface.busy && t.surface.session != nil {
+			a.requestCloseTab(absPath)
+			return
+		}
+		a.releaseFileEditor(t, "clean")
+	}
 	if a.provisionalAbs == absPath {
 		a.provisionalAbs = ""
 	}
@@ -1791,9 +1875,14 @@ func (a *App) openFileTabDeferredLSP(path string) {
 	a.pr.activeTabKey = ""
 	a.activeAbs = tab.doc.AbsPath
 	a.recordTabVisit(tab.doc.AbsPath)
+	a.maybeOpenFileEditor(tab)
 }
 
 func (a *App) ensureTabWithMode(path string, deferLSP bool) (*editorTab, error) {
+	if !deferLSP && a.plugins.mgr != nil && (len(a.cfg.Plugins.EditorDefaults) > 0 || len(a.plugins.editorDefaults) > 0) {
+		choice, _ := a.resolveEditor(path, "")
+		deferLSP = choice.Value.Source == "bytes"
+	}
 	var (
 		doc *engine.Document
 		err error
@@ -1938,15 +2027,19 @@ func (a *App) bindEditorCallbacksForState(tab *editorTab, st *editor.State) {
 	}
 
 	st.OnCompletion = func(r editor.CompletionRequest) {
+		eng := a.eng
+		if eng == nil {
+			return
+		}
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			items, err := a.eng.Complete(ctx, doc, r.Offset)
-			if err != nil || len(items) == 0 || a.win == nil {
+			items, err := eng.Complete(ctx, doc, r.Offset)
+			if err != nil || len(items) == 0 {
 				return
 			}
-			a.win.Update(func() {
-				if doc.Buffer.Version() == r.Version {
+			a.postUI(func() {
+				if a.eng == eng && doc.Buffer.Version() == r.Version {
 					st.ShowCompletions(r.Offset-len(r.Prefix), items)
 				}
 			})
@@ -1957,15 +2050,19 @@ func (a *App) bindEditorCallbacksForState(tab *editorTab, st *editor.State) {
 		a.renderEditorHover(c, panel, st, h, doc.AbsPath)
 	}
 	st.OnHover = func(r editor.HoverRequest) {
+		eng := a.eng
+		if eng == nil {
+			return
+		}
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			txt, start, end, err := a.eng.HoverAtOffset(ctx, doc, r.Offset)
-			if err != nil || txt == "" || a.win == nil {
+			txt, start, end, err := eng.HoverAtOffset(ctx, doc, r.Offset)
+			if err != nil || txt == "" {
 				return
 			}
-			a.win.Update(func() {
-				if doc.Buffer.Version() == r.Version {
+			a.postUI(func() {
+				if a.eng == eng && doc.Buffer.Version() == r.Version {
 					st.ShowHover(start, end, txt, nil)
 				}
 			})
@@ -2311,18 +2408,16 @@ func (a *App) smartJump(doc *engine.Document, offset int) {
 }
 
 func (a *App) smartJumpAnchored(doc *engine.Document, offset int, anchor popupAnchor) {
-	if doc == nil {
+	if doc == nil || a.eng == nil {
 		return
 	}
+	eng := a.eng
 	ctx, cancel, seq := a.beginNavRequest(doc, "查找定义", "definition")
 	go func() {
 		defer cancel()
-		res, err := a.eng.SmartDefinitionAtOffset(ctx, doc, offset)
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
-			if seq != a.navSeq {
+		res, err := eng.SmartDefinitionAtOffset(ctx, doc, offset)
+		a.postUI(func() {
+			if a.eng != eng || seq != a.navSeq {
 				return
 			}
 			a.navCancel = nil
@@ -2374,18 +2469,16 @@ func (a *App) jumpImplementations(doc *engine.Document, offset int) {
 }
 
 func (a *App) jumpImplementationsAnchored(doc *engine.Document, offset int, anchor popupAnchor) {
-	if doc == nil {
+	if doc == nil || a.eng == nil {
 		return
 	}
+	eng := a.eng
 	ctx, cancel, seq := a.beginNavRequest(doc, "查找实现", "implementations")
 	go func() {
 		defer cancel()
-		res, err := a.eng.ImplementationChoicesAtOffset(ctx, doc, offset)
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
-			if seq != a.navSeq {
+		res, err := eng.ImplementationChoicesAtOffset(ctx, doc, offset)
+		a.postUI(func() {
+			if a.eng != eng || seq != a.navSeq {
 				return
 			}
 			a.navCancel = nil
@@ -2428,18 +2521,16 @@ func (a *App) jumpImplementationsAnchored(doc *engine.Document, offset int, anch
 }
 
 func (a *App) jumpRawDefinition(doc *engine.Document, offset int) {
-	if doc == nil {
+	if doc == nil || a.eng == nil {
 		return
 	}
+	eng := a.eng
 	ctx, cancel, seq := a.beginNavRequest(doc, "查找声明", "declaration")
 	go func() {
 		defer cancel()
-		locs, err := a.eng.DefinitionAtOffset(ctx, doc, offset)
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
-			if seq != a.navSeq {
+		locs, err := eng.DefinitionAtOffset(ctx, doc, offset)
+		a.postUI(func() {
+			if a.eng != eng || seq != a.navSeq {
 				return
 			}
 			a.navCancel = nil
@@ -2514,14 +2605,57 @@ func (a *App) goForward() {
 	a.navigatingHistory = false
 }
 
+func (a *App) areAncestorsExpanded(relPath string) bool {
+	rel := filepath.ToSlash(strings.TrimSpace(relPath))
+	if rel == "" || strings.HasPrefix(rel, "..") || strings.Contains(rel, "!/") {
+		return true
+	}
+	dir := filepath.ToSlash(filepath.Dir(rel))
+	if dir == "." || dir == "" {
+		return true
+	}
+	accum := ""
+	for _, part := range strings.Split(dir, "/") {
+		if part == "" {
+			continue
+		}
+		if accum == "" {
+			accum = part
+		} else {
+			accum += "/" + part
+		}
+		if !a.expandedDirs[accum] {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *App) navigateTo(absPath string, line, col int) {
 	tab, err := a.ensureTab(absPath)
 	if err != nil {
 		a.statusMsg = err.Error()
 		return
 	}
-	a.openFileTab(tab.doc.AbsPath)
-	a.page = 0
+	// Fast path for same-file jumps: avoid openFileTab's tree reveal smooth-scroll
+	// animation and LSP hot-tab churn when the target file is already active in editor view.
+	sameActive := tab.doc.AbsPath == a.activeAbs &&
+		a.page == 0 &&
+		a.activeDiffKey == "" &&
+		a.plugins.activeTabKey == "" &&
+		a.pr.activeTabKey == ""
+	if !sameActive {
+		a.openFileTab(tab.doc.AbsPath)
+		a.page = 0
+	} else {
+		a.suppressAutoFocusAbs = ""
+		if a.provisionalAbs == tab.doc.AbsPath {
+			a.provisionalAbs = ""
+		}
+		if a.cfg.AutoFollowTree && !a.areAncestorsExpanded(tab.doc.RelPath) {
+			a.revealFileInTree(tab.doc.RelPath)
+		}
+	}
 	if line < 1 {
 		line = 1
 	}
@@ -2552,39 +2686,114 @@ func (a *App) scheduleLSPSync(doc *engine.Document) {
 	mode := a.cfg.EffectiveAutoSaveMode()
 	delay := time.Duration(a.cfg.EffectiveAutoSaveDelayMs()) * time.Millisecond
 	scheduledVer := doc.Buffer.Version()
+	eng := a.eng
+	fmtBeforeSave := a.cfg.FmtOnSave && a.cfg.FmtOnAutoSave
 
 	a.syncMu.Lock()
 	if t, ok := a.syncTimers[doc.AbsPath]; ok {
 		t.Stop()
 	}
 	a.syncTimers[doc.AbsPath] = time.AfterFunc(220*time.Millisecond, func() {
-		a.eng.SyncDocument(doc)
+		if eng != nil {
+			eng.SyncDocument(doc)
+		}
 	})
 	if t, ok := a.autoSaveTimers[doc.AbsPath]; ok {
 		t.Stop()
 		delete(a.autoSaveTimers, doc.AbsPath)
 	}
-	if mode == "afterDelay" && !doc.BinaryFile && !doc.LargeFile {
+	if mode == "afterDelay" && !doc.Meta().BinaryFile && !doc.Meta().LargeFile {
 		a.autoSaveTimers[doc.AbsPath] = time.AfterFunc(delay, func() {
-			a.autoSaveDocument(doc, scheduledVer)
+			a.autoSaveDocumentWith(eng, doc, scheduledVer, fmtBeforeSave)
 		})
 	}
 	a.syncMu.Unlock()
 }
 
-// postUI safely schedules fn on the MyGo window UI thread, dropping the
-// callback cleanly if the window has already been closed.
-func (a *App) postUI(fn func()) {
-	if fn == nil {
-		return
+// setWindow installs the live native window under winMu before hooks/watchers fire.
+func (a *App) setWindow(w *mygo.Window) {
+	a.winMu.Lock()
+	a.win = w
+	if w != nil {
+		a.hasLiveWindow.Store(true)
+		a.winClosed.Store(false)
+	}
+	a.winMu.Unlock()
+}
+
+// markWindowClosed marks the native window closed and drops the window reference
+// under winMu so in-flight background callbacks cannot race with teardown.
+func (a *App) markWindowClosed() {
+	a.winClosed.Store(true)
+	a.winMu.Lock()
+	a.win = nil
+	a.winMu.Unlock()
+}
+
+// windowSnapshot returns the live native window safely from any goroutine.
+func (a *App) windowSnapshot() *mygo.Window {
+	if a.winClosed.Load() {
+		return nil
 	}
 	a.winMu.RLock()
 	w := a.win
 	a.winMu.RUnlock()
+	return w
+}
+
+// isHeadless reports whether App is running in a headless unit test (never attached
+// to a real native window). Once a real window has been attached, isHeadless stays
+// false even after window closure so background goroutines never execute UI mutations
+// directly off the main thread.
+func (a *App) isHeadless() bool {
+	if a.hasLiveWindow.Load() || a.winClosed.Load() {
+		return false
+	}
+	a.winMu.RLock()
+	headless := a.win == nil
+	a.winMu.RUnlock()
+	return headless
+}
+
+// activeEngine returns the current workspace Engine safely from any goroutine.
+func (a *App) activeEngine() *engine.Engine {
+	a.engMu.RLock()
+	eng := a.eng
+	a.engMu.RUnlock()
+	return eng
+}
+
+// setEngine swaps the active workspace Engine under engMu (called on the UI thread).
+func (a *App) setEngine(eng *engine.Engine) {
+	a.engMu.Lock()
+	a.eng = eng
+	a.engMu.Unlock()
+}
+
+// postUI safely schedules fn on the MyGo window UI thread, dropping the
+// callback cleanly if the window has already been closed.
+func (a *App) postUI(fn func()) {
+	if fn == nil || a.winClosed.Load() {
+		return
+	}
+	a.winMu.RLock()
+	w := a.win
+	hook := a.testPostUIHook
+	a.winMu.RUnlock()
 	if w != nil {
-		w.Update(fn)
-	} else if a.testPostUIHook != nil {
-		a.testPostUIHook(fn)
+		w.Update(func() {
+			if a.winClosed.Load() {
+				return
+			}
+			fn()
+		})
+	} else if hook != nil {
+		hook(func() {
+			if a.winClosed.Load() {
+				return
+			}
+			fn()
+		})
 	}
 }
 
@@ -2757,19 +2966,19 @@ func (a *App) maybeAutoSaveOnFocusLeave(absPath string) {
 	}
 	var docs []*engine.Document
 	if absPath != "" {
-		if tab, ok := a.tabs[absPath]; ok && tab != nil && tab.doc != nil && tab.doc.Buffer.Modified() && !tab.doc.BinaryFile && !tab.doc.LargeFile {
+		if tab, ok := a.tabs[absPath]; ok && tab != nil && tab.doc != nil && tab.doc.Buffer.Modified() && !tab.doc.Meta().BinaryFile && !tab.doc.Meta().LargeFile {
 			docs = append(docs, tab.doc)
 		}
 	} else {
 		seen := make(map[string]bool, len(a.openOrder)+len(a.diffTabs))
 		for _, abs := range a.openOrder {
-			if tab, ok := a.tabs[abs]; ok && tab != nil && tab.doc != nil && tab.doc.Buffer.Modified() && !tab.doc.BinaryFile && !tab.doc.LargeFile {
+			if tab, ok := a.tabs[abs]; ok && tab != nil && tab.doc != nil && tab.doc.Buffer.Modified() && !tab.doc.Meta().BinaryFile && !tab.doc.Meta().LargeFile {
 				docs = append(docs, tab.doc)
 				seen[tab.doc.AbsPath] = true
 			}
 		}
 		for _, dt := range a.diffTabs {
-			if dt != nil && dt.EditDoc != nil && dt.EditDoc.Buffer.Modified() && !dt.EditDoc.BinaryFile && !dt.EditDoc.LargeFile && !seen[dt.EditDoc.AbsPath] {
+			if dt != nil && dt.EditDoc != nil && dt.EditDoc.Buffer.Modified() && !dt.EditDoc.Meta().BinaryFile && !dt.EditDoc.Meta().LargeFile && !seen[dt.EditDoc.AbsPath] {
 				docs = append(docs, dt.EditDoc)
 				seen[dt.EditDoc.AbsPath] = true
 			}
@@ -2778,22 +2987,28 @@ func (a *App) maybeAutoSaveOnFocusLeave(absPath string) {
 	if len(docs) == 0 {
 		return
 	}
-	if a.win == nil {
+	eng := a.eng
+	fmtBeforeSave := a.cfg.FmtOnSave && a.cfg.FmtOnAutoSave
+	if a.isHeadless() {
 		// Deterministic synchronous path for headless tests.
 		for _, d := range docs {
-			a.autoSaveDocument(d, d.Buffer.Version())
+			a.autoSaveDocumentWith(eng, d, d.Buffer.Version(), fmtBeforeSave)
 		}
 		return
 	}
 	for _, d := range docs {
 		doc := d
 		ver := doc.Buffer.Version()
-		go a.autoSaveDocument(doc, ver)
+		go a.autoSaveDocumentWith(eng, doc, ver, fmtBeforeSave)
 	}
 }
 
 func (a *App) autoSaveDocument(doc *engine.Document, expectedVer uint64) {
-	if doc == nil || doc.BinaryFile || doc.LargeFile || !doc.Buffer.Modified() {
+	a.autoSaveDocumentWith(a.activeEngine(), doc, expectedVer, a.cfg.FmtOnSave && a.cfg.FmtOnAutoSave)
+}
+
+func (a *App) autoSaveDocumentWith(eng *engine.Engine, doc *engine.Document, expectedVer uint64, fmtBeforeSave bool) {
+	if eng == nil || doc == nil || doc.Meta().BinaryFile || doc.Meta().LargeFile || !doc.Buffer.Modified() {
 		return
 	}
 	if expectedVer != 0 && doc.Buffer.Version() != expectedVer {
@@ -2804,18 +3019,22 @@ func (a *App) autoSaveDocument(doc *engine.Document, expectedVer uint64) {
 
 	// Optionally format before saving during auto-save; if formatting fails (e.g.
 	// incomplete syntax while user paused mid-edit), still save safely without errors.
-	if a.cfg.FmtOnSave && a.cfg.FmtOnAutoSave {
-		_, _ = a.eng.FormatDocument(ctx, doc)
+	if fmtBeforeSave {
+		_, _ = eng.FormatDocument(ctx, doc)
 	}
-	if err := a.eng.SaveFile(ctx, doc.AbsPath); err != nil {
+	if err := eng.SaveFile(ctx, doc.AbsPath); err != nil {
 		return
 	}
-	if a.win != nil {
-		a.win.Update(func() {
-			a.markManifestDirtyIfApplicable(doc.AbsPath)
-			a.refreshGit()
-		})
-	}
+	a.postUI(func() {
+		if a.eng != eng {
+			return
+		}
+		if strings.EqualFold(filepath.Base(doc.AbsPath), ".editorconfig") {
+			a.editorConfigGen++
+		}
+		a.markManifestDirtyIfApplicable(doc.AbsPath)
+		a.refreshGit()
+	})
 }
 
 func (a *App) currentTab() *editorTab {
@@ -3526,7 +3745,7 @@ func (a *App) hasBlockingModal() bool {
 	gitLogStateMu.Unlock()
 	return a.quickOpen || a.cmdPaletteOpen || a.symbolPickerOpen || a.renameOpen || a.gitRepoPickerOpen ||
 		a.clearRecentsOpen || a.ai.renamingID != "" || a.ai.images.full != nil ||
-		a.ai.terminalCommand != nil || a.ai.commands.addDir != "" || a.toastDetail != nil ||
+		a.ai.terminalCommand != nil || a.ai.blockPreview != nil || a.ai.commands.dialog != nil || a.ai.commands.addDir != "" || a.toastDetail != nil ||
 		a.quickFixOpen || a.projectPickerOpen || a.searchDialogOpen || a.usagesOpen || a.navChoicesOpen ||
 		a.branchPickerOpen || a.newBranchOpen || a.branchRenameOpen || a.conflictsModalOpen || a.ideaMergeOpen ||
 		a.hasGitAdvancedModalOpen() || tagOpen || a.inlineAI.open ||
@@ -3660,7 +3879,15 @@ func (a *App) jumpMethod(tab *editorTab, dir int) {
 }
 
 func (a *App) warnExternalReadOnly(doc *engine.Document) bool {
-	if doc == nil || !doc.ExternalReadOnly {
+	if doc == nil {
+		return false
+	}
+	if a.sourceLocked(doc.AbsPath) {
+		a.statusMsg = a.tr("该文件由插件编辑器管理。请先切换到内置编辑器。", "This file is managed by a plugin editor. Switch to the built-in editor first.")
+		a.notifyToast(a.tr("文件编辑器", "File editor"), a.statusMsg, "warning")
+		return true
+	}
+	if !doc.ExternalReadOnly {
 		return false
 	}
 	name := filepath.Base(doc.AbsPath)
@@ -4012,7 +4239,8 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	//    Note: We intentionally do NOT register window c.Shortcut(⌘Z/⇧⌘Z) while a code editor is
 	//    focused because MyGo's rt.claimed(k) would intercept keys before editor.View's HandleInput;
 	//    instead, st.OnInput handles editor-focused fallback seamlessly when !Buffer.CanUndo()/CanRedo().
-	if !a.hasBlockingModal() {
+	fileTab, _ := a.visibleFileEditor(c, tab)
+	if fileTab == nil && !a.hasBlockingModal() {
 		editorFocused := (tab != nil && tab.editor != nil && tab.editor.Focused()) ||
 			(a.splitOpen && a.splitEditor != nil && a.splitEditor.Focused()) ||
 			a.isDiffTabEditableActive(a.activeDiffTab())
@@ -4031,7 +4259,7 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 		}
 	}
 	// Save All modified tabs (⇧⌘S) & Reopen Last Closed Tab (⌥⇧⌘T)
-	if c.Shortcut(ui.Cmd|ui.Shift, ui.KeyS) {
+	if fileTab == nil && c.Shortcut(ui.Cmd|ui.Shift, ui.KeyS) {
 		a.saveAllTabs()
 	}
 	if c.Shortcut(ui.Alt|ui.Cmd|ui.Shift, ui.KeyT) {
@@ -4059,12 +4287,12 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 	if triggered(keymap.ActionInlineAIEdit) {
 		a.openInlineAIEdit(c)
 	}
-	if triggered(keymap.ActionGotoLine) && !virtualTabFocused && tab != nil {
+	if triggered(keymap.ActionGotoLine) && !virtualTabFocused && tab != nil && fileTab == nil && tab.surface == nil {
 		a.gotoLineOpen = true
 		pos := tab.editor.CursorPos()
 		a.gotoLineInput = fmt.Sprintf("%d", pos.Line+1)
 	}
-	if c.Shortcut(ui.Cmd, ui.KeyW) {
+	if fileTab == nil && c.Shortcut(ui.Cmd, ui.KeyW) {
 		if a.activeDiffKey != "" {
 			a.closeDiffTab(a.activeDiffKey)
 		} else if a.plugins.activeTabKey != "" {
@@ -4076,7 +4304,7 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 			tab = a.currentTab()
 		}
 	}
-	if c.Shortcut(ui.Cmd, ui.KeyS) {
+	if fileTab == nil && c.Shortcut(ui.Cmd, ui.KeyS) {
 		if dt := a.activeDiffTab(); a.isDiffTabEditableActive(dt) {
 			a.saveEditableDiffTab(dt)
 		} else if !virtualTabFocused && tab != nil {
@@ -4086,12 +4314,17 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 					saveTab = stTab
 				}
 			}
-			if a.cfg.FmtOnSave && a.win != nil {
+			if saveTab.surface != nil {
+				a.saveFileEditor(saveTab, "", false)
+			} else if a.cfg.FmtOnSave && a.win != nil {
 				go a.formatAndSaveTab(saveTab)
 			} else {
 				if err := a.eng.SaveFile(context.Background(), saveTab.doc.AbsPath); err != nil {
 					a.statusMsg = "保存失败: " + err.Error()
 				} else {
+					if strings.EqualFold(filepath.Base(saveTab.doc.AbsPath), ".editorconfig") {
+						a.editorConfigGen++
+					}
 					a.markManifestDirtyIfApplicable(saveTab.doc.AbsPath)
 					a.statusMsg = "已保存 " + saveTab.doc.RelPath
 					a.requestFilesRefresh()
@@ -4099,7 +4332,7 @@ func (a *App) handleShortcuts(c *ui.Context, tab *editorTab) *editorTab {
 			}
 		}
 	}
-	if !virtualTabFocused && tab != nil {
+	if !virtualTabFocused && tab != nil && tab.surface == nil && fileTab == nil {
 		if triggered(keymap.ActionReformatCode) || triggered(keymap.ActionOptimizeImports) {
 			go a.formatTab(tab)
 		}
@@ -4324,18 +4557,16 @@ func (a *App) jumpDiagnostic(tab *editorTab, dir int) {
 }
 
 func (a *App) jumpTypeDefinition(doc *engine.Document, offset int) {
-	if doc == nil {
+	if doc == nil || a.eng == nil {
 		return
 	}
+	eng := a.eng
 	ctx, cancel, seq := a.beginNavRequest(doc, "查找类型定义", "type definition")
 	go func() {
 		defer cancel()
-		locs, err := a.eng.TypeDefinitionAtOffset(ctx, doc, offset)
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
-			if seq != a.navSeq {
+		locs, err := eng.TypeDefinitionAtOffset(ctx, doc, offset)
+		a.postUI(func() {
+			if a.eng != eng || seq != a.navSeq {
 				return
 			}
 			a.navCancel = nil
@@ -4478,6 +4709,7 @@ func (a *App) openCompareDiffTab(leftPath, rightPath string) {
 }
 
 func (a *App) view(c *ui.Context) {
+	defer a.finishGridFrame()
 	if a.pendingClipboard != "" {
 		c.WriteClipboard(a.pendingClipboard)
 		a.pendingClipboard = ""
@@ -4489,6 +4721,16 @@ func (a *App) view(c *ui.Context) {
 		a.pendingToasts = a.pendingToasts[:0]
 	}
 	p := a.activePalette(c)
+	if m := a.plugins.mgr; m != nil {
+		if a.plugins.lastDark != p.Dark {
+			a.plugins.lastDark = p.Dark
+			m.NotifyTheme(p.Dark)
+		}
+		if a.plugins.lastLocale != a.cfg.Locale {
+			a.plugins.lastLocale = a.cfg.Locale
+			m.NotifyLocale(a.cfg.Locale)
+		}
+	}
 	c.SetTheme(p.BuildUITheme())
 	c.SetMenuPresentation(ui.PopoverMenus)
 
@@ -4670,6 +4912,12 @@ func (a *App) view(c *ui.Context) {
 			// Winc recessed 26px status bar
 			a.statusBarView(c, p, tab)
 		})
+
+		// MyGo updates input bindings while the control tree is built.
+		// A key can arrive in the same frame as the final text input.
+		if t, pane := a.visibleFileEditor(c, tab); t != nil && !a.hasBlockingModal() {
+			a.fileEditorShortcuts(c, t, pane)
+		}
 
 		// Finder file/folder drag-over frosted glass drop overlay
 		if a.fileDragDropHover {
@@ -4891,11 +5139,17 @@ func (a *App) view(c *ui.Context) {
 	if a.ai.images.full != nil {
 		a.chatImageDialog(c, p)
 	}
+	if a.ai.commands.dialog != nil {
+		a.chatCommandGrantDialog(c, p)
+	}
 	if a.ai.commands.addDir != "" {
 		a.commandAddDialog(c, p)
 	}
 	if a.ai.terminalCommand != nil {
 		a.chatTerminalDialog(c, p)
+	}
+	if a.ai.blockPreview != nil {
+		a.chatBlockDialog(c, p)
 	}
 	if a.toastDetail != nil {
 		a.toastDetailDialog(c, p)
@@ -4997,13 +5251,21 @@ func (a *App) workspaceColumn(c *ui.Context, p theme.Palette, tab *editorTab, ef
 }
 
 func (a *App) formatTab(tab *editorTab) {
-	ctx, cancel := context.WithTimeout(context.Background(), lspFormatTimeout)
-	defer cancel()
-	res, err := a.eng.FormatFile(ctx, tab.doc.AbsPath)
-	if a.win == nil {
+	if tab == nil || tab.doc == nil {
 		return
 	}
-	a.win.Update(func() {
+	eng := a.activeEngine()
+	if eng == nil {
+		return
+	}
+	absPath := tab.doc.AbsPath
+	ctx, cancel := context.WithTimeout(context.Background(), lspFormatTimeout)
+	defer cancel()
+	res, err := eng.FormatFile(ctx, absPath)
+	a.postUI(func() {
+		if a.eng != eng {
+			return
+		}
 		if err != nil {
 			a.statusMsg = "格式化失败: " + err.Error()
 			a.notifyToast(a.tr("格式化失败", "Format Failed"), err.Error(), "warning")
@@ -5016,20 +5278,31 @@ func (a *App) formatTab(tab *editorTab) {
 }
 
 func (a *App) formatAndSaveTab(tab *editorTab) {
-	ctx, cancel := context.WithTimeout(context.Background(), lspFormatTimeout)
-	defer cancel()
-	res, fmtErr := a.eng.FormatFile(ctx, tab.doc.AbsPath)
-	saveErr := a.eng.SaveFile(ctx, tab.doc.AbsPath)
-	if a.win == nil {
+	if tab == nil || tab.doc == nil {
 		return
 	}
-	a.win.Update(func() {
+	eng := a.activeEngine()
+	if eng == nil {
+		return
+	}
+	absPath := tab.doc.AbsPath
+	ctx, cancel := context.WithTimeout(context.Background(), lspFormatTimeout)
+	defer cancel()
+	res, fmtErr := eng.FormatFile(ctx, absPath)
+	saveErr := eng.SaveFile(ctx, absPath)
+	a.postUI(func() {
+		if a.eng != eng {
+			return
+		}
 		if saveErr != nil {
 			a.statusMsg = "保存失败: " + saveErr.Error()
 			a.notifyToast(a.tr("保存失败", "Save Failed"), saveErr.Error(), "error")
 			return
 		}
-		a.markManifestDirtyIfApplicable(tab.doc.AbsPath)
+		if strings.EqualFold(filepath.Base(absPath), ".editorconfig") {
+			a.editorConfigGen++
+		}
+		a.markManifestDirtyIfApplicable(absPath)
 		a.requestFilesRefresh()
 		a.refreshGit()
 		if fmtErr == nil {

@@ -233,7 +233,11 @@ func TestACPCommandUIHelper(t *testing.T) {
 		case "session/new":
 			result["sessionId"] = "remote-session"
 		case "session/prompt":
-			fmt.Fprintln(os.Stdout, `{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"remote-session","update":{"sessionUpdate":"tool_call","toolCallId":"c1","kind":"execute","title":"Bash","rawInput":{"command":"printf 'from ACP'","description":"检查项目"}}}}`)
+			command := os.Getenv("GODE_TEST_ACP_COMMAND")
+			if command == "" {
+				command = "printf 'from ACP'"
+			}
+			_ = out.Encode(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": "remote-session", "update": map[string]any{"sessionUpdate": "tool_call", "toolCallId": "c1", "kind": "execute", "title": "Bash", "rawInput": map[string]string{"command": command, "description": "检查项目"}}}})
 			_ = out.Encode(map[string]any{"jsonrpc": "2.0", "method": "session/request_permission", "id": 71, "params": map[string]any{
 				"sessionId": "remote-session", "toolCall": map[string]any{"toolCallId": "c1", "rawInput": map[string]string{"cwd": target}},
 				"options": []map[string]string{{"kind": "allow_always", "optionId": "forever"}, {"kind": "reject_once", "optionId": "declined"}, {"kind": "allow_once", "optionId": "single"}},
@@ -417,5 +421,123 @@ func TestCommandApprovalModeChangeWhileWaiting(t *testing.T) {
 	chatClick(t, tt, "拒绝")
 	if <-ch != ai.DecisionDeny {
 		t.Fatal("rejection did not reach provider")
+	}
+}
+
+func setupGitApprovalCard(t *testing.T, a *App, left, command string) (*ai.Session, *ui.Tester, func()) {
+	t.Helper()
+	a.ai.show = true
+	a.ai.width = 368
+	s := a.ensureActiveAISession()
+	mgr := a.ai.mgr
+	backend := &ai.ACPBackend{Info: ai.DiscoveredACP{ID: "acp:grant", Name: "Git fixture", Path: os.Args[0], Args: []string{"-test.run=^TestACPCommandUIHelper$"}, Env: map[string]string{"GODE_TEST_ACP_UI_TARGET": left, "GODE_TEST_ACP_COMMAND": command}}, Broker: mgr.Broker()}
+	mgr.RegisterBackend(backend)
+	mgr.UpdateSession(s.ID, func(s *ai.Session) {
+		s.BackendID = backend.ID()
+		s.BackendKind = ai.BackendACP
+		s.Mode = ai.ModeAgent
+		s.Approval = ai.ApprovalReview
+	})
+	tt := ui.NewTester(a.view, 1320, 825)
+	request := func() {
+		t.Helper()
+		a.sendRawAIPrompt(s, "run the requested Git command")
+		end := time.Now().Add(6 * time.Second)
+		for mgr.PendingApproval(s.ID) == nil && time.Now().Before(end) {
+			time.Sleep(time.Millisecond * 5)
+		}
+		if mgr.PendingApproval(s.ID) == nil {
+			t.Fatal("expected live request")
+		}
+		tt.Frame()
+		tt.Advance(200 * time.Millisecond)
+		tt.Frame()
+	}
+	return s, tt, request
+}
+
+func TestSessionCommandGrantUIAndRevocation(t *testing.T) {
+	a, left, right := workspacePair(t)
+	s, tt, request := setupGitApprovalCard(t, a, left, "git -C '"+filepath.ToSlash(right)+"' add -- dashboard.txt")
+	mgr := a.ai.mgr
+	request()
+	if !tt.HasText("允许暂存 1 个文件吗？") || !tt.HasText("Git 分支") {
+		t.Fatalf("missing Git action and scope: %v", tt.Texts())
+	}
+	chatClick(t, tt, "本会话允许…")
+	if !tt.HasText("仅限以下文件") || !tt.HasText("dashboard.txt") || !tt.HasText("同时允许普通提交") || !tt.HasText("不包含推送") {
+		t.Fatalf("scope not explained: %v", tt.Texts())
+	}
+	chatClick(t, tt, "返回")
+	if mgr.PendingApproval(s.ID) == nil || len(mgr.Broker().CommandGrants(s.ID)) != 0 {
+		t.Fatal("opening a dialog authorized a command")
+	}
+	chatClick(t, tt, "本会话允许…")
+	chatClick(t, tt, "同时允许普通提交")
+	chatClick(t, tt, "允许本次并记住")
+	saved := waitForSavedChat(t, a, s, 2)
+	if !strings.Contains(saved.Messages[1].PlainText(), "decision=single") || len(mgr.Broker().CommandGrants(s.ID)) != 2 {
+		t.Fatal("wrong provider option or local scope")
+	}
+	tt.Frame()
+	if !tt.HasText("本会话授权 2 项") {
+		t.Fatalf("grants not visible: %v", tt.Texts())
+	}
+	a.newAIDraftSession()
+	tt.Frame()
+	if tt.HasText("本会话授权") {
+		t.Fatal("grants leaked into another session")
+	}
+	a.selectAIConversation(s.ID)
+	tt.Frame()
+	chatClick(t, tt, "本会话授权 2 项")
+	chatClick(t, tt, "撤销 git commit")
+	if l := mgr.Broker().CommandGrants(s.ID); len(l) != 1 || l[0].Kind != ai.GrantGitAdd {
+		t.Fatal("revoked the wrong grant")
+	}
+	chatClick(t, tt, "撤销全部授权")
+	tt.Frame()
+	if tt.HasText("本会话授权") || mgr.AnyPendingApproval() != nil {
+		t.Fatal("stale grant UI")
+	}
+	request()
+	chatClick(t, tt, "拒绝")
+	waitForSavedChat(t, a, s, 4)
+	if len(a.termSessions) > 0 || a.activeGitRootDir() != left {
+		t.Fatal("session rule executed locally or switched repos")
+	}
+}
+
+func TestSessionCommandGrantCommitRefreshOnShortcut(t *testing.T) {
+	a, left, _ := workspacePair(t)
+	stage := func(name string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(left, name), []byte("change\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command("git", "-C", left, "add", "--", name).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+	}
+	stage("first.go")
+	s, tt, request := setupGitApprovalCard(t, a, left, "git commit -m 'change'")
+	request()
+	mgr := a.ai.mgr
+	first := mgr.PendingApproval(s.ID)
+	if !tt.HasText("允许提交暂存区中的 1 个文件吗？") || !tt.HasText("first.go") {
+		t.Fatal("missing staged file details")
+	}
+	stage("second.go")
+	tt.Key(ui.Cmd, ui.KeyEnter)
+	tt.Frame()
+	tt.Frame()
+	newCard := mgr.PendingApproval(s.ID)
+	if newCard == nil || first.ID == newCard.ID || !tt.HasText("允许提交暂存区中的 2 个文件吗？") || !tt.HasText("second.go") {
+		t.Fatalf("shortcut did not refresh the outdated file list: %v", tt.Texts())
+	}
+	chatClick(t, tt, "仅允许本次")
+	saved := waitForSavedChat(t, a, s, 2)
+	if !strings.Contains(saved.Messages[1].PlainText(), "decision=single") || len(mgr.Broker().CommandGrants(s.ID)) != 0 {
+		t.Fatal("one-time approval left a session grant or gave wrong ACP permission")
 	}
 }

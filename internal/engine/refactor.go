@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -199,6 +200,11 @@ func (e *Engine) OrganizeImports(ctx context.Context, doc *Document) (bool, erro
 	if doc == nil {
 		return false, nil
 	}
+	release, err := e.reserveSourceWrite(doc.AbsPath)
+	if err != nil {
+		return false, err
+	}
+	defer release()
 	client := e.getLSPForDoc(doc)
 	if client == nil {
 		return false, nil
@@ -238,11 +244,16 @@ func (e *Engine) ApplyWorkspaceEdit(ctx context.Context, wsEdit *lsp.WorkspaceEd
 	// Check all destinations before a multi-file edit changes any buffers or files.
 	paths := make([]string, 0, len(fileEdits))
 	for uri := range fileEdits {
-		paths = append(paths, filepath.Clean(lsp.URIToPath(uri)))
 		if err := e.CheckWorkspaceFileWrite(lsp.URIToPath(uri)); err != nil {
 			return nil, fmt.Errorf("refusing workspace edit (%s): %w", uri, err)
 		}
+		paths = append(paths, filepath.Clean(lsp.URIToPath(uri)))
 	}
+	release, err := e.reserveSourceWrite(paths...)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	cp, err := e.reserveCheckpointPaths(ctx, paths...)
 	if err != nil {
 		return nil, err
@@ -258,9 +269,13 @@ func (e *Engine) ApplyWorkspaceEdit(ctx context.Context, wsEdit *lsp.WorkspaceEd
 		e.mu.RUnlock()
 
 		if isOpen {
+			before := doc.Buffer.Version()
 			applyLSPEditsToBuffer(doc.Buffer, edits)
+			if cp != nil && doc.Buffer.Version() != before {
+				e.markTurnEdit(absPath, cp)
+			}
 			e.syncDocToLSP(doc)
-			touched = append(touched, doc.RelPath)
+			touched = append(touched, doc.GetRelPath())
 			continue
 		}
 
@@ -276,6 +291,9 @@ func (e *Engine) ApplyWorkspaceEdit(ctx context.Context, wsEdit *lsp.WorkspaceEd
 			return touched, fmt.Errorf("write %s: %w", absPath, err)
 		}
 		e.recordCheckpointSave(cp, absPath, updated)
+		if cp != nil && !bytes.Equal(data, updated) {
+			e.markTurnEdit(absPath, cp)
+		}
 		touched = append(touched, e.VirtualRelPath(absPath))
 		if client := e.getLSPForPath(absPath); client != nil {
 			_ = client.DidChangeWatchedFiles([]lsp.FileEvent{{
@@ -379,6 +397,11 @@ func (e *Engine) ApplyCompletionAutoImport(ctx context.Context, doc *Document, l
 	if doc == nil || label == "" {
 		return false, nil
 	}
+	release, err := e.reserveSourceWrite(doc.AbsPath)
+	if err != nil {
+		return false, err
+	}
+	defer release()
 	e.mu.RLock()
 	cached := e.compCache[doc.AbsPath]
 	var matched *lsp.CompletionItem

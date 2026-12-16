@@ -2,7 +2,9 @@ package theme
 
 import (
 	"math"
+	"slices"
 	"strings"
+	"sync"
 
 	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/ui"
@@ -319,8 +321,9 @@ func buildPalette(t wincTokens) Palette {
 	}
 }
 
-// builtinThemes returns all 16 built-in themes (8 Light followed by 8 Dark).
-func builtinThemes() []ThemeMeta {
+// The 16 built-in palettes are immutable. Render frames can read this
+// catalog directly, while AllThemes gives the settings picker its own copy.
+var builtinThemes = sync.OnceValue(func() []ThemeMeta {
 	return []ThemeMeta{
 		// 8 Light Themes
 		{ID: string(Light), Name: "Winc 晴昼", EnglishName: "Daylight", Dark: false, Palette: lightPalette()},
@@ -342,7 +345,7 @@ func builtinThemes() []ThemeMeta {
 		{ID: string(Mocha), Name: "咖啡", EnglishName: "Mocha", Dark: true, Palette: mochaPalette()},
 		{ID: string(Tokyo), Name: "极光", EnglishName: "Tokyo Night", Dark: true, Palette: tokyoPalette()},
 	}
-}
+})
 
 // normalizeThemeID maps legacy aliases and case variants to canonical theme IDs.
 func normalizeThemeID(raw string) string {
@@ -370,15 +373,7 @@ func normalizeThemeID(raw string) string {
 // AllThemes returns all 16 built-in themes plus any user custom themes loaded from
 // ~/.config/gode/themes/*.json.
 func AllThemes() []ThemeMeta {
-	base := builtinThemes()
-	custom := loadedCustomThemes()
-	if len(custom) == 0 {
-		return base
-	}
-	out := make([]ThemeMeta, 0, len(base)+len(custom))
-	out = append(out, base...)
-	out = append(out, custom...)
-	return out
+	return slices.Concat(builtinThemes(), loadedCustomThemes())
 }
 
 // LightThemes returns all Light themes (8 built-in + any custom light themes).
@@ -409,7 +404,13 @@ func LookupTheme(id string) (ThemeMeta, bool) {
 	if norm == "" {
 		return ThemeMeta{}, false
 	}
-	for _, tm := range AllThemes() {
+	builtins := builtinThemes()
+	for i := range builtins {
+		if builtins[i].ID == norm {
+			return builtins[i], true
+		}
+	}
+	for _, tm := range loadedCustomThemes() {
 		if strings.ToLower(tm.ID) == norm {
 			return tm, true
 		}

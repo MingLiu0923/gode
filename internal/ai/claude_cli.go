@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"gode/internal/engine"
 	"gode/internal/ipc"
 )
 
@@ -127,14 +129,15 @@ func (b *syncBytesBuffer) String() string {
 }
 
 type claudeSessionProc struct {
-	cmd        *exec.Cmd
-	stdin      io.WriteCloser
-	linesCh    chan string
-	stopCh     chan struct{}
-	doneCh     chan struct{}
-	stderr     *syncBytesBuffer
-	mcpCfgPath string
-	configSig  string
+	reviewSource string
+	cmd          *exec.Cmd
+	stdin        io.WriteCloser
+	linesCh      chan string
+	stopCh       chan struct{}
+	doneCh       chan struct{}
+	stderr       *syncBytesBuffer
+	mcpCfgPath   string
+	configSig    string
 
 	writeMu   sync.Mutex
 	closeOnce sync.Once
@@ -773,6 +776,7 @@ func buildGodeSystemPrompt(req TurnRequest) string {
 	var sb strings.Builder
 	sb.WriteString("You are running embedded inside the Gode native IDE sidebar.\n")
 	sb.WriteString(req.scheduleInstructions())
+	sb.WriteString(req.chatFenceInstructions())
 	if req.schedulePermission != "" {
 		sb.WriteString("This is a scheduled task. Use the attached Gode MCP tools for workspace operations. Only those tools can apply the task's execution permission or request approval.\n")
 	}
@@ -948,13 +952,14 @@ func writeTempMCPConfig(godeBin string, req TurnRequest, gatewayURL, internalTok
 	}
 	var godeEntry map[string]any
 	if !req.requireMCPAttach && strings.TrimSpace(gatewayURL) != "" && strings.TrimSpace(internalToken) != "" {
+		headers := map[string]string{"X-Gode-Internal-Token": internalToken, "X-Gode-Source": "builtin-claude"}
+		if req.reviewSource != "" {
+			headers[engine.ReviewSourceHeader] = req.reviewSource
+		}
 		godeEntry = map[string]any{
-			"type": "http",
-			"url":  buildGatewayWorkspaceURL(gatewayURL, primaryRoot),
-			"headers": map[string]string{
-				"X-Gode-Internal-Token": internalToken,
-				"X-Gode-Source":         "builtin-claude",
-			},
+			"type":    "http",
+			"url":     buildGatewayWorkspaceURL(gatewayURL, primaryRoot),
+			"headers": headers,
 		}
 	} else {
 		if strings.TrimSpace(godeBin) == "" {
@@ -967,6 +972,9 @@ func writeTempMCPConfig(godeBin string, req TurnRequest, gatewayURL, internalTok
 		godeEntry = map[string]any{
 			"command": godeBin,
 			"args":    godeMCPArgs(primaryRoot, req.requireMCPAttach),
+		}
+		if req.reviewSource != "" && !req.requireMCPAttach {
+			godeEntry["env"] = map[string]string{engine.ReviewSourceEnv: req.reviewSource}
 		}
 	}
 	payload := map[string]any{
@@ -1046,6 +1054,7 @@ func (b *ClaudeCLIBackend) ensurePersistentProc(ctx context.Context, bin string,
 		b.dropSessionProc(req.SessionID, existing)
 	}
 
+	req.reviewSource = rand.Text()
 	mcpCfgPath, err := writeTempMCPConfig(godeBinary, req, gwURL, gwTok)
 	if err != nil {
 		return nil, false, err
@@ -1088,15 +1097,16 @@ func (b *ClaudeCLIBackend) ensurePersistentProc(ctx context.Context, bin string,
 	}
 
 	proc := &claudeSessionProc{
-		cmd:        cmd,
-		stdin:      stdin,
-		linesCh:    make(chan string, 128),
-		stopCh:     make(chan struct{}),
-		doneCh:     make(chan struct{}),
-		stderr:     stderrBuf,
-		mcpCfgPath: mcpCfgPath,
-		configSig:  sig,
-		cliSessID:  strings.TrimSpace(req.CLISessionID),
+		reviewSource: req.reviewSource,
+		cmd:          cmd,
+		stdin:        stdin,
+		linesCh:      make(chan string, 128),
+		stopCh:       make(chan struct{}),
+		doneCh:       make(chan struct{}),
+		stderr:       stderrBuf,
+		mcpCfgPath:   mcpCfgPath,
+		configSig:    sig,
+		cliSessID:    strings.TrimSpace(req.CLISessionID),
 	}
 
 	go func() {
@@ -1156,6 +1166,9 @@ func (b *ClaudeCLIBackend) runPersistentAttempt(ctx context.Context, bin string,
 	sendUser := func(p *claudeSessionProc, isReused bool) error {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if req.bindReviewSource != nil {
+			req.bindReviewSource(p.reviewSource)
 		}
 		if recovery {
 			// Continue the same CLI session. Never replay user input, attachments,
@@ -1309,6 +1322,10 @@ func (b *ClaudeCLIBackend) runOneShotTurn(ctx context.Context, bin string, req T
 	gwURL, gwTok, godeBinary, defaultModel := b.launchConfig()
 	var mcpCfgPath string
 	if !req.DisableTools {
+		if req.bindReviewSource != nil {
+			req.reviewSource = rand.Text()
+			req.bindReviewSource(req.reviewSource)
+		}
 		var err error
 		mcpCfgPath, err = writeTempMCPConfig(godeBinary, req, gwURL, gwTok)
 		if err != nil {

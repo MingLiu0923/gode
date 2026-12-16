@@ -1057,7 +1057,8 @@ func (a *App) resetProfileDiffState() {
 func (a *App) runProfileDiffAsync(basePath, currPath string) {
 	basePath = strings.TrimSpace(basePath)
 	currPath = strings.TrimSpace(currPath)
-	if basePath == "" || currPath == "" || a.profDiffLoading {
+	eng := a.eng
+	if basePath == "" || currPath == "" || a.profDiffLoading || eng == nil || a.winClosed.Load() {
 		return
 	}
 	st := a.profUIState()
@@ -1070,12 +1071,9 @@ func (a *App) runProfileDiffAsync(basePath, currPath string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		fg, err := a.eng.RunProfileDiff(ctx, basePath, currPath)
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
-			if a.profUIState().diffSeq != seq {
+		fg, err := eng.RunProfileDiff(ctx, basePath, currPath)
+		a.postUI(func() {
+			if a.eng != eng || a.profUIState().diffSeq != seq {
 				return
 			}
 			a.profDiffLoading = false
@@ -1564,22 +1562,26 @@ func (a *App) runBenchmarkSnapshotAsync(defaultLabel string) {
 	if label == "" {
 		label = defaultLabel
 	}
+	eng := a.eng
+	if eng == nil || a.winClosed.Load() {
+		return
+	}
 	a.benchRunning = true
 	a.benchErr = ""
 	a.statusMsg = fmt.Sprintf(a.tr("正在运行基准快照 %s (-bench=%s -count=%d)...", "Running benchmark snapshot %s (-bench=%s -count=%d)..."), pkg, bench, count)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 		defer cancel()
-		snap, runErr := a.eng.RunBenchmarkSnapshot(ctx, gotools.BenchRunRequest{
+		snap, runErr := eng.RunBenchmarkSnapshot(ctx, gotools.BenchRunRequest{
 			Package: pkg,
 			Bench:   bench,
 			Count:   count,
 			Label:   label,
 		})
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
+		a.postUI(func() {
+			if a.eng != eng {
+				return
+			}
 			a.benchRunning = false
 			if runErr != nil {
 				a.benchErr = runErr.Error()
@@ -1587,7 +1589,7 @@ func (a *App) runBenchmarkSnapshotAsync(defaultLabel string) {
 				return
 			}
 			a.benchLabelInput = ""
-			hist := a.eng.BenchHistory()
+			hist := eng.BenchHistory()
 			if len(hist) >= 2 {
 				a.benchBaseID = hist[len(hist)-2].ID
 				a.benchCurrID = hist[len(hist)-1].ID
@@ -2206,6 +2208,10 @@ func (a *App) runTestsFiltered(pkg, runRegex string) {
 }
 
 func (a *App) runTestsFilteredInRoot(rootDir, pkg, runRegex string) {
+	eng := a.eng
+	if eng == nil || a.winClosed.Load() {
+		return
+	}
 	if pkg == "" {
 		pkg = "./..."
 	}
@@ -2223,24 +2229,24 @@ func (a *App) runTestsFilteredInRoot(rootDir, pkg, runRegex string) {
 	a.statusMsg = fmt.Sprintf(a.tr("正在运行 go test %s...", "Running go test %s..."), pkg)
 	go func() {
 		defer cancel()
-		rep, err := a.eng.RunTestsInRoot(ctx, rootDir, gotools.TestRequest{
+		rep, err := eng.RunTestsInRoot(ctx, rootDir, gotools.TestRequest{
 			Package:  pkg,
 			Run:      runRegex,
 			Race:     race,
 			Coverage: cov,
 			OnLine: func(line string) {
-				if a.win != nil {
-					a.win.Update(func() {
-						a.testStreamLine = line
-					})
-				}
+				a.postUI(func() {
+					if a.eng != eng {
+						return
+					}
+					a.testStreamLine = line
+				})
 			},
 		})
-		if a.win == nil {
-			a.testRunning = false
-			return
-		}
-		a.win.Update(func() {
+		a.postUI(func() {
+			if a.eng != eng {
+				return
+			}
 			a.testRunning = false
 			a.testStreamLine = ""
 			if err != nil {

@@ -114,10 +114,11 @@ type goTokOverlay struct {
 }
 
 type goASTHighlighter struct {
-	baseMu     sync.Mutex
-	text       editor.Snapshot
-	base       editor.Highlighter
-	invalidate func()
+	baseMu      sync.Mutex
+	text        editor.Snapshot
+	base        editor.Highlighter
+	baseScratch []editor.Token
+	invalidate  func()
 
 	mu          sync.Mutex
 	gen         uint64
@@ -272,19 +273,23 @@ func (h *goASTHighlighter) Tokens(i int, text string, dst []editor.Token) ([]edi
 		}
 		return dst, true
 	}
-	baseToks, baseFinal := h.base.Tokens(i, text, nil)
-	h.baseMu.Unlock()
 
 	h.mu.Lock()
 	ovs := h.overlays[i]
 	astReady := h.overlayGen == h.gen
 	h.mu.Unlock()
 
-	final := baseFinal && astReady
 	if len(ovs) == 0 || len(text) == 0 {
-		return append(dst, baseToks...), final
+		out, baseFinal := h.base.Tokens(i, text, dst)
+		h.baseMu.Unlock()
+		return out, baseFinal && astReady
 	}
-	return mergeGoTokenOverlays(dst, baseToks, ovs, text), final
+
+	var baseFinal bool
+	h.baseScratch, baseFinal = h.base.Tokens(i, text, h.baseScratch[:0])
+	out := mergeGoTokenOverlays(dst, h.baseScratch, ovs, text)
+	h.baseMu.Unlock()
+	return out, baseFinal && astReady
 }
 
 type goLineChangeSpan struct {

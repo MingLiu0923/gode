@@ -5,13 +5,16 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
-	"sort"
+	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"weak"
 
 	"gode/internal/secrets"
 	"gode/pkg/godeplugin"
@@ -55,44 +58,64 @@ type PluginSnapshot struct {
 	Dir        string
 	Source     PluginSource
 	Enabled    bool
+	Trusted    bool
 	State      InstanceState
 	LastError  string
 	StatusText string
 	Connected  bool
 }
 
+// Catalog revisions are per manager. Provider handles must also be unique
+// across open windows, even if both managers are on their first revision.
+var nextInstanceGeneration atomic.Uint64
+
 // Manager discovers, supervises, and routes requests across installed Gode plugins.
 type Manager struct {
-	reloadMu       sync.Mutex
-	mu             sync.RWMutex
-	closed         atomic.Bool
-	catalogVersion atomic.Uint64
-	userDir        string
-	devDirs        []string
-	bundledDirs    []string
-	assets         *AssetCache
-	cfgProvider    ConfigProvider
-	onNotify       func(pluginID string, n godeplugin.HostNotifyParams)
-	onPersistState func(pluginID string, st godeplugin.HostPersistStateParams)
-	onChange       func()
-	instances      map[string]*Instance
-	grantedPerms   map[string][]string // from installed.json for SourceInstalled plugins
-	order          []string
-	toolIndex      map[string]string // mcp tool name -> plugin ID
-	toolDefs       []godeplugin.MCPToolDef
-	toolIndexGen   int
+	development      map[string]*catalogPlugin
+	pendingDev       *DevelopmentChange
+	deferReload      bool
+	rootEpoch        atomic.Uint64
+	reloadMu         sync.Mutex
+	mu               sync.RWMutex
+	closed           atomic.Bool
+	catalogVersion   atomic.Uint64
+	userDir          string
+	devDirs          []string
+	bundledDirs      []string
+	assets           *AssetCache
+	cfgProvider      ConfigProvider
+	postNotification func(func())
+	onNotify         func(pluginID string, n godeplugin.HostNotifyParams)
+	onPersistState   func(pluginID string, st godeplugin.HostPersistStateParams)
+	onChange         func()
+	onInvalidate     func(*EditorSession, godeplugin.Invalidation)
+	registry         *ExtensionRegistry
+	editorSessions   map[*EditorSession]struct{}
+	hostCapabilities []string
+	extensionGrants  func(string, PluginSource, godeplugin.Manifest) ([]string, bool)
+	toolIndex        map[string]*catalogPlugin
 }
 
 // ManagerOptions configures plugin discovery directories and callbacks.
 type ManagerOptions struct {
-	UserPluginsDir string
-	DevDirs        []string
-	BundledDirs    []string
-	AssetCacheDir  string
-	ConfigProvider ConfigProvider
-	OnNotify       func(pluginID string, n godeplugin.HostNotifyParams)
-	OnPersistState func(pluginID string, st godeplugin.HostPersistStateParams)
-	OnChange       func()
+	// HostCapabilities lists only features the embedding host implements.
+	// An empty list advertises v1 only.
+	HostCapabilities []string
+	// ExtensionGrants is the explicit trust decision for new-style development
+	// and bundled packages. A nil callback grants neither trust nor permissions.
+	ExtensionGrants func(dir string, source PluginSource, manifest godeplugin.Manifest) (permissions []string, trusted bool)
+	UserPluginsDir  string
+	DevDirs         []string
+	BundledDirs     []string
+	AssetCacheDir   string
+	ConfigProvider  ConfigProvider
+	// PostNotification schedules delivery on the consumer's thread. A callback
+	// queued for an obsolete plugin process is discarded before delivery.
+	PostNotification func(func())
+	OnNotify         func(pluginID string, n godeplugin.HostNotifyParams)
+	OnPersistState   func(pluginID string, st godeplugin.HostPersistStateParams)
+	OnChange         func()
+	OnInvalidate     func(*EditorSession, godeplugin.Invalidation)
 }
 
 // DefaultUserPluginsDir returns ~/.config/gode/plugins.
@@ -151,17 +174,21 @@ func NewManager(opts ManagerOptions) *Manager {
 		opts.AssetCacheDir = DefaultAssetCacheDir()
 	}
 	m := &Manager{
-		userDir:        opts.UserPluginsDir,
-		devDirs:        append([]string(nil), opts.DevDirs...),
-		bundledDirs:    append([]string(nil), opts.BundledDirs...),
-		assets:         NewAssetCache(opts.AssetCacheDir),
-		cfgProvider:    opts.ConfigProvider,
-		onNotify:       opts.OnNotify,
-		onPersistState: opts.OnPersistState,
-		onChange:       opts.OnChange,
-		instances:      make(map[string]*Instance),
-		toolIndex:      make(map[string]string),
+		userDir:          opts.UserPluginsDir,
+		devDirs:          append([]string(nil), opts.DevDirs...),
+		bundledDirs:      append([]string(nil), opts.BundledDirs...),
+		assets:           NewAssetCache(opts.AssetCacheDir),
+		cfgProvider:      opts.ConfigProvider,
+		onNotify:         opts.OnNotify,
+		onPersistState:   opts.OnPersistState,
+		onChange:         opts.OnChange,
+		onInvalidate:     opts.OnInvalidate,
+		registry:         &ExtensionRegistry{},
+		hostCapabilities: godeplugin.NegotiateCapabilities(opts.HostCapabilities, opts.HostCapabilities),
+		postNotification: opts.PostNotification,
+		extensionGrants:  opts.ExtensionGrants,
 	}
+	installationWindows.Store(weak.Make(m), struct{}{})
 	m.Reload()
 	return m
 }
@@ -184,60 +211,115 @@ func (m *Manager) SetDevDirs(dirs []string) {
 // Reload rescans plugin directories in priority order (installed > dev > bundled),
 // keeping already-running unchanged plugins alive while adding/removing changed ones.
 func (m *Manager) Reload() {
-	if m.closed.Load() {
-		return
+	if m.reload() && m.onChange != nil {
+		m.onChange()
 	}
+}
+
+// Scans and swaps are serialized. A scan never starts plugin code or holds
+// the catalog lock across filesystem access, user callbacks, or process I/O.
+func (m *Manager) reload() bool {
+	unlock, err := installationLock(context.Background(), m.userDir, catalogLockName, false, false)
+	if err != nil {
+		return false
+	}
+	defer unlock()
 	m.reloadMu.Lock()
 	defer m.reloadMu.Unlock()
 	if m.closed.Load() {
-		return
+		return false
 	}
 
-	type discovered struct {
-		manifest godeplugin.Manifest
-		dir      string
-		source   PluginSource
+	m.mu.Lock()
+	if m.pendingDev != nil {
+		m.deferReload = true
+		m.mu.Unlock()
+		return false
 	}
-	found := map[string]discovered{}
+	overlays := maps.Clone(m.development)
+	userDir := m.userDir
+	devDirs := slices.Clone(m.devDirs)
+	bundledDirs := slices.Clone(m.bundledDirs)
+	old := m.registry
+	m.mu.Unlock()
+	version := old.Version + 1
+	hostVersion := "dev"
+	if m.cfgProvider != nil {
+		hostVersion = m.cfgProvider.GodeVersion()
+	}
+	records := loadInstalledRecords(userDir)
+	found := make(map[string]*catalogPlugin)
+	for id, active := range overlays {
+		if active.workspace == m.primaryWorkspace() {
+			found[id] = active
+		}
+	}
+	var issues []ManifestDiagnostic
+	report := func(dir string, src PluginSource, err error) {
+		issues = append(issues, ManifestDiagnostic{Dir: dir, Source: src, Message: err.Error()})
+	}
+	discover := func(dir string, src PluginSource) {
+		mf, err := LoadManifest(dir)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				report(dir, src, err)
+			}
+			return
+		}
+		if found[mf.ID] != nil {
+			return
+		}
+		hash, err := extensionPackageDigest(mf, dir, hostVersion)
+		if err != nil {
+			report(dir, src, err)
+			return
+		}
 
+		p := &catalogPlugin{manifest: mf, dir: dir, source: src, webDigest: hash}
+		if src == SourceInstalled {
+			p.record = records[mf.ID]
+		}
+		if mf.Contributes.HasExtensions() {
+			p.workspace = m.primaryWorkspace()
+		}
+		if src == SourceInstalled && hash != "" && records[mf.ID].WebDigest != hash {
+			report(dir, src, errors.New("WebView 资源与安装记录不符，请重新安装。页面已停用"))
+			p.webDigest = ""
+		}
+		p.permissions, p.trusted = m.grants(p, records[mf.ID])
+		// The same version can have a new manifest in development. Permission
+		// or source changes must also invalidate old handles and callbacks.
+		if prev := old.plugins[mf.ID]; prev != nil && !prev.instance.retired.Load() && reflect.DeepEqual(prev.record, p.record) && prev.dir == dir && prev.source == src && prev.trusted == p.trusted &&
+			prev.workspace == p.workspace && prev.webDigest == p.webDigest && slices.Equal(prev.permissions, p.permissions) && reflect.DeepEqual(prev.manifest, mf) {
+			found[mf.ID] = prev
+			return
+		}
+		p.generation = nextInstanceGeneration.Add(1)
+		m.bindInstance(p)
+		found[mf.ID] = p
+	}
 	scanRoot := func(root string, src PluginSource) {
 		if strings.TrimSpace(root) == "" {
 			return
 		}
-		// Support pointing directly at a single plugin folder (useful for DevPluginDirs).
+		// Development roots can designate one package rather than a directory of packages.
 		if _, err := os.Stat(filepath.Join(root, ManifestFilename)); err == nil {
-			if mf, err := LoadManifest(root); err == nil {
-				if _, exists := found[mf.ID]; !exists {
-					found[mf.ID] = discovered{manifest: mf, dir: root, source: src}
-				}
-			}
+			discover(root, src)
 			return
 		}
 		entries, err := os.ReadDir(root)
 		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				report(root, src, err)
+			}
 			return
 		}
 		for _, e := range entries {
-			if !e.IsDir() || strings.HasPrefix(e.Name(), ".") || e.Name() == "cache" {
-				continue
-			}
-			sub := filepath.Join(root, e.Name())
-			mf, err := LoadManifest(sub)
-			if err != nil {
-				continue
-			}
-			if _, exists := found[mf.ID]; !exists {
-				found[mf.ID] = discovered{manifest: mf, dir: sub, source: src}
+			if e.IsDir() && !strings.HasPrefix(e.Name(), ".") && e.Name() != "cache" {
+				discover(filepath.Join(root, e.Name()), src)
 			}
 		}
 	}
-
-	m.mu.RLock()
-	userDir := m.userDir
-	devDirs := append([]string(nil), m.devDirs...)
-	bundledDirs := append([]string(nil), m.bundledDirs...)
-	m.mu.RUnlock()
-
 	scanRoot(userDir, SourceInstalled)
 	for _, d := range devDirs {
 		scanRoot(d, SourceDev)
@@ -246,52 +328,136 @@ func (m *Manager) Reload() {
 		scanRoot(d, SourceBundled)
 	}
 
-	granted := loadGrantedPermissionsMap(userDir)
-	var toStop []*Instance
-
+	next := newRegistry(version, found, issues, m.isEnabled)
 	m.mu.Lock()
-	m.grantedPerms = granted
-	for id, inst := range m.instances {
-		d, stillThere := found[id]
-		if !stillThere || inst.Dir != d.dir || inst.Manifest.Version != d.manifest.Version || len(inst.Manifest.Permissions) != len(d.manifest.Permissions) {
-			toStop = append(toStop, inst)
-			delete(m.instances, id)
+	if m.closed.Load() {
+		m.mu.Unlock()
+		return false
+	}
+	var toStop []*catalogPlugin
+	for id, prev := range old.plugins {
+		if found[id] != prev {
+			prev.instance.retire()
+			delete(m.development, id)
+			toStop = append(toStop, prev)
 		}
 	}
-	for id, d := range found {
-		if _, exists := m.instances[id]; exists {
-			continue
-		}
-		pluginID := id
-		inst := NewInstance(d.manifest, d.dir, d.source, func() godeplugin.InitParams {
-			return m.buildInitParams(pluginID)
-		}, m.onNotify)
-		inst.SetPersistStateHandler(m.handlePersistState)
-		m.instances[id] = inst
-	}
-	m.order = m.order[:0]
-	for id := range m.instances {
-		m.order = append(m.order, id)
-	}
-	sort.Strings(m.order)
-	m.catalogVersion.Add(1)
-	m.toolIndex = make(map[string]string)
-	m.toolDefs = nil
+	m.publishLocked(next)
 	m.mu.Unlock()
-
-	for _, inst := range toStop {
-		_ = inst.Stop()
+	for _, prev := range toStop {
+		prev.stopRuntime()
 	}
-	if m.onChange != nil {
-		m.onChange()
+	return true
+}
+
+func (m *Manager) publishLocked(r *ExtensionRegistry) {
+	m.registry = r
+	m.catalogVersion.Store(r.Version)
+	m.toolIndex = nil
+}
+
+func (m *Manager) grants(p *catalogPlugin, rec InstalledRecord) ([]string, bool) {
+	mf := p.manifest
+	if !mf.Contributes.HasExtensions() {
+		// Legacy installs can predate explicit approvals. Never interpret
+		// old declarations as consent for new document or page access.
+		perms := mf.Permissions
+		if p.source == SourceDev {
+			if m.extensionGrants == nil {
+				return nil, false
+			}
+			granted, ok := m.extensionGrants(p.dir, p.source, cloneManifest(mf))
+			if !ok || len(PermissionDiff(granted, perms)) > 0 {
+				return nil, false
+			}
+		}
+		if p.source == SourceInstalled && rec.ID != "" {
+			perms = rec.GrantedPermissions
+		}
+		return slices.DeleteFunc(slices.Clone(perms), isExtensionPermission), true
+	}
+	var approved []string
+	if p.source == SourceInstalled {
+		if !rec.ExtensionsApproved || rec.Version != mf.Version || filepath.Clean(p.dir) != filepath.Join(m.userDir, mf.ID) {
+			return nil, false
+		}
+		approved = rec.GrantedPermissions
+	} else {
+		if m.extensionGrants == nil {
+			return nil, false
+		}
+		grants, ok := m.extensionGrants(p.dir, p.source, cloneManifest(mf))
+		if !ok {
+			return nil, false
+		}
+		approved = grants
+	}
+	var effective []string
+	for _, perm := range mf.Permissions {
+		if slices.Contains(approved, perm) {
+			effective = append(effective, perm)
+		}
+	}
+	return effective, true
+}
+
+func (m *Manager) bindInstance(p *catalogPlugin) {
+	id := p.manifest.ID
+	p.instance = NewInstance(cloneManifest(p.manifest), p.dir, p.source, func() godeplugin.InitParams {
+		return m.buildInitParams(p)
+	}, func(_ string, n godeplugin.HostNotifyParams) {
+		if m.onNotify != nil && m.current(p) {
+			m.onNotify(id, n)
+		}
+	})
+	p.instance.postNotification = m.postNotification
+	if p.source == SourceInstalled {
+		p.instance.pinStart = func() (func(), error) { return m.pinInstallation(p) }
+	}
+	if p.development != nil {
+		p.instance.privateHome = p.development.home
+		p.instance.debugAttach = p.development.debug
+	}
+	p.hints.manager, p.hints.owner = m, p
+	p.instance.invalidate = p.hints.invalidate
+	p.instance.authorizeStart = func() error {
+		if !p.trusted {
+			return fmt.Errorf("plugin %s has not been approved", id)
+		}
+		if (!m.current(p) && !m.preparing(p)) || !m.installationCurrent(p) {
+			return fmt.Errorf("plugin %s is disabled or no longer registered", id)
+		}
+		return nil
+	}
+	if p.development == nil {
+		p.instance.SetPersistStateHandler(func(_ string, st godeplugin.HostPersistStateParams) { m.handlePersistState(p, st) })
 	}
 }
 
-func (m *Manager) buildInitParams(pluginID string) godeplugin.InitParams {
-	p := godeplugin.InitParams{
-		ProtocolVersion: godeplugin.ProtocolVersion,
-		GodeVersion:     "dev",
-		Locale:          "zh-Hans",
+func (m *Manager) current(p *catalogPlugin) bool {
+	return !m.closed.Load() && !p.instance.retired.Load() && m.snapshot().plugins[p.manifest.ID] == p && m.isEnabled(p.manifest.ID) &&
+		(p.development == nil && !p.manifest.Contributes.HasExtensions() || p.workspace == m.primaryWorkspace())
+}
+
+func (m *Manager) buildInitParams(owner *catalogPlugin) godeplugin.InitParams {
+	pluginID := owner.manifest.ID
+	p := godeplugin.InitParams{ProtocolVersion: godeplugin.ProtocolVersion, GodeVersion: "dev", Locale: "zh-Hans"}
+	extended := owner.manifest.Contributes.HasExtensions()
+	if extended {
+		p.HostCapabilities = slices.Clone(m.hostCapabilities)
+		p.HostCapabilities = slices.DeleteFunc(p.HostCapabilities, func(cap string) bool {
+			switch cap {
+			case godeplugin.CapabilityWorkspaceList:
+				return !hasPermission(owner.permissions, godeplugin.PermissionWorkspaceRead)
+			case godeplugin.CapabilityWorkspacePick:
+				return !hasPermission(owner.permissions, godeplugin.PermissionDocumentRead)
+			case godeplugin.CapabilityStorage:
+				return !hasPermission(owner.permissions, godeplugin.PermissionStorage)
+			case godeplugin.CapabilityWebView:
+				return owner.webDigest == "" || !hasPermission(owner.permissions, godeplugin.PermissionWebView)
+			}
+			return false
+		})
 	}
 	if m.cfgProvider != nil {
 		if v := m.cfgProvider.GodeVersion(); v != "" {
@@ -300,9 +466,16 @@ func (m *Manager) buildInitParams(pluginID string) godeplugin.InitParams {
 		if loc := m.cfgProvider.Locale(); loc != "" {
 			p.Locale = loc
 		}
-		p.WorkspaceRoots = m.cfgProvider.WorkspaceRoots()
+		if owner.development != nil {
+			return p
+		}
+		if !extended || hasPermission(owner.permissions, "workspace:read") && !slices.Contains(m.hostCapabilities, godeplugin.CapabilityWorkspaceList) {
+			p.WorkspaceRoots = m.cfgProvider.WorkspaceRoots()
+		}
 		p.Config = m.cfgProvider.PluginConfig(pluginID)
-		p.Secrets = m.resolvePluginSecrets(pluginID)
+		if !extended || hasPermission(owner.permissions, "secrets:read-write") {
+			p.Secrets = m.resolvePluginSecrets(pluginID)
+		}
 	}
 	return p
 }
@@ -333,140 +506,98 @@ func (m *Manager) isEnabled(pluginID string) bool {
 
 // Instance returns the supervised Instance for pluginID, if discovered.
 func (m *Manager) Instance(pluginID string) (*Instance, bool) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	inst, ok := m.instances[pluginID]
-	return inst, ok
+	p := m.snapshot().plugins[pluginID]
+	if p == nil {
+		return nil, false
+	}
+	return p.instance, true
 }
 
 // CatalogVersion changes when discovery replaces the set of plugin manifests.
 // Consumers also invalidate their snapshot on changes to enablement settings.
 func (m *Manager) CatalogVersion() uint64 { return m.catalogVersion.Load() }
 
-// List returns deterministic snapshots of all discovered plugins.
-func (m *Manager) List() []PluginSnapshot {
+func (m *Manager) snapshot() *ExtensionRegistry {
 	m.mu.RLock()
-	ids := append([]string(nil), m.order...)
-	insts := make([]*Instance, 0, len(ids))
-	for _, id := range ids {
-		insts = append(insts, m.instances[id])
-	}
-	m.mu.RUnlock()
+	defer m.mu.RUnlock()
+	return m.registry
+}
 
-	out := make([]PluginSnapshot, 0, len(insts))
-	for _, inst := range insts {
-		st, lastErr := inst.State()
-		statusText, conn := inst.StatusInfo()
-		out = append(out, PluginSnapshot{
-			Manifest:   inst.Manifest,
-			Dir:        inst.Dir,
-			Source:     inst.Source,
-			Enabled:    m.isEnabled(inst.Manifest.ID),
-			State:      st,
-			LastError:  lastErr,
-			StatusText: statusText,
-			Connected:  conn,
-		})
+// Registry returns the registration indexes of a single catalog revision.
+func (m *Manager) Registry() ExtensionRegistry { return *m.snapshot() }
+
+// PluginCount includes disabled installations without copying their manifests.
+func (m *Manager) PluginCount() int { return len(m.snapshot().ordered) }
+
+// List retains the v1 settings and marketplace API.
+func (m *Manager) List() []PluginSnapshot { return m.snapshot().List() }
+
+// List pairs the immutable declarations with live enablement and process state.
+func (r ExtensionRegistry) List() []PluginSnapshot {
+	out := make([]PluginSnapshot, 0, len(r.ordered))
+	for _, p := range r.ordered {
+		st, lastErr := p.instance.State()
+		status, connected := p.instance.StatusInfo()
+		out = append(out, PluginSnapshot{Manifest: cloneManifest(p.manifest), Dir: p.dir, Source: p.source,
+			Enabled: r.enabled(p.manifest.ID), Trusted: p.trusted, State: st, LastError: lastErr, StatusText: status, Connected: connected})
 	}
 	return out
 }
 
-// SidebarContributions returns all sidebar tabs contributed by enabled plugins.
 func (m *Manager) SidebarContributions() []SidebarContribution {
-	m.mu.RLock()
-	ids := append([]string(nil), m.order...)
-	insts := make([]*Instance, 0, len(ids))
-	for _, id := range ids {
-		insts = append(insts, m.instances[id])
-	}
-	m.mu.RUnlock()
-
+	r := m.snapshot()
 	var out []SidebarContribution
-	for _, inst := range insts {
-		if !m.isEnabled(inst.Manifest.ID) {
+	for _, e := range r.SidebarViews.entries {
+		if !r.plugins[e.PluginID].trusted || !r.enabled(e.PluginID) {
 			continue
 		}
-		for _, sv := range inst.Manifest.Contributes.SidebarViews {
-			out = append(out, SidebarContribution{
-				PluginID: inst.Manifest.ID,
-				View:     sv,
-			})
-		}
+		out = append(out, SidebarContribution{PluginID: e.PluginID, View: e.Value})
 	}
 	return out
 }
 
-// CommandEntries returns all Command Palette commands contributed by enabled plugins.
 func (m *Manager) CommandEntries() []CommandEntry {
-	m.mu.RLock()
-	ids := append([]string(nil), m.order...)
-	insts := make([]*Instance, 0, len(ids))
-	for _, id := range ids {
-		insts = append(insts, m.instances[id])
-	}
-	m.mu.RUnlock()
-
+	r := m.snapshot()
 	var out []CommandEntry
-	for _, inst := range insts {
-		if !m.isEnabled(inst.Manifest.ID) {
+	for _, e := range r.Commands.entries {
+		if !r.plugins[e.PluginID].trusted || !r.enabled(e.PluginID) {
 			continue
 		}
-		for _, cmd := range inst.Manifest.Contributes.Commands {
-			out = append(out, CommandEntry{
-				PluginID: inst.Manifest.ID,
-				Command:  cmd,
-			})
-		}
+		out = append(out, CommandEntry{PluginID: e.PluginID, Command: e.Value})
 	}
 	return out
 }
 
-// StatusBarEntries returns status bar pills for enabled plugins that declare them.
 func (m *Manager) StatusBarEntries() []StatusBarEntry {
-	m.mu.RLock()
-	ids := append([]string(nil), m.order...)
-	insts := make([]*Instance, 0, len(ids))
-	for _, id := range ids {
-		insts = append(insts, m.instances[id])
-	}
-	m.mu.RUnlock()
-
+	r := m.snapshot()
 	var out []StatusBarEntry
-	for _, inst := range insts {
-		if !m.isEnabled(inst.Manifest.ID) {
+	for _, e := range r.StatusBar.entries {
+		p := r.plugins[e.PluginID]
+		if !p.trusted || !r.enabled(e.PluginID) {
 			continue
 		}
-		st, _ := inst.State()
-		statusText, conn := inst.StatusInfo()
-		for _, sb := range inst.Manifest.Contributes.StatusBar {
-			lbl := sb.Label
-			if lbl == "" {
-				lbl = inst.Manifest.Name
-			}
-			out = append(out, StatusBarEntry{
-				PluginID:   inst.Manifest.ID,
-				ID:         sb.ID,
-				Label:      lbl,
-				StatusText: statusText,
-				Connected:  conn,
-				State:      st,
-			})
+		st, _ := p.instance.State()
+		status, connected := p.instance.StatusInfo()
+		label := e.Value.Label
+		if label == "" {
+			label = p.manifest.Name
 		}
+		out = append(out, StatusBarEntry{PluginID: e.PluginID, ID: e.ID, Label: label, State: st, StatusText: status, Connected: connected})
 	}
 	return out
 }
 
 // PushConfig notifies a running plugin that its settings/secrets changed.
 func (m *Manager) PushConfig(ctx context.Context, pluginID string) error {
-	inst, ok := m.Instance(pluginID)
-	if !ok {
-		return nil
+	p := m.snapshot().plugins[pluginID]
+	if p == nil {
+		return fmt.Errorf("plugin %s not installed", pluginID)
 	}
-	var cfg map[string]string
-	if m.cfgProvider != nil {
-		cfg = m.cfgProvider.PluginConfig(pluginID)
+	if !p.trusted || !m.current(p) {
+		return fmt.Errorf("plugin %s is disabled or untrusted", pluginID)
 	}
-	return inst.PushConfig(ctx, cfg, m.resolvePluginSecrets(pluginID))
+	init := m.buildInitParams(p)
+	return p.instance.PushConfig(ctx, init.Config, init.Secrets)
 }
 
 // StopPlugin stops one plugin subprocess cleanly (e.g. when disabled or before upgrade).
@@ -481,68 +612,88 @@ func (m *Manager) StopPlugin(pluginID string) error {
 // DetachForSwap removes pluginID from Manager and stops its process so Installer
 // can atomically swap files on disk without concurrent callers restarting the old binary.
 func (m *Manager) DetachForSwap(pluginID string) error {
-	m.mu.Lock()
-	inst, ok := m.instances[pluginID]
-	if ok {
-		delete(m.instances, pluginID)
-		kept := m.order[:0]
-		for _, id := range m.order {
-			if id != pluginID {
-				kept = append(kept, id)
-			}
-		}
-		m.order = kept
-		m.catalogVersion.Add(1)
-		m.toolIndex = make(map[string]string)
-		m.toolDefs = nil
+	m.reloadMu.Lock()
+	defer m.reloadMu.Unlock()
+	if m.developmentBusy(pluginID) {
+		return ErrEditorInUse
 	}
-	m.mu.Unlock()
-	if ok && inst != nil {
-		return inst.Stop()
-	}
-	return nil
+	return m.detachLocked(pluginID)
 }
 
-// EffectivePermissions returns the enforced permission set for inst: for
-// marketplace-installed plugins with an installed.json record, only explicitly
-// granted permissions apply; for bundled/dev plugins, manifest permissions apply.
+// beginSwap prevents a concurrent scan from putting an old instance back
+// between detaching it and replacing its directory. Rescan after a rollback
+// as well, so the previous installation becomes available again.
+func (m *Manager) beginSwap(pluginID string) (func(), error) {
+	m.reloadMu.Lock()
+	if m.developmentBusy(pluginID) {
+		m.reloadMu.Unlock()
+		return nil, ErrEditorInUse
+	}
+	_ = m.detachLocked(pluginID)
+	return m.reloadMu.Unlock, nil
+}
+
+func (m *Manager) detachLocked(pluginID string) error {
+	m.mu.Lock()
+	old := m.registry
+	p := old.plugins[pluginID]
+	if p == nil {
+		m.mu.Unlock()
+		return nil
+	}
+	p.instance.retire()
+	kept := maps.Clone(old.plugins)
+	delete(kept, pluginID)
+	m.publishLocked(newRegistry(old.Version+1, kept, old.diagnostics, m.isEnabled))
+	m.mu.Unlock()
+	return p.instance.Stop()
+}
+
+// EffectivePermissions returns a copy. Removed instances cannot inherit their
+// replacement's grants even when the ID is reused.
 func (m *Manager) EffectivePermissions(inst *Instance) []string {
 	if inst == nil {
 		return nil
 	}
-	if inst.Source == SourceInstalled {
-		m.mu.RLock()
-		granted, hasRec := m.grantedPerms[inst.Manifest.ID]
-		m.mu.RUnlock()
-		if hasRec {
-			return append([]string(nil), granted...)
-		}
+	p := m.snapshot().plugins[inst.Manifest.ID]
+	if p == nil || p.instance != inst {
+		return nil
 	}
-	return inst.Manifest.Permissions
+	return slices.Clone(p.permissions)
 }
 
-// Close shuts down every running plugin subprocess cleanly and prevents future spawns.
+// Close shuts down all running plugin subprocesses and prevents future spawns.
 func (m *Manager) Close() {
-	m.closed.Store(true)
-	m.mu.Lock()
-	insts := make([]*Instance, 0, len(m.instances))
-	for _, inst := range m.instances {
-		insts = append(insts, inst)
+	if m.closed.Swap(true) {
+		return
 	}
-	m.instances = make(map[string]*Instance)
-	m.order = nil
-	m.catalogVersion.Add(1)
-	m.toolIndex = make(map[string]string)
-	m.toolDefs = nil
+	installationWindows.Delete(weak.Make(m))
+	m.mu.RLock()
+	pending := m.pendingDev
+	m.mu.RUnlock()
+	if pending != nil {
+		pending.Abort()
+	}
+	m.mu.Lock()
+	old := m.registry
+	for _, p := range old.ordered {
+		p.instance.retire()
+	}
+	for session := range m.editorSessions {
+		session.stopped.Store(true)
+		if session.stopPages != nil {
+			session.stopPages()
+		}
+		session.releasePackage()
+	}
+	m.editorSessions = nil
+	m.development = nil
+	m.publishLocked(newRegistry(old.Version+1, nil, nil, m.isEnabled))
 	m.mu.Unlock()
 
 	var wg sync.WaitGroup
-	for _, inst := range insts {
-		wg.Add(1)
-		go func(p *Instance) {
-			defer wg.Done()
-			_ = p.Stop()
-		}(inst)
+	for _, p := range old.ordered {
+		wg.Go(p.stopRuntime)
 	}
 	wg.Wait()
 }
@@ -590,17 +741,17 @@ func (m *Manager) ResolveAsset(ctx context.Context, pluginID, rawURL string) ([]
 	if pluginID == "" {
 		return nil, errors.New("plugin ID is required to resolve asset")
 	}
+	p := m.snapshot().plugins[pluginID]
+	if p == nil || !p.trusted || !m.current(p) {
+		return nil, fmt.Errorf("plugin %s is unavailable or untrusted", pluginID)
+	}
 	if cached, ok := m.assets.Get(pluginID, rawURL); ok {
+		if !m.current(p) {
+			return nil, errInstanceRetired
+		}
 		return cached, nil
 	}
-	if !m.isEnabled(pluginID) {
-		return nil, fmt.Errorf("plugin %s is disabled", pluginID)
-	}
-	inst, ok := m.Instance(pluginID)
-	if !ok {
-		return nil, fmt.Errorf("plugin %s is not installed", pluginID)
-	}
-	res, err := inst.ResolveAsset(ctx, rawURL)
+	res, err := p.instance.ResolveAsset(ctx, rawURL)
 	if err != nil {
 		return nil, err
 	}
@@ -610,6 +761,9 @@ func (m *Manager) ResolveAsset(ctx context.Context, pluginID, rawURL string) ([]
 	}
 	if len(raw) > MaxAssetBytes {
 		return nil, fmt.Errorf("asset exceeds %d bytes", MaxAssetBytes)
+	}
+	if !m.current(p) {
+		return nil, errInstanceRetired
 	}
 	_ = m.assets.Put(pluginID, rawURL, raw)
 	return raw, nil
@@ -663,28 +817,20 @@ func (m *Manager) MatchExternalURL(rawURL string) (pluginID string, ok bool) {
 		return "", false
 	}
 	host := strings.ToLower(u.Hostname())
-	m.mu.RLock()
-	ids := append([]string(nil), m.order...)
-	insts := make([]*Instance, 0, len(ids))
-	for _, id := range ids {
-		insts = append(insts, m.instances[id])
-	}
-	m.mu.RUnlock()
-
-	for _, inst := range insts {
-		if !m.isEnabled(inst.Manifest.ID) {
+	for _, p := range m.snapshot().ordered {
+		if !p.trusted || !m.isEnabled(p.manifest.ID) {
 			continue
 		}
-		for _, pattern := range inst.Manifest.Contributes.URLHosts {
+		for _, pattern := range p.manifest.Contributes.URLHosts {
 			if matchHostPattern(host, pattern) {
-				return inst.Manifest.ID, true
+				return p.manifest.ID, true
 			}
 		}
 		if m.cfgProvider != nil {
-			cfg := m.cfgProvider.PluginConfig(inst.Manifest.ID)
+			cfg := m.cfgProvider.PluginConfig(p.manifest.ID)
 			for _, key := range []string{"siteURL", "jiraBaseURL", "confluenceBaseURL"} {
 				if cu, err := url.Parse(strings.TrimSpace(cfg[key])); err == nil && strings.EqualFold(cu.Hostname(), host) {
-					return inst.Manifest.ID, true
+					return p.manifest.ID, true
 				}
 			}
 		}
@@ -704,22 +850,12 @@ func matchHostPattern(host, pattern string) bool {
 	return host == pattern
 }
 
-func (m *Manager) handlePersistState(pluginID string, st godeplugin.HostPersistStateParams) {
-	if m.closed.Load() || m.onPersistState == nil {
+func (m *Manager) handlePersistState(p *catalogPlugin, st godeplugin.HostPersistStateParams) {
+	if m.onPersistState == nil || !p.trusted || !m.current(p) {
 		return
 	}
-	inst, ok := m.Instance(pluginID)
-	if !ok {
-		return
-	}
-	// Check whether plugin is permitted to write OS Keychain secrets.
-	allowSecrets := false
-	for _, perm := range m.EffectivePermissions(inst) {
-		if perm == "secrets:read-write" {
-			allowSecrets = true
-			break
-		}
-	}
+	pluginID := p.manifest.ID
+	allowSecrets := hasPermission(p.permissions, "secrets:read-write")
 	sanitized := godeplugin.HostPersistStateParams{
 		RefreshLocal: st.RefreshLocal,
 		RefreshTabs:  st.RefreshTabs,

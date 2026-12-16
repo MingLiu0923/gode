@@ -20,6 +20,11 @@ func (e *Engine) CreateWorkspaceFile(ctx context.Context, relPath, content strin
 	if err != nil {
 		return "", err
 	}
+	release, err := e.reserveSourceWrite(targetAbs)
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	cp, err := e.captureAgentEdits(ctx, targetAbs)
 	if err != nil {
 		return "", err
@@ -35,7 +40,7 @@ func (e *Engine) CreateWorkspaceFile(ctx context.Context, relPath, content strin
 		}
 	}
 	e.recordCheckpointSave(cp, abs, data)
-	e.MarkAgentEdited(abs)
+	e.markTurnEdit(abs, cp)
 	e.notifyChange()
 	return e.VirtualRelPath(abs), nil
 }
@@ -49,6 +54,9 @@ func (e *Engine) RenameWorkspacePath(ctx context.Context, oldRel, newRel string)
 	newAbs, _, err := e.ensureWithinRoot(newRel)
 	if err != nil {
 		return "", err
+	}
+	if e.EditorFileOwned(oldAbs) || e.EditorFileOwned(newAbs) {
+		return "", ErrEditorFileOwned
 	}
 	if _, err := e.captureAgentEdits(ctx, oldAbs, newAbs); err != nil {
 		return "", err
@@ -75,6 +83,9 @@ func (e *Engine) DeleteWorkspacePath(ctx context.Context, relPath string) error 
 		}
 		return err
 	}
+	if e.EditorFileOwned(abs) {
+		return ErrEditorFileOwned
+	}
 	if _, err := e.captureAgentEdits(ctx, abs); err != nil {
 		return err
 	}
@@ -98,7 +109,7 @@ func (e *Engine) RenameSymbol(ctx context.Context, path string, line, col int, n
 	}
 	for _, f := range files {
 		if abs, _, rErr := e.ResolvePath(f); rErr == nil {
-			e.MarkAgentEdited(abs)
+			e.MarkAgentEditedContext(ctx, abs)
 		}
 	}
 	return files, nil

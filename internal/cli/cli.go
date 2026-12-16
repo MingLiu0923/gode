@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"testing"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -27,6 +28,7 @@ import (
 	"gode/internal/engine"
 	"gode/internal/ipc"
 	"gode/internal/mcpserver"
+	"gode/internal/plugins"
 	godeui "gode/internal/ui"
 )
 
@@ -98,6 +100,55 @@ func ParseCLIArgs(args []string) (CLIArgs, error) {
 	return out, nil
 }
 
+const maxCrashLogBytes = 1 << 20 // 1 MiB
+
+func defaultCrashLogPath() (string, error) {
+	if runtime.GOOS == "darwin" {
+		home, err := os.UserHomeDir()
+		if err != nil || strings.TrimSpace(home) == "" {
+			return "", fmt.Errorf("resolve home dir: %w", err)
+		}
+		return filepath.Join(home, "Library", "Logs", "gode", "crash.log"), nil
+	}
+	cacheDir, err := os.UserCacheDir()
+	if err != nil || strings.TrimSpace(cacheDir) == "" {
+		return "", fmt.Errorf("resolve cache dir: %w", err)
+	}
+	return filepath.Join(cacheDir, "gode", "crash.log"), nil
+}
+
+func setupCrashLog() {
+	if testing.Testing() || strings.TrimSpace(os.Getenv("GODE_NO_CRASH_LOG")) == "1" {
+		return
+	}
+	path, err := defaultCrashLogPath()
+	if err != nil || path == "" {
+		return
+	}
+	_ = setupCrashLogPath(path)
+}
+
+func setupCrashLogPath(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("crash log path is empty")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	// Truncate before opening for append (Windows cannot truncate an append handle).
+	if fi, err := os.Stat(path); err == nil && fi.Size() > maxCrashLogBytes {
+		if tErr := os.Truncate(path, 0); tErr != nil {
+			return tErr
+		}
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return debug.SetCrashOutput(f, debug.CrashOptions{})
+}
+
 func configureRuntimeMemory() {
 	// Keep Go GC responsive for a desktop IDE with large repos, PDF/XLSX previews,
 	// and AI buffers while still honoring explicit GOGC / GOMEMLIMIT overrides.
@@ -112,6 +163,12 @@ func configureRuntimeMemory() {
 // Run parses command-line flags and launches Gode in GUI or MCP mode.
 func Run() {
 	configureRuntimeMemory()
+	if args := filterLaunchArgs(os.Args[1:]); len(args) > 0 && args[0] == "plugin" {
+		if status := runPlugin(context.Background(), args[1:], os.Stdin, os.Stdout, os.Stderr, launchPluginDevelopment); status != 0 {
+			os.Exit(status)
+		}
+		return
+	}
 	parsed, err := ParseCLIArgs(os.Args[1:])
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -208,6 +265,7 @@ func Run() {
 }
 
 func printUsage(w io.Writer) {
+	fmt.Fprintln(w, "  gode plugin <validate|test|dev> <dir> [options]    Plugin development tools")
 	fmt.Fprintln(w, "Usage: gode [flags] [path[:line[:col]] | gode://file/path[:line[:col]]]")
 	fmt.Fprintln(w, "  --diff <fileA> <fileB>  Compare two files side-by-side")
 	fmt.Fprintln(w, "  -n, --new-window        Always open a new window")
@@ -709,6 +767,11 @@ const (
 )
 
 func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []string, skipWindowSessionPersist bool) {
+	runGUIWithDevelopment(rootDir, initFile, initLine, initCol, extraWorkspaces, skipWindowSessionPersist, nil)
+}
+
+func runGUIWithDevelopment(rootDir, initFile string, initLine, initCol int, extraWorkspaces []string, skipWindowSessionPersist bool, dev *plugins.DevelopmentLaunch) {
+	setupCrashLog()
 	// Finder delivers documents through AppKit. Gode already handled the CLI
 	// arguments above; otherwise MyGo replays them as file events on startup,
 	// including both operands of --diff.
@@ -722,7 +785,7 @@ func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []s
 
 	mcpReg := mcpserver.NewWindowRegistry()
 	var mcpGW *mcpserver.Gateway
-	if port := config.Load(config.DefaultPath()).EffectiveMCPPort(); port > 0 {
+	if port := config.Load(config.DefaultPath()).EffectiveMCPPort(); dev == nil && port > 0 {
 		gw, gwErr := mcpserver.StartGateway(mcpReg, port)
 		if gwErr != nil {
 			log.Printf("mcp http/sse gateway start warning: %v", gwErr)
@@ -860,6 +923,7 @@ func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []s
 
 	diffL, diffR := PendingDiffFiles()
 	opts := godeui.RunOptions{
+		PluginDevelopment:        dev,
 		OnOpenDocument:           openDocument,
 		InitialFile:              initFile,
 		InitialLine:              initLine,
@@ -937,7 +1001,7 @@ func runMCP(rootDir string, forceHeadless, requireAttach bool) error {
 		log.Printf("gode MCP running forced headless for %s", rootDir)
 	}
 
-	return mcpserver.New(svc).Run(ctx, &mcp.StdioTransport{})
+	return mcpserver.NewWithOptions(svc, mcpserver.ServerOptions{ReviewSource: os.Getenv(engine.ReviewSourceEnv)}).Run(ctx, &mcp.StdioTransport{})
 }
 
 func runAttachedMCP(ctx context.Context, rootDir string, transport mcp.Transport) error {

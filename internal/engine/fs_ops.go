@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -164,6 +165,15 @@ func (e *Engine) CheckWorkspaceFileWrite(path string) error {
 	if err != nil {
 		return err
 	}
+	if e.EditorFileOwned(abs) {
+		return ErrEditorFileOwned
+	}
+	e.mu.RLock()
+	doc := e.docs[abs]
+	e.mu.RUnlock()
+	if doc != nil && doc.sourceStale.Load() {
+		return fmt.Errorf("%w: reopen the file before editing", ErrEditorFileConflict)
+	}
 	info, err := os.Lstat(abs)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil // an unsaved buffer may have no file yet
@@ -195,6 +205,11 @@ func (e *Engine) CreateFile(relPath string) (string, error) {
 	if _, statErr := os.Lstat(abs); statErr == nil {
 		return "", fmt.Errorf("已存在同名文件或目录: %s", filepath.Base(abs))
 	}
+	release, err := e.reserveSourceWrite(abs)
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
 		return "", err
 	}
@@ -379,6 +394,11 @@ func (e *Engine) RenamePath(oldRel, newRel string) (string, error) {
 	if oldAbs == newAbs {
 		return newAbs, nil
 	}
+	release, err := e.reserveSourceWrite(oldAbs, newAbs)
+	if err != nil {
+		return "", err
+	}
+	defer release()
 	if _, statErr := os.Lstat(newAbs); statErr == nil {
 		return "", fmt.Errorf("目标已存在: %s", filepath.Base(newAbs))
 	}
@@ -433,8 +453,8 @@ func (e *Engine) RenamePath(oldRel, newRel string) (string, error) {
 		}
 	}
 	for _, pair := range aiRemap {
+		e.aiEdited[pair[1]] = e.aiEdited[pair[0]]
 		delete(e.aiEdited, pair[0])
-		e.aiEdited[pair[1]] = true
 		if snap := e.aiBaselines[pair[0]]; snap != nil {
 			delete(e.aiBaselines, pair[0])
 			updated := *snap
@@ -475,6 +495,9 @@ func (e *Engine) RenamePath(oldRel, newRel string) (string, error) {
 		e.syncDocToLSP(m.doc)
 	}
 
+	if strings.EqualFold(filepath.Base(oldAbs), ".editorconfig") || strings.EqualFold(filepath.Base(newAbs), ".editorconfig") {
+		e.invalidateEditorConfigCache()
+	}
 	e.notifyChange()
 	return newAbs, nil
 }
@@ -486,6 +509,11 @@ func (e *Engine) DeletePath(relPath string) error {
 	if err != nil {
 		return err
 	}
+	release, err := e.reserveSourceWrite(abs)
+	if err != nil {
+		return err
+	}
+	defer release()
 	// Missing paths are fine here: the GUI still needs to close stale tabs and refresh
 	// the tree when a file was removed outside Gode.
 	if err := os.RemoveAll(abs); err != nil {
@@ -529,20 +557,31 @@ func (e *Engine) DeletePath(relPath string) error {
 	if aiRemoved {
 		e.scheduleCheckpointSave()
 	}
+	if strings.EqualFold(filepath.Base(abs), ".editorconfig") {
+		e.invalidateEditorConfigCache()
+	}
 	e.notifyChange()
 	return nil
 }
 
 // MarkAgentEdited flags absPath as modified by an MCP AI Agent for Passenger's review banner.
 func (e *Engine) MarkAgentEdited(absPath string) {
-	clean := filepath.Clean(absPath)
-	e.mu.Lock()
-	if e.aiEdited == nil {
-		e.aiEdited = make(map[string]bool)
+	e.MarkAgentEditedContext(context.Background(), absPath)
+}
+
+// MarkAgentEditedContext tracks LSP edits that pass through the tool service.
+func (e *Engine) MarkAgentEditedContext(ctx context.Context, absPath string) {
+	e.mu.RLock()
+	id := e.reviewTurnIDLocked(ctx)
+	var owner string
+	for _, cp := range e.checkpoints {
+		if cp.ID == id && cp.running {
+			owner = cp.SessionID
+			break
+		}
 	}
-	e.aiEdited[clean] = true
-	e.mu.Unlock()
-	e.scheduleCheckpointSave()
+	e.mu.RUnlock()
+	e.MarkAgentEditedForSession(absPath, owner)
 }
 
 // IsAgentEdited reports whether absPath has an unreviewed MCP AI edit.
@@ -550,7 +589,7 @@ func (e *Engine) IsAgentEdited(absPath string) bool {
 	clean := filepath.Clean(absPath)
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return e.aiEdited[clean]
+	return e.aiEdited[clean] != nil
 }
 
 // ClearAgentEdited accepts/dismisses the AI edit review banner for absPath.
@@ -564,6 +603,11 @@ func (e *Engine) ClearAgentEdited(absPath string) {
 // and clears the AI badge. Falls back to doc.Original if no snapshot was captured.
 func (e *Engine) RevertAgentEdit(absPath string) error {
 	clean := filepath.Clean(absPath)
+	release, err := e.reserveSourceWrite(clean)
+	if err != nil {
+		return err
+	}
+	defer release()
 	e.mu.RLock()
 	snap := e.aiBaselines[clean]
 	doc, ok := e.docs[clean]
@@ -588,10 +632,23 @@ func (e *Engine) RevertAgentEdit(absPath string) error {
 
 // AgentEditedFiles returns all clean absolute paths currently awaiting AI review.
 func (e *Engine) AgentEditedFiles() []string {
+	return e.agentEditedFiles("")
+}
+
+// AgentReviewNavigation limits Next File to independently actionable edits
+// while a conversation is open. Shared files are reviewed from the workspace.
+func (e *Engine) AgentReviewNavigation(sessionID string) []string {
+	if sessionID == "" {
+		return nil
+	}
+	return e.agentEditedFiles(sessionID)
+}
+
+func (e *Engine) agentEditedFiles(sessionID string) []string {
 	e.mu.RLock()
 	out := make([]string, 0, len(e.aiEdited))
 	for k, v := range e.aiEdited {
-		if v {
+		if v != nil && (sessionID == "" || len(v.sessions) == 1 && v.sessions[0] == sessionID) {
 			out = append(out, k)
 		}
 	}
@@ -609,7 +666,7 @@ func (e *Engine) AcceptAllAgentEdits() int {
 			doc.agentDiff = nil
 		}
 	}
-	e.aiEdited = make(map[string]bool)
+	e.aiEdited = make(map[string]*agentReview)
 	e.aiBaselines = make(map[string]*FileSnapshot)
 	e.mu.Unlock()
 	if n > 0 {
@@ -627,7 +684,9 @@ func (e *Engine) RevertAllAgentEdits() (int, error) {
 	for _, abs := range files {
 		if err := e.RevertAgentEdit(abs); err != nil {
 			lastErr = err
-			e.ClearAgentEdited(abs)
+			if !errors.Is(err, ErrEditorFileOwned) {
+				e.ClearAgentEdited(abs)
+			}
 		} else {
 			reverted++
 		}

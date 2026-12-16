@@ -14,6 +14,7 @@ import (
 	"github.com/egoist/mygo/ui/markdown"
 
 	"gode/internal/ai"
+	"gode/internal/config"
 	"gode/internal/git"
 	"gode/internal/pr"
 	"gode/internal/theme"
@@ -202,6 +203,7 @@ type prUIState struct {
 	providerMu    sync.Mutex
 	resolver      *pr.AuthResolver
 	provider      pr.Provider
+	hostConfigs   []config.PRHostConfig
 	testProvider  pr.Provider
 	testRemoteRef *pr.RepoRef
 }
@@ -236,21 +238,27 @@ func (a *App) prHostConfigs() []pr.HostAuthConfig {
 }
 
 func (a *App) syncPRAuthConfigs() {
+	hosts := slices.Clone(a.cfg.GitPRHosts)
+	authHosts := a.prHostConfigs()
 	a.pr.providerMu.Lock()
-	defer a.pr.providerMu.Unlock()
+	a.pr.hostConfigs = hosts
 	if a.pr.resolver != nil {
-		a.pr.resolver.UpdateConfigs(a.prHostConfigs())
+		a.pr.resolver.UpdateConfigs(authHosts)
 	}
+	a.pr.providerMu.Unlock()
 }
 
 func (a *App) prProvider() pr.Provider {
+	hosts := slices.Clone(a.cfg.GitPRHosts)
+	authHosts := a.prHostConfigs()
 	a.pr.providerMu.Lock()
 	defer a.pr.providerMu.Unlock()
+	a.pr.hostConfigs = hosts
 	if a.pr.testProvider != nil {
 		return a.pr.testProvider
 	}
 	if a.pr.resolver == nil {
-		a.pr.resolver = pr.NewAuthResolver(a.prHostConfigs())
+		a.pr.resolver = pr.NewAuthResolver(authHosts)
 	}
 	if a.pr.provider == nil {
 		a.pr.provider = pr.NewGitHubProvider(a.pr.resolver)
@@ -344,6 +352,7 @@ func remoteInfoToRepoRef(ri git.RemoteInfo) pr.RepoRef {
 func (a *App) resolveRepoRefForGitRepo(ctx context.Context, repo *git.Repo) (pr.RepoRef, error) {
 	a.pr.providerMu.Lock()
 	override := a.pr.testRemoteRef
+	hosts := slices.Clone(a.pr.hostConfigs)
 	a.pr.providerMu.Unlock()
 	if override != nil {
 		return *override, nil
@@ -357,7 +366,7 @@ func (a *App) resolveRepoRefForGitRepo(ctx context.Context, repo *git.Repo) (pr.
 	}
 	if ri.Provider == "" || ri.Provider == "unknown" {
 		// Check if user explicitly configured this host in settings (e.g. GitHub Enterprise).
-		if cfg, ok := a.cfg.MatchPRHost(ri.Host, ri.HostAlias, ri.Owner); ok {
+		if cfg, ok := (&config.Settings{GitPRHosts: hosts}).MatchPRHost(ri.Host, ri.HostAlias, ri.Owner); ok {
 			if cfg.Provider != "" {
 				ri.Provider = cfg.Provider
 			} else {
@@ -431,7 +440,7 @@ func (a *App) onGitStateRefreshedForPR() {
 	}
 	// Otherwise lazily resolve only the current branch's PR (single fast GraphQL query)
 	// when running inside a real window (avoid unsolicited network calls during headless unit tests).
-	if branch == "" || (a.win == nil && a.pr.testProvider == nil) {
+	if branch == "" || (a.windowSnapshot() == nil && a.pr.testProvider == nil) {
 		return
 	}
 	if !branchChanged && cache.CurrentBranchPR != nil && time.Since(cache.LoadedAt) < 90*time.Second {
@@ -531,9 +540,12 @@ func (a *App) refreshCurrentBranchPR(repoRoot, branch string) {
 		}
 	}
 
-	if a.win == nil {
+	if a.isHeadless() {
 		ref, found, authSt, err := run()
 		apply(ref, found, authSt, err)
+		return
+	}
+	if a.winClosed.Load() {
 		return
 	}
 	go func() {
@@ -653,9 +665,12 @@ func (a *App) refreshPRList(clearAuthCache bool) {
 		}
 	}
 
-	if a.win == nil {
+	if a.isHeadless() {
 		ref, list, branchPR, authSt, err := run()
 		apply(ref, list, branchPR, authSt, err)
+		return
+	}
+	if a.winClosed.Load() {
 		return
 	}
 	go func() {
@@ -852,15 +867,18 @@ func (a *App) loadPRTabDetail(pt *prTab, forceRefresh bool) {
 				a.loadPRCheckLog(pt, det.Checks[pt.ActiveCheckIdx])
 			}
 			// Kick off silent non-intrusive local 3-dot merge-base diff enrichment in background.
-			if a.win != nil && repo != nil {
+			if a.windowSnapshot() != nil && repo != nil {
 				a.enrichPRLocalDiff(pt, det.PR)
 			}
 		}
 	}
 
-	if a.win == nil {
+	if a.isHeadless() {
 		ref, det, err := run()
 		apply(ref, det, err)
+		return
+	}
+	if a.winClosed.Load() {
 		return
 	}
 	go func() {
@@ -874,7 +892,7 @@ func (a *App) loadPRTabDetail(pt *prTab, forceRefresh bool) {
 // enrichPRLocalDiff silently fetches refs/pull/<n>/head into an isolated internal ref
 // and computes a clean 3-dot merge-base diff without touching HEAD or working tree.
 func (a *App) enrichPRLocalDiff(pt *prTab, prInfo pr.PullRequest) {
-	if pt == nil || a.gitRepo == nil || pt.LocalDiffLoading {
+	if pt == nil || a.gitRepo == nil || pt.LocalDiffLoading || a.winClosed.Load() {
 		return
 	}
 	pt.LocalDiffLoading = true
@@ -935,9 +953,12 @@ func (a *App) loadPRCheckLog(pt *prTab, chk pr.CheckRun) {
 		}
 		pt.CheckLogs[chk.ID] = logText
 	}
-	if a.win == nil {
+	if a.isHeadless() {
 		logText, err := run()
 		apply(logText, err)
+		return
+	}
+	if a.winClosed.Load() {
 		return
 	}
 	go func() {
@@ -1070,9 +1091,12 @@ func (a *App) generatePRDraftWithAI() {
 		a.notifyToast(a.tr("AI 已生成 PR 描述", "AI Generated PR Draft"), draft.Title, "ok")
 	}
 
-	if a.win == nil {
+	if a.isHeadless() {
 		d, err := run()
 		apply(d, err)
+		return
+	}
+	if a.winClosed.Load() {
 		return
 	}
 	go func() {
@@ -1145,9 +1169,12 @@ func (a *App) submitCreatePR() {
 		}
 	}
 
-	if a.win == nil {
+	if a.isHeadless() {
 		created, err := run()
 		apply(created, err)
+		return
+	}
+	if a.winClosed.Load() {
 		return
 	}
 	go func() {
@@ -1189,9 +1216,12 @@ func (a *App) postPRGeneralComment(pt *prTab) {
 		}
 		a.notifyToast(a.tr("评论已发布", "Comment Posted"), fmt.Sprintf("PR #%d", num), "ok")
 	}
-	if a.win == nil {
+	if a.isHeadless() {
 		cm, err := run()
 		apply(cm, err)
+		return
+	}
+	if a.winClosed.Load() {
 		return
 	}
 	go func() {
@@ -1263,9 +1293,12 @@ func (a *App) submitPRInlineComment(pt *prTab, asPending bool) {
 			a.notifyToast(a.tr("已发布行内评论", "Inline Comment Posted"), fmt.Sprintf("%s:%d", params.Path, params.Line), "ok")
 		}
 	}
-	if a.win == nil {
+	if a.isHeadless() {
 		th, err := run()
 		apply(th, err)
+		return
+	}
+	if a.winClosed.Load() {
 		return
 	}
 	go func() {
@@ -1312,9 +1345,12 @@ func (a *App) replyPRThread(pt *prTab, th pr.ReviewThread) {
 			}
 		}
 	}
-	if a.win == nil {
+	if a.isHeadless() {
 		cm, err := run()
 		apply(cm, err)
+		return
+	}
+	if a.winClosed.Load() {
 		return
 	}
 	go func() {
@@ -1350,8 +1386,11 @@ func (a *App) toggleResolvePRThread(pt *prTab, th pr.ReviewThread) {
 			}
 		}
 	}
-	if a.win == nil {
+	if a.isHeadless() {
 		apply(run())
+		return
+	}
+	if a.winClosed.Load() {
 		return
 	}
 	go func() {
@@ -1433,8 +1472,11 @@ func (a *App) submitPRReviewModal() {
 		a.notifyToast(a.tr("Review 已提交", "Review Submitted"), fmt.Sprintf("PR #%d (%s)", pt.Number, params.Event), "ok")
 		a.loadPRTabDetail(pt, true)
 	}
-	if a.win == nil {
+	if a.isHeadless() {
 		apply(run())
+		return
+	}
+	if a.winClosed.Load() {
 		return
 	}
 	go func() {
@@ -1503,8 +1545,11 @@ func (a *App) submitPRReviewerModal() {
 		a.notifyToast(a.tr("已请求 Review", "Reviewers Requested"), strings.Join(logins, ", "), "ok")
 		a.loadPRTabDetail(pt, true)
 	}
-	if a.win == nil {
+	if a.isHeadless() {
 		apply(run())
+		return
+	}
+	if a.winClosed.Load() {
 		return
 	}
 	go func() {
@@ -1556,8 +1601,11 @@ func (a *App) mergePRTab(pt *prTab, method pr.MergeMethod) {
 		a.refreshGit()
 		a.refreshPRList(false)
 	}
-	if a.win == nil {
+	if a.isHeadless() {
 		apply(run())
+		return
+	}
+	if a.winClosed.Load() {
 		return
 	}
 	go func() {
@@ -1632,9 +1680,12 @@ func (a *App) openPRInNewWorktree(pt *prTab) {
 		a.openWorkspaceInNewWindow(wtPath)
 		a.notifyToast(a.tr("已在独立 Worktree 窗口打开 PR", "Opened PR in New Worktree Window"), fmt.Sprintf("PR #%d · %s", num, wtPath), "ok")
 	}
-	if a.win == nil {
+	if a.isHeadless() {
 		p, err := run()
 		apply(p, err)
+		return
+	}
+	if a.winClosed.Load() {
 		return
 	}
 	go func() {
@@ -2027,9 +2078,12 @@ func (a *App) addHotspotAsPendingReview(pt *prTab, h ai.PRReviewHotspot) {
 		}
 		a.notifyToast(a.tr("已加入待提交 Review 草稿", "Added to Pending Review"), fmt.Sprintf("%s:%d（点顶部 Review ▾ 确认后才会发出）", filePath, line), "ok")
 	}
-	if a.win == nil {
+	if a.isHeadless() {
 		th, err := run()
 		apply(th, err)
+		return
+	}
+	if a.winClosed.Load() {
 		return
 	}
 	go func() {
@@ -2137,8 +2191,11 @@ func (a *App) addAllHotspotsAsPendingReview(pt *prTab) {
 			a.notifyToast(a.tr("批量加入待提交 Review 失败", "Batch Pending Draft Failed"), res.firstErr.Error(), "error")
 		}
 	}
-	if a.win == nil {
+	if a.isHeadless() {
 		apply(run())
+		return
+	}
+	if a.winClosed.Load() {
 		return
 	}
 	go func() {
@@ -2304,9 +2361,12 @@ func (a *App) loadPRRepoLabels(pt *prTab, force bool) {
 		}
 		a.pr.labelModal.Available = append([]pr.Label(nil), labels...)
 	}
-	if a.win == nil {
+	if a.isHeadless() {
 		labels, err := run()
 		apply(labels, err)
+		return
+	}
+	if a.winClosed.Load() {
 		return
 	}
 	go func() {
@@ -2434,9 +2494,12 @@ func (a *App) submitPRLabelModal() {
 		a.pr.labelModal.Open = false
 		a.notifyToast(a.tr("已更新 PR 标签", "PR Labels Updated"), fmt.Sprintf("#%d · %d %s", num, len(updated), a.tr("个标签", "labels")), "ok")
 	}
-	if a.win == nil {
+	if a.isHeadless() {
 		updated, err := run()
 		apply(updated, err)
+		return
+	}
+	if a.winClosed.Load() {
 		return
 	}
 	go func() {
@@ -2547,9 +2610,12 @@ func (a *App) savePRTitle(pt *prTab) {
 		pt.EditingTitle = false
 		a.notifyToast(a.tr("已更新 PR 标题", "PR Title Updated"), fmt.Sprintf("#%d · %s", num, finalTitle), "ok")
 	}
-	if a.win == nil {
+	if a.isHeadless() {
 		updated, err := run()
 		apply(updated, err)
+		return
+	}
+	if a.winClosed.Load() {
 		return
 	}
 	go func() {

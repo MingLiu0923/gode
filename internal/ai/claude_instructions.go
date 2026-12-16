@@ -39,6 +39,7 @@ func claudeInstructions(req TurnRequest) string {
 		return buildGodeSystemPrompt(req)
 	}
 	var sb strings.Builder
+	sb.WriteString(req.chatFenceInstructions())
 	if req.wantsSchedule() {
 		sb.WriteString(req.scheduleInstructions())
 	}

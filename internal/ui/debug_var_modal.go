@@ -112,16 +112,18 @@ func (a *App) openDebugVarInspector(v dap.Variable) {
 		mode:     "auto",
 		wrap:     true,
 	}
-	if a.eng == nil || expr == "" {
+	eng := a.eng
+	if eng == nil || expr == "" || a.winClosed.Load() {
+		a.debugVarModal.loading = false
 		return
 	}
 	frameID := a.selectedFrameID
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		res, err := a.eng.DebugEvaluateFull(ctx, expr, frameID)
+		res, err := eng.DebugEvaluateFull(ctx, expr, frameID)
 		a.postUI(func() {
-			if a.debugVarModal.seq != seq {
+			if a.eng != eng || a.debugVarModal.seq != seq {
 				return
 			}
 			a.debugVarModal.loading = false
@@ -176,17 +178,20 @@ func (a *App) copyDebugVarValue(c *ui.Context, v dap.Variable, unquote bool) {
 	}
 
 	expr := strings.TrimSpace(v.EvaluateName)
-	if a.eng != nil && expr != "" && looksTruncatedDebugValue(v.Value) {
+	if eng := a.eng; eng != nil && expr != "" && looksTruncatedDebugValue(v.Value) && !a.winClosed.Load() {
 		frameID := a.selectedFrameID
 		fallback := v.Value
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			val := fallback
-			if res, err := a.eng.DebugEvaluateFull(ctx, expr, frameID); err == nil && res != nil && res.Result != "" {
+			if res, err := eng.DebugEvaluateFull(ctx, expr, frameID); err == nil && res != nil && res.Result != "" {
 				val = res.Result
 			}
 			a.postUI(func() {
+				if a.eng != eng {
+					return
+				}
 				finishCopy(val, nil)
 			})
 		}()

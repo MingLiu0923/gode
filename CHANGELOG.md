@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.7.16 (2026-12-16)
+
+### 中文
+
+- **大文件方法跳转与编辑器流畅度优化**：将代码缩略图（Minimap）分词与 Diff 变更计算彻底移出 UI 主线程，大文件改为仅对可见采样行后台分词；大纲（`ensureTabOutline`）改为带超时的异步懒加载且折叠态零开销，大纲侧栏与 `⌘F12` 符号弹窗均接入虚拟滚动；修复每帧无条件调用 `SetInlays`/`SetDiagnostics` 清空行排版缓存及离屏覆盖层强行排版的问题；同时缓存 Go 接口定义检测、`.editorconfig`、`//go:generate` 扫描与同文件快速跳转，显著消除大文件跳转与滚动卡顿。
+- **偶发崩溃与并发安全全面加固**：全 UI 层清零裸 `a.win.Update` 并在 `postUI` 与窗口生命周期（`setWindow`/`markWindowClosed`）中加入主线程关闭门控与显式无头测试隔离，防止关闭窗口时后台回调触发空指针或并发 map 崩溃；为工作区切换的引擎引用、AI 流式会话快照、PR 主机配置及文档元数据补齐并发保护；加固自动导包部分 AST 切片与 Mermaid 画布零尺寸防护，并在启动时默认记录 `crash.log` 方便问题追踪。
+- **Gode 插件平台 v2（宿主、SDK 与扩展表面）**：新增插件扩展注册、自定义编辑器会话与文件占用保护、原生界面与 WebView 面板表面、高性能虚拟数据网格（Grid）控件、工作区服务及本地插件开发/打包/兼容性校验工具链，并优化 macOS 滚动同步与 Metal 恢复帧率节奏。
+- **AI 对话级改动审阅、代码片段预览与会话级命令授权**：按对话隔离原生及 MCP 的 AI 文件改动审阅与批量操作（共享修改仍保留在工作区审阅中）；AI 聊天代码块支持按类型路由为复制、填入 `gitcommit` 提交草稿、光标/选区「预览改动」、Unified Patch「查看 Diff」及终端确认执行；命令审批新增可审查、可随时在输入框上方「管理」撤销的会话级本地授权，并严格校验 Git 文件清单与分支范围。
+
+### English
+
+- **Large-file navigation & editor performance**: Moved minimap syntax tokenization and diff hashing off the UI thread with sampled-only background tokenization for large files; made document outline loading asynchronous with timeouts and zero work while collapsed, and virtualized both the Outline sidebar and `⌘F12` File Structure picker; guarded `SetInlays`/`SetDiagnostics` to stop wiping MyGo's line layout cache every frame and viewport-culled off-screen gutter overlays before calling `Rect`; cached Go interface checks, `.editorconfig`, `//go:generate` checks, and added a same-file jump fast path.
+- **Crash & concurrency hardening**: Replaced all raw `a.win.Update` calls across `internal/ui` with close-gated `postUI`, unified window init/teardown (`setWindow`/`markWindowClosed`), and explicit headless test guards so closing a window never races or executes UI mutations off-thread; protected workspace engine swaps, streaming AI session snapshots, PR host configs, and document metadata; added partial-AST slice bounds and zero-size Mermaid canvas guards, plus early `crash.log` capture on GUI startup.
+- **Gode Plugin Platform v2 (Host, SDK & Surfaces)**: Added extension registration, custom editor sessions with ownership/recovery safeguards, native and WebView panel surfaces, a virtualized data grid widget, workspace services, plugin development/packaging/compatibility tooling, and macOS scroll-linking & Metal resume frame-pacing improvements.
+- **Chat-scoped AI reviews, snippet previews & session command grants**: Scoped AI edit review ownership and bulk actions per conversation across native and MCP edits while keeping shared files in workspace review; added typed chat block actions for copy, `gitcommit` draft filling, cursor/selection edit previews, unified patch diffs, and terminal confirmation; added revocable in-memory session command grants with Git file-list and branch revalidation manageable above the composer.
+
 ## v0.7.15 (2026-12-15)
 
 ### 中文

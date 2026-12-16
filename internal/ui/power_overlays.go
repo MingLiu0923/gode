@@ -129,10 +129,15 @@ func (a *App) openWorkspaceSymbols() {
 func (a *App) queryWorkspaceSymbols(query string) {
 	a.wsSymbolsLoading = true
 	a.wsSymbolsErr = ""
-	if a.win == nil {
+	eng := a.eng
+	if eng == nil {
+		a.wsSymbolsLoading = false
+		return
+	}
+	if a.isHeadless() {
 		ctx, cancel := context.WithTimeout(context.Background(), lspWorkspaceSymbolTimeout)
 		defer cancel()
-		items, err := a.eng.WorkspaceSymbols(ctx, query)
+		items, err := eng.WorkspaceSymbols(ctx, query)
 		a.wsSymbolsLoading = false
 		if err != nil {
 			a.wsSymbolsErr = err.Error()
@@ -144,12 +149,9 @@ func (a *App) queryWorkspaceSymbols(query string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), lspWorkspaceSymbolTimeout)
 		defer cancel()
-		items, err := a.eng.WorkspaceSymbols(ctx, query)
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
-			if a.wsSymbolsQuery != query {
+		items, err := eng.WorkspaceSymbols(ctx, query)
+		a.postUI(func() {
+			if a.eng != eng || a.wsSymbolsQuery != query {
 				return
 			}
 			a.wsSymbolsLoading = false
@@ -356,6 +358,19 @@ func (a *App) recentFilesModal(c *ui.Context, p theme.Palette) {
 
 // --- GoLand Quick Definition Peek (⌘Y / ⌥Space) ---
 
+func peekTargetFromResult(res *engine.SmartNavResult) *engine.LocationInfo {
+	if res == nil {
+		return nil
+	}
+	if res.Direct != nil {
+		return res.Direct
+	}
+	if len(res.Choices) > 0 {
+		return &res.Choices[0].Location
+	}
+	return nil
+}
+
 func (a *App) openQuickDefinitionPeek(doc *engine.Document, offset int) {
 	if doc == nil {
 		return
@@ -375,7 +390,7 @@ func (a *App) openQuickDefinitionPeek(doc *engine.Document, offset int) {
 	a.peekDefRelPath = ""
 	a.peekDefTitle = "快速定义预览 (Quick Definition)"
 
-	applyResult := func(res *engine.SmartNavResult, err error) {
+	applyResult := func(target *engine.LocationInfo, snippet []string, err error) {
 		a.peekDefLoading = false
 		if err != nil {
 			if errors.Is(err, context.Canceled) {
@@ -383,12 +398,6 @@ func (a *App) openQuickDefinitionPeek(doc *engine.Document, offset int) {
 			}
 			a.peekDefErr = a.formatNavError(doc, err)
 			return
-		}
-		var target *engine.LocationInfo
-		if res != nil && res.Direct != nil {
-			target = res.Direct
-		} else if res != nil && len(res.Choices) > 0 {
-			target = &res.Choices[0].Location
 		}
 		if target == nil {
 			a.peekDefErr = "未找到光标处符号的定义"
@@ -398,30 +407,46 @@ func (a *App) openQuickDefinitionPeek(doc *engine.Document, offset int) {
 		a.peekDefRelPath = target.RelPath
 		a.peekDefLine = target.Line
 		a.peekDefTitle = fmt.Sprintf("%s:%d", target.RelPath, target.Line)
-		a.peekDefLines = readPeekSnippet(target.Path, target.Line, 18)
+		a.peekDefLines = snippet
 	}
 
-	if a.win == nil {
+	eng := a.eng
+	if eng == nil {
+		a.peekDefLoading = false
+		return
+	}
+	if a.isHeadless() {
 		ctx, cancel := context.WithTimeout(context.Background(), lspPeekTimeout)
 		defer cancel()
-		res, err := a.eng.SmartDefinitionAtOffset(ctx, doc, offset)
-		applyResult(res, err)
+		res, err := eng.SmartDefinitionAtOffset(ctx, doc, offset)
+		var target *engine.LocationInfo
+		var snippet []string
+		if err == nil {
+			if target = peekTargetFromResult(res); target != nil {
+				snippet = readPeekSnippet(target.Path, target.Line, 18)
+			}
+		}
+		applyResult(target, snippet, err)
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), lspPeekTimeout)
 	a.peekDefCancel = cancel
 	go func() {
 		defer cancel()
-		res, err := a.eng.SmartDefinitionAtOffset(ctx, doc, offset)
-		if a.win == nil {
-			return
+		res, err := eng.SmartDefinitionAtOffset(ctx, doc, offset)
+		var target *engine.LocationInfo
+		var snippet []string
+		if err == nil {
+			if target = peekTargetFromResult(res); target != nil {
+				snippet = readPeekSnippet(target.Path, target.Line, 18)
+			}
 		}
-		a.win.Update(func() {
-			if seq != a.peekDefSeq {
+		a.postUI(func() {
+			if a.eng != eng || seq != a.peekDefSeq {
 				return
 			}
 			a.peekDefCancel = nil
-			applyResult(res, err)
+			applyResult(target, snippet, err)
 		})
 	}()
 }

@@ -250,6 +250,8 @@ esac
 			cb := &ClaudeCLIBackend{BinaryPath: fake, PersistentStream: true, Broker: NewApprovalBroker(nil)}
 			defer cb.Close()
 			req := TurnRequest{SessionID: "session", TurnID: "turn", Mode: ModeAgent, Approval: ApprovalReview, Prompt: "ORIGINAL_USER_TEXT", Attachments: []ContextAttachment{{Kind: "file", Content: "PRIVATE_ATTACHMENT"}}, PrimaryRoot: dir, interactiveAt: time.Now()}
+			var reviewSources []string
+			req.bindReviewSource = func(source string) { reviewSources = append(reviewSources, source) }
 			var m Message
 			done := make(chan error, 1)
 			finishes := 0
@@ -293,6 +295,12 @@ esac
 			}
 			if finishes != 1 {
 				t.Fatalf("terminal events %d", finishes)
+			}
+			if len(reviewSources) != 2 || reviewSources[0] == "" || reviewSources[1] == "" {
+				t.Fatal("both the original and recovery requests must bind the chat review source")
+			}
+			if (reviewSources[0] != reviewSources[1]) != (choice == "disconnect") {
+				t.Fatal("the review source should change only when the CLI process changes")
 			}
 			if choice == "disconnect" {
 				args, _ := os.ReadFile(filepath.Join(dir, "args"))

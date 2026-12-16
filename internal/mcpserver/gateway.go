@@ -731,7 +731,7 @@ func (rs *RoutingService) ApplyCodeAction(ctx context.Context, action engine.Cod
 	if err == nil {
 		for _, f := range touched {
 			if abs, _, rErr := eng.ResolvePath(f); rErr == nil {
-				eng.MarkAgentEdited(abs)
+				eng.MarkAgentEditedContext(ctx, abs)
 			}
 		}
 	}
@@ -1208,7 +1208,12 @@ func (g *Gateway) serverForRequest(r *http.Request) *mcp.Server {
 	fixedWindow := internal && wsHint != ""
 	router := NewRoutingService(g.reg, wsHint, fixedWindow)
 
+	var reviewSource string
+	if internal {
+		reviewSource = r.Header.Get(engine.ReviewSourceHeader)
+	}
 	return NewWithOptions(router, ServerOptions{
+		ReviewSource:           reviewSource,
 		Source:                 source,
 		SkipExternalPermission: internal,
 		Windows:                g.reg,

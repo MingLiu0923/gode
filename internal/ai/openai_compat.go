@@ -368,6 +368,7 @@ func buildDirectSystemPrompt(req TurnRequest) string {
 	}
 	var sb strings.Builder
 	sb.WriteString(req.scheduleInstructions())
+	sb.WriteString(req.chatFenceInstructions())
 	sb.WriteString("You are Gode's built-in native Go & polyglot Coding Agent running directly inside the IDE.\n")
 	if req.Mode == ModeAgent {
 		sb.WriteString("You have direct, zero-latency tools to inspect files, run LSP queries, edit live editor buffers, run go test/build/vet, control Delve debugger breakpoints, and inspect Git.\n")

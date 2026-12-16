@@ -1,0 +1,9 @@
+{
+  "cases": [
+    {
+      "providerId": "properties",
+      "sample": "app.properties",
+      "event": {"type": "change", "nodeId": "field-0", "payload": {"value": "replay.invalid"}}
+    }
+  ]
+}

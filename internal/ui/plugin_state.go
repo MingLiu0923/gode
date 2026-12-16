@@ -16,6 +16,7 @@ import (
 	"gode/internal/config"
 	"gode/internal/git"
 	"gode/internal/plugins"
+	"gode/internal/pluginweb"
 	"gode/internal/secrets"
 	"gode/internal/theme"
 	"gode/internal/workflow"
@@ -23,6 +24,7 @@ import (
 )
 
 type pluginDocTab struct {
+	panel      string
 	stale      bool
 	Key        string
 	URI        string
@@ -85,6 +87,7 @@ type pluginWorkflowRunState struct {
 }
 
 type pluginPermConfirmState struct {
+	PluginID    string
 	Open        bool
 	Title       string
 	Subtitle    string
@@ -132,6 +135,8 @@ type pluginMarketplaceUIState struct {
 	DirectErr     string
 	DevDirInput   string
 	DevDirErr     string
+
+	directInstallSeq uint64
 }
 
 // pluginConfigSnapshot is a deep-copied, RWMutex-guarded snapshot of plugin settings
@@ -145,8 +150,18 @@ type pluginConfigSnapshot struct {
 }
 
 type pluginUIState struct {
-	cfgMu   sync.RWMutex
-	cfgSnap pluginConfigSnapshot
+	developer              *pluginDeveloper
+	pickForTest            plugins.FilePicker
+	panels                 map[string]*surfacePanel
+	sidePanel, bottomPanel string
+	lastDark               bool
+	lastLocale             string
+	visibleGrids           map[*gridPager]bool
+	gridCopySeq            uint64
+	editorDefaults         map[string]string
+	splitPercent           float32
+	cfgMu                  sync.RWMutex
+	cfgSnap                pluginConfigSnapshot
 
 	mgr       *plugins.Manager
 	registry  *plugins.RegistryClient
@@ -237,6 +252,7 @@ func (a *App) syncPluginConfigSnapshot() {
 		secretRefs[pid] = cp
 	}
 	a.plugins.cfgMu.Lock()
+	oldRoots := a.plugins.cfgSnap.roots
 	a.plugins.cfgSnap = pluginConfigSnapshot{
 		locale:     a.cfg.Locale,
 		roots:      roots,
@@ -245,6 +261,25 @@ func (a *App) syncPluginConfigSnapshot() {
 		secretRefs: secretRefs,
 	}
 	a.plugins.cfgMu.Unlock()
+	if mgr := a.plugins.mgr; mgr != nil && !slices.Equal(oldRoots, roots) {
+		newProject := len(oldRoots) == 0 || len(roots) == 0 || filepath.Clean(oldRoots[0]) != filepath.Clean(roots[0])
+		a.releaseSurfacePanels("")
+		// Keep live document models when adding or dropping a secondary
+		// root. Invalidate queued requests even if a draft needs its DOM.
+		for _, tab := range a.tabs {
+			if tab != nil && tab.surface != nil {
+				for i := range tab.surface.views {
+					v := &tab.surface.views[i]
+					if !newProject && v.pageDraft() {
+						v.suspendWebPage()
+					} else {
+						v.closeWebPage()
+					}
+				}
+			}
+		}
+		mgr.RefreshWorkspace(newProject)
+	}
 }
 
 func (a *App) initPlugins() {
@@ -267,25 +302,28 @@ func (a *App) initPlugins() {
 
 	userDir := plugins.DefaultUserPluginsDir()
 	a.plugins.mgr = plugins.NewManager(plugins.ManagerOptions{
-		UserPluginsDir: userDir,
-		DevDirs:        a.cfg.Plugins.DevPluginDirs,
-		BundledDirs:    plugins.DefaultBundledPluginDirs(),
-		AssetCacheDir:  plugins.DefaultAssetCacheDir(),
-		ConfigProvider: appPluginConfigProvider{st: &a.plugins},
+		HostCapabilities: plugins.DesktopCapabilities(pluginweb.Available()),
+		OnInvalidate:     a.invalidateSurface,
+		UserPluginsDir:   userDir,
+		DevDirs:          a.cfg.Plugins.DevPluginDirs,
+		BundledDirs:      plugins.DefaultBundledPluginDirs(),
+		AssetCacheDir:    plugins.DefaultAssetCacheDir(),
+		ConfigProvider:   appPluginConfigProvider{st: &a.plugins},
+		PostNotification: a.postUI,
 		OnNotify: func(pluginID string, n godeplugin.HostNotifyParams) {
-			a.postUI(func() {
-				tone := n.Level
-				if tone == "" {
-					tone = "info"
+			tone := n.Level
+			if tone == "" {
+				tone = "info"
+			}
+			if a.plugins.mgr != nil {
+				if inst, ok := a.plugins.mgr.Instance(pluginID); ok && inst.Source == plugins.SourceDev {
+					a.notifyToastSilentLog(pluginID, n.Message, tone)
+					return
 				}
-				a.notifyToast(pluginID, n.Message, tone)
-			})
+			}
+			a.notifyToast(pluginID, n.Message, tone)
 		},
-		OnPersistState: func(pluginID string, st godeplugin.HostPersistStateParams) {
-			a.postUI(func() {
-				a.applyPluginPersistedState(pluginID, st)
-			})
-		},
+		OnPersistState: a.applyPluginPersistedState,
 		OnChange: func() {
 			a.postUI(func() {
 				a.syncPluginMCPBridge()
@@ -304,6 +342,8 @@ func (a *App) syncPluginMCPBridge() {
 }
 
 func (a *App) closePlugins() {
+	a.cancelDevelopment()
+	a.releaseFileEditors("")
 	if a.plugins.wfRun.cancel != nil {
 		a.plugins.wfRun.cancel()
 		a.plugins.wfRun.cancel = nil
@@ -348,6 +388,9 @@ func (a *App) closePluginTab(key string) {
 	}
 	if idx < 0 {
 		return
+	}
+	if panel := a.plugins.tabs[idx].panel; panel != "" {
+		a.dropSurfacePanel(panel)
 	}
 	a.plugins.tabs = slices.Delete(a.plugins.tabs, idx, idx+1)
 	if a.plugins.activeTabKey == key {
@@ -564,6 +607,9 @@ func (a *App) executePluginAction(pluginID string, params godeplugin.ActionExecu
 }
 
 func (a *App) handlePluginActionResult(pluginID, docURI string, res godeplugin.ActionExecuteResult) {
+	if res.OpenSurface != nil {
+		a.openSurfacePanel(pluginID, res.OpenSurface.ProviderID)
+	}
 	if res.CopyText != "" {
 		a.plugins.pendingCopyText = res.CopyText
 	}

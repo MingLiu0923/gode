@@ -13,8 +13,9 @@ import (
 // current Engine (roots[0] is the primary root; roots[1..] are additional
 // folders attached in multi-root workspace mode).
 type WorkspaceRoot struct {
-	Name string `json:"name"` // Unique display/virtual-path alias (never contains '/')
-	Dir  string `json:"dir"`  // Clean absolute path on disk
+	Name     string      `json:"name"` // Unique display/virtual-path alias (never contains '/')
+	Dir      string      `json:"dir"`  // Clean absolute path on disk
+	identity os.FileInfo // Directory identity at attach time, before any symlink retargeting.
 }
 
 // WorkspaceRoots returns a snapshot copy of all directories attached to this Engine.
@@ -207,6 +208,10 @@ func (e *Engine) AddWorkspaceRoot(dir string) (WorkspaceRoot, bool, error) {
 	}
 	if !info.IsDir() {
 		absDir = filepath.Dir(absDir)
+		info, err = os.Stat(absDir)
+		if err != nil {
+			return WorkspaceRoot{}, false, err
+		}
 	}
 
 	e.rootsMu.Lock()
@@ -217,13 +222,15 @@ func (e *Engine) AddWorkspaceRoot(dir string) (WorkspaceRoot, bool, error) {
 		}
 	}
 	root := WorkspaceRoot{
-		Name: uniqueWorkspaceRootName(absDir, e.roots),
-		Dir:  absDir,
+		Name:     uniqueWorkspaceRootName(absDir, e.roots),
+		Dir:      absDir,
+		identity: info,
 	}
 	e.roots = append(e.roots, root)
 	e.rootsMu.Unlock()
 
 	e.refreshOpenDocRelPaths()
+	e.invalidateEditorConfigCache()
 	e.restartWatcherIfRunning()
 	e.notifyChange()
 	return root, true, nil
@@ -279,6 +286,9 @@ func (e *Engine) RemoveWorkspaceRoot(dir string) error {
 	e.roots = append(e.roots[:idx], e.roots[idx+1:]...)
 	e.rootsMu.Unlock()
 
+	// A symlink in a retained root may have referred to this mount.
+	e.releaseEditorFiles(nil, removed.Dir)
+
 	// Close open documents & clear diagnostics inside the removed root.
 	prefix := removed.Dir + string(os.PathSeparator)
 	e.mu.RLock()
@@ -318,6 +328,7 @@ func (e *Engine) RemoveWorkspaceRoot(dir string) error {
 
 	e.closeLSPsForRoot(removed.Dir)
 	e.refreshOpenDocRelPaths()
+	e.invalidateEditorConfigCache()
 	e.restartWatcherIfRunning()
 	e.notifyChange()
 	return nil
@@ -530,8 +541,6 @@ func (e *Engine) refreshOpenDocRelPaths() {
 	e.mu.RUnlock()
 	for _, d := range docs {
 		newRel := e.VirtualRelPath(d.AbsPath)
-		d.mu.Lock()
-		d.RelPath = newRel
-		d.mu.Unlock()
+		d.SetRelPath(newRel)
 	}
 }

@@ -59,7 +59,11 @@ func (a *App) openInlineAIEdit(c *ui.Context) {
 		a.statusMsg = a.tr("请先打开一个代码文件", "Open a code file first")
 		return
 	}
-	if tab.doc.BinaryFile {
+	if tab.surface != nil || a.eng != nil && a.eng.EditorFileOwned(tab.doc.AbsPath) {
+		a.statusMsg = a.tr("请先切换到内置编辑器。", "Switch to the built-in editor first.")
+		return
+	}
+	if tab.doc.Meta().BinaryFile {
 		a.statusMsg = a.tr("二进制文件不支持 AI 内联编辑", "Inline AI Edit is not available for binary files")
 		return
 	}
@@ -200,6 +204,7 @@ func (a *App) submitInlineAIEdit() {
 		WorkspaceRoots: roots,
 	}
 	backendID := a.activeUtilityAIBackendID()
+	sessionID := a.ai.activeID
 	mgr := a.ai.mgr
 
 	if a.inlineAI.cancel != nil {
@@ -237,14 +242,14 @@ func (a *App) submitInlineAIEdit() {
 		}
 		// Preserve Pre-Turn Checkpoint snapshot so the user can review hunks inline with ✓ / ✕!
 		if a.eng != nil {
-			if err := a.eng.CapturePreEditSnapshot(doc.AbsPath); err != nil {
+			if err := a.eng.CaptureChatEdit(doc.AbsPath); err != nil {
 				a.inlineAI.errMsg = err.Error()
 				return
 			}
 		}
 		doc.Buffer.Edit(editor.Edit{Start: sOff, End: eOff, Text: replacement})
 		if a.eng != nil {
-			a.eng.MarkAgentEdited(doc.AbsPath)
+			a.eng.MarkAgentEditedForSession(doc.AbsPath, sessionID)
 		}
 		a.scheduleLSPSync(doc)
 		a.inlineAI.open = false
@@ -258,18 +263,22 @@ func (a *App) submitInlineAIEdit() {
 		)
 	}
 
-	if a.win == nil {
+	if a.winClosed.Load() {
+		cancel()
+		return
+	}
+	eng := a.eng
+	if a.isHeadless() {
 		defer cancel()
 		out, err := ai.RequestInlineEdit(ctx, mgr, backendID, req)
 		applyResult(out, err)
 		return
 	}
-	win := a.win
 	go func() {
 		defer cancel()
 		out, err := ai.RequestInlineEdit(ctx, mgr, backendID, req)
-		win.Update(func() {
-			if a.inlineAI.seq != reqSeq || !a.inlineAI.open || a.inlineAI.absPath != doc.AbsPath {
+		a.postUI(func() {
+			if a.eng != eng || a.inlineAI.seq != reqSeq || !a.inlineAI.open || a.inlineAI.absPath != doc.AbsPath {
 				return
 			}
 			applyResult(out, err)
@@ -486,11 +495,11 @@ func (a *App) acceptFIMGhostCompletion(tab *editorTab) bool {
 }
 
 func (a *App) scheduleAIFIM(tab *editorTab) {
-	if !a.cfg.AI.FIMEnabled || a.win == nil || tab == nil || tab.doc == nil || tab.editor == nil {
+	if !a.cfg.AI.FIMEnabled || a.windowSnapshot() == nil || tab == nil || tab.doc == nil || tab.editor == nil {
 		return
 	}
 	inlineHere := a.inlineAI.open && a.inlineAI.absPath == tab.doc.AbsPath
-	if tab.doc.BinaryFile || tab.doc.LargeFile || tab.doc.ExternalReadOnly || inlineHere || tab.compOpen {
+	if tab.doc.Meta().BinaryFile || tab.doc.Meta().LargeFile || tab.doc.ExternalReadOnly || inlineHere || tab.compOpen {
 		return
 	}
 	if _, ok := a.fimPreset(); !ok {
@@ -508,10 +517,7 @@ func (a *App) scheduleAIFIM(tab *editorTab) {
 	seq := a.fim.seq
 	abs := tab.doc.AbsPath
 	a.fim.timer = time.AfterFunc(600*time.Millisecond, func() {
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
+		a.postUI(func() {
 			if a.fim.seq != seq || !a.cfg.AI.FIMEnabled || a.inlineAI.open {
 				return
 			}
@@ -579,17 +585,24 @@ func (a *App) triggerAIFIMNow(tab *editorTab) {
 		a.fim.text = completion
 	}
 
-	if a.win == nil {
+	if a.winClosed.Load() {
+		cancel()
+		return
+	}
+	eng := a.eng
+	if a.isHeadless() {
 		defer cancel()
 		out, err := ai.RequestFIMCompletionWithClient(ctx, preset, req, cli)
 		applyFIM(out, err)
 		return
 	}
-	win := a.win
 	go func() {
 		defer cancel()
 		out, err := ai.RequestFIMCompletionWithClient(ctx, preset, req, cli)
-		win.Update(func() {
+		a.postUI(func() {
+			if a.eng != eng {
+				return
+			}
 			applyFIM(out, err)
 		})
 	}()

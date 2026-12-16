@@ -154,7 +154,7 @@ func cloneIfaceGutterMark(m IfaceGutterMark) IfaceGutterMark {
 // negative results) are cached per (AbsPath, Buffer.Version, Line0) and returned
 // as a snapshot of all cached non-empty marks for the document's current version.
 func (e *Engine) QueryInterfaceGutterMarks(ctx context.Context, doc *Document, firstLine0, lastLine0 int) (map[int]IfaceGutterMark, error) {
-	if doc == nil || doc.Buffer == nil || doc.LanguageID != "go" || doc.LargeFile || doc.BinaryFile {
+	if doc == nil || doc.Buffer == nil || doc.LanguageID != "go" || !doc.smallText() {
 		return nil, nil
 	}
 	snap := doc.Buffer.Snapshot()

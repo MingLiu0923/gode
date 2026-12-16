@@ -225,7 +225,6 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 				pill := ui.Row(c.Key("tab:"+abs)).Height(theme.TabHeight).Shrink(0).Padding(0, 6, 0, 9).Gap(5).
 					AlignItems(ui.Center).Radius(theme.RadiusTab).Cursor(ui.CursorPointer).
 					Tooltip(tabTooltipPath(t.doc, abs)).
-					Transition(theme.HoverTransition()).
 					Drag(tabDragPayload{Abs: abs})
 				if active && shouldRevealActive {
 					// Use instant absolute ScrollIntoView (not Smooth wheelGlide) so closing a
@@ -248,8 +247,13 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 					pill.Background(p.TabFill).BorderWidth(1).BorderColor(p.TabEdge)
 				} else if showDropIndicator {
 					pill.Background(p.Accent.Alpha(0.10))
-				} else if hovered {
-					pill.Background(p.Hover)
+				} else {
+					// Only hover fades. Changing the active document must not
+					// keep rebuilding the new editor to animate the old tab.
+					pill.Transition(theme.HoverTransition())
+					if hovered {
+						pill.Background(p.Hover)
+					}
 				}
 
 				var closed bool
@@ -281,7 +285,7 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 					}
 
 					// Right slot: modified dot when dirty & unhovered, close × on hover or active
-					dirty := t.doc.Buffer.Modified()
+					dirty := t.modified()
 					closeBox := ui.Row(c.Key("tab-close:" + abs)).Width(16).Height(16).Shrink(0).Center().Radius(4)
 					if closeBox.Hovered() {
 						closeBox.Background(p.Hover)
@@ -306,6 +310,7 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 				})
 
 				pill.ContextMenu(func(m *ui.Menu) {
+					a.openWithMenu(m, abs)
 					if m.Item(a.tr("关闭标签", "Close Tab")).Trailing(keymap.DisplayStroke("⌘W")).Chosen() {
 						closed = true
 					}
@@ -579,7 +584,7 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 					if m.Item(a.tr("关闭插件标签", "Close Plugin Tab")).Chosen() {
 						closed = true
 					}
-					if m.Item(a.tr("刷新文档", "Refresh Document")).Chosen() {
+					if ptCur.panel == "" && m.Item(a.tr("刷新文档", "Refresh Document")).Chosen() {
 						a.openPluginDocument(ptCur.URI, true)
 					}
 				})
@@ -708,23 +713,21 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 			if a.eng.CurrentAgentTool() != "" || a.eng.PendingPermission() != nil {
 				a.agentTopBarPill(c, p)
 			}
-			// Multi-File AI Edit Review Queue Pill appears ONLY when unreviewed AI edits exist
-			// AND the built-in AI sidebar (which has its own collapsible Review Tray) is closed.
-			if !a.ai.show {
-				if aiFiles := a.eng.AgentEditedFiles(); len(aiFiles) > 0 {
-					btn := ui.Row(c.Key("top-ai-queue")).Height(24).Padding(0, 8).Gap(5).AlignItems(ui.Center).
-						Radius(theme.RadiusTab).Background(p.AIViolet.Alpha(0.14)).BorderWidth(1).BorderColor(p.AIViolet.Alpha(0.32)).
-						Cursor(ui.CursorPointer)
-					if btn.Hovered() {
-						btn.Background(p.AIViolet.Alpha(0.22))
-					}
-					btn.Children(func() {
-						theme.DrawIcon(c, theme.IconAI, 11.5, p.AIViolet)
-						ui.Textf(c, "AI 改动 (%d)", len(aiFiles)).FontSize(11).Bold().TextColor(p.AIViolet).SingleLine()
-					})
-					if btn.Clicked() {
-						a.aiReviewOpen = true
-					}
+			// Keep workspace review accessible even in a chat with no edits.
+			if n := a.eng.PendingReviewCount(); n > 0 {
+				btn := ui.ButtonBase(c.Key("top-ai-queue")).Height(24).Padding(0, 8).Gap(5).AlignItems(ui.Center).
+					Radius(theme.RadiusTab).Background(p.AIViolet.Alpha(.14)).BorderWidth(1).BorderColor(p.AIViolet.Alpha(.32)).
+					Cursor(ui.CursorPointer).Label(a.tr("工作区审阅", "Workspace review")).
+					Tooltip(a.tr("按对话查看工作区内的全部 AI 改动", "View AI changes across conversations"))
+				if btn.Hovered() {
+					btn.Background(p.AIViolet.Alpha(.22))
+				}
+				btn.Children(func() {
+					theme.DrawIcon(c, theme.IconAI, 11.5, p.AIViolet)
+					ui.Textf(c, a.tr("工作区审阅 (%d)", "Workspace review (%d)"), n).FontSize(11).Bold().TextColor(p.AIViolet).SingleLine()
+				})
+				if btn.Clicked() {
+					a.openWorkspaceReview()
 				}
 			}
 
@@ -758,7 +761,7 @@ func (a *App) unifiedTopBarView(c *ui.Context, p theme.Palette, tab *editorTab) 
 			}
 
 			// Minimalist Code Navigation Map toggle (when viewing a code/text file)
-			if !diffActive && !pluginActive && !prActive && tab != nil && tab.doc != nil && !tab.doc.BinaryFile {
+			if !diffActive && !pluginActive && !prActive && tab != nil && tab.doc != nil && !tab.doc.Meta().BinaryFile {
 				if wincIconBtn(c, p, "tab-codemap", theme.IconMap, 24, a.cfg.Minimap, false, a.tr("切换代码导航地图 (Code Navigation Map)", "Toggle Code Navigation Map")) {
 					a.cfg.Minimap = !a.cfg.Minimap
 					a.persistSettings()
@@ -891,7 +894,7 @@ func (a *App) renderTabListPopover(c *ui.Context, p theme.Palette, anchor ui.Ele
 							} else {
 								ui.Box(c).Grow(1)
 							}
-							if t.doc.Buffer.Modified() {
+							if t.modified() {
 								ui.Box(c).Width(5).Height(5).Radius(3).Background(p.Accent)
 							}
 							cBtn := ui.Row(c.Key("tpop-x:" + targetAbs)).Width(16).Height(16).Center().Radius(4)
@@ -1161,7 +1164,7 @@ func (a *App) closeTabBatch(targets []string, closeDiffs bool, preferredActive s
 		if !ok {
 			continue
 		}
-		if t.doc != nil && t.doc.Buffer != nil && t.doc.Buffer.Modified() {
+		if t.modified() || t.surface != nil && t.surface.busy {
 			skippedDirty = append(skippedDirty, abs)
 			continue
 		}
@@ -1243,7 +1246,7 @@ func (a *App) closeAllTabs() {
 func (a *App) closeUnmodifiedTabs() {
 	var targets []string
 	for _, p := range a.openOrder {
-		if t, ok := a.tabs[p]; ok && (t.doc == nil || t.doc.Buffer == nil || !t.doc.Buffer.Modified()) {
+		if t, ok := a.tabs[p]; ok && !t.modified() && (t.surface == nil || !t.surface.busy) {
 			targets = append(targets, p)
 		}
 	}
@@ -1254,9 +1257,18 @@ func (a *App) closeUnmodifiedTabs() {
 // Winc-style unsaved changes confirmation modal when the buffer is dirty.
 func (a *App) requestCloseTab(absPath string) {
 	t, ok := a.tabs[absPath]
-	if ok && t.doc != nil && t.doc.Buffer.Modified() {
+	if ok && t.surface != nil && !t.surface.busy && !t.surface.modified() && t.doc.Buffer.Modified() {
+		// A read-only view can coexist with ordinary source edits. Resolve
+		// those through their own save dialog, never the plugin writer.
+		a.releaseFileEditor(t, "clean")
+	}
+	if ok && t.modified() {
 		a.dirtyCloseAbs = absPath
 		a.dirtyCloseOpen = true
+		return
+	}
+	if ok && t.surface != nil && t.surface.busy && t.surface.session != nil {
+		a.statusMsg = a.tr("请等待编辑器完成操作。", "Wait for the editor operation to finish.")
 		return
 	}
 	a.closeTab(absPath)
@@ -1280,6 +1292,10 @@ func (a *App) dirtyCloseModal(c *ui.Context, p theme.Palette) {
 					abs := a.dirtyCloseAbs
 					a.dirtyCloseOpen = false
 					a.dirtyCloseAbs = ""
+					if t != nil && t.surface != nil {
+						a.discardFileEditor(t, true)
+						return
+					}
 					if t != nil && t.doc != nil {
 						t.doc.Buffer.EditRemote(editor.Edit{Start: 0, End: t.doc.Buffer.Len(), Text: t.doc.Original.String()})
 						t.doc.Buffer.MarkSaved()
@@ -1295,11 +1311,17 @@ func (a *App) dirtyCloseModal(c *ui.Context, p theme.Palette) {
 					abs := a.dirtyCloseAbs
 					a.dirtyCloseOpen = false
 					a.dirtyCloseAbs = ""
+					if t != nil && t.surface != nil {
+						a.saveFileEditor(t, "", true)
+						return
+					}
 					if err := a.eng.SaveFile(context.Background(), abs); err == nil {
 						a.markManifestDirtyIfApplicable(abs)
 						a.refreshFiles()
+						a.closeTab(abs)
+					} else {
+						a.statusMsg = err.Error()
 					}
-					a.closeTab(abs)
 				}
 			})
 		})

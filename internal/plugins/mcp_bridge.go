@@ -9,65 +9,52 @@ import (
 	"gode/pkg/godeplugin"
 )
 
-// ListAllMCPTools discovers MCP tools across all enabled stdio-rpc plugins.
-// Plugins that are not yet running are started lazily only when startLazy is true;
-// otherwise already-running or configured plugins with mcp:register permission are queried.
+// ListAllMCPTools is explicit discovery. Only trusted, enabled stdio plugins
+// with mcp:register permission may be started here.
 func (m *Manager) ListAllMCPTools(ctx context.Context) []godeplugin.MCPToolDef {
 	if m.closed.Load() {
 		return nil
 	}
-	m.mu.RLock()
-	ids := append([]string(nil), m.order...)
-	insts := make([]*Instance, 0, len(ids))
-	for _, id := range ids {
-		insts = append(insts, m.instances[id])
-	}
-	m.mu.RUnlock()
+	catalog := m.snapshot()
 
-	type pluginTools struct {
-		pluginID string
-		tools    []godeplugin.MCPToolDef
-	}
-	results := make([]pluginTools, len(insts))
+	results := make([][]godeplugin.MCPToolDef, len(catalog.ordered))
 	var wg sync.WaitGroup
-	for i, inst := range insts {
-		if !m.isEnabled(inst.Manifest.ID) || inst.Manifest.Runtime.Kind != "stdio-rpc" {
+	for i, owner := range catalog.ordered {
+		if !owner.trusted || !m.isEnabled(owner.manifest.ID) || owner.manifest.Runtime.Kind != "stdio-rpc" {
 			continue
 		}
-		if !hasPermission(m.EffectivePermissions(inst), "mcp:register") {
+		if !hasPermission(owner.permissions, "mcp:register") {
 			continue
 		}
-		wg.Add(1)
-		go func(idx int, p *Instance) {
-			defer wg.Done()
-			tools, err := p.ListMCPTools(ctx)
-			if err != nil {
-				return
+		wg.Go(func() {
+			if tools, err := owner.instance.ListMCPTools(ctx); err == nil {
+				results[i] = tools
 			}
-			results[idx] = pluginTools{pluginID: p.Manifest.ID, tools: tools}
-		}(i, inst)
+		})
 	}
 	wg.Wait()
 
-	newIndex := make(map[string]string)
+	newIndex := make(map[string]*catalogPlugin)
 	var all []godeplugin.MCPToolDef
-	for _, r := range results {
-		for _, t := range r.tools {
+	for i, tools := range results {
+		for _, t := range tools {
 			if t.Name == "" {
 				continue
 			}
 			if _, dup := newIndex[t.Name]; dup {
 				continue
 			}
-			newIndex[t.Name] = r.pluginID
+			newIndex[t.Name] = catalog.ordered[i]
 			all = append(all, t)
 		}
 	}
 
 	m.mu.Lock()
+	if m.registry != catalog {
+		m.mu.Unlock()
+		return nil
+	}
 	m.toolIndex = newIndex
-	m.toolDefs = append([]godeplugin.MCPToolDef(nil), all...)
-	m.toolIndexGen++
 	m.mu.Unlock()
 	return all
 }
@@ -75,26 +62,22 @@ func (m *Manager) ListAllMCPTools(ctx context.Context) []godeplugin.MCPToolDef {
 // CallPluginMCPTool routes an MCP tool invocation to the owning plugin.
 func (m *Manager) CallPluginMCPTool(ctx context.Context, toolName string, rawArgs json.RawMessage) (godeplugin.MCPToolCallResult, error) {
 	m.mu.RLock()
-	pluginID, ok := m.toolIndex[toolName]
+	p := m.toolIndex[toolName]
 	m.mu.RUnlock()
-	if !ok {
+	if p == nil {
 		// Refresh tool index once on miss in case a plugin was freshly activated.
 		m.ListAllMCPTools(ctx)
 		m.mu.RLock()
-		pluginID, ok = m.toolIndex[toolName]
+		p = m.toolIndex[toolName]
 		m.mu.RUnlock()
 	}
-	if !ok {
+	if p == nil {
 		return godeplugin.MCPToolCallResult{}, fmt.Errorf("plugin MCP tool %q not found", toolName)
 	}
-	if !m.isEnabled(pluginID) {
-		return godeplugin.MCPToolCallResult{}, fmt.Errorf("plugin %s is disabled", pluginID)
+	if !p.trusted || !m.current(p) || !hasPermission(p.permissions, "mcp:register") {
+		return godeplugin.MCPToolCallResult{}, fmt.Errorf("plugin %s is no longer authorized for %q", p.manifest.ID, toolName)
 	}
-	inst, ok := m.Instance(pluginID)
-	if !ok {
-		return godeplugin.MCPToolCallResult{}, fmt.Errorf("plugin %s is not installed", pluginID)
-	}
-	return inst.CallMCPTool(ctx, toolName, rawArgs)
+	return p.instance.CallMCPTool(ctx, toolName, rawArgs)
 }
 
 func hasPermission(perms []string, want string) bool {

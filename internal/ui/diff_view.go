@@ -278,20 +278,19 @@ func (a *App) requestDiffFileLinesForTab(dt *diffTab, res *git.FileDiffResult) {
 			tokenizeSourceLinesCached(key.relPath, newText)
 	}
 
-	if a.win == nil {
+	if a.isHeadless() {
 		oldL, newL, oldT, newT := fetch()
 		diffFileLinesMu.Lock()
 		diffFileLinesMap[key] = &diffFileLinesEntry{oldLines: oldL, newLines: newL, oldTokens: oldT, newTokens: newT, loaded: true}
 		diffFileLinesMu.Unlock()
 		return
 	}
-	win := a.win
 	go func() {
 		oldL, newL, oldT, newT := fetch()
 		diffFileLinesMu.Lock()
 		diffFileLinesMap[key] = &diffFileLinesEntry{oldLines: oldL, newLines: newL, oldTokens: oldT, newTokens: newT, loaded: true}
 		diffFileLinesMu.Unlock()
-		win.Update(func() {})
+		a.postUI(func() {})
 	}()
 }
 
@@ -354,7 +353,7 @@ func (a *App) requestDiffFileLines(relPath string, staged bool) {
 	var hasOpenBuf bool
 	if a.eng != nil {
 		abs := filepath.Clean(filepath.Join(a.activeGitRootDir(), filepath.FromSlash(rel)))
-		if t, ok := a.tabs[abs]; ok && t != nil && t.doc != nil && !t.doc.BinaryFile {
+		if t, ok := a.tabs[abs]; ok && t != nil && t.doc != nil && !t.doc.Meta().BinaryFile {
 			openBufText = t.doc.Buffer.String()
 			hasOpenBuf = true
 		}
@@ -381,7 +380,7 @@ func (a *App) requestDiffFileLines(relPath string, staged bool) {
 			tokenizeSourceLinesCached(rel, newText)
 	}
 
-	if a.win == nil {
+	if a.isHeadless() {
 		oldL, newL, oldT, newT := fetch()
 		diffFileLinesMu.Lock()
 		diffFileLinesMap[key] = &diffFileLinesEntry{oldLines: oldL, newLines: newL, oldTokens: oldT, newTokens: newT, loaded: true}
@@ -393,9 +392,7 @@ func (a *App) requestDiffFileLines(relPath string, staged bool) {
 		diffFileLinesMu.Lock()
 		diffFileLinesMap[key] = &diffFileLinesEntry{oldLines: oldL, newLines: newL, oldTokens: oldT, newTokens: newT, loaded: true}
 		diffFileLinesMu.Unlock()
-		if a.win != nil {
-			a.win.Update(func() {})
-		}
+		a.postUI(func() {})
 	}()
 }
 
@@ -769,9 +766,9 @@ func (a *App) sourcePreviewLinesAndTokens(absPath, relPath string, targetLine, c
 	cleanAbs := filepath.Clean(absPath)
 	var openTab *editorTab
 	if a != nil && a.tabs != nil {
-		if t, ok := a.tabs[absPath]; ok && t != nil && t.doc != nil && !t.doc.BinaryFile {
+		if t, ok := a.tabs[absPath]; ok && t != nil && t.doc != nil && !t.doc.Meta().BinaryFile {
 			openTab = t
-		} else if t, ok := a.tabs[cleanAbs]; ok && t != nil && t.doc != nil && !t.doc.BinaryFile {
+		} else if t, ok := a.tabs[cleanAbs]; ok && t != nil && t.doc != nil && !t.doc.Meta().BinaryFile {
 			openTab = t
 		}
 	}
@@ -1070,7 +1067,7 @@ func (a *App) loadGitDiff(relPath string, staged bool) {
 			}
 		}
 	}
-	if a.win == nil {
+	if a.isHeadless() {
 		res, blames, err := fetch()
 		if err == nil {
 			a.gitDiffResult = res
@@ -1081,10 +1078,7 @@ func (a *App) loadGitDiff(relPath string, staged bool) {
 	}
 	go func() {
 		res, blames, err := fetch()
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
+		a.postUI(func() {
 			if a.gitRepo != repo || rel != a.gitDiffRelPath || staged != a.gitDiffStaged {
 				return
 			}
@@ -1112,8 +1106,8 @@ func (a *App) ensureBlameForFile(relPath string) []git.BlameLine {
 	}
 	repo := a.gitRepo
 	a.gitBlameLoading[relPath] = true
-	if a.win == nil {
-		blames, _ := a.gitRepo.BlameFile(context.Background(), relPath)
+	if a.isHeadless() {
+		blames, _ := repo.BlameFile(context.Background(), relPath)
 		a.gitBlameByFile[relPath] = blames
 		a.gitBlameLoading[relPath] = false
 		return blames
@@ -1122,10 +1116,7 @@ func (a *App) ensureBlameForFile(relPath string) []git.BlameLine {
 		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 		defer cancel()
 		blames, _ := repo.BlameFile(ctx, relPath)
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
+		a.postUI(func() {
 			if a.gitRepo != repo {
 				return
 			}
@@ -1194,28 +1185,31 @@ func (a *App) refuseDiffOp(title, msg string) {
 // directory (which cannot be snapshotted for undo); done runs on the UI thread.
 // Tests replace it.
 var diffDirDiscardConfirm = func(a *App, relPath string, done func(ok bool)) {
-	if a.win == nil {
+	win := a.windowSnapshot()
+	if win == nil {
 		done(false)
 		return
 	}
+	title := a.tr("永久删除目录", "Permanently Delete Folder")
+	msg := fmt.Sprintf(a.tr("确定要放弃「%s」中的全部更改吗？", "Discard all changes in %q?"), relPath)
+	detail := a.tr("该目录及其中所有未跟踪的文件将被永久删除，此操作无法撤回。",
+		"The folder and every untracked file in it will be permanently deleted. This cannot be undone.")
+	btnDelete := a.tr("永久删除", "Delete Permanently")
+	btnCancel := a.tr("取消", "Cancel")
 	go func() {
 		res, err := mygo.Dialog.Message(mygo.MessageOptions{
-			Parent:  a.win,
-			Type:    mygo.MessageWarning,
-			Title:   a.tr("永久删除目录", "Permanently Delete Folder"),
-			Message: fmt.Sprintf(a.tr("确定要放弃「%s」中的全部更改吗？", "Discard all changes in %q?"), relPath),
-			Detail: a.tr("该目录及其中所有未跟踪的文件将被永久删除，此操作无法撤回。",
-				"The folder and every untracked file in it will be permanently deleted. This cannot be undone."),
-			Buttons:            []string{a.tr("永久删除", "Delete Permanently"), a.tr("取消", "Cancel")},
+			Parent:             win,
+			Type:               mygo.MessageWarning,
+			Title:              title,
+			Message:            msg,
+			Detail:             detail,
+			Buttons:            []string{btnDelete, btnCancel},
 			DefaultButton:      1,
 			CancelButton:       1,
 			DestructiveButtons: []int{0},
 		})
-		if a.win == nil {
-			return
-		}
 		ok := err == nil && res.Button == 0
-		a.win.Update(func() { done(ok) })
+		a.postUI(func() { done(ok) })
 	}()
 }
 
@@ -1250,9 +1244,12 @@ func (a *App) diffTargetHasUnsavedBuffer(relPath string) bool {
 		return false
 	}
 	for _, target := range a.diffTargetAbsPaths(relPath) {
+		if a.eng != nil && a.eng.EditorFileOwned(target) {
+			return true
+		}
 		prefix := target + string(filepath.Separator)
 		for abs, t := range a.tabs {
-			if t == nil || t.doc == nil || !t.doc.Buffer.Modified() {
+			if !t.modified() {
 				continue
 			}
 			if abs == target || strings.HasPrefix(abs, prefix) {
@@ -1352,15 +1349,18 @@ func (a *App) syncOpenBufferFromDisk(relPath string) {
 		return
 	}
 	abs := filepath.Clean(filepath.Join(a.activeGitRootDir(), filepath.FromSlash(relPath)))
+	if a.sourceLocked(abs) {
+		return
+	}
 	var docs []*engine.Document
 	seen := make(map[*engine.Document]bool, 2)
-	if t, ok := a.tabs[abs]; ok && t != nil && t.doc != nil && !t.doc.BinaryFile && !t.doc.Buffer.Modified() {
+	if t, ok := a.tabs[abs]; ok && t != nil && t.doc != nil && !t.doc.Meta().BinaryFile && !t.doc.Buffer.Modified() {
 		docs = append(docs, t.doc)
 		seen[t.doc] = true
 	}
 	for _, dt := range a.diffTabs {
 		if dt != nil && dt.EditDoc != nil && filepath.Clean(dt.EditDoc.AbsPath) == abs &&
-			!dt.EditDoc.BinaryFile && !dt.EditDoc.Buffer.Modified() && !seen[dt.EditDoc] {
+			!dt.EditDoc.Meta().BinaryFile && !dt.EditDoc.Buffer.Modified() && !seen[dt.EditDoc] {
 			docs = append(docs, dt.EditDoc)
 			seen[dt.EditDoc] = true
 		}
@@ -1493,17 +1493,17 @@ func (a *App) applyDiffHistory(dt *diffTab, undo bool) {
 		a.endDiffOp()
 		a.finishDiffHistory(dt, entry, undo, repoRoot, err)
 	}
-	if a.win == nil {
+	if a.isHeadless() {
 		afterDone(execFn())
 		return
 	}
 	go func() {
 		err := execFn()
-		if a.win == nil {
+		if a.winClosed.Load() {
 			a.endDiffOp()
 			return
 		}
-		a.win.Update(func() {
+		a.postUI(func() {
 			afterDone(err)
 		})
 	}()
@@ -1625,18 +1625,18 @@ func (a *App) startDiffGitOp(dt *diffTab, relSlash string, label string, fn func
 		a.finishDiffGitOp(dt, relSlash, label, repoRoot, undoRec, err)
 	}
 
-	if a.win == nil {
+	if a.isHeadless() {
 		rec, err := execFn()
 		afterDone(rec, err)
 		return
 	}
 	go func() {
 		rec, err := execFn()
-		if a.win == nil {
+		if a.winClosed.Load() {
 			a.endDiffOp()
 			return
 		}
-		a.win.Update(func() {
+		a.postUI(func() {
 			afterDone(rec, err)
 		})
 	}()
@@ -1701,13 +1701,13 @@ func (a *App) ensureEditableDiffState(dt *diffTab) bool {
 			return false
 		}
 		doc, err := a.eng.GetOrOpenDocument(abs)
-		if err != nil || doc == nil || doc.BinaryFile {
+		if err != nil || doc == nil || doc.Meta().BinaryFile {
 			return false
 		}
 		dt.EditDoc = doc
 		dt.EditLastVer = doc.Buffer.Version()
 	}
-	if dt.EditDoc.BinaryFile {
+	if dt.EditDoc.Meta().BinaryFile || a.sourceLocked(dt.EditDoc.AbsPath) {
 		return false
 	}
 	if dt.EditDiff == nil {
@@ -1810,15 +1810,18 @@ func (a *App) saveEditableDiffTab(dt *diffTab) {
 	if dt == nil || dt.EditDoc == nil || a.eng == nil {
 		return
 	}
-	if a.cfg.FmtOnSave && a.win != nil {
+	if a.cfg.FmtOnSave && !a.isHeadless() {
 		doc := dt.EditDoc
-		win := a.win
+		eng := a.eng
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), lspFormatTimeout)
 			defer cancel()
-			_, _ = a.eng.FormatFile(ctx, doc.AbsPath)
-			saveErr := a.eng.SaveFile(ctx, doc.AbsPath)
-			win.Update(func() {
+			_, _ = eng.FormatFile(ctx, doc.AbsPath)
+			saveErr := eng.SaveFile(ctx, doc.AbsPath)
+			a.postUI(func() {
+				if a.eng != eng {
+					return
+				}
 				if saveErr != nil {
 					a.statusMsg = a.tr("保存失败: ", "Save failed: ") + saveErr.Error()
 					a.notifyToast(a.tr("保存失败", "Save Failed"), saveErr.Error(), "error")
@@ -1859,7 +1862,7 @@ func (a *App) configureEditableDiffView(p theme.Palette, dt *diffTab) {
 		tabSize = 4
 	}
 	if a.eng != nil {
-		tabSize = a.eng.EditorConfigFor(dt.EditDoc.AbsPath).EffectiveTabSize(tabSize)
+		tabSize = a.editorConfigForTab(nil, dt.EditDoc.AbsPath).EffectiveTabSize(tabSize)
 	}
 	d.TabSize = tabSize
 	d.Bindings = a.editorBindings()
@@ -1949,17 +1952,16 @@ func (a *App) recordEditableDiffRevertUndo(relPath string, beforeBytes, afterByt
 		a.diffUndoStack = withDiffEntry(a.diffUndoStack, *rec)
 		a.diffRedoStack = nil
 	}
-	if a.win == nil {
+	if a.isHeadless() {
 		apply(capture())
 		return
 	}
-	win := a.win
 	go func() {
 		rec := capture()
 		if rec == nil {
 			return
 		}
-		win.Update(func() {
+		a.postUI(func() {
 			apply(rec)
 		})
 	}()

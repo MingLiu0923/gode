@@ -24,13 +24,17 @@ const (
 // waiting on the user's Sticky Approval Card (completely separate from external
 // Passenger MCP permissions).
 type PendingApproval struct {
-	Provider string          `json:"provider,omitempty"`
-	Command  *CommandContext `json:"command,omitempty"`
+	directWords []string // validated, structured Gode tool inputs only
+	backendID   string
+	canRemember bool
+	Grant       *CommandGrant   `json:"-"` // derived by the broker from the original request
+	Provider    string          `json:"provider,omitempty"`
+	Command     *CommandContext `json:"command,omitempty"`
 
 	ID          string    `json:"id"`
 	SessionID   string    `json:"session_id"`
 	ToolName    string    `json:"tool_name"`
-	Category    string    `json:"category"` // "exec", "test", "debug", "git_write", "edit"
+	Category    string    `json:"category"` // "exec", "test", "debug", "git_write", "edit", "delete"
 	Verb        string    `json:"verb"`
 	Target      string    `json:"target"`
 	Reason      string    `json:"reason"`
@@ -41,9 +45,10 @@ type PendingApproval struct {
 }
 
 type approvalWaiter struct {
-	ctx context.Context
-	req PendingApproval
-	ch  chan ApprovalDecision
+	prepare chan struct{} // closed when this command reaches the head, nil when visible
+	ctx     context.Context
+	req     PendingApproval
+	ch      chan ApprovalDecision
 }
 
 type questionWaiter struct {
@@ -54,6 +59,9 @@ type questionWaiter struct {
 // ApprovalBroker coordinates built-in Agent tool approvals and interactive
 // agent questions independently from external Passenger MCP clients.
 type ApprovalBroker struct {
+	grants          map[string][]CommandGrant
+	grantEpoch      map[string]uint64
+	grantAllowed    func(PendingApproval) bool
 	mu              sync.Mutex
 	seq             uint64
 	pendingBySess   map[string][]*approvalWaiter
@@ -66,10 +74,25 @@ type ApprovalBroker struct {
 func NewApprovalBroker(onChange func()) *ApprovalBroker {
 	return &ApprovalBroker{
 		pendingBySess:   make(map[string][]*approvalWaiter),
+		grants:          make(map[string][]CommandGrant),
+		grantEpoch:      make(map[string]uint64),
 		questionsBySess: make(map[string]*questionWaiter),
 		sessionApproved: make(map[string]map[string]bool),
 		onChange:        onChange,
 	}
+}
+
+// AllowsCategoryGrant excludes command and destructive tools from the
+// legacy broad, tool-category shortcuts.
+func (p PendingApproval) AllowsCategoryGrant() bool {
+	if p.Command != nil || isCommandTool(p.ToolName, "") || p.Category == "git_write" || p.Category == "exec" || p.Category == "delete" {
+		return false
+	}
+	switch p.ToolName {
+	case "workspace_delete_path", "workspace_rename_path", "git_stage", "git_commit":
+		return false
+	}
+	return true
 }
 
 // Pending returns a copy of the pending approval for sessionID, if any.
@@ -83,7 +106,7 @@ func (b *ApprovalBroker) Pending(sessionID string) *PendingApproval {
 }
 
 func firstApproval(queue []*approvalWaiter) *PendingApproval {
-	if len(queue) == 0 {
+	if len(queue) == 0 || queue[0].prepare != nil {
 		return nil
 	}
 	cp := queue[0].req.clone()
@@ -91,8 +114,13 @@ func firstApproval(queue []*approvalWaiter) *PendingApproval {
 }
 
 func (cp PendingApproval) clone() PendingApproval {
+	if cp.Grant != nil {
+		g := cp.Grant.clone()
+		cp.Grant = &g
+	}
 	if cp.Command != nil {
 		c := *cp.Command
+		c.args = slices.Clone(c.args)
 		cp.Command = &c
 	}
 	return cp
@@ -107,7 +135,7 @@ func (b *ApprovalBroker) AnyPending() *PendingApproval {
 	defer b.mu.Unlock()
 	var oldest []*approvalWaiter
 	for _, q := range b.pendingBySess {
-		if len(q) > 0 && (len(oldest) == 0 || q[0].req.RequestedAt.Before(oldest[0].req.RequestedAt)) {
+		if len(q) > 0 && q[0].prepare == nil && (len(oldest) == 0 || q[0].req.RequestedAt.Before(oldest[0].req.RequestedAt)) {
 			oldest = q
 		}
 	}
@@ -130,8 +158,10 @@ func (b *ApprovalBroker) RequestDecision(ctx context.Context, req PendingApprova
 	if err := ctx.Err(); err != nil {
 		return DecisionDeny, err
 	}
+	req = req.clone()
+	req.Grant = nil
 	b.mu.Lock()
-	if cats := b.sessionApproved[req.SessionID]; req.Command == nil && cats[req.Category] {
+	if cats := b.sessionApproved[req.SessionID]; req.AllowsCategoryGrant() && cats[req.Category] {
 		b.mu.Unlock()
 		return DecisionAllowSession, nil
 	}
@@ -140,14 +170,39 @@ func (b *ApprovalBroker) RequestDecision(ctx context.Context, req PendingApprova
 	req.RequestedAt = time.Now()
 	w := &approvalWaiter{
 		ctx: ctx,
-		req: req.clone(),
+		req: req,
 		ch:  make(chan ApprovalDecision, 1),
 	}
-	b.pendingBySess[req.SessionID] = append(b.pendingBySess[req.SessionID], w)
+	queue := b.pendingBySess[req.SessionID]
+	if req.canRemember && req.Command != nil {
+		w.prepare = make(chan struct{})
+		if len(queue) == 0 {
+			close(w.prepare)
+		}
+	}
+	b.pendingBySess[req.SessionID] = append(queue, w)
 	b.mu.Unlock()
 
+	if w.prepare != nil {
+		// A preceding decision may change both the grants and the index.
+		// Never present or consume a queued command using a stale snapshot.
+		select {
+		case <-w.prepare:
+		case <-ctx.Done():
+			b.withdraw(w)
+			return DecisionDeny, ctx.Err()
+		case <-w.ch:
+			return DecisionDeny, context.Canceled
+		}
+		granted, err := b.prepareCommand(w)
+		if err != nil {
+			return DecisionDeny, err
+		}
+		if granted {
+			return DecisionAllowOnce, nil
+		}
+	}
 	b.notify()
-
 	select {
 	case dec := <-w.ch:
 		switch dec {
@@ -160,18 +215,22 @@ func (b *ApprovalBroker) RequestDecision(ctx context.Context, req PendingApprova
 			return DecisionDeny, fmt.Errorf("用户拒绝执行 %s (%s)", req.Verb, req.Target)
 		}
 	case <-ctx.Done():
-		b.mu.Lock()
-		q := b.pendingBySess[req.SessionID]
-		if i := slices.Index(q, w); i >= 0 {
-			b.removeLocked(req.SessionID, q, i)
-		}
-		b.mu.Unlock()
-		b.notify()
+		b.withdraw(w)
 		if req.ReasonEN != "" {
 			return DecisionDeny, ctx.Err()
 		}
 		return DecisionDeny, errors.New("操作已取消")
 	}
+}
+
+func (b *ApprovalBroker) withdraw(w *approvalWaiter) {
+	b.mu.Lock()
+	queue := b.pendingBySess[w.req.SessionID]
+	if i := slices.Index(queue, w); i >= 0 {
+		b.removeLocked(w.req.SessionID, queue, i)
+	}
+	b.mu.Unlock()
+	b.notify()
 }
 
 func (b *ApprovalBroker) removeLocked(sid string, q []*approvalWaiter, i int) {
@@ -180,6 +239,9 @@ func (b *ApprovalBroker) removeLocked(sid string, q []*approvalWaiter, i int) {
 		delete(b.pendingBySess, sid)
 	} else {
 		b.pendingBySess[sid] = q
+		if i == 0 && q[0].prepare != nil {
+			close(q[0].prepare)
+		}
 	}
 }
 
@@ -199,17 +261,26 @@ func (b *ApprovalBroker) resolve(sid, id string, dec ApprovalDecision) bool {
 	}
 	b.mu.Lock()
 	q := b.pendingBySess[sid]
-	if len(q) == 0 || (id != "" && q[0].req.ID != id) || q[0].ctx.Err() != nil {
+	if len(q) == 0 || q[0].prepare != nil || (id != "" && q[0].req.ID != id) || q[0].ctx.Err() != nil {
 		b.mu.Unlock()
 		return false
 	}
 	w := q[0]
-	if dec != DecisionDeny && w.req.Command != nil && (!w.req.Command.Complete() || id != "" && dec != DecisionAllowOnce) {
+	if dec == DecisionAllowSession && w.req.Command != nil {
+		b.mu.Unlock()
+		return b.RememberCommand(sid, id, false)
+	}
+	if dec == DecisionAllowOnce && w.req.Grant != nil && w.req.Grant.IsGitWrite() {
+		currentID := w.req.ID
+		b.mu.Unlock()
+		return b.confirmCommand(sid, currentID, dec, false)
+	}
+	if dec == DecisionAllowSession && !w.req.AllowsCategoryGrant() || dec != DecisionDeny && w.req.Command != nil && (!w.req.Command.Complete() || dec != DecisionAllowOnce) {
 		b.mu.Unlock()
 		return false
 	}
 	b.removeLocked(sid, q, 0)
-	if dec == DecisionAllowSession && w.req.Command == nil {
+	if dec == DecisionAllowSession {
 		if b.sessionApproved[sid] == nil {
 			b.sessionApproved[sid] = make(map[string]bool)
 		}
@@ -240,6 +311,10 @@ func (b *ApprovalBroker) ClearSession(sessionID string) {
 		delete(b.questionsBySess, sessionID)
 	}
 	delete(b.sessionApproved, sessionID)
+	delete(b.grants, sessionID)
+	// In-flight checks also compare waiter identity. No pending waiter
+	// survives ClearSession, so this generation need not be retained.
+	delete(b.grantEpoch, sessionID)
 	b.mu.Unlock()
 	b.notify()
 }

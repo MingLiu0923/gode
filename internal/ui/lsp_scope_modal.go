@@ -432,10 +432,14 @@ func computeWindowsGoplsMemory(apps []*App) []windowGoplsMemSnapshot {
 	entries := make([]winPIDs, 0, len(apps))
 	var allPIDs []int
 	for _, app := range apps {
-		if app == nil || app.eng == nil {
+		if app == nil {
 			continue
 		}
-		pids := app.eng.LSPPIDs("go")
+		eng := app.activeEngine()
+		if eng == nil {
+			continue
+		}
+		pids := eng.LSPPIDs("go")
 		entries = append(entries, winPIDs{app: app, pids: pids})
 		allPIDs = append(allPIDs, pids...)
 	}
@@ -507,7 +511,7 @@ func sampleAllWindowsGoplsMemory(apps []*App) {
 // sample (falling back to single-app sampling in headless tests with no
 // registered window manager).
 func (a *App) refreshGoplsRSSAsync() {
-	if a.win == nil {
+	if a.windowSnapshot() == nil {
 		return
 	}
 	if len(snapshotWindowApps()) > 0 {

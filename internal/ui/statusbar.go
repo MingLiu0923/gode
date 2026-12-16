@@ -431,7 +431,10 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 			}
 
 			// Compact Cursor `Ln:Col` chip (click -> Go to Line ⌘L; right-click -> EOL / Tab Size / Language)
-			if tab != nil {
+			activeSurface, pane := a.visibleFileEditor(c, tab)
+			if activeSurface != nil {
+				activeSurface.surface.views[pane].controls.gridStatus(c, p)
+			} else if tab != nil && tab.surface == nil {
 				pos := tab.editor.CursorPos()
 				eolLabel := "LF"
 				if tab.doc.Buffer.LineEnding() == "\r\n" {
@@ -463,6 +466,9 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 					}
 					m.Separator()
 					if m.Item(fmt.Sprintf(a.tr("换行符: %s（点击切换）", "Line Ending: %s (Toggle)"), eolLabel)).Chosen() {
+						if a.warnExternalReadOnly(tab.doc) {
+							return
+						}
 						nextEnding, nextLbl := "\r\n", "CRLF"
 						if eolLabel == "CRLF" {
 							nextEnding, nextLbl = "\n", "LF"
@@ -493,7 +499,7 @@ func (a *App) statusBarView(c *ui.Context, p theme.Palette, tab *editorTab) {
 			}
 
 			// Compact LSP indicator (short name + status dot/spinner; full detail on hover tooltip!)
-			if a.cfg.ModuleEnabled("lsp") {
+			if activeSurface == nil && a.cfg.ModuleEnabled("lsp") {
 				lspName := ""
 				lspStat := ""
 				lspProgress := ""

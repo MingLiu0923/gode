@@ -304,11 +304,18 @@ func TestGatewayInternalTokenIsolationAndSourceAudit(t *testing.T) {
 		t.Fatalf("expected forged-token editor_edit to be denied, err=%v res=%+v", err, badEdit)
 	}
 
+	first := eng.BeginCheckpointTurn("chat-a", "", "provider")
+	eng.BindReviewSource(first, "source-a")
+	second := eng.BeginCheckpointTurn("chat-b", "", "other provider")
+	defer eng.EndCheckpointTurn(first)
+	defer eng.EndCheckpointTurn(second)
+
 	// 3. Authenticated internal AI sidebar caller succeeds even under external MCPMode=Deny!
 	intHTTP := &http.Client{Transport: headerRoundTripper{
 		headers: map[string]string{
-			HeaderInternalToken: gw.InternalToken(),
-			HeaderCallerSource:  "builtin-claude",
+			HeaderInternalToken:       gw.InternalToken(),
+			engine.ReviewSourceHeader: "source-a",
+			HeaderCallerSource:        "builtin-claude",
 		},
 	}}
 	intCli := mcp.NewClient(&mcp.Implementation{Name: "builtin-claude", Version: "1.0.0"}, nil)
@@ -333,6 +340,9 @@ func TestGatewayInternalTokenIsolationAndSourceAudit(t *testing.T) {
 		t.Fatalf("expected authenticated internal editor_edit to succeed under external Deny: err=%v out=%s", err, textFromResult(intEdit))
 	}
 
+	if len(eng.AgentEditedReviewsForSession("chat-a")) != 1 || len(eng.AgentEditedReviewsForSession("chat-b")) != 0 {
+		t.Fatal("HTTP edit followed the last active chat")
+	}
 	// Verify audit logs distinguish external denied vs builtin-claude ok!
 	logs := eng.MCPActivity()
 	var sawExtDenied, sawBuiltinOK bool

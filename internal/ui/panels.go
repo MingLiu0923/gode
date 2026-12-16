@@ -39,6 +39,8 @@ const (
 	bottomUsages    = 7
 	bottomLogs      = 8
 	bottomHierarchy = 9
+	bottomPlugin    = 10
+	bottomDeveloper = 11
 )
 
 type evalHistoryItem struct {
@@ -546,8 +548,8 @@ func (a *App) spawnTerminalSessionOpts(name, dir string, opts terminalLaunch) *t
 			sess.liveTitle.Store(strings.TrimSpace(title))
 		},
 		OnSearch: func(terminal.SearchStatus) {
-			if a.win != nil {
-				a.win.Invalidate()
+			if w := a.windowSnapshot(); w != nil {
+				w.Invalidate()
 			}
 		},
 		OnExit: func(int) {
@@ -823,6 +825,10 @@ func (a *App) bottomDrawerView(c *ui.Context, p theme.Palette) {
 		a.toolDrawerHeaderView(c, p, diags, dbg)
 
 		switch a.bottomTab {
+		case bottomDeveloper:
+			a.developerPanel(c, p)
+		case bottomPlugin:
+			a.surfacePanelView(c, p, a.plugins.bottomPanel)
 		case bottomTerminal:
 			a.terminalIslandView(c, p, diags, dbg)
 		case bottomGitLog:
@@ -1295,6 +1301,12 @@ func (a *App) toolDrawerHeaderView(c *ui.Context, p theme.Palette, diags []engin
 				termBadge = fmt.Sprintf("%d", len(a.termSessions))
 			}
 			tabBtn(bottomTerminal, "term", theme.IconTerm, a.tr("终端", "Terminal"), termBadge, p.TextMuted, false)
+			if d := a.plugins.developer; d != nil {
+				tabBtn(bottomDeveloper, "plugin-development", theme.IconPluginCenter, a.tr("插件开发", "Plugin Development"), "", p.Accent, d.busy)
+			}
+			if panel := a.plugins.panels[a.plugins.bottomPanel]; panel != nil {
+				tabBtn(bottomPlugin, "user-panel", theme.IconPluginCenter, panel.reg.Value.Title, "", p.Accent, false)
+			}
 
 			if a.bottomTab == bottomGitLog {
 				gitBadge := ""
@@ -1814,11 +1826,13 @@ func (a *App) debugDebuggerView(c *ui.Context, p theme.Palette, dbg *dap.Snapsho
 								a.pushHistory()
 								a.navigateTo(fr.Path, fr.Line, 1)
 							}
-							go func() {
-								ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-								defer cancel()
-								_, _ = a.eng.DebugSelectFrame(ctx, frameID)
-							}()
+							if eng := a.eng; eng != nil {
+								go func() {
+									ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+									defer cancel()
+									_, _ = eng.DebugSelectFrame(ctx, frameID)
+								}()
+							}
 						}
 					}
 				})
@@ -3053,14 +3067,18 @@ func (a *App) launchDebugConfig(label string, cfg dap.LaunchConfig) {
 		a.statusMsg = fmt.Sprintf(a.tr("正在编译并启动 Delve (%s)...", "Launching Delve (%s)..."), label)
 	}
 
+	eng := a.eng
+	if eng == nil || a.winClosed.Load() {
+		return
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
-		_, err := a.eng.DebugLaunch(ctx, cfg)
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
+		_, err := eng.DebugLaunch(ctx, cfg)
+		a.postUI(func() {
+			if a.eng != eng {
+				return
+			}
 			if err != nil {
 				if errors.Is(err, context.Canceled) {
 					a.statusMsg = a.tr("已取消调试启动", "Debug launch cancelled")
@@ -3086,14 +3104,18 @@ func (a *App) controlDebug(action string) {
 	a.selectedFrameID = 0
 	a.resetDebugVarCache(action == "stop")
 	a.clearDebugVarEdit()
+	eng := a.eng
+	if eng == nil || a.winClosed.Load() {
+		return
+	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_, err := a.eng.DebugControl(ctx, action)
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
+		_, err := eng.DebugControl(ctx, action)
+		a.postUI(func() {
+			if a.eng != eng {
+				return
+			}
 			if err != nil {
 				a.statusMsg = "Debug " + action + ": " + err.Error()
 			}
@@ -3102,22 +3124,26 @@ func (a *App) controlDebug(action string) {
 }
 
 func (a *App) triggerSmartStepInto() {
+	eng := a.eng
+	if eng == nil || a.winClosed.Load() {
+		return
+	}
 	frameID := a.selectedFrameID
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
-		targets, err := a.eng.DebugStepInTargets(ctx, frameID)
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
+		targets, err := eng.DebugStepInTargets(ctx, frameID)
+		a.postUI(func() {
+			if a.eng != eng {
+				return
+			}
 			if err != nil || len(targets) <= 1 {
 				if len(targets) == 1 {
 					tid := targets[0].ID
 					go func() {
 						ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
 						defer cancel2()
-						_, _ = a.eng.DebugStepInTarget(ctx2, tid)
+						_, _ = eng.DebugStepInTarget(ctx2, tid)
 					}()
 				} else {
 					a.controlDebug("step_in")
@@ -3152,11 +3178,13 @@ func (a *App) smartStepModal(c *ui.Context, p theme.Palette) {
 					a.smartStepOpen = false
 					a.selectedFrameID = 0
 					a.resetDebugVarCache(false)
-					go func() {
-						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-						defer cancel()
-						_, _ = a.eng.DebugStepInTarget(ctx, t.ID)
-					}()
+					if eng := a.eng; eng != nil {
+						go func() {
+							ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+							defer cancel()
+							_, _ = eng.DebugStepInTarget(ctx, t.ID)
+						}()
+					}
 				}
 			}
 		})
@@ -3284,6 +3312,9 @@ func (a *App) selectDebugGoroutine(g dap.Goroutine) {
 		defer cancel()
 		_, err := eng.DebugSelectThread(ctx, gid)
 		a.postUI(func() {
+			if a.eng != eng {
+				return
+			}
 			if err != nil {
 				a.statusMsg = a.tr("切换 Goroutine 失败: ", "Switch Goroutine failed: ") + err.Error()
 			} else {
@@ -3371,6 +3402,9 @@ func (a *App) refreshProcessPicker() {
 		defer cancel()
 		items, err := eng.DiscoverDebugProcesses(ctx)
 		a.postUI(func() {
+			if a.eng != eng {
+				return
+			}
 			a.procPickerLoading = false
 			if err != nil {
 				a.procPickerErr = err.Error()
@@ -3690,6 +3724,9 @@ func (a *App) openGoroutineDump() {
 		defer cancel()
 		dump, err := eng.DebugDumpGoroutines(ctx)
 		a.postUI(func() {
+			if a.eng != eng {
+				return
+			}
 			a.dbgDumpLoading = false
 			if err != nil {
 				a.dbgDumpContent = a.tr("导出 Goroutine Dump 失败：\n", "Failed to capture goroutine dump:\n") + err.Error()
@@ -4047,6 +4084,9 @@ func (a *App) ensureDebugVarChildren(ref int) {
 		defer cancel()
 		children, err := expandFn(ctx, eng, ref)
 		postUI(a, func() {
+			if a.eng != eng {
+				return
+			}
 			a.applyDebugVarChildren(ref, gen, children, err)
 		})
 	}()
@@ -4104,6 +4144,9 @@ func (a *App) addDebugWatch(expr string) {
 		defer cancel()
 		_, err := eng.AddDebugWatch(ctx, expr)
 		a.postUI(func() {
+			if a.eng != eng {
+				return
+			}
 			if err != nil {
 				a.notifyToast(a.tr("添加 Watch 失败", "Failed to Add Watch"), err.Error(), "error")
 			}
@@ -4122,6 +4165,9 @@ func (a *App) updateDebugWatch(idx int, expr string) {
 		defer cancel()
 		_, err := eng.UpdateDebugWatch(ctx, idx, expr)
 		a.postUI(func() {
+			if a.eng != eng {
+				return
+			}
 			if err != nil {
 				a.notifyToast(a.tr("更新 Watch 失败", "Failed to Update Watch"), err.Error(), "error")
 			}
@@ -4139,6 +4185,9 @@ func (a *App) removeDebugWatch(idx int) {
 		defer cancel()
 		_, err := eng.RemoveDebugWatch(ctx, idx)
 		a.postUI(func() {
+			if a.eng != eng {
+				return
+			}
 			if err != nil {
 				a.notifyToast(a.tr("移除 Watch 失败", "Failed to Remove Watch"), err.Error(), "error")
 			}
@@ -4156,6 +4205,9 @@ func (a *App) submitDebugSetVariable(parentRef int, name, value string) {
 		defer cancel()
 		updated, err := eng.DebugSetVariable(ctx, parentRef, name, value)
 		a.postUI(func() {
+			if a.eng != eng {
+				return
+			}
 			if err != nil {
 				a.statusMsg = a.tr("修改变量值失败: ", "Set variable failed: ") + err.Error()
 				a.notifyToast(a.tr("修改变量值失败", "Failed to Set Variable"), err.Error(), "error")
@@ -4190,15 +4242,19 @@ func (a *App) submitDebugSetVariable(parentRef int, name, value string) {
 }
 
 func (a *App) runDebugEval(expr string) {
+	eng := a.eng
+	if eng == nil || a.winClosed.Load() {
+		return
+	}
 	frameID := a.selectedFrameID
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		res, err := a.eng.DebugEval(ctx, expr, frameID)
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
+		res, err := eng.DebugEval(ctx, expr, frameID)
+		a.postUI(func() {
+			if a.eng != eng {
+				return
+			}
 			if err != nil {
 				a.evalOutput = "err: " + err.Error()
 				a.evalHistory = append([]evalHistoryItem{{Expr: expr, Output: err.Error(), IsErr: true}}, a.evalHistory...)
@@ -4218,6 +4274,10 @@ func (a *App) runDebugEval(expr string) {
 }
 
 func (a *App) runCurrentPkgTests() {
+	eng := a.eng
+	if eng == nil || a.winClosed.Load() {
+		return
+	}
 	pkg := "./..."
 	if tab := a.currentTab(); tab != nil && tab.doc.RelPath != "" && !strings.HasPrefix(tab.doc.RelPath, "..") {
 		dir := filepath.ToSlash(filepath.Dir(tab.doc.RelPath))
@@ -4232,12 +4292,11 @@ func (a *App) runCurrentPkgTests() {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
-		rep, err := a.eng.RunTests(ctx, gotools.TestRequest{Package: pkg})
-		if a.win == nil {
-			a.testRunning = false
-			return
-		}
-		a.win.Update(func() {
+		rep, err := eng.RunTests(ctx, gotools.TestRequest{Package: pkg})
+		a.postUI(func() {
+			if a.eng != eng {
+				return
+			}
 			a.testRunning = false
 			if err != nil {
 				a.statusMsg = a.tr("测试运行失败: ", "Tests failed: ") + err.Error()
@@ -4249,6 +4308,10 @@ func (a *App) runCurrentPkgTests() {
 }
 
 func (a *App) runCurrentPkgProfile(kind string) {
+	eng := a.eng
+	if eng == nil || a.winClosed.Load() {
+		return
+	}
 	pkg := "."
 	if tab := a.currentTab(); tab != nil && tab.doc.RelPath != "" && !strings.HasPrefix(tab.doc.RelPath, "..") {
 		dir := filepath.ToSlash(filepath.Dir(tab.doc.RelPath))
@@ -4263,11 +4326,11 @@ func (a *App) runCurrentPkgProfile(kind string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
-		_, err := a.eng.RunProfile(ctx, gotools.ProfileRequest{Kind: kind, Package: pkg})
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
+		_, err := eng.RunProfile(ctx, gotools.ProfileRequest{Kind: kind, Package: pkg})
+		a.postUI(func() {
+			if a.eng != eng {
+				return
+			}
 			if err != nil {
 				a.statusMsg = "Profile: " + err.Error()
 			} else {
