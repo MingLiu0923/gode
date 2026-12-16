@@ -1091,6 +1091,7 @@ func (a *App) openSymbolPicker() {
 	a.symbolPickerOpen = true
 	a.symbolPickerQuery = ""
 	a.symbolPickerIdx = 0
+	a.symbolPickerScroll.Y = 0
 }
 
 // symbolPickerModal renders GoLand/Winc's instant File Structure / Go-to-Symbol card (`⌘F12`).
@@ -1102,9 +1103,31 @@ func (a *App) symbolPickerModal(c *ui.Context, p theme.Palette) {
 	syms := a.ensureTabOutline(tab)
 	q := strings.ToLower(strings.TrimSpace(a.symbolPickerQuery))
 	var filtered []engine.SymbolEntry
-	for _, s := range syms {
-		if q == "" || fuzzyMatchSubseq(strings.ToLower(s.Name), q) {
-			filtered = append(filtered, s)
+	if q == "" {
+		filtered = syms
+	} else {
+		var cacheVer uint64
+		if tab.outlineLoaded {
+			cacheVer = tab.outlineVersion + 1
+		}
+		if cacheVer != 0 &&
+			a.symbolPickerCacheAbs == tab.doc.AbsPath &&
+			a.symbolPickerCacheVer == cacheVer &&
+			a.symbolPickerCacheQuery == q {
+			filtered = a.symbolPickerCacheItems
+		} else {
+			filtered = make([]engine.SymbolEntry, 0, min(len(syms), 64))
+			for _, s := range syms {
+				if fuzzyMatchSubseq(strings.ToLower(s.Name), q) {
+					filtered = append(filtered, s)
+				}
+			}
+			if cacheVer != 0 {
+				a.symbolPickerCacheAbs = tab.doc.AbsPath
+				a.symbolPickerCacheVer = cacheVer
+				a.symbolPickerCacheQuery = q
+				a.symbolPickerCacheItems = filtered
+			}
 		}
 	}
 	if len(filtered) == 0 {
@@ -1114,6 +1137,14 @@ func (a *App) symbolPickerModal(c *ui.Context, p theme.Palette) {
 	} else if a.symbolPickerIdx < 0 {
 		a.symbolPickerIdx = len(filtered) - 1
 	}
+
+	const (
+		symPickerPadTop    float32 = 6
+		symPickerRowH      float32 = 28
+		symPickerRowGap    float32 = 2
+		symPickerRowStride float32 = symPickerRowH + symPickerRowGap
+		symPickerMaxH      float32 = 340
+	)
 
 	wincFloatingCard(c, p, &a.symbolPickerOpen, 500, func() {
 		ui.Column(c).FillWidth().MaxHeight(400).Children(func() {
@@ -1129,6 +1160,7 @@ func (a *App) symbolPickerModal(c *ui.Context, p theme.Palette) {
 				}
 				if a.symbolPickerQuery != prev {
 					a.symbolPickerIdx = 0
+					a.symbolPickerScroll.Y = 0
 				}
 				ui.Textf(c, "%d", len(filtered)).FontSize(10.5).TextColor(p.TextDim)
 			})
@@ -1136,9 +1168,11 @@ func (a *App) symbolPickerModal(c *ui.Context, p theme.Palette) {
 			if len(filtered) > 0 {
 				if c.Shortcut(0, ui.KeyDown) {
 					a.symbolPickerIdx = (a.symbolPickerIdx + 1) % len(filtered)
+					ensureVirtualRowVisible(&a.symbolPickerScroll, a.symbolPickerIdx, symPickerPadTop, symPickerRowStride, symPickerMaxH)
 				}
 				if c.Shortcut(0, ui.KeyUp) {
 					a.symbolPickerIdx = (a.symbolPickerIdx - 1 + len(filtered)) % len(filtered)
+					ensureVirtualRowVisible(&a.symbolPickerScroll, a.symbolPickerIdx, symPickerPadTop, symPickerRowStride, symPickerMaxH)
 				}
 				if submitted || c.Shortcut(0, ui.KeyEnter) {
 					s := filtered[a.symbolPickerIdx]
@@ -1149,18 +1183,33 @@ func (a *App) symbolPickerModal(c *ui.Context, p theme.Palette) {
 				}
 			}
 
-			ui.Scroll(c).Grow(1).FillWidth().MaxHeight(340).Children(func() {
-				ui.Column(c).Padding(6).Gap(2).Children(func() {
+			scrollEl := ui.Scroll(c.Key("symbol-picker-scroll")).Grow(1).FillWidth().MaxHeight(symPickerMaxH).
+				TrackScroll(&a.symbolPickerScroll)
+			viewH := scrollEl.Bounds().H
+			if viewH <= 0 {
+				viewH = symPickerMaxH
+			}
+			scrollY := a.symbolPickerScroll.Y
+			scrollEl.Children(func() {
+				ui.Column(c).Padding(symPickerPadTop).Gap(symPickerRowGap).FillWidth().Children(func() {
 					if len(filtered) == 0 {
-						ui.Text(c, "未找到匹配符号").FontSize(12).TextColor(p.TextMuted).Padding(12, 10)
+						msg := "未找到匹配符号"
+						if tab.outlineLoading {
+							msg = "正在解析文件符号..."
+						}
+						ui.Text(c, msg).FontSize(12).TextColor(p.TextMuted).Padding(12, 10)
 						return
 					}
-					for i, s := range filtered {
+					first, last := windowedRowRange(scrollY, viewH, symPickerPadTop, symPickerRowStride, len(filtered), 4)
+					if first > 0 {
+						ui.Box(c.Key("symp-top-spacer")).Height(float32(first)*symPickerRowStride - symPickerRowGap).Shrink(0).FillWidth()
+					}
+					for i := first; i < last; i++ {
 						idx := i
-						sym := s
+						sym := filtered[i]
 						sel := idx == a.symbolPickerIdx
-						row := ui.Row(c.Key(fmt.Sprintf("symp:%s:%d", sym.Name, sym.StartLine))).
-							Height(28).Padding(0, 10).Gap(8).AlignItems(ui.Center).Radius(theme.RadiusRow)
+						row := ui.Row(c.Key(fmt.Sprintf("symp:%s:%d:%d", sym.Name, sym.StartLine, idx))).
+							Height(symPickerRowH).Padding(0, 10).Gap(8).AlignItems(ui.Center).Radius(theme.RadiusRow)
 						if sel {
 							row.Background(p.Selected)
 						} else if row.Hovered() {
@@ -1184,6 +1233,9 @@ func (a *App) symbolPickerModal(c *ui.Context, p theme.Palette) {
 							a.pushHistory()
 							a.navigateTo(tab.doc.AbsPath, sym.StartLine, 1)
 						}
+					}
+					if last < len(filtered) {
+						ui.Box(c.Key("symp-bot-spacer")).Height(float32(len(filtered)-last)*symPickerRowStride - symPickerRowGap).Shrink(0).FillWidth()
 					}
 				})
 			})

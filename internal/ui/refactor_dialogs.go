@@ -221,13 +221,13 @@ func (a *App) openRenameSymbol(doc *engine.Document, offset int) {
 	}
 
 	eng := a.eng
-	if eng == nil {
+	if eng == nil || a.winClosed.Load() {
 		a.renameLoading = false
 		return
 	}
 	needUsageTagLookup := doc.LanguageID == "go" && !a.renameHasStructTag
 
-	if a.win == nil {
+	if a.isHeadless() {
 		if needUsageTagLookup {
 			defCtx, defCancel := context.WithTimeout(context.Background(), 2*time.Second)
 			cands := resolveRenameDeclCandidates(defCtx, eng, doc, offset)
@@ -256,6 +256,9 @@ func (a *App) openRenameSymbol(doc *engine.Document, offset int) {
 				return
 			}
 			a.postUI(func() {
+				if a.eng != eng {
+					return
+				}
 				a.applyResolvedRenameTagTarget(doc, seq, cands)
 			})
 		}()
@@ -266,7 +269,7 @@ func (a *App) openRenameSymbol(doc *engine.Document, offset int) {
 		defer cancel()
 		name, err := eng.PrepareRenameAtOffset(ctx, doc, offset)
 		a.postUI(func() {
-			if seq != a.renameSeq || !a.renameOpen || a.renameDoc != doc {
+			if a.eng != eng || seq != a.renameSeq || !a.renameOpen || a.renameDoc != doc {
 				return
 			}
 			a.renameLoading = false
@@ -379,7 +382,11 @@ func (a *App) commitRenameSymbol() {
 		}
 	}
 
-	if a.win == nil {
+	if eng == nil || a.winClosed.Load() {
+		a.renameLoading = false
+		return
+	}
+	if a.isHeadless() {
 		ctx, cancel := context.WithTimeout(context.Background(), lspRefactorTimeout)
 		defer cancel()
 		files, err := eng.RenameAtOffset(ctx, doc, offset, newName)
@@ -392,6 +399,9 @@ func (a *App) commitRenameSymbol() {
 		defer cancel()
 		files, err := eng.RenameAtOffset(ctx, doc, offset, newName)
 		a.postUI(func() {
+			if a.eng != eng {
+				return
+			}
 			finishRename(files, err)
 		})
 	}()
@@ -584,10 +594,15 @@ func (a *App) openQuickFixRange(doc *engine.Document, startOffset, endOffset int
 	a.quickFixItems = nil
 	a.quickFixSelIdx = 0
 
-	if a.win == nil {
+	eng := a.eng
+	if eng == nil || a.winClosed.Load() {
+		a.quickFixLoading = false
+		return
+	}
+	if a.isHeadless() {
 		ctx, cancel := context.WithTimeout(context.Background(), lspPrepareTimeout)
 		defer cancel()
-		items, err := a.eng.CodeActionsForRange(ctx, doc, startOffset, endOffset)
+		items, err := eng.CodeActionsForRange(ctx, doc, startOffset, endOffset)
 		a.quickFixLoading = false
 		if err != nil {
 			a.quickFixErr = err.Error()
@@ -600,11 +615,11 @@ func (a *App) openQuickFixRange(doc *engine.Document, startOffset, endOffset int
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), lspPrepareTimeout)
 		defer cancel()
-		items, err := a.eng.CodeActionsForRange(ctx, doc, startOffset, endOffset)
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
+		items, err := eng.CodeActionsForRange(ctx, doc, startOffset, endOffset)
+		a.postUI(func() {
+			if a.eng != eng {
+				return
+			}
 			a.quickFixLoading = false
 			if err != nil {
 				a.quickFixErr = err.Error()
@@ -618,11 +633,15 @@ func (a *App) openQuickFixRange(doc *engine.Document, startOffset, endOffset int
 
 func (a *App) applyQuickFixItem(act engine.CodeActionInfo) {
 	a.quickFixOpen = false
+	eng := a.eng
+	if eng == nil || a.winClosed.Load() {
+		return
+	}
 	a.statusMsg = "正在应用: " + act.Title
-	if a.win == nil {
+	if a.isHeadless() {
 		ctx, cancel := context.WithTimeout(context.Background(), lspRefactorTimeout)
 		defer cancel()
-		if _, err := a.eng.ApplyCodeAction(ctx, act); err != nil {
+		if _, err := eng.ApplyCodeAction(ctx, act); err != nil {
 			a.statusMsg = "修复失败: " + err.Error()
 		} else {
 			a.statusMsg = "已应用: " + act.Title
@@ -632,11 +651,11 @@ func (a *App) applyQuickFixItem(act engine.CodeActionInfo) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), lspRefactorTimeout)
 		defer cancel()
-		_, err := a.eng.ApplyCodeAction(ctx, act)
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
+		_, err := eng.ApplyCodeAction(ctx, act)
+		a.postUI(func() {
+			if a.eng != eng {
+				return
+			}
 			if err != nil {
 				a.statusMsg = "修复失败: " + err.Error()
 			} else {
@@ -789,7 +808,7 @@ func (a *App) openProjectPicker() {
 
 func (a *App) pickFolderAndSwitch() {
 	a.projectPickerOpen = false
-	win := a.win
+	win := a.windowSnapshot()
 	if win == nil {
 		return
 	}
@@ -812,7 +831,7 @@ func (a *App) pickFolderAndSwitch() {
 
 func (a *App) pickFolderAndAddToWorkspace() {
 	a.projectPickerOpen = false
-	win := a.win
+	win := a.windowSnapshot()
 	if win == nil {
 		return
 	}
@@ -834,15 +853,16 @@ func (a *App) pickFolderAndAddToWorkspace() {
 }
 
 func (a *App) updateWindowWorkspaceTitle() {
-	if a.win == nil || a.eng == nil {
+	win := a.windowSnapshot()
+	if win == nil || a.eng == nil {
 		return
 	}
 	roots := a.eng.WorkspaceRoots()
 	base := filepath.Base(a.eng.RootDir())
 	if len(roots) > 1 {
-		a.win.SetTitle(fmt.Sprintf(a.tr("Gode — %s · 工作区含 %d 个项目", "Gode — %s · Workspace with %d projects"), base, len(roots)))
+		win.SetTitle(fmt.Sprintf(a.tr("Gode — %s · 工作区含 %d 个项目", "Gode — %s · Workspace with %d projects"), base, len(roots)))
 	} else {
-		a.win.SetTitle(fmt.Sprintf("Gode — %s", base))
+		win.SetTitle(fmt.Sprintf("Gode — %s", base))
 	}
 }
 
@@ -1061,7 +1081,7 @@ func (a *App) removeFolderFromWorkspace(dir string) {
 
 func (a *App) pickFolderAndOpenNewWindow() {
 	a.projectPickerOpen = false
-	win := a.win
+	win := a.windowSnapshot()
 	if win == nil {
 		return
 	}
@@ -1149,7 +1169,7 @@ func (a *App) switchWorkspace(dir string) {
 	oldSchedules := a.detachWorkspaceSchedules()
 	a.closeAllTerminals()
 
-	a.eng = newEng
+	a.setEngine(newEng)
 	a.plugins.activeSidebarKey = ""
 	a.plugins.sidebars = nil
 	if a.sidebarTab == sidebarPlugins {
@@ -1307,7 +1327,7 @@ func (a *App) switchWorkspace(dir string) {
 	a.activeGitRoot = newEng.RootDir()
 	a.resetGitStateForRepoSwitch(a.activeGitRoot, false)
 	a.resetAIForWorkspaceSwitch()
-	if a.win != nil {
+	if a.windowSnapshot() != nil {
 		a.startWorkspaceSchedules()
 	}
 
@@ -1315,8 +1335,8 @@ func (a *App) switchWorkspace(dir string) {
 	a.persistSettings()
 	persistOpenWindowsSnapshot()
 
-	if a.win != nil {
-		a.win.SetTitle(fmt.Sprintf("Gode — %s", filepath.Base(dir)))
+	if win := a.windowSnapshot(); win != nil {
+		win.SetTitle(fmt.Sprintf("Gode — %s", filepath.Base(dir)))
 	}
 	if a.onWorkspaceSwitch != nil {
 		a.onWorkspaceSwitch(newEng)
@@ -1351,7 +1371,7 @@ func (a *App) switchWorkspace(dir string) {
 
 	// Walk workspace files off the UI thread when running with a window so large
 	// projects switch instantaneously without blocking rendering or Git updates.
-	if a.win == nil {
+	if a.isHeadless() {
 		a.refreshFiles()
 		if initial := pickInitialFile(a.files); len(a.openOrder) == 0 && initial != "" {
 			a.openFileTab(initial)
@@ -1359,7 +1379,7 @@ func (a *App) switchWorkspace(dir string) {
 		if activeTab := a.currentTab(); activeTab != nil && activeTab.doc != nil && !activeTab.doc.Meta().LargeFile && !activeTab.doc.Meta().BinaryFile {
 			newEng.EnsureLSPForDoc(activeTab.doc)
 		}
-	} else {
+	} else if !a.winClosed.Load() {
 		a.setWorkspaceFiles(nil)
 		a.workspaceDirs = nil
 		invalidateTreeModTimeCache()

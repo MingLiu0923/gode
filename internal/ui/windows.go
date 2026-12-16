@@ -69,7 +69,7 @@ func liveWindowAppLocked(w *mygo.Window) *App {
 		return nil
 	}
 	app := windowApps[w]
-	if app == nil || app.win != w || app.eng == nil {
+	if app == nil || app.windowSnapshot() != w || app.activeEngine() == nil {
 		return nil
 	}
 	return app
@@ -89,7 +89,11 @@ func FocusExistingWindow(dir string) bool {
 		if app == nil {
 			continue
 		}
-		if canonicalWorkspaceKey(app.eng.RootDir()) == target {
+		eng := app.activeEngine()
+		if eng == nil {
+			continue
+		}
+		if canonicalWorkspaceKey(eng.RootDir()) == target {
 			match = w
 			break
 		}
@@ -125,10 +129,14 @@ func collectOpenWindowWorkspacesLocked() []string {
 			return
 		}
 		app := windowApps[w]
-		if app == nil || app.eng == nil {
+		if app == nil {
 			return
 		}
-		root := filepath.Clean(app.eng.RootDir())
+		eng := app.activeEngine()
+		if eng == nil {
+			return
+		}
+		root := filepath.Clean(eng.RootDir())
 		if root == "" || seen[root] {
 			return
 		}
@@ -190,8 +198,10 @@ func markWindowFocused(win *mygo.Window) {
 		lastFocusedWin = win
 	}
 	winRegMu.Unlock()
-	if ok && app != nil && app.mcpGateway != nil && app.eng != nil {
-		app.mcpGateway.Registry().MarkFocused(app.eng)
+	if ok && app != nil && app.mcpGateway != nil {
+		if eng := app.activeEngine(); eng != nil {
+			app.mcpGateway.Registry().MarkFocused(eng)
+		}
 	}
 	if !appQuitting.Load() {
 		persistOpenWindowsSnapshot()
@@ -311,8 +321,8 @@ func installAppMenuBar() {
 					ID:    "file.switch-project",
 					Label: "切换最近项目...",
 					Click: func(_ *mygo.MenuItem, win *mygo.Window) {
-						if app := appForMenuWindow(win); app != nil && app.win != nil {
-							app.win.Update(func() {
+						if app := appForMenuWindow(win); app != nil {
+							app.postUI(func() {
 								app.openProjectPicker()
 							})
 						}
@@ -324,8 +334,8 @@ func installAppMenuBar() {
 					Label:       "快速打开文件...",
 					Accelerator: "CmdOrCtrl+P",
 					Click: func(_ *mygo.MenuItem, win *mygo.Window) {
-						if app := appForMenuWindow(win); app != nil && app.win != nil {
-							app.win.Update(func() {
+						if app := appForMenuWindow(win); app != nil {
+							app.postUI(func() {
 								app.openQuickOpen()
 							})
 						}
@@ -336,8 +346,8 @@ func installAppMenuBar() {
 					ID:    "file.install-cli",
 					Label: "安装 'gode' 命令行工具...",
 					Click: func(_ *mygo.MenuItem, win *mygo.Window) {
-						if app := appForMenuWindow(win); app != nil && app.win != nil {
-							app.win.Update(func() {
+						if app := appForMenuWindow(win); app != nil {
+							app.postUI(func() {
 								app.triggerInstallCLI()
 							})
 						}
@@ -348,8 +358,8 @@ func installAppMenuBar() {
 					Label:       "设置与语言服务器...",
 					Accelerator: "CmdOrCtrl+,",
 					Click: func(_ *mygo.MenuItem, win *mygo.Window) {
-						if app := appForMenuWindow(win); app != nil && app.win != nil {
-							app.win.Update(func() {
+						if app := appForMenuWindow(win); app != nil {
+							app.postUI(func() {
 								app.openSettings("general")
 							})
 						}
@@ -412,9 +422,6 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 	} else if opts.InitialFile != "" {
 		a.openInitialFile(opts.InitialFile, opts.InitialLine, opts.InitialCol)
 	}
-	a.bindEngineHooks(eng)
-	eng.StartWatcher(1200 * time.Millisecond)
-
 	syncNativeThemeSource(a.cfg)
 	title := fmt.Sprintf("Gode — %s", filepath.Base(eng.RootDir()))
 	win := mygo.NewWindow(mygo.WindowOptions{
@@ -428,11 +435,13 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 		BackgroundColor:      windowBackgroundColorForConfig(a.cfg),
 		Content:              ui.View(a.view),
 	})
-	a.win = win
+	a.setWindow(win)
 	if opts.PluginDevelopment != nil {
 		a.startDeveloper(*opts.PluginDevelopment)
 	}
 	a.deferWorkspaceInit = false
+	a.bindEngineHooks(eng)
+	eng.StartWatcher(1200 * time.Millisecond)
 	a.updateWindowWorkspaceTitle()
 	registerWindowApp(win, a)
 	a.startWorkspaceSchedules()
@@ -463,6 +472,7 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 	win.OnClosed(func() {
 		a.stopAllTimers()
 		a.saveSession()
+		a.markWindowClosed()
 		a.releaseFileEditors("")
 		a.cancelDevelopment()
 		terms := a.detachAllTerminals()
@@ -489,9 +499,6 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 				mcpGW.SetPluginTools(nil)
 			}
 		}
-		a.winMu.Lock()
-		a.win = nil
-		a.winMu.Unlock()
 		a.cleanupPerAppCaches()
 		if len(terms) > 0 || aiMgr != nil || schedules != nil || pluginMgr != nil || wfCancel != nil {
 			go func() {

@@ -12,6 +12,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"gode/internal/ai"
+	"gode/internal/engine"
 	"gode/internal/git"
 	"gode/internal/keymap"
 	"gode/internal/pr"
@@ -22,10 +23,10 @@ import (
 // (such as git checkout updating HEAD, index, and dozens of files) into one
 // refresh so in-flight refreshes never cancel each other in a loop.
 func (a *App) scheduleGitRefreshFromWatcher() {
-	if a.gitRepo == nil {
+	if a.gitRepo == nil || a.winClosed.Load() {
 		return
 	}
-	if a.win == nil {
+	if a.isHeadless() {
 		a.refreshGit()
 		return
 	}
@@ -69,16 +70,17 @@ func (a *App) refreshGitOnWindowFocus() {
 //   - Stage 2 (parallel): Branches/Worktrees, Commit Log + Detail, and DistinctAuthors
 //     each run concurrently and publish independently as soon as ready.
 func (a *App) refreshGit() {
-	if a.gitRepo == nil {
+	if a.gitRepo == nil || a.winClosed.Load() {
 		return
 	}
 	repo := a.gitRepo
+	headless := a.isHeadless()
 	uiSt := a.gitLogState()
 	if uiSt.watcherRefreshTimer != nil {
 		uiSt.watcherRefreshTimer.Stop()
 		uiSt.watcherRefreshTimer = nil
 	}
-	if a.win != nil && uiSt.refreshRunning {
+	if !headless && uiSt.refreshRunning {
 		if uiSt.refreshRepo == repo && !uiSt.refreshStage1Done {
 			// Coalesce burst refreshes while Stage 1 (status/numstat) is in-flight instead
 			// of killing the running git process mid-flight; one trailing refresh runs right after.
@@ -94,7 +96,7 @@ func (a *App) refreshGit() {
 			uiSt.refreshCancel = nil
 		}
 		uiSt.refreshPending = false
-	} else if a.win == nil {
+	} else if headless {
 		if uiSt.refreshCancel != nil {
 			uiSt.refreshCancel()
 			uiSt.refreshCancel = nil
@@ -107,7 +109,10 @@ func (a *App) refreshGit() {
 	a.gitRefreshSeq++
 	refreshSeq := a.gitRefreshSeq
 	activeRoot := filepath.Clean(a.activeGitRootDir())
-	roots := a.eng.WorkspaceRoots()
+	var roots []engine.WorkspaceRoot
+	if a.eng != nil {
+		roots = a.eng.WorkspaceRoots()
+	}
 	filter := git.LogFilter{
 		Query:  a.gitLogQuery,
 		Branch: a.gitBranchFilter,
@@ -307,7 +312,7 @@ func (a *App) refreshGit() {
 		return res
 	}
 
-	if a.win == nil {
+	if headless {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
 		st, byRoot, numStaged, numUnstaged := fetchStage1(ctx)
@@ -788,7 +793,7 @@ func (a *App) refreshGitLogOnly() {
 		return commits[0].SHA
 	}
 
-	if a.win == nil {
+	if a.isHeadless() {
 		snap := run()
 		a.gitCommits = snap.commits
 		a.gitCompareResult = snap.compareRes
@@ -819,8 +824,10 @@ func (a *App) refreshGitLogOnly() {
 		}
 		return
 	}
+	if a.winClosed.Load() {
+		return
+	}
 
-	win := a.win
 	go func() {
 		snap := run()
 		selSHA := resolveSelected(snap.commits, curSelSHA)
@@ -847,7 +854,7 @@ func (a *App) refreshGitLogOnly() {
 				uiSt.cacheCommitDetail(activeRoot, selSHA, selFiles, selBranches)
 			}
 		}
-		win.Update(func() {
+		a.postUI(func() {
 			if a.gitRepo != repo || uiSt.logRefreshSeq != logSeq {
 				return
 			}
@@ -874,12 +881,15 @@ func (a *App) refreshGitLogOnly() {
 // refreshGitStatusOnly incrementally refreshes ONLY working-tree status & numstat
 // (used after stage/unstage operations so checkbox toggling feels instantaneous).
 func (a *App) refreshGitStatusOnly() {
-	if a.gitRepo == nil {
+	if a.gitRepo == nil || a.winClosed.Load() {
 		return
 	}
 	repo := a.gitRepo
 	activeRoot := filepath.Clean(a.activeGitRootDir())
-	roots := a.eng.WorkspaceRoots()
+	var roots []engine.WorkspaceRoot
+	if a.eng != nil {
+		roots = a.eng.WorkspaceRoots()
+	}
 	uiSt := a.gitLogState()
 	uiSt.statusRefreshSeq++
 	seq := uiSt.statusRefreshSeq
@@ -932,7 +942,7 @@ func (a *App) refreshGitStatusOnly() {
 		}
 	}
 
-	if a.win == nil {
+	if a.isHeadless() {
 		snap := run()
 		a.gitStatus = snap.status
 		a.gitStatusByRoot = snap.byRoot
@@ -941,10 +951,9 @@ func (a *App) refreshGitStatusOnly() {
 		invalidateTreeModTimeCache()
 		return
 	}
-	win := a.win
 	go func() {
 		snap := run()
-		win.Update(func() {
+		a.postUI(func() {
 			if a.gitRepo != repo || uiSt.statusRefreshSeq != seq {
 				return
 			}
@@ -961,7 +970,7 @@ func (a *App) refreshGitStatusOnly() {
 // full branch/log/worktree rescans, giving instant checkbox responsiveness.
 func (a *App) runGitStageOp(label string, fn func(ctx context.Context) error) {
 	repo := a.gitRepo
-	if a.gitRepo == nil {
+	if repo == nil || a.winClosed.Load() {
 		return
 	}
 	execFn := func() error {
@@ -969,7 +978,7 @@ func (a *App) runGitStageOp(label string, fn func(ctx context.Context) error) {
 		defer cancel()
 		return fn(ctx)
 	}
-	if a.win == nil {
+	if a.isHeadless() {
 		if err := execFn(); err != nil {
 			a.statusMsg = label + a.tr("失败: ", " failed: ") + err.Error()
 			a.notifyGitOpError(label, err, func() { a.runGitStageOp(label, fn) })
@@ -979,10 +988,9 @@ func (a *App) runGitStageOp(label string, fn func(ctx context.Context) error) {
 		a.refreshGitStatusOnly()
 		return
 	}
-	win := a.win
 	go func() {
 		err := execFn()
-		win.Update(func() {
+		a.postUI(func() {
 			if a.gitRepo != repo {
 				if err != nil {
 					a.notifyToast(label+" · "+filepath.Base(repo.Root()), err.Error(), "error")
@@ -1060,14 +1068,16 @@ func (a *App) unlockGitIndexAndRetry(retryLabel string, retry func()) {
 		a.notifyToast(a.tr("已清理锁文件", "Lock Removed"), ".git/index.lock", "success")
 		a.refreshGit()
 	}
-	if a.win == nil {
+	if a.isHeadless() {
 		onDone(runRemove())
 		return
 	}
-	win := a.win
+	if a.winClosed.Load() {
+		return
+	}
 	go func() {
 		err := runRemove()
-		win.Update(func() {
+		a.postUI(func() {
 			onDone(err)
 		})
 	}()
@@ -1150,7 +1160,7 @@ func (a *App) formatGitOpElapsed(d time.Duration) string {
 // toast, and refreshes Git state.
 func (a *App) runGitOp(label string, fn func(ctx context.Context) error) {
 	repo := a.gitRepo
-	if a.gitRepo == nil {
+	if repo == nil || a.winClosed.Load() {
 		return
 	}
 	opID := a.beginGitOp(label)
@@ -1160,7 +1170,7 @@ func (a *App) runGitOp(label string, fn func(ctx context.Context) error) {
 		defer cancel()
 		return fn(ctx)
 	}
-	if a.win == nil {
+	if a.isHeadless() {
 		err := execFn()
 		elapsed := a.endGitOp(opID)
 		if err != nil {
@@ -1173,11 +1183,10 @@ func (a *App) runGitOp(label string, fn func(ctx context.Context) error) {
 		a.refreshGit()
 		return
 	}
-	win := a.win
 	go func() {
 		err := execFn()
-		win.Update(func() {
-			elapsed := a.endGitOp(opID)
+		elapsed := a.endGitOp(opID)
+		a.postUI(func() {
 			if a.gitRepo != repo {
 				if err != nil {
 					a.notifyToast(label+" · "+filepath.Base(repo.Root()), err.Error(), "error")
@@ -1247,7 +1256,7 @@ var (
 func (a *App) scheduleGitAutoFetch() {
 	enabled := a.cfg.ModuleEnabled("git") && a.cfg.GitAutoFetch
 	interval := time.Duration(a.cfg.EffectiveGitAutoFetchIntervalSec()) * time.Second
-	win := a.win
+	win := a.windowSnapshot()
 
 	var prevCancel context.CancelFunc
 	gitAutoFetchMu.Lock()
@@ -1304,7 +1313,7 @@ func (a *App) scheduleGitAutoFetch() {
 // when Git Log is opened if auto-fetch is enabled and at least 60s have elapsed
 // since the last fetch. Strictly skipped when a.win == nil (headless tests).
 func (a *App) maybeAutoFetchOnGitLogOpen() {
-	if a.win == nil || !a.cfg.ModuleEnabled("git") || !a.cfg.GitAutoFetch || a.gitRepo == nil {
+	if a.windowSnapshot() == nil || !a.cfg.ModuleEnabled("git") || !a.cfg.GitAutoFetch || a.gitRepo == nil {
 		return
 	}
 	if !a.gitStatus.IsRepo || len(a.activeGitOps()) > 0 || a.gitStatus.OpState.InProgress() {
@@ -1361,12 +1370,11 @@ func (a *App) stopGitAutoFetch() {
 }
 
 func (a *App) triggerSilentAutoFetch(expectedGen uint64) {
-	win := a.win
-	if win == nil {
+	if a.windowSnapshot() == nil {
 		return
 	}
-	win.Update(func() {
-		if a.win == nil || !a.cfg.ModuleEnabled("git") || !a.cfg.GitAutoFetch {
+	a.postUI(func() {
+		if a.windowSnapshot() == nil || !a.cfg.ModuleEnabled("git") || !a.cfg.GitAutoFetch {
 			return
 		}
 		gitAutoFetchMu.Lock()
@@ -1387,7 +1395,6 @@ func (a *App) triggerSilentAutoFetch(expectedGen uint64) {
 		st.cancel = cancel
 		gitAutoFetchMu.Unlock()
 
-		w := a.win
 		go func() {
 			// Offline errors or repos without remotes are ignored silently:
 			// no Toast, no statusMsg noise, and no stderr/log output.
@@ -1404,10 +1411,10 @@ func (a *App) triggerSilentAutoFetch(expectedGen uint64) {
 			}
 			gitAutoFetchMu.Unlock()
 
-			if stale || w == nil {
+			if stale {
 				return
 			}
-			w.Update(func() {
+			a.postUI(func() {
 				if fetched && err == nil && a.gitRepo == repo {
 					a.refreshGit()
 				}
@@ -2943,11 +2950,11 @@ func (a *App) gitSidebarStashesSection(c *ui.Context, p theme.Palette, st git.St
 // prefillAmendCommitMessage populates the commit message input with HEAD's
 // commit message when Amend is enabled and the input box is currently empty.
 func (a *App) prefillAmendCommitMessage() {
-	if !a.gitAmend || a.gitRepo == nil || strings.TrimSpace(a.gitCommitMsg) != "" {
+	if !a.gitAmend || a.gitRepo == nil || strings.TrimSpace(a.gitCommitMsg) != "" || a.winClosed.Load() {
 		return
 	}
 	repo := a.gitRepo
-	if a.win == nil {
+	if a.isHeadless() {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
 		if msg, err := repo.HeadCommitMessage(ctx); err == nil && strings.TrimSpace(msg) != "" && strings.TrimSpace(a.gitCommitMsg) == "" {
@@ -2955,7 +2962,6 @@ func (a *App) prefillAmendCommitMessage() {
 		}
 		return
 	}
-	win := a.win
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
@@ -2963,7 +2969,7 @@ func (a *App) prefillAmendCommitMessage() {
 		if err != nil || strings.TrimSpace(msg) == "" {
 			return
 		}
-		win.Update(func() {
+		a.postUI(func() {
 			if a.gitRepo == repo && a.gitAmend && strings.TrimSpace(a.gitCommitMsg) == "" {
 				a.gitCommitMsg = msg
 			}
@@ -2991,7 +2997,7 @@ func (a *App) gitSidebarCommitComposer(c *ui.Context, p theme.Palette, st git.St
 			label = a.tr("提交并推送", "Commit & Push")
 		}
 		repo := a.gitRepo
-		win := a.win
+		headless := a.isHeadless()
 		dir := a.activeGitRoot
 		detail := label
 		if stageAllFirst {
@@ -3027,10 +3033,10 @@ func (a *App) gitSidebarCommitComposer(c *ui.Context, p theme.Palette, st git.St
 							a.gitAmend = false
 						}
 					}
-					if win != nil {
-						win.Update(clearDraft)
-					} else {
+					if headless {
 						clearDraft()
+					} else {
+						a.postUI(clearDraft)
 					}
 				}
 				return err
@@ -3293,9 +3299,13 @@ func (a *App) generateGitAICommitMessage() {
 		a.statusMsg = a.tr("已生成 AI 提交说明，可检查后直接提交", "Generated AI commit message")
 	}
 
-	if a.win == nil {
+	if a.isHeadless() {
 		msg, err := run()
 		apply(msg, err)
+		return
+	}
+	if a.winClosed.Load() {
+		a.gitAIGenRunning = false
 		return
 	}
 	go func() {

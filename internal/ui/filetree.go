@@ -1104,6 +1104,9 @@ func (a *App) deleteTreePaths(relPaths []string) {
 			} else {
 				a.splitAbs = ""
 				a.splitEditor = nil
+				a.splitAppliedDiagsInit = false
+				a.splitAppliedDiags = nil
+				a.splitAppliedDiagsAbs = ""
 				a.splitOpen = false
 			}
 		}
@@ -2876,11 +2879,20 @@ func (a *App) renderExternalDirChildren(c *ui.Context, p theme.Palette, kind, ro
 
 func (a *App) outlineSectionView(c *ui.Context, p theme.Palette) {
 	tab := a.currentTab()
-	syms := a.ensureTabOutline(tab)
+	var syms []engine.SymbolEntry
 	curLine := 0
-	if tab != nil {
+	if a.outlineOpen && tab != nil {
+		syms = a.ensureTabOutline(tab)
 		curLine = tab.editor.CursorPos().Line + 1
 	}
+
+	const (
+		outlineViewH     float32 = 168
+		outlinePadTop    float32 = 2
+		outlineRowH      float32 = 23
+		outlineRowGap    float32 = 1
+		outlineRowStride float32 = outlineRowH + outlineRowGap
+	)
 
 	ui.Column(c).FillWidth().BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
 		head := ui.Row(c.Key("outline-head")).Height(28).Padding(0, 10).Gap(5).AlignItems(ui.Center).
@@ -2904,17 +2916,32 @@ func (a *App) outlineSectionView(c *ui.Context, p theme.Palette) {
 		}
 
 		if a.outlineOpen {
-			ui.Scroll(c.Key("outline-body")).Height(168).FillWidth().Transition(theme.TreeRevealTransition()).Children(func() {
-				ui.Column(c).Padding(2, 6, 8, 6).Gap(1).Children(func() {
+			scrollEl := ui.Scroll(c.Key("outline-body")).Height(outlineViewH).FillWidth().
+				TrackScroll(&a.outlineScroll).Transition(theme.TreeRevealTransition())
+			viewH := scrollEl.Bounds().H
+			if viewH <= 0 {
+				viewH = outlineViewH
+			}
+			scrollY := a.outlineScroll.Y
+			scrollEl.Children(func() {
+				ui.Column(c).Padding(outlinePadTop, 6, 8, 6).Gap(outlineRowGap).FillWidth().Children(func() {
 					if len(syms) == 0 {
-						ui.Text(c, "当前文件无可解析符号").FontSize(11).TextColor(p.TextDim).Padding(6, 8)
+						msg := "当前文件无可解析符号"
+						if tab != nil && tab.outlineLoading {
+							msg = "正在解析文件符号..."
+						}
+						ui.Text(c, msg).FontSize(11).TextColor(p.TextDim).Padding(6, 8)
 						return
 					}
-					for _, sym := range syms {
-						s := sym
+					first, last := windowedRowRange(scrollY, viewH, outlinePadTop, outlineRowStride, len(syms), 4)
+					if first > 0 {
+						ui.Box(c.Key("out-top-spacer")).Height(float32(first)*outlineRowStride - outlineRowGap).Shrink(0).FillWidth()
+					}
+					for i := first; i < last; i++ {
+						s := syms[i]
 						active := curLine >= s.StartLine && curLine <= s.EndLine
-						row := ui.Row(c.Key(fmt.Sprintf("out:%s:%d", s.Name, s.StartLine))).
-							Height(23).Padding(0, 8).Gap(6).AlignItems(ui.Center).Radius(theme.RadiusRow).
+						row := ui.Row(c.Key(fmt.Sprintf("out:%s:%d:%d", s.Name, s.StartLine, i))).
+							Height(outlineRowH).Padding(0, 8).Gap(6).AlignItems(ui.Center).Radius(theme.RadiusRow).
 							Cursor(ui.CursorPointer).Transition(theme.HoverTransition())
 						if active {
 							row.Background(p.CurrentFile)
@@ -2963,6 +2990,9 @@ func (a *App) outlineSectionView(c *ui.Context, p theme.Palette) {
 							a.pushHistory()
 							a.navigateTo(tab.doc.AbsPath, s.StartLine, 1)
 						}
+					}
+					if last < len(syms) {
+						ui.Box(c.Key("out-bot-spacer")).Height(float32(len(syms)-last)*outlineRowStride - outlineRowGap).Shrink(0).FillWidth()
 					}
 				})
 			})

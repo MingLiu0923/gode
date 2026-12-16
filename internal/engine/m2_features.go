@@ -167,7 +167,7 @@ func (e *Engine) EnsureImportForGoFile(ctx context.Context, doc *Document, impor
 	}
 	defer release()
 	if doc.Meta().BinaryFile {
-		return false, fmt.Errorf("cannot edit binary file %s", doc.RelPath)
+		return false, fmt.Errorf("cannot edit binary file %s", doc.GetRelPath())
 	}
 	if doc.LanguageID != "go" {
 		return false, nil
@@ -248,12 +248,24 @@ func planGoImportInsert(src, importPath string) (start, end int, repl string, ad
 	if firstGrouped != nil {
 		lparenOff := fset.Position(firstGrouped.Lparen).Offset
 		rparenOff := fset.Position(firstGrouped.Rparen).Offset
+		if lparenOff < 0 || rparenOff < lparenOff || rparenOff >= len(src) {
+			if parseErr != nil {
+				return 0, 0, "", false, fmt.Errorf("parse go imports: %w", parseErr)
+			}
+			return 0, 0, "", false, errors.New("malformed grouped import offsets")
+		}
 		if len(firstGrouped.Specs) == 0 {
 			return lparenOff, rparenOff + 1, "(\n\t" + quoted + "\n)", true, nil
 		}
 		if fset.Position(firstGrouped.Lparen).Line == fset.Position(firstGrouped.Rparen).Line {
 			// Single-line grouped import such as `import ("os")`: expand cleanly.
-			block := buildMergedGroupedImport(fset, src, firstGrouped.Specs, importPath, quoted, newIsStd)
+			block, ok := buildMergedGroupedImport(fset, src, firstGrouped.Specs, importPath, quoted, newIsStd)
+			if !ok {
+				if parseErr != nil {
+					return 0, 0, "", false, fmt.Errorf("parse go imports: %w", parseErr)
+				}
+				return 0, 0, "", false, errors.New("malformed grouped import spec offsets")
+			}
 			return lparenOff, rparenOff + 1, block, true, nil
 		}
 
@@ -316,17 +328,48 @@ func planGoImportInsert(src, importPath string) (start, end int, repl string, ad
 	if firstSingle != nil {
 		spec, ok := firstSingle.Specs[0].(*ast.ImportSpec)
 		if ok && spec.Path != nil {
-			existingPath, _ := strconv.Unquote(spec.Path.Value)
+			existingPath, uErr := strconv.Unquote(spec.Path.Value)
+			if uErr != nil {
+				if parseErr != nil {
+					return 0, 0, "", false, fmt.Errorf("parse go imports: %w", parseErr)
+				}
+				return 0, 0, "", false, fmt.Errorf("malformed import path: %w", uErr)
+			}
+			if !firstSingle.Pos().IsValid() || !firstSingle.End().IsValid() || !spec.Pos().IsValid() {
+				if parseErr != nil {
+					return 0, 0, "", false, fmt.Errorf("parse go imports: %w", parseErr)
+				}
+				return 0, 0, "", false, errors.New("malformed import declaration positions")
+			}
 			existingIsStd := isStdlibImportPath(existingPath)
 			declStart := fset.Position(firstSingle.Pos()).Offset
 			declEnd := fset.Position(firstSingle.End()).Offset
 			if spec.Comment != nil && spec.Comment.End().IsValid() {
-				if cEnd := fset.Position(spec.Comment.End()).Offset; cEnd > declEnd {
+				if cEnd := fset.Position(spec.Comment.End()).Offset; cEnd > declEnd && cEnd <= len(src) {
 					declEnd = cEnd
 				}
 			}
 			specStart := fset.Position(spec.Pos()).Offset
-			existingRaw := strings.TrimSpace(src[specStart:declEnd])
+			if declStart < 0 || declStart > specStart {
+				if parseErr != nil {
+					return 0, 0, "", false, fmt.Errorf("parse go imports: %w", parseErr)
+				}
+				return 0, 0, "", false, errors.New("malformed import declaration offsets")
+			}
+			rawSpec, ok := safeSlice(src, specStart, declEnd)
+			if !ok {
+				if parseErr != nil {
+					return 0, 0, "", false, fmt.Errorf("parse go imports: %w", parseErr)
+				}
+				return 0, 0, "", false, errors.New("malformed import spec offsets")
+			}
+			existingRaw := strings.TrimSpace(rawSpec)
+			if existingRaw == "" {
+				if parseErr != nil {
+					return 0, 0, "", false, fmt.Errorf("parse go imports: %w", parseErr)
+				}
+				return 0, 0, "", false, errors.New("empty import spec")
+			}
 
 			var b strings.Builder
 			b.WriteString("import (\n")
@@ -350,9 +393,23 @@ func planGoImportInsert(src, importPath string) (start, end int, repl string, ad
 	}
 
 	// Case 3: No non-cgo import block exists yet -> insert after package (or cgo import).
+	if !f.Name.End().IsValid() {
+		if parseErr != nil {
+			return 0, 0, "", false, fmt.Errorf("parse go imports: %w", parseErr)
+		}
+		return 0, 0, "", false, errors.New("invalid go file: package name position invalid")
+	}
 	anchor := fset.Position(f.Name.End()).Offset
 	if lastCgo != nil && lastCgo.End().IsValid() {
-		anchor = fset.Position(lastCgo.End()).Offset
+		if cgoEnd := fset.Position(lastCgo.End()).Offset; cgoEnd >= 0 && cgoEnd <= len(src) {
+			anchor = cgoEnd
+		}
+	}
+	if anchor < 0 || anchor > len(src) {
+		if parseErr != nil {
+			return 0, 0, "", false, fmt.Errorf("parse go imports: %w", parseErr)
+		}
+		return 0, 0, "", false, errors.New("malformed package clause offsets")
 	}
 	lineEnd := anchor
 	for lineEnd < len(src) && src[lineEnd] != '\n' {
@@ -369,6 +426,13 @@ func planGoImportInsert(src, importPath string) (start, end int, repl string, ad
 		insert = "\n\nimport " + quoted + "\n"
 	}
 	return lineEnd, lineEnd, insert, true, nil
+}
+
+func safeSlice(src string, start, end int) (string, bool) {
+	if start < 0 || end < start || end > len(src) {
+		return "", false
+	}
+	return src[start:end], true
 }
 
 func isCgoImportDecl(gd *ast.GenDecl) bool {
@@ -392,6 +456,9 @@ func importSpecLineStart(fset *token.FileSet, src string, spec *ast.ImportSpec) 
 	if spec.Doc != nil && spec.Doc.Pos().IsValid() {
 		off = fset.Position(spec.Doc.Pos()).Offset
 	}
+	if off < 0 {
+		off = 0
+	}
 	if off > len(src) {
 		off = len(src)
 	}
@@ -408,6 +475,9 @@ func importSpecLineEnd(fset *token.FileSet, src string, spec *ast.ImportSpec) in
 			off = cEnd
 		}
 	}
+	if off < 0 {
+		off = 0
+	}
 	if off > len(src) {
 		off = len(src)
 	}
@@ -417,7 +487,7 @@ func importSpecLineEnd(fset *token.FileSet, src string, spec *ast.ImportSpec) in
 	return off
 }
 
-func buildMergedGroupedImport(fset *token.FileSet, src string, specs []ast.Spec, newPath, newQuoted string, newIsStd bool) string {
+func buildMergedGroupedImport(fset *token.FileSet, src string, specs []ast.Spec, newPath, newQuoted string, newIsStd bool) (string, bool) {
 	type item struct {
 		path string
 		raw  string
@@ -432,7 +502,17 @@ func buildMergedGroupedImport(fset *token.FileSet, src string, specs []ast.Spec,
 		if err != nil {
 			continue
 		}
-		raw := strings.TrimSpace(src[fset.Position(is.Pos()).Offset:fset.Position(is.End()).Offset])
+		if !is.Pos().IsValid() || !is.End().IsValid() {
+			return "", false
+		}
+		seg, ok := safeSlice(src, fset.Position(is.Pos()).Offset, fset.Position(is.End()).Offset)
+		if !ok {
+			return "", false
+		}
+		raw := strings.TrimSpace(seg)
+		if raw == "" {
+			return "", false
+		}
 		if isStdlibImportPath(p) {
 			stds = append(stds, item{path: p, raw: raw})
 		} else {
@@ -471,7 +551,7 @@ func buildMergedGroupedImport(fset *token.FileSet, src string, specs []ast.Spec,
 		b.WriteString("\t" + it.raw + "\n")
 	}
 	b.WriteString(")")
-	return b.String()
+	return b.String(), true
 }
 
 // DiscoverDebugProcesses enumerates local running processes that Delve can

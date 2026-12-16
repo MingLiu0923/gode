@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"testing"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -97,6 +98,55 @@ func ParseCLIArgs(args []string) (CLIArgs, error) {
 		out.Target = fs.Arg(0)
 	}
 	return out, nil
+}
+
+const maxCrashLogBytes = 1 << 20 // 1 MiB
+
+func defaultCrashLogPath() (string, error) {
+	if runtime.GOOS == "darwin" {
+		home, err := os.UserHomeDir()
+		if err != nil || strings.TrimSpace(home) == "" {
+			return "", fmt.Errorf("resolve home dir: %w", err)
+		}
+		return filepath.Join(home, "Library", "Logs", "gode", "crash.log"), nil
+	}
+	cacheDir, err := os.UserCacheDir()
+	if err != nil || strings.TrimSpace(cacheDir) == "" {
+		return "", fmt.Errorf("resolve cache dir: %w", err)
+	}
+	return filepath.Join(cacheDir, "gode", "crash.log"), nil
+}
+
+func setupCrashLog() {
+	if testing.Testing() || strings.TrimSpace(os.Getenv("GODE_NO_CRASH_LOG")) == "1" {
+		return
+	}
+	path, err := defaultCrashLogPath()
+	if err != nil || path == "" {
+		return
+	}
+	_ = setupCrashLogPath(path)
+}
+
+func setupCrashLogPath(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("crash log path is empty")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	// Truncate before opening for append (Windows cannot truncate an append handle).
+	if fi, err := os.Stat(path); err == nil && fi.Size() > maxCrashLogBytes {
+		if tErr := os.Truncate(path, 0); tErr != nil {
+			return tErr
+		}
+	}
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return debug.SetCrashOutput(f, debug.CrashOptions{})
 }
 
 func configureRuntimeMemory() {
@@ -721,6 +771,7 @@ func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []s
 }
 
 func runGUIWithDevelopment(rootDir, initFile string, initLine, initCol int, extraWorkspaces []string, skipWindowSessionPersist bool, dev *plugins.DevelopmentLaunch) {
+	setupCrashLog()
 	// Finder delivers documents through AppKit. Gode already handled the CLI
 	// arguments above; otherwise MyGo replays them as file events on startup,
 	// including both operands of --diff.

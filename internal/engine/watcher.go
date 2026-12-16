@@ -279,6 +279,7 @@ func (e *Engine) processNativeFileEventsForRoot(rootDir string, batch []mygo.Fil
 	var events []lsp.FileEvent
 	reloadedSeen := make(map[string]bool)
 	var touched []string
+	invalidateEditorCfg := false
 
 	for _, ev := range batch {
 		rel := strings.TrimPrefix(ev.Path, "./")
@@ -286,6 +287,7 @@ func (e *Engine) processNativeFileEventsForRoot(rootDir string, batch []mygo.Fil
 			if ev.Op == mygo.FileHint {
 				ch.TreeChanged = true
 				ch.GitChanged = true
+				invalidateEditorCfg = true
 			}
 			continue
 		}
@@ -295,6 +297,9 @@ func (e *Engine) processNativeFileEventsForRoot(rootDir string, batch []mygo.Fil
 		}
 
 		abs := filepath.Clean(filepath.Join(rootDir, filepath.FromSlash(rel)))
+		if strings.EqualFold(filepath.Base(abs), ".editorconfig") {
+			invalidateEditorCfg = true
+		}
 		if !ev.IsDir {
 			touched = append(touched, abs)
 		}
@@ -330,6 +335,9 @@ func (e *Engine) processNativeFileEventsForRoot(rootDir string, batch []mygo.Fil
 			if !ev.IsDir {
 				if ev.OldPath != "" {
 					oldAbs := filepath.Clean(filepath.Join(rootDir, filepath.FromSlash(ev.OldPath)))
+					if strings.EqualFold(filepath.Base(oldAbs), ".editorconfig") {
+						invalidateEditorCfg = true
+					}
 					touched = append(touched, oldAbs)
 					events = append(events, lsp.FileEvent{URI: lsp.PathToURI(oldAbs), Type: lsp.FileDeleted})
 				}
@@ -342,7 +350,11 @@ func (e *Engine) processNativeFileEventsForRoot(rootDir string, batch []mygo.Fil
 		case mygo.FileHint:
 			ch.TreeChanged = true
 			ch.GitChanged = true
+			invalidateEditorCfg = true
 		}
+	}
+	if invalidateEditorCfg {
+		e.invalidateEditorConfigCache()
 	}
 	if len(touched) > 0 && e.ReconcileAgentEditsOnDisk(touched...) {
 		ch.TreeChanged = true
@@ -577,18 +589,25 @@ func (e *Engine) diffWorkspaceSnapshots(
 	}
 
 	// Detect created & modified entries.
+	invalidateEditorCfg := false
 	for abs, st := range cur {
 		old, existed := prev[abs]
 		if !existed {
 			ch.TreeChanged = true
 			ch.GitChanged = true
 			if !st.isDir {
+				if strings.EqualFold(filepath.Base(abs), ".editorconfig") {
+					invalidateEditorCfg = true
+				}
 				events = append(events, lsp.FileEvent{URI: lsp.PathToURI(abs), Type: lsp.FileCreated})
 			}
 			continue
 		}
 		if !st.isDir && (st.modNano != old.modNano || st.size != old.size) {
 			ch.GitChanged = true
+			if strings.EqualFold(filepath.Base(abs), ".editorconfig") {
+				invalidateEditorCfg = true
+			}
 			events = append(events, lsp.FileEvent{URI: lsp.PathToURI(abs), Type: lsp.FileChanged})
 			if reloaded := e.hotReloadCleanBuffer(abs); reloaded != "" {
 				ch.ReloadedFiles = append(ch.ReloadedFiles, reloaded)
@@ -602,9 +621,15 @@ func (e *Engine) diffWorkspaceSnapshots(
 			ch.TreeChanged = true
 			ch.GitChanged = true
 			if !old.isDir {
+				if strings.EqualFold(filepath.Base(abs), ".editorconfig") {
+					invalidateEditorCfg = true
+				}
 				events = append(events, lsp.FileEvent{URI: lsp.PathToURI(abs), Type: lsp.FileDeleted})
 			}
 		}
+	}
+	if invalidateEditorCfg {
+		e.invalidateEditorConfigCache()
 	}
 
 	return ch, events
@@ -649,5 +674,5 @@ func (e *Engine) hotReloadCleanBuffer(absPath string) string {
 	doc.Buffer.MarkSaved()
 	doc.Original.Reset(diskText)
 	e.syncDocToLSP(doc)
-	return doc.RelPath
+	return doc.GetRelPath()
 }

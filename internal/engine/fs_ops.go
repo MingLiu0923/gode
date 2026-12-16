@@ -494,6 +494,9 @@ func (e *Engine) RenamePath(oldRel, newRel string) (string, error) {
 		e.syncDocToLSP(m.doc)
 	}
 
+	if strings.EqualFold(filepath.Base(oldAbs), ".editorconfig") || strings.EqualFold(filepath.Base(newAbs), ".editorconfig") {
+		e.invalidateEditorConfigCache()
+	}
 	e.notifyChange()
 	return newAbs, nil
 }
@@ -552,6 +555,9 @@ func (e *Engine) DeletePath(relPath string) error {
 	e.mu.Unlock()
 	if aiRemoved {
 		e.scheduleCheckpointSave()
+	}
+	if strings.EqualFold(filepath.Base(abs), ".editorconfig") {
+		e.invalidateEditorConfigCache()
 	}
 	e.notifyChange()
 	return nil

@@ -230,6 +230,7 @@ func (e *Engine) AddWorkspaceRoot(dir string) (WorkspaceRoot, bool, error) {
 	e.rootsMu.Unlock()
 
 	e.refreshOpenDocRelPaths()
+	e.invalidateEditorConfigCache()
 	e.restartWatcherIfRunning()
 	e.notifyChange()
 	return root, true, nil
@@ -327,6 +328,7 @@ func (e *Engine) RemoveWorkspaceRoot(dir string) error {
 
 	e.closeLSPsForRoot(removed.Dir)
 	e.refreshOpenDocRelPaths()
+	e.invalidateEditorConfigCache()
 	e.restartWatcherIfRunning()
 	e.notifyChange()
 	return nil
@@ -539,8 +541,6 @@ func (e *Engine) refreshOpenDocRelPaths() {
 	e.mu.RUnlock()
 	for _, d := range docs {
 		newRel := e.VirtualRelPath(d.AbsPath)
-		d.mu.Lock()
-		d.RelPath = newRel
-		d.mu.Unlock()
+		d.SetRelPath(newRel)
 	}
 }

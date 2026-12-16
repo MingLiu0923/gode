@@ -843,6 +843,7 @@ func (a *App) ensureJSONLParsed(st *csvTableState, buf *editor.Buffer) {
 	}
 	st.jsonlLoading = true
 	snap := buf.Snapshot()
+	headless := a.isHeadless()
 	load := func() {
 		res := parseJSONLPreview(snap.String())
 		apply := func() {
@@ -855,13 +856,13 @@ func (a *App) ensureJSONLParsed(st *csvTableState, buf *editor.Buffer) {
 			st.filteredRows = nil
 			st.sortedDirty = true
 		}
-		if a.win == nil {
+		if headless {
 			apply()
 			return
 		}
-		a.win.Update(apply)
+		a.postUI(apply)
 	}
-	if a.win == nil {
+	if headless {
 		load()
 		return
 	}

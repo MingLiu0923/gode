@@ -77,6 +77,7 @@ func (a *App) openSettings(page string) {
 func (a *App) persistSettings() {
 	a.cfg.AutoSave = a.cfg.EffectiveAutoSaveMode() != "off"
 	a.bindings = keymap.Resolve(a.cfg.KeymapPreset, a.cfg.KeymapOverrides)
+	a.editorBindingsGen++
 	if a.eng != nil {
 		a.eng.SetMCPPolicy(a.cfg.MCPMode, a.eng.MCPSessionAllowed())
 		a.reconfigureLSPs()
@@ -529,12 +530,13 @@ func (a *App) settingsAppearancePage(c *ui.Context, p theme.Palette) {
 
 func (a *App) pickAndImportVSCodeTheme() {
 	a.themeImportErr = ""
-	if a.win == nil {
+	win := a.windowSnapshot()
+	if win == nil {
 		return
 	}
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-			Parent:      a.win,
+			Parent:      win,
 			Title:       a.tr("导入 VS Code 配色主题 (.json)", "Import VS Code Color Theme (.json)"),
 			ButtonLabel: a.tr("导入", "Import"),
 			Filters: []mygo.FileFilter{
@@ -545,10 +547,7 @@ func (a *App) pickAndImportVSCodeTheme() {
 			return
 		}
 		meta, impErr := theme.ImportVSCodeTheme(paths[0])
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
+		a.postUI(func() {
 			if impErr != nil {
 				a.themeImportErr = a.tr("导入失败: ", "Import failed: ") + impErr.Error()
 				a.themeImportNote = ""
@@ -1688,20 +1687,24 @@ func (a *App) settingsGoLSPPage(c *ui.Context, p theme.Palette) {
 					} else if it.enabled {
 						if wincPillBtn(c, p, "lsp-start:"+it.key, a.tr("启动", "Start"), false) {
 							key := it.key
-							go func() {
-								ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-								defer cancel()
-								err := a.eng.StartLSPByKey(ctx, key)
-								if a.win != nil {
-									a.win.Update(func() {
+							eng := a.eng
+							if eng != nil && !a.winClosed.Load() {
+								go func() {
+									ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+									defer cancel()
+									err := eng.StartLSPByKey(ctx, key)
+									a.postUI(func() {
+										if a.eng != eng {
+											return
+										}
 										if err != nil {
 											a.statusMsg = fmt.Sprintf("启动 %s LSP 失败: %v", key, err)
 										} else {
 											a.statusMsg = fmt.Sprintf("已启动 %s LSP", key)
 										}
 									})
-								}
-							}()
+								}()
+							}
 						}
 						if it.managed {
 							if wincIconBtn(c, p, "lsp-uninst:"+it.key, theme.IconClose, 20, false, false, a.tr("卸载 Gode 托管版本", "Uninstall Gode-Managed Server")) {
@@ -1960,7 +1963,7 @@ func (a *App) lspInstallSnapshot(langKey string) (running bool, msg string, pct 
 
 func (a *App) startManagedLSPInstall(langKey string) {
 	langKey = strings.ToLower(strings.TrimSpace(langKey))
-	if langKey == "" {
+	if langKey == "" || a.winClosed.Load() {
 		return
 	}
 	a.lspInstallMu.Lock()
@@ -1990,7 +1993,7 @@ func (a *App) startManagedLSPInstall(langKey string) {
 		a.eng.Log("info", "LSP Installer", fmt.Sprintf("开始安装 %s 语言服务器到托管目录", langKey), lsp.ManagedRootDir())
 	}
 
-	go func() {
+	run := func(publish func(func())) {
 		defer cancel()
 		res, err := installFn(ctx, langKey, func(prog lsp.InstallProgress) {
 			a.lspInstallMu.Lock()
@@ -2000,12 +2003,10 @@ func (a *App) startManagedLSPInstall(langKey string) {
 				cur.percent = prog.Percent
 			}
 			a.lspInstallMu.Unlock()
-			if a.win != nil {
-				a.win.Update(func() {})
-			}
+			publish(func() {})
 		})
 
-		finish := func() {
+		publish(func() {
 			a.lspInstallMu.Lock()
 			if cur := a.lspInstalls[langKey]; cur == task {
 				cur.running = false
@@ -2052,36 +2053,38 @@ func (a *App) startManagedLSPInstall(langKey string) {
 			a.notifyToast(a.tr("语言服务器安装成功", "LSP Installed"), fmt.Sprintf("%s (%s)", langKey, res.BinaryName), "success")
 
 			// Auto-start the newly installed LSP in the background if enabled.
-			if a.eng != nil {
+			if eng := a.eng; eng != nil {
 				ov, hasOv := a.cfg.LSPServers[langKey]
 				if !hasOv || ov.Enabled == nil || *ov.Enabled {
-					go func() {
+					startLSP := func(pub func(func())) {
 						startCtx, startCancel := context.WithTimeout(context.Background(), 90*time.Second)
 						defer startCancel()
-						startErr := a.eng.StartLSPByKey(startCtx, langKey)
-						applyStart := func() {
+						startErr := eng.StartLSPByKey(startCtx, langKey)
+						pub(func() {
+							if a.eng != eng {
+								return
+							}
 							if startErr != nil {
 								a.statusMsg = fmt.Sprintf(a.tr("启动 %s LSP 失败: %v", "Start %s LSP failed: %v"), langKey, startErr)
 							} else {
 								a.statusMsg = fmt.Sprintf(a.tr("已安装并启动 %s 语言服务器", "Installed & started %s LSP"), langKey)
 							}
-						}
-						if a.win != nil {
-							a.win.Update(applyStart)
-						} else {
-							applyStart()
-						}
-					}()
+						})
+					}
+					if a.isHeadless() {
+						startLSP(func(fn func()) { fn() })
+					} else if !a.winClosed.Load() {
+						go startLSP(a.postUI)
+					}
 				}
 			}
-		}
-
-		if a.win != nil {
-			a.win.Update(finish)
-		} else {
-			finish()
-		}
-	}()
+		})
+	}
+	if a.isHeadless() {
+		run(func(fn func()) { fn() })
+		return
+	}
+	go run(a.postUI)
 }
 
 func (a *App) cancelManagedLSPInstall(langKey string) {
@@ -2548,8 +2551,12 @@ func (a *App) testPRHostConnection() {
 		}
 	}
 
-	if a.win == nil {
+	if a.isHeadless() {
 		apply(run())
+		return
+	}
+	if a.winClosed.Load() {
+		a.pr.hostForm.TestRunning = false
 		return
 	}
 	go func() {
@@ -3333,26 +3340,24 @@ func (a *App) settingsAIPresetEditor(c *ui.Context, p theme.Palette) {
 				if a.ai.ollamaLoading {
 					lbl = a.tr("拉取中…", "Fetching…")
 				}
-				if wincPillBtn(c, p, "ai-ed-ollama-fetch", lbl, false) && !a.ai.ollamaLoading {
+				if wincPillBtn(c, p, "ai-ed-ollama-fetch", lbl, false) && !a.ai.ollamaLoading && !a.winClosed.Load() {
 					a.ai.ollamaLoading = true
 					base := a.ai.presetDraft.BaseURL
 					go func() {
 						ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 						defer cancel()
 						models, err := ai.FetchOllamaModels(ctx, base)
-						if a.win != nil {
-							a.win.Update(func() {
-								a.ai.ollamaLoading = false
-								if err != nil {
-									a.ai.presetTestErr = err.Error()
-									return
-								}
-								a.ai.ollamaModels = models
-								if len(models) > 0 && strings.TrimSpace(a.ai.presetDraft.Model) == "" {
-									a.ai.presetDraft.Model = models[0]
-								}
-							})
-						}
+						a.postUI(func() {
+							a.ai.ollamaLoading = false
+							if err != nil {
+								a.ai.presetTestErr = err.Error()
+								return
+							}
+							a.ai.ollamaModels = models
+							if len(models) > 0 && strings.TrimSpace(a.ai.presetDraft.Model) == "" {
+								a.ai.presetDraft.Model = models[0]
+							}
+						})
 					}()
 				}
 			}
@@ -3472,7 +3477,7 @@ func (a *App) testAIPresetDraft() {
 	a.ai.presetTestRunning = true
 	a.ai.presetTestMsg = ""
 	a.ai.presetTestErr = ""
-	if a.win == nil {
+	if a.isHeadless() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		msg, tErr := ai.TestOpenAIPreset(ctx, draft)
@@ -3482,6 +3487,10 @@ func (a *App) testAIPresetDraft() {
 		} else {
 			a.ai.presetTestMsg = msg
 		}
+		return
+	}
+	if a.winClosed.Load() {
+		a.ai.presetTestRunning = false
 		return
 	}
 	go func() {

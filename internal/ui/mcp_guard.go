@@ -75,6 +75,10 @@ func (a *App) agentTopBarPill(c *ui.Context, p theme.Palette) {
 // mcpPermissionModal renders Passenger's 120s session-scoped MCP Permission Dialog
 // whenever an attached AI Agent invokes a write/debug/exec MCP tool in Ask mode.
 func (a *App) mcpPermissionModal(c *ui.Context, p theme.Palette) {
+	if a.eng == nil {
+		a.permTickID = ""
+		return
+	}
 	perm := a.eng.PendingPermission()
 	if perm == nil {
 		a.permTickID = ""
@@ -82,18 +86,25 @@ func (a *App) mcpPermissionModal(c *ui.Context, p theme.Palette) {
 	}
 
 	// Keep the 120s countdown ticking smoothly in the live window without polling when idle.
-	if a.win != nil && a.permTickID != perm.ID {
+	if a.windowSnapshot() != nil && a.permTickID != perm.ID {
 		a.permTickID = perm.ID
 		watchID := perm.ID
 		go func() {
 			ticker := time.NewTicker(1 * time.Second)
 			defer ticker.Stop()
 			for range ticker.C {
-				cur := a.eng.PendingPermission()
-				if cur == nil || cur.ID != watchID || a.win == nil {
+				if a.winClosed.Load() || a.windowSnapshot() == nil {
 					return
 				}
-				a.win.Update(func() {})
+				eng := a.activeEngine()
+				if eng == nil {
+					return
+				}
+				cur := eng.PendingPermission()
+				if cur == nil || cur.ID != watchID {
+					return
+				}
+				a.postUI(func() {})
 			}
 		}()
 	}

@@ -35,6 +35,12 @@ type EditorConfig struct {
 	InsertFinalNewline     *bool  `json:"insert_final_newline,omitempty"`
 }
 
+func cloneEditorConfig(c EditorConfig) EditorConfig {
+	c.TrimTrailingWhitespace = cloneBoolPtr(c.TrimTrailingWhitespace)
+	c.InsertFinalNewline = cloneBoolPtr(c.InsertFinalNewline)
+	return c
+}
+
 // EffectiveTabSize returns the resolved tab/indent width or defaultSize if unset.
 func (c EditorConfig) EffectiveTabSize(defaultSize int) int {
 	if c.IndentSize > 0 {

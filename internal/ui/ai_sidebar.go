@@ -185,10 +185,7 @@ func (a *App) initAI() {
 	store := ai.NewSessionStore(storeDir)
 	var notifyPending atomic.Bool
 	a.ai.mgr = ai.NewManager(a.eng, store, func() {
-		a.winMu.RLock()
-		hasWin := a.win != nil
-		a.winMu.RUnlock()
-		if !hasWin {
+		if a.windowSnapshot() == nil {
 			a.ai.sessionsDirty.Store(true)
 			return
 		}
@@ -260,11 +257,11 @@ func (a *App) resetAIForWorkspaceSwitch() {
 }
 
 func (a *App) probeACPCLIsAsync(force bool) {
-	if a.ai.mgr == nil || a.ai.acpChecking || (a.ai.acpChecked && !force) {
+	if a.ai.mgr == nil || a.ai.acpChecking || (a.ai.acpChecked && !force) || a.winClosed.Load() {
 		return
 	}
 	// Avoid spawning external CLI probes during headless unit tests unless forced.
-	if a.win == nil && !force {
+	if a.isHeadless() && !force {
 		return
 	}
 	a.ai.acpChecking = true
@@ -282,7 +279,7 @@ func (a *App) probeACPCLIsAsync(force bool) {
 			DisabledCLIs: disabled,
 		})
 	}
-	if a.win == nil {
+	if a.isHeadless() {
 		found := run()
 		a.ai.acpChecked = true
 		a.ai.acpChecking = false
@@ -312,7 +309,7 @@ func (a *App) probeACPCLIsAsync(force bool) {
 // in the background so its live connection status, models, reasoning efforts,
 // Fast Mode support, and slash commands are ready BEFORE the first turn!
 func (a *App) probeACPBackendModelsAsync(backendID string, force bool) {
-	if a.ai.mgr == nil || backendID == "" {
+	if a.ai.mgr == nil || backendID == "" || a.winClosed.Load() {
 		return
 	}
 	b := a.ai.mgr.Backend(backendID)
@@ -331,7 +328,7 @@ func (a *App) probeACPBackendModelsAsync(backendID string, force bool) {
 		return
 	}
 	// Keep headless UI tests fast & deterministic unless explicitly forced.
-	if a.win == nil && !force {
+	if a.isHeadless() && !force {
 		return
 	}
 	a.ai.acpProbing[backendID] = true
@@ -345,7 +342,7 @@ func (a *App) probeACPBackendModelsAsync(backendID string, force bool) {
 		defer cancel()
 		_ = ab.ProbeCapabilities(ctx, wsRoot)
 	}
-	if a.win == nil {
+	if a.isHeadless() {
 		run()
 		a.ai.acpProbing[backendID] = false
 		if a.ai.mgr == mgr {
@@ -376,7 +373,7 @@ func (a *App) openAIImportHistoryModal() {
 }
 
 func (a *App) refreshAIImportHistoryAsync() {
-	if a.ai.mgr == nil || a.ai.importLoading {
+	if a.ai.mgr == nil || a.ai.importLoading || a.winClosed.Load() {
 		return
 	}
 	a.ai.importLoading = true
@@ -410,7 +407,7 @@ func (a *App) refreshAIImportHistoryAsync() {
 		}
 	}
 
-	if a.win == nil {
+	if a.isHeadless() {
 		items := ai.ScanExternalSessions(context.Background(), opts)
 		a.ai.importItems = items
 		a.ai.importLoading = false
@@ -501,30 +498,31 @@ func (a *App) probeLocalCLIsAsync(force bool) {
 }
 
 func (a *App) probeClaudeCLIAsync(force bool) {
-	if a.ai.claudeChecking || (a.ai.claudeChecked && !force) {
+	if a.ai.claudeChecking || (a.ai.claudeChecked && !force) || a.winClosed.Load() {
 		return
 	}
 	// Avoid spawning external CLI binaries during headless unit tests unless forced.
-	if a.win == nil && !force {
+	if a.isHeadless() && !force {
 		return
 	}
 	a.ai.claudeChecking = true
+	if a.isHeadless() {
+		st := ai.DetectClaudeCLI()
+		a.ai.claudeStatus = st
+		a.ai.claudeChecked = true
+		a.ai.claudeChecking = false
+		return
+	}
 	go func() {
 		st := ai.DetectClaudeCLI()
-		if a.win != nil {
-			a.win.Update(func() {
-				a.ai.claudeStatus = st
-				a.ai.claudeChecked = true
-				a.ai.claudeChecking = false
-				if st.Installed {
-					a.probeClaudeModelsAsync(force)
-				}
-			})
-		} else {
+		a.postUI(func() {
 			a.ai.claudeStatus = st
 			a.ai.claudeChecked = true
 			a.ai.claudeChecking = false
-		}
+			if st.Installed {
+				a.probeClaudeModelsAsync(force)
+			}
+		})
 	}()
 }
 
@@ -532,7 +530,7 @@ func (a *App) probeClaudeCLIAsync(force bool) {
 // in the background so exact model versions (e.g. "Opus 5.5" / "claude-opus-5-5"),
 // per-model effort levels, and Fast Mode support appear in the model picker!
 func (a *App) probeClaudeModelsAsync(force bool) {
-	if a.ai.mgr == nil || a.ai.claudeModelsProbing {
+	if a.ai.mgr == nil || a.ai.claudeModelsProbing || a.winClosed.Load() {
 		return
 	}
 	cb, ok := a.ai.mgr.Backend("claude_cli").(*ai.ClaudeCLIBackend)
@@ -542,7 +540,7 @@ func (a *App) probeClaudeModelsAsync(force bool) {
 	if !force && (len(cb.AvailableModels()) > 0 || cb.Probed()) {
 		return
 	}
-	if a.win == nil && !force {
+	if a.isHeadless() && !force {
 		return
 	}
 	a.ai.claudeModelsProbing = true
@@ -552,7 +550,7 @@ func (a *App) probeClaudeModelsAsync(force bool) {
 		defer cancel()
 		_ = cb.ProbeCapabilities(ctx)
 	}
-	if a.win == nil {
+	if a.isHeadless() {
 		run()
 		a.ai.claudeModelsProbing = false
 		if a.ai.mgr == mgr {
@@ -631,7 +629,7 @@ func (a *App) ensureActiveAISession() *ai.Session {
 			continue
 		}
 		if rt := a.ai.mgr.GetRuntime(wsRoot, item.ID); rt != nil && rt.Session != nil {
-			a.selectAIConversation(rt.Session.ID)
+			a.selectAIConversation(item.ID)
 			return rt.Session
 		}
 	}
@@ -1055,7 +1053,7 @@ func (a *App) pasteAIImageFromClipboard() bool {
 	if a.ai.clipboardImageReader != nil {
 		data, name, err = a.ai.clipboardImageReader()
 	} else {
-		if a.win == nil {
+		if a.windowSnapshot() == nil {
 			return false
 		}
 		data, name, err = ai.ReadClipboardImage()
@@ -1139,21 +1137,25 @@ func (a *App) sendRawAIPrompt(sess *ai.Session, prompt string) {
 	if prompt == "" {
 		return
 	}
-	if sess.ScopeRoot != "" && !sess.FollowActiveFile && a.eng != nil && !slices.ContainsFunc(a.eng.WorkspaceRoots(), func(root engine.WorkspaceRoot) bool { return root.Name == sess.ScopeRoot }) {
-		a.statusMsg = fmt.Sprintf(a.tr("项目 %s 已从工作区移除，请重新选择 AI 范围。", "Project %s was removed. Select a new AI scope."), sess.ScopeRoot)
+	snap, _, _, ok := a.ai.mgr.SnapshotSession(sess.ID)
+	if !ok {
+		snap = *sess
+	}
+	if snap.ScopeRoot != "" && !snap.FollowActiveFile && a.eng != nil && !slices.ContainsFunc(a.eng.WorkspaceRoots(), func(root engine.WorkspaceRoot) bool { return root.Name == snap.ScopeRoot }) {
+		a.statusMsg = fmt.Sprintf(a.tr("项目 %s 已从工作区移除，请重新选择 AI 范围。", "Project %s was removed. Select a new AI scope."), snap.ScopeRoot)
 		a.notifyToast(a.tr("AI 范围已失效", "AI scope unavailable"), a.statusMsg, "warning")
 		return
 	}
 	// Block new sends while a Sticky Approval Card or AskUserQuestion Card is waiting for user decision.
-	if a.ai.mgr.PendingApproval(sess.ID) != nil || a.ai.mgr.PendingQuestion(sess.ID) != nil {
+	if a.ai.mgr.PendingApproval(snap.ID) != nil || a.ai.mgr.PendingQuestion(snap.ID) != nil {
 		a.statusMsg = a.tr("请先处理 AI 面板中待确认的操作或问题", "Resolve pending AI approval or question first")
 		return
 	}
-	if a.ai.mgr.IsRunningTask(sess.ID) {
+	if a.ai.mgr.IsRunningTask(snap.ID) {
 		a.statusMsg = a.tr("这是运行中的定时任务，请在普通对话中发送。", "Open a regular conversation to send a message while this task runs.")
 		return
 	}
-	if a.ai.mgr.QueueFollowUp(sess.ID, prompt, a.ai.attachments...) {
+	if a.ai.mgr.QueueFollowUp(snap.ID, prompt, a.ai.attachments...) {
 		a.ai.input = ""
 		a.ai.lastObservedInput = ""
 		a.ai.attachments = nil
@@ -1163,11 +1165,11 @@ func (a *App) sendRawAIPrompt(sess *ai.Session, prompt string) {
 	}
 
 	// Ensure backend is registered; fall back gracefully if user deleted a preset.
-	backendID := sess.BackendID
+	backendID := snap.BackendID
 	if a.ai.mgr.Backend(backendID) == nil {
 		bID, bKind, model := a.defaultAIBackendAndModel()
 		backendID = bID
-		a.ai.mgr.UpdateSession(sess.ID, func(s *ai.Session) {
+		a.ai.mgr.UpdateSession(snap.ID, func(s *ai.Session) {
 			s.BackendID = bID
 			s.BackendKind = bKind
 			if s.Model == "" {
@@ -1210,10 +1212,17 @@ func (a *App) refreshAISlashCommands(scope string) []ai.SlashCommand {
 }
 
 func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool {
+	if sess == nil || a.ai.mgr == nil {
+		return false
+	}
+	snap, _, _, ok := a.ai.mgr.SnapshotSession(sess.ID)
+	if !ok {
+		snap = *sess
+	}
 	// A complete command may be pasted without ever opening the palette.
 	// Retry a cache miss once so a newly created skill takes effect immediately.
 	find := func() *ai.SlashCommand {
-		all := a.refreshAISlashCommands(a.aiEffectiveScope(*sess))
+		all := a.refreshAISlashCommands(a.aiEffectiveScope(snap))
 		for i := range all {
 			cmd := &all[i]
 			if strings.EqualFold(cmd.Name, cmdName) || slices.ContainsFunc(cmd.Aliases, func(alias string) bool { return strings.EqualFold(alias, cmdName) }) {
@@ -1237,7 +1246,7 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 
 	if matched == nil {
 		// On Claude Code CLI or ACP CLI, unknown `/cmd` may be a CLI built-in or plugin command: forward natively!
-		if sess.BackendKind == ai.BackendClaudeCLI || sess.BackendKind == ai.BackendACP {
+		if snap.BackendKind == ai.BackendClaudeCLI || snap.BackendKind == ai.BackendACP {
 			return false
 		}
 		a.statusMsg = fmt.Sprintf(a.tr("未知命令 /%s，输入 /help 查看全部命令", "Unknown command /%s; type /help"), cmdName)
@@ -1249,12 +1258,12 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 		clearInput()
 		if args == "" {
 			a.ai.popover = "settings"
-			a.ai.customModelInput = sess.Model
+			a.ai.customModelInput = snap.Model
 			a.ai.customModelOpen = false
 			a.probeClaudeCLIAsync(false)
 			return true
 		}
-		a.applyAIModelSelection(sess.ID, sess.BackendID, sess.BackendKind, args)
+		a.applyAIModelSelection(snap.ID, snap.BackendID, snap.BackendKind, args)
 		a.notifyToast(a.tr("已切换 AI 模型", "Model Updated"), args, "info")
 		return true
 
@@ -1276,7 +1285,7 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 			a.statusMsg = fmt.Sprintf(a.tr("不支持的思考强度 %q（可选 minimal/low/medium/high/xhigh/max）", "Unknown effort %q"), args)
 			return true
 		}
-		a.ai.mgr.UpdateSession(sess.ID, func(s *ai.Session) { s.Effort = ef })
+		a.ai.mgr.UpdateSession(snap.ID, func(s *ai.Session) { s.Effort = ef })
 		lbl := ef
 		if lbl == "" {
 			lbl = a.tr("默认", "default")
@@ -1286,7 +1295,7 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 
 	case "fast":
 		clearInput()
-		cur := ai.IsFastServiceTier(sess.ServiceTier)
+		cur := ai.IsFastServiceTier(snap.ServiceTier)
 		nextOn := !cur
 		switch strings.ToLower(strings.TrimSpace(args)) {
 		case "on", "true", "1", "fast", "priority":
@@ -1294,7 +1303,7 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 		case "off", "false", "0", "default", "standard":
 			nextOn = false
 		}
-		a.setAIFastMode(sess, nextOn)
+		a.setAIFastMode(snap, nextOn)
 		return true
 
 	case "permission":
@@ -1305,21 +1314,21 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 		}
 		switch strings.ToLower(args) {
 		case "review", "acceptedits", "accept_edits", "default":
-			a.applyAIPermissionPolicy(sess.ID, ai.ApprovalReview)
+			a.applyAIPermissionPolicy(snap.ID, ai.ApprovalReview)
 		case "auto":
-			a.applyAIPermissionPolicy(sess.ID, ai.ApprovalAuto)
+			a.applyAIPermissionPolicy(snap.ID, ai.ApprovalAuto)
 		case "bypass", "bypasspermissions", "yolo":
-			a.applyAIPermissionPolicy(sess.ID, ai.ApprovalBypass)
+			a.applyAIPermissionPolicy(snap.ID, ai.ApprovalBypass)
 		case "dontask", "dont_ask", "readonly":
-			a.applyAIPermissionPolicy(sess.ID, ai.ApprovalReadOnly)
+			a.applyAIPermissionPolicy(snap.ID, ai.ApprovalReadOnly)
 		case "plan":
-			a.ai.mgr.UpdateSession(sess.ID, func(s *ai.Session) { s.Mode = ai.ModePlan })
+			a.ai.mgr.UpdateSession(snap.ID, func(s *ai.Session) { s.Mode = ai.ModePlan })
 			a.notifyToast(a.tr("已切换模式", "Mode Updated"), "Plan (只读规划)", "info")
 		case "ask":
-			a.ai.mgr.UpdateSession(sess.ID, func(s *ai.Session) { s.Mode = ai.ModeAsk })
+			a.ai.mgr.UpdateSession(snap.ID, func(s *ai.Session) { s.Mode = ai.ModeAsk })
 			a.notifyToast(a.tr("已切换模式", "Mode Updated"), "Ask (只读问答)", "info")
 		case "agent":
-			a.ai.mgr.UpdateSession(sess.ID, func(s *ai.Session) { s.Mode = ai.ModeAgent })
+			a.ai.mgr.UpdateSession(snap.ID, func(s *ai.Session) { s.Mode = ai.ModeAgent })
 			a.notifyToast(a.tr("已切换模式", "Mode Updated"), "Agent", "info")
 		default:
 			a.ai.popover = "settings"
@@ -1328,7 +1337,7 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 		return true
 
 	case "delegate":
-		if sess.Mode != ai.ModeAgent {
+		if snap.Mode != ai.ModeAgent {
 			a.ai.popover = ""
 			a.statusMsg = a.tr("请先切换到 Agent 模式再分派子任务。", "Switch to Agent mode before delegating.")
 			return true
@@ -1344,7 +1353,7 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 		a.sendRawAIPrompt(sess, a.tr("请将以下任务分派给子代理，核对各项结果后汇总。如果无法分派，请明确说明。", "Delegate these tasks to subagents, verify their results, and summarize. Report if delegation is unavailable.")+"\n"+args)
 		return true
 	case "agent":
-		a.ai.mgr.UpdateSession(sess.ID, func(s *ai.Session) { s.Mode = ai.ModeAgent })
+		a.ai.mgr.UpdateSession(snap.ID, func(s *ai.Session) { s.Mode = ai.ModeAgent })
 		a.statusMsg = a.tr("已切换到 Agent 模式", "Switched to Agent mode")
 		if args != "" {
 			a.sendRawAIPrompt(sess, args)
@@ -1354,7 +1363,7 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 		return true
 
 	case "plan":
-		a.ai.mgr.UpdateSession(sess.ID, func(s *ai.Session) { s.Mode = ai.ModePlan })
+		a.ai.mgr.UpdateSession(snap.ID, func(s *ai.Session) { s.Mode = ai.ModePlan })
 		a.statusMsg = a.tr("已切换到 Plan 只读规划模式", "Switched to Plan mode")
 		if args != "" {
 			a.sendRawAIPrompt(sess, args)
@@ -1364,7 +1373,7 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 		return true
 
 	case "ask":
-		a.ai.mgr.UpdateSession(sess.ID, func(s *ai.Session) { s.Mode = ai.ModeAsk })
+		a.ai.mgr.UpdateSession(snap.ID, func(s *ai.Session) { s.Mode = ai.ModeAsk })
 		a.statusMsg = a.tr("已切换到 Ask 问答模式", "Switched to Ask mode")
 		if args != "" {
 			a.sendRawAIPrompt(sess, args)
@@ -1386,7 +1395,7 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 
 	case "fork":
 		clearInput()
-		if forked, err := a.ai.mgr.ForkSession(sess.WorkspaceRoot, sess.ID); err == nil && forked != nil {
+		if forked, err := a.ai.mgr.ForkSession(snap.WorkspaceRoot, snap.ID); err == nil && forked != nil {
 			a.selectAIConversation(forked.ID)
 			a.ai.forkNext = forked.CLISessionID != ""
 			a.ai.sessionsDirty.Store(true)
@@ -1396,20 +1405,19 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 
 	case "export":
 		clearInput()
-		snap, _, _, ok := a.ai.mgr.SnapshotSession(sess.ID)
-		if ok {
-			a.pendingClipboard = ai.ExportMarkdown(&snap)
+		if exportSnap, _, _, ok := a.ai.mgr.SnapshotSession(snap.ID); ok {
+			a.pendingClipboard = ai.ExportMarkdown(&exportSnap)
 			a.notifyToast(a.tr("已导出 Markdown", "Exported Markdown"), a.tr("已复制完整对话到剪贴板", "Copied conversation to clipboard"), "success")
 		}
 		return true
 
 	case "help":
 		clearInput()
-		a.ai.mgr.AppendLocalNote(sess.ID, "/help", buildAISlashHelpMarkdown())
+		a.ai.mgr.AppendLocalNote(snap.ID, "/help", buildAISlashHelpMarkdown())
 		return true
 
 	case "compact":
-		if sess.BackendKind == ai.BackendClaudeCLI {
+		if snap.BackendKind == ai.BackendClaudeCLI {
 			a.sendRawAIPrompt(sess, "/compact")
 		} else {
 			a.sendRawAIPrompt(sess, "请用精简条目总结我们到目前为止的上下文、已改文件、关键结论与下一步计划，以便继续高效推进。")
@@ -1487,7 +1495,7 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 	}
 
 	// Local commands and skills take precedence over CLI-reported suggestions.
-	if sess.BackendKind == ai.BackendClaudeCLI && matched.ClaudeNative() {
+	if snap.BackendKind == ai.BackendClaudeCLI && matched.ClaudeNative() {
 		raw := "/" + matched.Name
 		if args != "" {
 			raw += " " + args
@@ -1495,7 +1503,7 @@ func (a *App) tryHandleSlashSubmit(sess *ai.Session, cmdName, args string) bool 
 		a.sendRawAIPrompt(sess, raw)
 		return true
 	}
-	if matched.FilePath != "" {
+	if matched.FilePath != "" && a.eng != nil {
 		expanded, err := matched.ContextPrompt(args, a.eng.WorkspaceRoots(), a.eng.RootDir())
 		if err != nil || strings.TrimSpace(expanded) == "" {
 			a.ai.slashDirty = true
@@ -1553,13 +1561,13 @@ func (a *App) fastTierForSession(sess ai.Session) string {
 	return fastTier
 }
 
-func (a *App) setAIFastMode(sess *ai.Session, enable bool) {
-	if sess == nil || a.ai.mgr == nil {
+func (a *App) setAIFastMode(sess ai.Session, enable bool) {
+	if sess.ID == "" || a.ai.mgr == nil {
 		return
 	}
 	tier := ""
 	if enable {
-		tier = a.fastTierForSession(*sess)
+		tier = a.fastTierForSession(sess)
 		if tier == "" {
 			if sess.BackendKind == ai.BackendClaudeCLI || sess.BackendID == "claude_cli" {
 				tier = "fast"
@@ -1637,7 +1645,7 @@ func (a *App) applyAIPermissionPolicy(sessionID string, pol ai.ApprovalPolicy) {
 }
 
 func (a *App) fetchModelsForActivePreset(preset config.AIProviderPreset) {
-	if a.ai.fetchingModelsFor == preset.ID {
+	if a.ai.fetchingModelsFor == preset.ID || a.winClosed.Load() {
 		return
 	}
 	a.ai.fetchingModelsFor = preset.ID
@@ -1653,7 +1661,7 @@ func (a *App) fetchModelsForActivePreset(preset config.AIProviderPreset) {
 		}
 		return ai.FetchOpenAIModels(ctx, preset)
 	}
-	if a.win == nil {
+	if a.isHeadless() {
 		list, err := run()
 		a.ai.fetchingModelsFor = ""
 		if err != nil {
@@ -3664,7 +3672,7 @@ func (a *App) aiComposerView(c *ui.Context, p theme.Palette, sess ai.Session, ru
 						}
 					})
 					if fastBtn.Clicked() {
-						a.setAIFastMode(&sess, !fastOn)
+						a.setAIFastMode(sess, !fastOn)
 					}
 				}
 
@@ -4137,9 +4145,11 @@ func (a *App) aiSessionListRow(c *ui.Context, p theme.Palette, item ai.SessionSu
 			}
 		}
 		if m.Item(a.tr("导出为 Markdown (复制到剪贴板)", "Export Markdown to Clipboard")).Chosen() {
-			if rt := a.ai.mgr.GetRuntime(item.WorkspaceRoot, item.ID); rt != nil && rt.Session != nil {
-				a.pendingClipboard = ai.ExportMarkdown(rt.Session)
-				a.statusMsg = a.tr("已将对话导出为 Markdown 到剪贴板", "Exported conversation Markdown to clipboard")
+			if rt := a.ai.mgr.GetRuntime(item.WorkspaceRoot, item.ID); rt != nil {
+				if exportSnap, _, _, ok := a.ai.mgr.SnapshotSession(item.ID); ok {
+					a.pendingClipboard = ai.ExportMarkdown(&exportSnap)
+					a.statusMsg = a.tr("已将对话导出为 Markdown 到剪贴板", "Exported conversation Markdown to clipboard")
+				}
 			}
 		}
 		m.Separator()
@@ -4248,7 +4258,7 @@ func (a *App) openSavedAISession(item ai.SessionSummary) {
 		}
 	}
 	if rt := a.ai.mgr.GetRuntime(item.WorkspaceRoot, item.ID); rt != nil && rt.Session != nil {
-		a.selectAIConversation(rt.Session.ID)
+		a.selectAIConversation(item.ID)
 		a.ai.forkNext = false
 		a.ai.popover = ""
 	}
@@ -4713,7 +4723,7 @@ func (a *App) aiSessionSettingsPopover(c *ui.Context, p theme.Palette, sess ai.S
 							})
 						})
 						if fRow.Clicked() {
-							a.setAIFastMode(&sess, !fastOn)
+							a.setAIFastMode(sess, !fastOn)
 						}
 					}
 

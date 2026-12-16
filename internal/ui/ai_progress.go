@@ -15,6 +15,11 @@ import (
 // The context meter is separate from task completion. Exact counts live
 // in its tooltip, accessible label and context details popover.
 func agentContextRing(c *ui.Context, p theme.Palette, color ui.Color, pct int) {
+	if pct < 0 {
+		pct = 0
+	} else if pct > 100 {
+		pct = 100
+	}
 	ui.Box(c).Width(16).Height(16).Draw(func(pt *ui.Painter, r ui.Rect) {
 		pt.Stroke(ui.Rect{X: r.X + 1, Y: r.Y + 1, W: 14, H: 14}, p.TextMuted.Alpha(.36), 7, 2)
 		if pct <= 0 {

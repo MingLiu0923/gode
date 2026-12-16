@@ -157,11 +157,17 @@ func (a *App) triggerWorkspaceSearch() {
 		MaxResults:       200,
 	}
 
+	eng := a.eng
+	if eng == nil || a.winClosed.Load() {
+		a.searchRunning = false
+		return
+	}
+
 	// Headless / Tester mode (no live window): run synchronously with short timeout so tests observe results deterministically.
-	if a.win == nil {
+	if a.isHeadless() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		hits, err := a.eng.WorkspaceSearch(ctx, req)
+		hits, err := eng.WorkspaceSearch(ctx, req)
 		a.searchRunning = false
 		if err != nil {
 			a.searchErr = err.Error()
@@ -181,12 +187,12 @@ func (a *App) triggerWorkspaceSearch() {
 	a.searchRunning = true
 	go func() {
 		defer cancel()
-		hits, err := a.eng.WorkspaceSearch(ctx, req)
-		if ctx.Err() == context.Canceled || a.win == nil {
+		hits, err := eng.WorkspaceSearch(ctx, req)
+		if ctx.Err() == context.Canceled {
 			return
 		}
-		a.win.Update(func() {
-			if a.searchSeq != seq {
+		a.postUI(func() {
+			if a.eng != eng || a.searchSeq != seq {
 				return
 			}
 			a.searchRunning = false

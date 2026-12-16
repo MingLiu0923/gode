@@ -270,7 +270,7 @@ func (e *Engine) ApplyWorkspaceEdit(ctx context.Context, wsEdit *lsp.WorkspaceEd
 		if isOpen {
 			applyLSPEditsToBuffer(doc.Buffer, edits)
 			e.syncDocToLSP(doc)
-			touched = append(touched, doc.RelPath)
+			touched = append(touched, doc.GetRelPath())
 			continue
 		}
 

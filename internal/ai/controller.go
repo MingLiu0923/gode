@@ -567,6 +567,8 @@ func (m *Manager) PutSession(s *Session) *SessionRuntime {
 }
 
 // GetRuntime returns the live runtime for sessionID (loading from disk if needed).
+// Callers reading session state concurrently with active streaming must use
+// SessionSnapshot or SnapshotSession instead of dereferencing rt.Session directly.
 func (m *Manager) GetRuntime(workspaceRoot, sessionID string) *SessionRuntime {
 	m.mu.RLock()
 	if rt, ok := m.sessions[sessionID]; ok {
@@ -840,8 +842,7 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 	session.UpdatedAt = now
 
 	// Snapshot prior history BEFORE appending this turn (for API backends or CLI handoff).
-	historyCopy := make([]Message, len(session.Messages))
-	copy(historyCopy, session.Messages)
+	historyCopy := cloneMessages(session.Messages)
 
 	turnID := fmt.Sprintf("turn-%d", now.UnixNano())
 	checkpointID := ""
@@ -1246,9 +1247,29 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 	return asstIdx
 }
 
+// SessionSnapshot returns a deep, race-free copy of sessionID under m.mu with
+// zero shared mutable slices (Messages, PlanSteps, Subagents, Blocks,
+// Attachments, PlanProposal) so callers can safely read session metadata and
+// transcript state during active streaming without racing with applyEvent.
+func (m *Manager) SessionSnapshot(sessionID string) (Session, bool) {
+	if m == nil || sessionID == "" {
+		return Session{}, false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	rt, ok := m.sessions[sessionID]
+	if !ok || rt == nil || rt.Session == nil {
+		return Session{}, false
+	}
+	return cloneSession(rt.Session), true
+}
+
 // SnapshotSession returns a deep, race-free snapshot of sessionID plus its live
 // Running flag and queued follow-up prompts for safe rendering on the UI thread.
 func (m *Manager) SnapshotSession(sessionID string) (Session, bool, []string, bool) {
+	if m == nil || sessionID == "" {
+		return Session{}, false, nil, false
+	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	rt, ok := m.sessions[sessionID]
@@ -1257,8 +1278,11 @@ func (m *Manager) SnapshotSession(sessionID string) (Session, bool, []string, bo
 	}
 	cp := cloneSession(rt.Session)
 	var queued []string
-	for _, turn := range rt.queuedPrompts {
-		queued = append(queued, turn.Text)
+	if len(rt.queuedPrompts) > 0 {
+		queued = make([]string, len(rt.queuedPrompts))
+		for i, turn := range rt.queuedPrompts {
+			queued[i] = turn.Text
+		}
 	}
 	return cp, rt.Running, queued, true
 }
@@ -1531,45 +1555,60 @@ func ExportMarkdown(s *Session) string {
 	return strings.TrimSpace(sb.String()) + "\n"
 }
 
+func cloneMessages(src []Message) []Message {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]Message, len(src))
+	for i, msg := range src {
+		mc := msg
+		mc.PlanSteps = slices.Clone(msg.PlanSteps)
+		mc.Subagents = slices.Clone(msg.Subagents)
+		if msg.ScheduleProposal != nil {
+			proposal := *msg.ScheduleProposal
+			mc.ScheduleProposal = &proposal
+		}
+		if msg.PlanProposal != nil {
+			mc.PlanProposal = msg.PlanProposal.clone()
+		}
+		if len(msg.Attachments) > 0 {
+			mc.Attachments = append([]ContextAttachment(nil), msg.Attachments...)
+		} else {
+			mc.Attachments = nil
+		}
+		if len(msg.Blocks) > 0 {
+			mc.Blocks = make([]ContentBlock, len(msg.Blocks))
+			for j, blk := range msg.Blocks {
+				bc := blk
+				if blk.Tool != nil {
+					tc := *blk.Tool
+					if tc.BlockedCommand != nil {
+						c := *tc.BlockedCommand
+						tc.BlockedCommand = &c
+					}
+					bc.Tool = &tc
+				}
+				mc.Blocks[j] = bc
+			}
+		} else {
+			mc.Blocks = nil
+		}
+		out[i] = mc
+	}
+	return out
+}
+
 func cloneSession(s *Session) Session {
+	if s == nil {
+		return Session{}
+	}
 	cp := *s
 	if len(s.PlanSteps) > 0 {
 		cp.PlanSteps = append([]PlanStep(nil), s.PlanSteps...)
+	} else {
+		cp.PlanSteps = nil
 	}
-	if len(s.Messages) > 0 {
-		cp.Messages = make([]Message, len(s.Messages))
-		for i, msg := range s.Messages {
-			mc := msg
-			mc.PlanSteps = slices.Clone(msg.PlanSteps)
-			mc.Subagents = slices.Clone(msg.Subagents)
-			if msg.ScheduleProposal != nil {
-				proposal := *msg.ScheduleProposal
-				mc.ScheduleProposal = &proposal
-			}
-			if msg.PlanProposal != nil {
-				mc.PlanProposal = msg.PlanProposal.clone()
-			}
-			if len(msg.Attachments) > 0 {
-				mc.Attachments = append([]ContextAttachment(nil), msg.Attachments...)
-			}
-			if len(msg.Blocks) > 0 {
-				mc.Blocks = make([]ContentBlock, len(msg.Blocks))
-				for j, blk := range msg.Blocks {
-					bc := blk
-					if blk.Tool != nil {
-						tc := *blk.Tool
-						if tc.BlockedCommand != nil {
-							c := *tc.BlockedCommand
-							tc.BlockedCommand = &c
-						}
-						bc.Tool = &tc
-					}
-					mc.Blocks[j] = bc
-				}
-			}
-			cp.Messages[i] = mc
-		}
-	}
+	cp.Messages = cloneMessages(s.Messages)
 	return cp
 }
 

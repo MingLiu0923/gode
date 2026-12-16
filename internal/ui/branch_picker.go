@@ -445,22 +445,23 @@ func (a *App) checkoutBranch(target string, isRemote bool) {
 
 func (a *App) runGitConflictAwareOp(label string, fn func(ctx context.Context) error) {
 	repo := a.gitRepo
+	headless := a.isHeadless()
 	a.runGitOp(label, func(ctx context.Context) error {
 		err := fn(ctx)
 		if err != nil && repo != nil {
 			st := repo.Status(ctx)
 			if len(st.Conflicts) > 0 {
-				if a.win != nil {
-					a.win.Update(func() {
-						if a.gitRepo != repo {
-							return
-						}
-						a.gitStatus = st
-						a.openConflictsDialog()
-					})
-				} else {
+				apply := func() {
+					if a.gitRepo != repo {
+						return
+					}
 					a.gitStatus = st
 					a.openConflictsDialog()
+				}
+				if headless {
+					apply()
+				} else {
+					a.postUI(apply)
 				}
 				return fmt.Errorf(a.tr("发现 %d 个冲突文件，请解决冲突", "Found %d conflicted file(s); please resolve conflicts"), len(st.Conflicts))
 			}

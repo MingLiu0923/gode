@@ -121,16 +121,46 @@ func (a *App) welcomeEmptyView(c *ui.Context, p theme.Palette) {
 }
 
 func (a *App) ensureTabOutline(tab *editorTab) []engine.SymbolEntry {
-	if tab == nil {
+	if tab == nil || tab.doc == nil || tab.doc.Buffer == nil || a.eng == nil {
 		return nil
 	}
 	ver := tab.doc.Buffer.Version()
 	if tab.outlineLoaded && tab.outlineVersion == ver {
 		return tab.outline
 	}
-	tab.outline = a.eng.DocumentOutline(context.Background(), tab.doc.AbsPath)
-	tab.outlineVersion = ver
-	tab.outlineLoaded = true
+	if a.isHeadless() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		tab.outline = a.eng.DocumentOutline(ctx, tab.doc.AbsPath)
+		tab.outlineVersion = ver
+		tab.outlineLoaded = true
+		tab.outlineLoading = false
+		return tab.outline
+	}
+	if !tab.outlineLoading || tab.outlinePendingVer != ver {
+		tab.outlineSeq++
+		seq := tab.outlineSeq
+		tab.outlineLoading = true
+		tab.outlinePendingVer = ver
+		eng := a.eng
+		abs := tab.doc.AbsPath
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			syms := eng.DocumentOutline(ctx, abs)
+			a.postUI(func() {
+				if a.eng != eng || tab.outlineSeq != seq {
+					return
+				}
+				tab.outlineLoading = false
+				if tab.doc != nil && tab.doc.Buffer != nil && tab.doc.Buffer.Version() == ver {
+					tab.outline = syms
+					tab.outlineVersion = ver
+					tab.outlineLoaded = true
+				}
+			})
+		}()
+	}
 	return tab.outline
 }
 
@@ -328,8 +358,38 @@ func (a *App) stickyScrollView(c *ui.Context, p theme.Palette, tab *editorTab, c
 	})
 }
 
+func (a *App) editorConfigForTab(tab *editorTab, absPath string) engine.EditorConfig {
+	if a.eng == nil || absPath == "" || deps.IsZipURI(absPath) {
+		return engine.EditorConfig{}
+	}
+	if tab == nil {
+		tab = a.tabs[absPath]
+	}
+	if tab != nil {
+		if !tab.editorCfgLoaded || tab.editorCfgGen != a.editorConfigGen {
+			tab.editorCfg = a.eng.EditorConfigFor(absPath)
+			tab.editorCfgGen = a.editorConfigGen
+			tab.editorCfgLoaded = true
+		}
+		return tab.editorCfg
+	}
+	return a.eng.EditorConfigFor(absPath)
+}
+
 // applyEditorSettings wires all user preferences + .editorconfig rules into a MyGo editor.State.
 func (a *App) applyEditorSettings(st *editor.State, p theme.Palette, absPath string) {
+	a.applyEditorSettingsWithTab(st, p, nil, absPath)
+}
+
+func (a *App) applyEditorSettingsForTab(st *editor.State, p theme.Palette, tab *editorTab) {
+	absPath := ""
+	if tab != nil && tab.doc != nil {
+		absPath = tab.doc.AbsPath
+	}
+	a.applyEditorSettingsWithTab(st, p, tab, absPath)
+}
+
+func (a *App) applyEditorSettingsWithTab(st *editor.State, p theme.Palette, tab *editorTab, absPath string) {
 	if st == nil {
 		return
 	}
@@ -380,7 +440,7 @@ func (a *App) applyEditorSettings(st *editor.State, p theme.Palette, absPath str
 	}
 	insertSpaces := a.cfg.InsertSpaces
 	if a.eng != nil && absPath != "" && !deps.IsZipURI(absPath) {
-		ec := a.eng.EditorConfigFor(absPath)
+		ec := a.editorConfigForTab(tab, absPath)
 		tabSize = ec.EffectiveTabSize(tabSize)
 		insertSpaces = ec.EffectiveInsertSpaces(insertSpaces)
 	}
@@ -412,13 +472,38 @@ var editorDirectCommands = map[keymap.ActionID]editor.Command{
 }
 
 func (a *App) editorBindings() []editor.Binding {
-	sig := a.cfg.KeymapPreset
-	for _, b := range a.bindings {
-		sig += "|" + string(b.ID) + ":" + b.Stroke
+	h := fnvOffset64
+	for i := 0; i < len(a.cfg.KeymapPreset); i++ {
+		h ^= uint64(a.cfg.KeymapPreset[i])
+		h *= fnvPrime64
 	}
-	if a.editorBindingsSig == sig && len(a.cachedEditorBindings) > 0 {
+	for _, b := range a.bindings {
+		h ^= '|'
+		h *= fnvPrime64
+		for i := 0; i < len(b.ID); i++ {
+			h ^= uint64(b.ID[i])
+			h *= fnvPrime64
+		}
+		h ^= ':'
+		h *= fnvPrime64
+		for i := 0; i < len(b.Stroke); i++ {
+			h ^= uint64(b.Stroke[i])
+			h *= fnvPrime64
+		}
+	}
+	var sigBuf [16]byte
+	const hexDigits = "0123456789abcdef"
+	for i := 15; i >= 0; i-- {
+		sigBuf[i] = hexDigits[h&0xf]
+		h >>= 4
+	}
+	if a.editorBindingsCachedGen == a.editorBindingsGen &&
+		len(a.cachedEditorBindings) > 0 &&
+		len(a.editorBindingsSig) == 16 &&
+		a.editorBindingsSig == string(sigBuf[:]) {
 		return a.cachedEditorBindings
 	}
+	sig := string(sigBuf[:])
 
 	out := make([]editor.Binding, 0, len(a.bindings)+20)
 	seen := make(map[struct {
@@ -482,6 +567,7 @@ func (a *App) editorBindings() []editor.Binding {
 	}
 
 	a.editorBindingsSig = sig
+	a.editorBindingsCachedGen = a.editorBindingsGen
 	a.cachedEditorBindings = out
 	return out
 }
@@ -793,11 +879,17 @@ func (a *App) editorPaneWithDebug(c *ui.Context, p theme.Palette, tab *editorTab
 
 	a.loadHeadDiffBase(tab)
 	st := tab.editor
-	a.applyEditorSettings(st, p, tab.doc.AbsPath)
+	a.applyEditorSettingsForTab(st, p, tab)
 	st.ReadOnly = tab.doc.ExternalReadOnly || a.eng.EditorFileOwned(tab.doc.AbsPath)
 
 	edDiags := a.eng.EditorDiagnostics(tab.doc)
-	st.SetDiagnostics(tab.doc.Buffer.Version(), edDiags)
+	bufVer := tab.doc.Buffer.Version()
+	if !tab.appliedDiagsInit || tab.appliedDiagsVer != bufVer || !slices.Equal(tab.appliedDiags, edDiags) {
+		st.SetDiagnostics(bufVer, edDiags)
+		tab.appliedDiags = slices.Clone(edDiags)
+		tab.appliedDiagsVer = bufVer
+		tab.appliedDiagsInit = true
+	}
 
 	// Render enabled normal breakpoints using Delve's solid red gutter mark; disabled,
 	// globally muted, logpoints, AI badges, and breakpoint context menus are overlaid
@@ -926,7 +1018,13 @@ func (a *App) editorPaneWithDebug(c *ui.Context, p theme.Palette, tab *editorTab
 				bestByLine[ln] = d
 			}
 		}
-		for ln, d := range bestByLine {
+		diagLines := make([]int, 0, len(bestByLine))
+		for ln := range bestByLine {
+			diagLines = append(diagLines, ln)
+		}
+		slices.Sort(diagLines)
+		for _, ln := range diagLines {
+			d := bestByLine[ln]
 			bgCol := p.Warning.Alpha(0.06)
 			prefix := "   △ "
 			if d.Severity == editor.SeverityError {
@@ -958,21 +1056,17 @@ func (a *App) editorPaneWithDebug(c *ui.Context, p theme.Palette, tab *editorTab
 
 	// Inline end-of-line blame is strictly controlled by a.cfg.InlineBlame (never conflated with GutterBlame).
 	if a.cfg.InlineBlame && len(blames) > 0 {
-		curLn := pos.Line + 1
-		for i := range blames {
-			if blames[i].Line == curLn {
-				bl := blames[i]
-				lineEnd := tab.doc.Buffer.Offset(editor.Pos{Line: pos.Line, Col: 1 << 20})
-				if !occupiedEndOffsets[lineEnd] {
-					txt := fmt.Sprintf("   %s, %s · %s", bl.Author, bl.TimeAgo, bl.Summary)
-					inlays = append(inlays, editor.Inlay{
-						Offset:   lineEnd,
-						Text:     txt,
-						Trailing: true,
-						Ellipsis: "…",
-					})
-				}
-				break
+		if blPtr := lookupBlameLine(blames, pos.Line+1); blPtr != nil {
+			bl := *blPtr
+			lineEnd := tab.doc.Buffer.Offset(editor.Pos{Line: pos.Line, Col: 1 << 20})
+			if !occupiedEndOffsets[lineEnd] {
+				txt := fmt.Sprintf("   %s, %s · %s", bl.Author, bl.TimeAgo, bl.Summary)
+				inlays = append(inlays, editor.Inlay{
+					Offset:   lineEnd,
+					Text:     txt,
+					Trailing: true,
+					Ellipsis: "…",
+				})
 			}
 		}
 	}
@@ -983,7 +1077,11 @@ func (a *App) editorPaneWithDebug(c *ui.Context, p theme.Palette, tab *editorTab
 	if fimInlay := a.activeFIMGhostInlay(tab); fimInlay != nil {
 		inlays = append(inlays, *fimInlay)
 	}
-	st.SetInlays(inlays)
+	if !tab.appliedInlaysInit || !slices.Equal(tab.appliedInlays, inlays) {
+		st.SetInlays(inlays)
+		tab.appliedInlays = slices.Clone(inlays)
+		tab.appliedInlaysInit = true
+	}
 
 	// Signature Help bar when editing inside a Go function call (...)
 	a.signatureHelpBar(c, p, tab)
@@ -1069,15 +1167,21 @@ func (a *App) editorPaneWithDebug(c *ui.Context, p theme.Palette, tab *editorTab
 			tab.compSelDetail = ""
 			if !a.tryApplyPostfixCompletion(tab, st, compVer, lbl, det) {
 				docRef := tab.doc
-				go func() {
-					ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-					defer cancel()
-					if applied, _ := a.eng.ApplyCompletionAutoImport(ctx, docRef, lbl, det); applied && a.win != nil {
-						a.win.Update(func() {
-							a.statusMsg = "已自动导入补全依赖包"
-						})
-					}
-				}()
+				eng := a.eng
+				if eng != nil {
+					go func() {
+						ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+						defer cancel()
+						if applied, _ := eng.ApplyCompletionAutoImport(ctx, docRef, lbl, det); applied {
+							a.postUI(func() {
+								if a.eng != eng {
+									return
+								}
+								a.statusMsg = "已自动导入补全依赖包"
+							})
+						}
+					}()
+				}
 			}
 		}
 		a.refreshSignatureHelp(tab)
@@ -1177,11 +1281,14 @@ type minimapSeg struct {
 }
 
 type minimapCacheEntry struct {
-	buf      weak.Pointer[editor.Buffer]
-	version  uint64
-	langPath string
-	tokens   [][]editor.Token
-	lines    map[int][]minimapSeg
+	buf          weak.Pointer[editor.Buffer]
+	version      uint64
+	langPath     string
+	tokens       [][]editor.Token
+	lines        map[int][]minimapSeg
+	sampled      bool
+	proportional bool
+	maxRows      int
 }
 
 type minimapDiffCacheEntry struct {
@@ -1192,18 +1299,27 @@ type minimapDiffCacheEntry struct {
 }
 
 var (
-	minimapCacheMu  sync.Mutex
-	minimapCacheMap = make(map[string]*minimapCacheEntry, 16)
-	minimapDiffMap  = make(map[string]*minimapDiffCacheEntry, 16)
+	minimapCacheMu      sync.Mutex
+	minimapCacheMap     = make(map[string]*minimapCacheEntry, 16)
+	minimapInFlightMap  = make(map[string]bool, 16)
+	minimapDiffMap      = make(map[string]*minimapDiffCacheEntry, 16)
+	minimapDiffInFlight = make(map[string]bool, 16)
 )
 
-const minimapFullSourceMaxBytes = 2 * 1024 * 1024
+const (
+	minimapFullSourceMaxBytes          = 2 * 1024 * 1024
+	minimapAsyncFullMaxLines           = 1500
+	minimapAsyncFullMaxBytes           = 256 * 1024
+	minimapHeadlessSyncMaxLines        = 2000
+	fnvOffset64                 uint64 = 14695981039346656037
+	fnvPrime64                  uint64 = 1099511628211
+)
 
 func minimapPrepareEntry(buf *editor.Buffer, absPath, langPath string, ver uint64) *minimapCacheEntry {
 	key := weak.Make(buf)
 	minimapCacheMu.Lock()
 	entry := minimapCacheMap[absPath]
-	if entry != nil && entry.buf == key && entry.version == ver && entry.langPath == langPath {
+	if entry != nil && !entry.sampled && entry.buf == key && entry.version == ver && entry.langPath == langPath {
 		minimapCacheMu.Unlock()
 		return entry
 	}
@@ -1223,7 +1339,7 @@ func minimapPrepareEntry(buf *editor.Buffer, absPath, langPath string, ver uint6
 	}
 
 	minimapCacheMu.Lock()
-	if cur := minimapCacheMap[absPath]; cur != nil && cur.buf == key && cur.version == ver && cur.langPath == langPath {
+	if cur := minimapCacheMap[absPath]; cur != nil && !cur.sampled && cur.buf == key && cur.version == ver && cur.langPath == langPath {
 		minimapCacheMu.Unlock()
 		return cur
 	}
@@ -1233,6 +1349,352 @@ func minimapPrepareEntry(buf *editor.Buffer, absPath, langPath string, ver uint6
 	minimapCacheMap[absPath] = entry
 	minimapCacheMu.Unlock()
 	return entry
+}
+
+func minimapPlainSegments(raw string) []minimapSeg {
+	var segs []minimapSeg
+	col := 0
+	runStart := -1
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if ch == '\t' {
+			if runStart >= 0 {
+				segs = append(segs, minimapSeg{startCol: uint16(runStart), endCol: uint16(col), kind: editor.TokenText})
+				runStart = -1
+			}
+			col += 4
+		} else if ch == ' ' || ch == '\r' {
+			if runStart >= 0 {
+				segs = append(segs, minimapSeg{startCol: uint16(runStart), endCol: uint16(col), kind: editor.TokenText})
+				runStart = -1
+			}
+			col++
+		} else {
+			if runStart < 0 {
+				runStart = col
+			}
+			col++
+		}
+	}
+	if runStart >= 0 {
+		segs = append(segs, minimapSeg{startCol: uint16(runStart), endCol: uint16(col), kind: editor.TokenText})
+	}
+	return segs
+}
+
+func minimapSegmentsFromTokens(raw string, toks []editor.Token) []minimapSeg {
+	if len(toks) == 0 {
+		return minimapPlainSegments(raw)
+	}
+	var segs []minimapSeg
+	col := 0
+	prevByte := 0
+	flushRun := func(chunk string, kind editor.TokenKind) {
+		runStart := -1
+		for i := 0; i < len(chunk); i++ {
+			ch := chunk[i]
+			if ch == '\t' {
+				if runStart >= 0 {
+					segs = append(segs, minimapSeg{startCol: uint16(runStart), endCol: uint16(col), kind: kind})
+					runStart = -1
+				}
+				col += 4
+				continue
+			}
+			if ch == ' ' || ch == '\r' {
+				if runStart >= 0 {
+					segs = append(segs, minimapSeg{startCol: uint16(runStart), endCol: uint16(col), kind: kind})
+					runStart = -1
+				}
+				col++
+				continue
+			}
+			if runStart < 0 {
+				runStart = col
+			}
+			col++
+		}
+		if runStart >= 0 {
+			segs = append(segs, minimapSeg{startCol: uint16(runStart), endCol: uint16(col), kind: kind})
+		}
+	}
+	for _, tk := range toks {
+		end := tk.End
+		if end <= prevByte {
+			continue
+		}
+		if end > len(raw) {
+			end = len(raw)
+		}
+		flushRun(raw[prevByte:end], tk.Kind)
+		prevByte = end
+		if prevByte >= len(raw) {
+			break
+		}
+	}
+	if prevByte < len(raw) {
+		flushRun(raw[prevByte:], editor.TokenText)
+	}
+	return segs
+}
+
+func minimapSampleLines(totalLines int, proportional bool, maxRows int) []int {
+	if totalLines <= 0 {
+		return nil
+	}
+	if !proportional {
+		out := make([]int, totalLines)
+		for ln := 0; ln < totalLines; ln++ {
+			out[ln] = ln
+		}
+		return out
+	}
+	if maxRows < 1 {
+		maxRows = 1
+	}
+	out := make([]int, maxRows)
+	for rIdx := 0; rIdx < maxRows; rIdx++ {
+		ln := int((float32(rIdx) / float32(maxRows)) * float32(totalLines))
+		if ln >= totalLines {
+			ln = totalLines - 1
+		}
+		out[rIdx] = ln
+	}
+	return out
+}
+
+func buildMinimapCacheEntryAsync(
+	bufKey weak.Pointer[editor.Buffer],
+	snap editor.Snapshot,
+	langPath string,
+	tok editor.Tokenizer,
+	ver uint64,
+	sampleLines []int,
+	proportional bool,
+	maxRows int,
+) *minimapCacheEntry {
+	lineCount := snap.LineCount()
+	useFull := lineCount <= minimapAsyncFullMaxLines && snap.Len() <= minimapAsyncFullMaxBytes
+	var fullTokens [][]editor.Token
+	if useFull {
+		fullTokens = tokenizeSourceLinesCached(langPath, snap.String())
+	}
+
+	lines := make(map[int][]minimapSeg, len(sampleLines))
+	var scratch []editor.Token
+	if !useFull && tok != nil {
+		scratch = make([]editor.Token, 0, 32)
+	}
+	for _, ln := range sampleLines {
+		if ln < 0 || ln >= lineCount {
+			continue
+		}
+		if _, done := lines[ln]; done {
+			continue
+		}
+		raw := snap.Line(ln)
+		if len(raw) > 160 {
+			raw = raw[:160]
+		}
+		if strings.TrimSpace(raw) == "" {
+			lines[ln] = nil
+			continue
+		}
+		var toks []editor.Token
+		if fullTokens != nil && ln < len(fullTokens) {
+			toks = fullTokens[ln]
+		} else if tok != nil {
+			scratch, _ = tok.Tokenize(raw, 0, scratch[:0])
+			toks = scratch
+		}
+		lines[ln] = minimapSegmentsFromTokens(raw, toks)
+	}
+
+	return &minimapCacheEntry{
+		buf:          bufKey,
+		version:      ver,
+		langPath:     langPath,
+		tokens:       fullTokens,
+		lines:        lines,
+		sampled:      !useFull,
+		proportional: proportional,
+		maxRows:      maxRows,
+	}
+}
+
+func (a *App) minimapSegmentsForView(
+	absPath, langPath string,
+	buf *editor.Buffer,
+	tok editor.Tokenizer,
+	ver uint64,
+	sampleLines []int,
+	proportional bool,
+	maxRows int,
+) [][]minimapSeg {
+	n := len(sampleLines)
+	out := make([][]minimapSeg, n)
+	if n == 0 || buf == nil {
+		return out
+	}
+	bufKey := weak.Make(buf)
+
+	minimapCacheMu.Lock()
+	cur := minimapCacheMap[absPath]
+	exact := cur != nil && cur.buf == bufKey && cur.version == ver && cur.langPath == langPath &&
+		(!cur.sampled || (cur.maxRows == maxRows && cur.proportional == proportional))
+	if exact {
+		var missingIdx []int
+		for i, ln := range sampleLines {
+			if segs, ok := cur.lines[ln]; ok {
+				out[i] = segs
+			} else {
+				missingIdx = append(missingIdx, i)
+			}
+		}
+		fullTokens := cur.tokens
+		minimapCacheMu.Unlock()
+		if len(missingIdx) == 0 {
+			return out
+		}
+		filled := make(map[int][]minimapSeg, len(missingIdx))
+		for _, i := range missingIdx {
+			ln := sampleLines[i]
+			if segs, ok := filled[ln]; ok {
+				out[i] = segs
+				continue
+			}
+			raw := buf.Line(ln)
+			if len(raw) > 160 {
+				raw = raw[:160]
+			}
+			var segs []minimapSeg
+			if strings.TrimSpace(raw) != "" {
+				var toks []editor.Token
+				if fullTokens != nil && ln >= 0 && ln < len(fullTokens) {
+					toks = fullTokens[ln]
+				} else if tok != nil {
+					toks, _ = tok.Tokenize(raw, 0, nil)
+				}
+				segs = minimapSegmentsFromTokens(raw, toks)
+			}
+			filled[ln] = segs
+			out[i] = segs
+		}
+		minimapCacheMu.Lock()
+		if cur.lines == nil {
+			cur.lines = filled
+		} else {
+			for ln, segs := range filled {
+				cur.lines[ln] = segs
+			}
+		}
+		minimapCacheMu.Unlock()
+		return out
+	}
+
+	if a.isHeadless() {
+		minimapCacheMu.Unlock()
+		totalLines := buf.LineCount()
+		if totalLines <= minimapHeadlessSyncMaxLines && buf.Len() <= minimapFullSourceMaxBytes {
+			entry := minimapPrepareEntry(buf, absPath, langPath, ver)
+			fullTokens := entry.tokens
+			filled := make(map[int][]minimapSeg, n)
+			for i, ln := range sampleLines {
+				if segs, ok := filled[ln]; ok {
+					out[i] = segs
+					continue
+				}
+				raw := buf.Line(ln)
+				if len(raw) > 160 {
+					raw = raw[:160]
+				}
+				var segs []minimapSeg
+				if strings.TrimSpace(raw) != "" {
+					var toks []editor.Token
+					if fullTokens != nil && ln >= 0 && ln < len(fullTokens) {
+						toks = fullTokens[ln]
+					} else if tok != nil {
+						toks, _ = tok.Tokenize(raw, 0, nil)
+					}
+					segs = minimapSegmentsFromTokens(raw, toks)
+				}
+				filled[ln] = segs
+				out[i] = segs
+			}
+			minimapCacheMu.Lock()
+			for ln, segs := range filled {
+				entry.lines[ln] = segs
+			}
+			minimapCacheMu.Unlock()
+			return out
+		}
+		entry := buildMinimapCacheEntryAsync(bufKey, buf.Snapshot(), langPath, tok, ver, sampleLines, proportional, maxRows)
+		minimapCacheMu.Lock()
+		if len(minimapCacheMap) > 24 {
+			clear(minimapCacheMap)
+		}
+		minimapCacheMap[absPath] = entry
+		minimapCacheMu.Unlock()
+		for i, ln := range sampleLines {
+			out[i] = entry.lines[ln]
+		}
+		return out
+	}
+
+	// Live GUI (or testPostUIHook): never block the UI thread; render stale or
+	// lightweight sampled plain bars immediately while tokenizing in background.
+	var staleTokens [][]editor.Token
+	var hasStale []bool
+	if cur != nil && cur.buf == bufKey {
+		staleTokens = cur.tokens
+		hasStale = make([]bool, n)
+		for i, ln := range sampleLines {
+			if segs, ok := cur.lines[ln]; ok {
+				out[i] = segs
+				hasStale[i] = true
+			}
+		}
+	}
+	shouldSpawn := !minimapInFlightMap[absPath]
+	if shouldSpawn {
+		minimapInFlightMap[absPath] = true
+	}
+	minimapCacheMu.Unlock()
+
+	if shouldSpawn {
+		snap := buf.Snapshot()
+		sampleCopy := slices.Clone(sampleLines)
+		go func() {
+			entry := buildMinimapCacheEntryAsync(bufKey, snap, langPath, tok, ver, sampleCopy, proportional, maxRows)
+			minimapCacheMu.Lock()
+			if len(minimapCacheMap) > 24 {
+				clear(minimapCacheMap)
+			}
+			minimapCacheMap[absPath] = entry
+			delete(minimapInFlightMap, absPath)
+			minimapCacheMu.Unlock()
+			a.postUI(func() {})
+		}()
+	}
+
+	for i, ln := range sampleLines {
+		if hasStale != nil && hasStale[i] {
+			continue
+		}
+		raw := buf.Line(ln)
+		if len(raw) > 160 {
+			raw = raw[:160]
+		}
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		if staleTokens != nil && ln >= 0 && ln < len(staleTokens) {
+			out[i] = minimapSegmentsFromTokens(raw, staleTokens[ln])
+		} else {
+			out[i] = minimapPlainSegments(raw)
+		}
+	}
+	return out
 }
 
 func minimapTokenizeLine(buf *editor.Buffer, absPath, langPath string, tok editor.Tokenizer, ver uint64, ln int) []minimapSeg {
@@ -1262,83 +1724,7 @@ func minimapTokenizeLineWithEntry(buf *editor.Buffer, entry *minimapCacheEntry, 
 		} else if tok != nil {
 			toks, _ = tok.Tokenize(raw, 0, nil)
 		}
-		if len(toks) > 0 {
-			col := 0
-			prevByte := 0
-			flushRun := func(chunk string, kind editor.TokenKind) {
-				runStart := -1
-				for i := 0; i < len(chunk); i++ {
-					ch := chunk[i]
-					if ch == '\t' {
-						if runStart >= 0 {
-							segs = append(segs, minimapSeg{startCol: uint16(runStart), endCol: uint16(col), kind: kind})
-							runStart = -1
-						}
-						col += 4
-						continue
-					}
-					if ch == ' ' || ch == '\r' {
-						if runStart >= 0 {
-							segs = append(segs, minimapSeg{startCol: uint16(runStart), endCol: uint16(col), kind: kind})
-							runStart = -1
-						}
-						col++
-						continue
-					}
-					if runStart < 0 {
-						runStart = col
-					}
-					col++
-				}
-				if runStart >= 0 {
-					segs = append(segs, minimapSeg{startCol: uint16(runStart), endCol: uint16(col), kind: kind})
-				}
-			}
-			for _, tk := range toks {
-				end := tk.End
-				if end <= prevByte {
-					continue
-				}
-				if end > len(raw) {
-					end = len(raw)
-				}
-				flushRun(raw[prevByte:end], tk.Kind)
-				prevByte = end
-				if prevByte >= len(raw) {
-					break
-				}
-			}
-			if prevByte < len(raw) {
-				flushRun(raw[prevByte:], editor.TokenText)
-			}
-		} else {
-			col := 0
-			runStart := -1
-			for i := 0; i < len(raw); i++ {
-				ch := raw[i]
-				if ch == '\t' {
-					if runStart >= 0 {
-						segs = append(segs, minimapSeg{startCol: uint16(runStart), endCol: uint16(col), kind: editor.TokenText})
-						runStart = -1
-					}
-					col += 4
-				} else if ch == ' ' || ch == '\r' {
-					if runStart >= 0 {
-						segs = append(segs, minimapSeg{startCol: uint16(runStart), endCol: uint16(col), kind: editor.TokenText})
-						runStart = -1
-					}
-					col++
-				} else {
-					if runStart < 0 {
-						runStart = col
-					}
-					col++
-				}
-			}
-			if runStart >= 0 {
-				segs = append(segs, minimapSeg{startCol: uint16(runStart), endCol: uint16(col), kind: editor.TokenText})
-			}
-		}
+		segs = minimapSegmentsFromTokens(raw, toks)
 	}
 
 	if entry != nil {
@@ -1350,9 +1736,13 @@ func minimapTokenizeLineWithEntry(buf *editor.Buffer, entry *minimapCacheEntry, 
 }
 
 func hashTrimmedLine(s string) uint64 {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(strings.TrimSpace(s)))
-	return h.Sum64()
+	trimmed := strings.TrimSpace(s)
+	h := fnvOffset64
+	for i := 0; i < len(trimmed); i++ {
+		h ^= uint64(trimmed[i])
+		h *= fnvPrime64
+	}
+	return h
 }
 
 // Walk the rope once instead of seeking to each line separately. Only lines
@@ -1380,22 +1770,7 @@ func walkMinimapLines(s editor.Snapshot, visit func(int, uint64)) {
 	visit(line, hashTrimmedLine(tail.String()))
 }
 
-func minimapChangedLines(absPath string, buf, base *editor.Buffer) map[int]byte {
-	if buf == nil || base == nil {
-		return nil
-	}
-	current, original := buf.Snapshot(), base.Snapshot()
-	bufKey, baseKey := weak.Make(buf), weak.Make(base)
-
-	minimapCacheMu.Lock()
-	if cur := minimapDiffMap[absPath]; cur != nil && cur.buf == bufKey && cur.base == baseKey &&
-		cur.bufVer == current.Version() && cur.baseVer == original.Version() {
-		res := cur.changed
-		minimapCacheMu.Unlock()
-		return res
-	}
-	minimapCacheMu.Unlock()
-
+func computeMinimapChangedLines(current, original editor.Snapshot) map[int]byte {
 	nCur := current.LineCount()
 	nBase := original.LineCount()
 	if nCur > 15000 || nBase > 15000 {
@@ -1413,6 +1788,29 @@ func minimapChangedLines(absPath string, buf, base *editor.Buffer) map[int]byte 
 			changed[i] = 'A'
 		}
 	})
+	return changed
+}
+
+func minimapChangedLines(absPath string, buf, base *editor.Buffer) map[int]byte {
+	if buf == nil || base == nil {
+		return nil
+	}
+	current, original := buf.Snapshot(), base.Snapshot()
+	bufKey, baseKey := weak.Make(buf), weak.Make(base)
+
+	minimapCacheMu.Lock()
+	if cur := minimapDiffMap[absPath]; cur != nil && cur.buf == bufKey && cur.base == baseKey &&
+		cur.bufVer == current.Version() && cur.baseVer == original.Version() {
+		res := cur.changed
+		minimapCacheMu.Unlock()
+		return res
+	}
+	minimapCacheMu.Unlock()
+
+	changed := computeMinimapChangedLines(current, original)
+	if changed == nil {
+		return nil
+	}
 
 	minimapCacheMu.Lock()
 	if len(minimapDiffMap) > 24 {
@@ -1427,6 +1825,55 @@ func minimapChangedLines(absPath string, buf, base *editor.Buffer) map[int]byte 
 	}
 	minimapCacheMu.Unlock()
 	return changed
+}
+
+func (a *App) minimapChangedLinesAsync(absPath string, buf, base *editor.Buffer) map[int]byte {
+	if buf == nil || base == nil {
+		return nil
+	}
+	if a.isHeadless() {
+		return minimapChangedLines(absPath, buf, base)
+	}
+	current, original := buf.Snapshot(), base.Snapshot()
+	if current.LineCount() > 15000 || original.LineCount() > 15000 {
+		return nil
+	}
+	bufKey, baseKey := weak.Make(buf), weak.Make(base)
+	curVer, baseVer := current.Version(), original.Version()
+
+	minimapCacheMu.Lock()
+	if cur := minimapDiffMap[absPath]; cur != nil && cur.buf == bufKey && cur.base == baseKey &&
+		cur.bufVer == curVer && cur.baseVer == baseVer {
+		res := cur.changed
+		minimapCacheMu.Unlock()
+		return res
+	}
+	shouldSpawn := !minimapDiffInFlight[absPath]
+	if shouldSpawn {
+		minimapDiffInFlight[absPath] = true
+	}
+	minimapCacheMu.Unlock()
+
+	if shouldSpawn {
+		go func() {
+			changed := computeMinimapChangedLines(current, original)
+			minimapCacheMu.Lock()
+			if len(minimapDiffMap) > 24 {
+				clear(minimapDiffMap)
+			}
+			minimapDiffMap[absPath] = &minimapDiffCacheEntry{
+				buf:     bufKey,
+				base:    baseKey,
+				bufVer:  curVer,
+				baseVer: baseVer,
+				changed: changed,
+			}
+			delete(minimapDiffInFlight, absPath)
+			minimapCacheMu.Unlock()
+			a.postUI(func() {})
+		}()
+	}
+	return nil
 }
 
 func (a *App) editorMinimapView(c *ui.Context, p theme.Palette, tab *editorTab, st *editor.State, diags []editor.Diagnostic) {
@@ -1563,64 +2010,33 @@ func (a *App) editorMinimapView(c *ui.Context, p theme.Palette, tab *editorTab, 
 	}
 	_, tok := tokenizerForPath(langPath)
 	ver := buf.Version()
-	mmEntry := minimapPrepareEntry(buf, tab.doc.AbsPath, langPath, ver)
 	maxRows := min(int(availH/pitch), 420)
 	if maxRows < 1 {
 		maxRows = 1
 	}
 
-	var rows []drawRow
-	if !proportional {
-		rows = make([]drawRow, 0, totalLines)
-		for ln := 0; ln < totalLines; ln++ {
-			segs := minimapTokenizeLineWithEntry(buf, mmEntry, tok, ln)
-			if len(segs) == 0 {
-				continue
-			}
-			ds := make([]drawSeg, 0, len(segs))
-			for _, s := range segs {
-				x := 7 + float32(s.startCol)*0.76
-				if x >= mmWidth-8 {
-					break
-				}
-				w := max(float32(1.5), float32(s.endCol-s.startCol)*0.76)
-				if x+w > mmWidth-8 {
-					w = mmWidth - 8 - x
-				}
-				col, _, _ := tokenColorForKind(s.kind, p)
-				ds = append(ds, drawSeg{x: x, w: w, col: col.Alpha(0.50)})
-			}
-			if len(ds) > 0 {
-				rows = append(rows, drawRow{y: float32(ln) * pitch, segs: ds})
-			}
+	sampleLines := minimapSampleLines(totalLines, proportional, maxRows)
+	segList := a.minimapSegmentsForView(tab.doc.AbsPath, langPath, buf, tok, ver, sampleLines, proportional, maxRows)
+	rows := make([]drawRow, 0, len(sampleLines))
+	for rIdx, segs := range segList {
+		if len(segs) == 0 {
+			continue
 		}
-	} else {
-		rows = make([]drawRow, 0, maxRows)
-		for rIdx := 0; rIdx < maxRows; rIdx++ {
-			ln := int((float32(rIdx) / float32(maxRows)) * float32(totalLines))
-			if ln >= totalLines {
-				ln = totalLines - 1
+		ds := make([]drawSeg, 0, len(segs))
+		for _, s := range segs {
+			x := 7 + float32(s.startCol)*0.76
+			if x >= mmWidth-8 {
+				break
 			}
-			segs := minimapTokenizeLineWithEntry(buf, mmEntry, tok, ln)
-			if len(segs) == 0 {
-				continue
+			w := max(float32(1.5), float32(s.endCol-s.startCol)*0.76)
+			if x+w > mmWidth-8 {
+				w = mmWidth - 8 - x
 			}
-			ds := make([]drawSeg, 0, len(segs))
-			for _, s := range segs {
-				x := 7 + float32(s.startCol)*0.76
-				if x >= mmWidth-8 {
-					break
-				}
-				w := max(float32(1.5), float32(s.endCol-s.startCol)*0.76)
-				if x+w > mmWidth-8 {
-					w = mmWidth - 8 - x
-				}
-				col, _, _ := tokenColorForKind(s.kind, p)
-				ds = append(ds, drawSeg{x: x, w: w, col: col.Alpha(0.50)})
-			}
-			if len(ds) > 0 {
-				rows = append(rows, drawRow{y: float32(rIdx) * pitch, segs: ds})
-			}
+			col, _, _ := tokenColorForKind(s.kind, p)
+			ds = append(ds, drawSeg{x: x, w: w, col: col.Alpha(0.50)})
+		}
+		if len(ds) > 0 {
+			rows = append(rows, drawRow{y: float32(rIdx) * pitch, segs: ds})
 		}
 	}
 
@@ -1692,7 +2108,7 @@ func (a *App) editorMinimapView(c *ui.Context, p theme.Palette, tab *editorTab, 
 
 	// Git-changed line ticks along left edge of map
 	var gitTicks []drawTick
-	if chMap := minimapChangedLines(tab.doc.AbsPath, buf, st.DiffBase); len(chMap) > 0 {
+	if chMap := a.minimapChangedLinesAsync(tab.doc.AbsPath, buf, st.DiffBase); len(chMap) > 0 {
 		seenBucket := make(map[int]bool, min(len(chMap), 200))
 		for ln, kind := range chMap {
 			y := lineToY(ln)
@@ -1988,6 +2404,43 @@ func (a *App) collectGutterRunnables(tab *editorTab) []gutterRunnable {
 	return out
 }
 
+// editorVisibleLineCullWindow returns a conservative [lo, hi] 0-based line
+// window aligned with the current viewport so gutter overlays can skip off-screen
+// items in O(1) before calling st.Rect(off).
+func editorVisibleLineCullWindow(buf *editor.Buffer, st *editor.State, viewH float32) (lo, hi int, active bool) {
+	if buf == nil || st == nil {
+		return 0, 0, false
+	}
+	lineCount := buf.LineCount()
+	if lineCount <= 0 {
+		return 0, 0, false
+	}
+	visFirst, visLast := st.VisibleLines()
+	if visLast < visFirst {
+		return 0, 0, false
+	}
+	if visFirst == 0 && visLast == 0 && viewH <= 0 {
+		return 0, 0, false
+	}
+	if visFirst < 0 {
+		visFirst = 0
+	}
+	if visFirst >= lineCount {
+		visFirst = lineCount - 1
+	}
+	if visLast >= lineCount {
+		visLast = lineCount - 1
+	}
+	r0, ok0 := st.Rect(buf.Offset(editor.Pos{Line: visFirst, Col: 0}))
+	if !ok0 {
+		return 0, 0, false
+	}
+	if viewH > 0 && (r0.Y < -viewH*2 || r0.Y > viewH*2) {
+		return 0, 0, false
+	}
+	return max(0, visFirst-2), min(lineCount-1, visLast+2), true
+}
+
 // renderGoLandGutterRunnersForState draws GoLand's signature emerald-green ▶ play buttons
 // right inside any editor pane gutter (primary or right split pane) beside `func main()`
 // and every `func Test/Benchmark`, using MyGo's native State.TextX() and State.Rect(offset).
@@ -2001,6 +2454,7 @@ func (a *App) renderGoLandGutterRunnersForState(c *ui.Context, p theme.Palette, 
 		return
 	}
 	viewH := float32(st.ViewportHeight())
+	cullLo, cullHi, cullActive := editorVisibleLineCullWindow(tab.doc.Buffer, st, viewH)
 
 	// Index last test run status so failed/passed tests tint their gutter ▶ icon like GoLand!
 	testStatus := map[string]string{}
@@ -2017,6 +2471,9 @@ func (a *App) renderGoLandGutterRunnersForState(c *ui.Context, p theme.Palette, 
 	for _, item := range items {
 		r := item
 		r.PaneID = paneID
+		if cullActive && (r.Line0 < cullLo || r.Line0 > cullHi) {
+			continue
+		}
 		off := tab.doc.Buffer.Offset(editor.Pos{Line: r.Line0, Col: 0})
 		rect, ok := st.Rect(off)
 		if !ok {
@@ -2088,7 +2545,7 @@ var (
 		return eng.QueryInterfaceGutterMarks(ctx, doc, firstLine0, lastLine0)
 	}
 	ifaceGutterReadyFunc = func(a *App, doc *engine.Document) bool {
-		return a.win != nil && a.eng != nil && a.eng.IsLSPReadyForDoc(doc)
+		return !a.isHeadless() && !a.winClosed.Load() && a.eng != nil && a.eng.IsLSPReadyForDoc(doc)
 	}
 	ifaceGutterPostUIFunc = func(a *App, fn func()) {
 		a.postUI(fn)
@@ -2924,6 +3381,7 @@ func (a *App) renderBreakpointGutterOverlays(c *ui.Context, p theme.Palette, tab
 	}
 	viewH := float32(st.ViewportHeight())
 	lineCount := tab.doc.Buffer.LineCount()
+	cullLo, cullHi, cullActive := editorVisibleLineCullWindow(tab.doc.Buffer, st, viewH)
 	muted := a.eng.BreakpointsMuted()
 
 	for _, item := range bps {
@@ -2931,7 +3389,11 @@ func (a *App) renderBreakpointGutterOverlays(c *ui.Context, p theme.Palette, tab
 		if bp.Line < 1 || bp.Line > lineCount {
 			continue
 		}
-		off := tab.doc.Buffer.Offset(editor.Pos{Line: bp.Line - 1, Col: 0})
+		line0 := bp.Line - 1
+		if cullActive && (line0 < cullLo || line0 > cullHi) {
+			continue
+		}
+		off := tab.doc.Buffer.Offset(editor.Pos{Line: line0, Col: 0})
 		rect, ok := st.Rect(off)
 		if !ok {
 			continue
@@ -3258,10 +3720,7 @@ func (a *App) extendASTSelection(tab *editorTab, st *editor.State) {
 		st.Run(editor.SelectLarger)
 		return
 	}
-	a.winMu.RLock()
-	hasWin := a.win != nil
-	a.winMu.RUnlock()
-	if !hasWin {
+	if a.isHeadless() {
 		st.Run(editor.SelectLarger)
 		return
 	}
@@ -3269,6 +3728,7 @@ func (a *App) extendASTSelection(tab *editorTab, st *editor.State) {
 	a.selRangeSeq++
 	seq := a.selRangeSeq
 	docRef := tab.doc
+	eng := a.eng
 	cursor := st.Cursor()
 	baseStart, baseEnd := selStart, selEnd
 	isSplit := a.splitOpen && st == a.splitEditor
@@ -3276,9 +3736,9 @@ func (a *App) extendASTSelection(tab *editorTab, st *editor.State) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 		defer cancel()
-		spans, err := a.eng.SelectionRangesAtOffset(ctx, docRef, cursor)
+		spans, err := eng.SelectionRangesAtOffset(ctx, docRef, cursor)
 		a.postUI(func() {
-			if a.selRangeSeq != seq || docRef.Buffer.Version() != ver {
+			if a.eng != eng || a.selRangeSeq != seq || docRef.Buffer.Version() != ver {
 				return
 			}
 			targetSt := tab.editor
@@ -3351,6 +3811,43 @@ func (a *App) shrinkASTSelection(tab *editorTab, st *editor.State) {
 	st.Run(editor.SelectSmaller)
 }
 
+func snapshotContainsString(snap editor.Snapshot, needle string) bool {
+	if needle == "" {
+		return true
+	}
+	n := snap.Len()
+	if n < len(needle) {
+		return false
+	}
+	overlap := len(needle) - 1
+	var tail string
+	found := false
+	snap.Chunks(0, n, func(chunk string) bool {
+		if len(tail) > 0 {
+			headLen := min(len(chunk), overlap)
+			if strings.Contains(tail+chunk[:headLen], needle) {
+				found = true
+				return false
+			}
+		}
+		if strings.Contains(chunk, needle) {
+			found = true
+			return false
+		}
+		if len(chunk) >= overlap {
+			tail = chunk[len(chunk)-overlap:]
+		} else {
+			combined := tail + chunk
+			if len(combined) > overlap {
+				combined = combined[len(combined)-overlap:]
+			}
+			tail = combined
+		}
+		return true
+	})
+	return found
+}
+
 func tabSupportsCodeLens(tab *editorTab) bool {
 	if tab == nil || tab.doc == nil || tab.doc.Buffer == nil || tab.doc.Meta().LargeFile || tab.doc.Meta().BinaryFile {
 		return false
@@ -3359,7 +3856,15 @@ func tabSupportsCodeLens(tab *editorTab) bool {
 	if base == "go.mod" || base == "go.work" {
 		return true
 	}
-	return strings.Contains(tab.doc.Buffer.String(), "//go:generate")
+	ver := tab.doc.Buffer.Version()
+	if tab.supportsCodeLensInit && tab.supportsCodeLensVer == ver {
+		return tab.supportsCodeLensVal
+	}
+	found := snapshotContainsString(tab.doc.Buffer.Snapshot(), "//go:generate")
+	tab.supportsCodeLensVer = ver
+	tab.supportsCodeLensVal = found
+	tab.supportsCodeLensInit = true
+	return found
 }
 
 // refreshCodeLenses lazily fetches LSP CodeLenses only for go.mod, go.work, or
@@ -3388,12 +3893,13 @@ func (a *App) refreshCodeLenses(tab *editorTab) {
 	tab.codeLensSeq++
 	seq := tab.codeLensSeq
 	docRef := tab.doc
+	eng := a.eng
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		lenses, err := a.eng.CodeLensesForDoc(ctx, docRef)
+		lenses, err := eng.CodeLensesForDoc(ctx, docRef)
 		a.postUI(func() {
-			if tab.codeLensSeq != seq {
+			if a.eng != eng || tab.codeLensSeq != seq {
 				return
 			}
 			tab.codeLensLoading = false
@@ -3465,11 +3971,15 @@ func (a *App) executeCodeLensAsync(tab *editorTab, lens engine.CodeLensInfo, tit
 	}
 	a.statusMsg = fmt.Sprintf(a.tr("正在执行 CodeLens: %s…", "Running CodeLens: %s…"), title)
 	docRef := tab.doc
+	eng := a.eng
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		err := a.eng.ExecuteCodeLens(ctx, docRef, lens)
+		err := eng.ExecuteCodeLens(ctx, docRef, lens)
 		a.postUI(func() {
+			if a.eng != eng {
+				return
+			}
 			if err != nil {
 				a.statusMsg = fmt.Sprintf(a.tr("CodeLens 执行失败: %s", "CodeLens failed: %s"), err.Error())
 				a.notifyToast(a.tr("CodeLens 执行失败", "CodeLens Failed"), title+": "+err.Error(), "error")
@@ -3495,6 +4005,7 @@ func (a *App) renderInlineAIHunkControls(c *ui.Context, p theme.Palette, tab *ed
 	}
 	viewH := float32(st.ViewportHeight())
 	lineCount := tab.doc.Buffer.LineCount()
+	cullLo, cullHi, cullActive := editorVisibleLineCullWindow(tab.doc.Buffer, st, viewH)
 
 	for _, h := range hunks {
 		hunk := h
@@ -3504,6 +4015,9 @@ func (a *App) renderInlineAIHunkControls(c *ui.Context, p theme.Palette, tab *ed
 		}
 		if line0 >= lineCount {
 			line0 = max(0, lineCount-1)
+		}
+		if cullActive && (line0 < cullLo || line0 > cullHi) {
+			continue
 		}
 		off := tab.doc.Buffer.Offset(editor.Pos{Line: line0, Col: 0})
 		rect, ok := st.Rect(off)
@@ -3651,7 +4165,7 @@ func (a *App) renderGutterRunPopup(c *ui.Context, p theme.Palette) {
 }
 
 func (a *App) refreshLSPInlayHints(tab *editorTab) {
-	if tab == nil || tab.doc == nil || !a.cfg.InlayHints || a.win == nil {
+	if tab == nil || tab.doc == nil || a.eng == nil || !a.cfg.InlayHints || a.isHeadless() {
 		return
 	}
 	ver := tab.doc.Buffer.Version()
@@ -3663,15 +4177,16 @@ func (a *App) refreshLSPInlayHints(tab *editorTab) {
 	}
 	tab.lspInlaysLoading = true
 	docRef := tab.doc
+	eng := a.eng
 	lineCount := docRef.Buffer.LineCount()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		hints, err := a.eng.InlayHintsForRange(ctx, docRef, 0, min(lineCount, 400))
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
+		hints, err := eng.InlayHintsForRange(ctx, docRef, 0, min(lineCount, 400))
+		a.postUI(func() {
+			if a.eng != eng {
+				return
+			}
 			tab.lspInlaysLoading = false
 			if err == nil && docRef.Buffer.Version() == ver {
 				tab.lspInlays = hints
@@ -3682,7 +4197,7 @@ func (a *App) refreshLSPInlayHints(tab *editorTab) {
 }
 
 func (a *App) refreshSignatureHelp(tab *editorTab) {
-	if tab == nil || tab.doc == nil || !a.eng.IsLSPReadyForDoc(tab.doc) {
+	if tab == nil || tab.doc == nil || a.eng == nil || !a.eng.IsLSPReadyForDoc(tab.doc) {
 		return
 	}
 	off := tab.editor.Cursor()
@@ -3704,18 +4219,19 @@ func (a *App) refreshSignatureHelp(tab *editorTab) {
 	}
 	tab.sigHelpVer = ver
 	tab.sigHelpOff = off
-	if a.win == nil {
+	if a.isHeadless() {
 		return
 	}
 	docRef := tab.doc
+	eng := a.eng
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 		defer cancel()
-		sh, err := a.eng.SignatureHelpAtOffset(ctx, docRef, off)
-		if a.win == nil {
-			return
-		}
-		a.win.Update(func() {
+		sh, err := eng.SignatureHelpAtOffset(ctx, docRef, off)
+		a.postUI(func() {
+			if a.eng != eng {
+				return
+			}
 			if err == nil && docRef.Buffer.Version() == ver {
 				tab.sigHelp = sh
 			}
@@ -3753,11 +4269,20 @@ func (a *App) splitEditorPane(c *ui.Context, p theme.Palette) {
 
 	var bps []engine.Breakpoint
 	if splitTab.surface == nil {
+		freshSplitState := st.Bindings == nil
 		a.loadHeadDiffBase(splitTab)
-		a.applyEditorSettings(st, p, splitTab.doc.AbsPath)
+		a.applyEditorSettingsForTab(st, p, splitTab)
 		st.ReadOnly = splitTab.doc.ExternalReadOnly || a.eng.EditorFileOwned(splitTab.doc.AbsPath)
 		st.DiffBase = splitTab.editor.DiffBase
-		st.SetDiagnostics(splitTab.doc.Buffer.Version(), a.eng.EditorDiagnostics(splitTab.doc))
+		splitDiags := a.eng.EditorDiagnostics(splitTab.doc)
+		splitVer := splitTab.doc.Buffer.Version()
+		if freshSplitState || !a.splitAppliedDiagsInit || a.splitAppliedDiagsAbs != splitTab.doc.AbsPath || a.splitAppliedDiagsVer != splitVer || !slices.Equal(a.splitAppliedDiags, splitDiags) {
+			st.SetDiagnostics(splitVer, splitDiags)
+			a.splitAppliedDiags = slices.Clone(splitDiags)
+			a.splitAppliedDiagsVer = splitVer
+			a.splitAppliedDiagsAbs = splitTab.doc.AbsPath
+			a.splitAppliedDiagsInit = true
+		}
 
 		// Full parity with primary editor: breakpoints, bookmarks, paused debug marker, AI line highlights & coverage
 		bps = a.eng.BreakpointsForFile(splitTab.doc.AbsPath)
@@ -3941,6 +4466,9 @@ func (a *App) closeSplitTab(absPath string) {
 			next := a.splitOpenOrder[nextIdx]
 			a.splitAbs = ""
 			a.splitEditor = nil
+			a.splitAppliedDiagsInit = false
+			a.splitAppliedDiags = nil
+			a.splitAppliedDiagsAbs = ""
 			a.openInSplit(next)
 			a.syncEditingTarget()
 		} else {
@@ -3948,6 +4476,9 @@ func (a *App) closeSplitTab(absPath string) {
 			a.setEditingSplit(false)
 			a.splitAbs = ""
 			a.splitEditor = nil
+			a.splitAppliedDiagsInit = false
+			a.splitAppliedDiags = nil
+			a.splitAppliedDiagsAbs = ""
 		}
 	}
 }

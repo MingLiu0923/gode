@@ -30,6 +30,9 @@ func (v *diagramViewport) project(x, y float32) (float32, float32) {
 }
 
 func (v *diagramViewport) hit(x, y float32) diagram.Item {
+	if v.scene == nil || v.scale <= 0 {
+		return diagram.Item{}
+	}
 	if height := v.pinnedHeight(); height > 0 && y >= v.headerY && y < v.headerY+height {
 		head := v.header()
 		return head.Hit((x-v.x)/v.scale, (y-v.headerY)/v.scale)
@@ -68,13 +71,19 @@ func (v *diagramViewport) clamp() {
 }
 
 func (v *diagramViewport) zoom(factor, x, y float32) {
-	if v.scene == nil {
+	if v.scene == nil || v.scene.Width <= 0 || v.scene.Height <= 0 {
 		return
 	}
 	if factor == 0 {
 		v.scale = min(1, v.w/v.scene.Width)
+		if v.scale <= 0 {
+			v.scale = 1
+		}
 		v.x, v.y = 0, 0
 	} else {
+		if v.scale <= 0 {
+			v.scale = 1
+		}
 		next := min(6, max(min(.2, v.overviewScale()), v.scale*factor))
 		v.x, v.y = x-(x-v.x)*next/v.scale, y-(y-v.y)*next/v.scale
 		v.scale = next
@@ -83,6 +92,9 @@ func (v *diagramViewport) zoom(factor, x, y float32) {
 }
 
 func (v *diagramViewport) overviewScale() float32 {
+	if v.scene == nil || v.scene.Width <= 0 || v.scene.Height <= 0 || v.w <= 0 || v.h <= 0 {
+		return 1
+	}
 	return min(1, v.w/v.scene.Width, v.h/v.scene.Height)
 }
 
@@ -140,6 +152,9 @@ func (v *diagramViewport) input(e ui.InputEvent, jump func(int)) bool {
 }
 
 func (v *diagramViewport) canvas(c *ui.Context, pal theme.Palette, scene *diagram.Scene, jump func(int)) {
+	if scene == nil {
+		return
+	}
 	box := ui.ScrollBoth(c.Key("native-canvas")).FillWidth().Shrink(0).Clip().KeepScrollbars(true).Background(pal.CardBg)
 	if v.viewer {
 		box.Label(tr("Mermaid 大图", "Mermaid viewer")).Focusable().AutoFocus()
@@ -151,7 +166,10 @@ func (v *diagramViewport) canvas(c *ui.Context, pal theme.Palette, scene *diagra
 		width = scene.Width
 		c.Invalidate()
 	}
-	fit := min(1, max(.8, width/scene.Width))
+	fit := float32(1)
+	if scene.Width > 0 && scene.Height > 0 && width > 0 {
+		fit = min(1, max(.8, width/scene.Width))
+	}
 	if v.scene != scene || v.w != width {
 		v.scene, v.w, v.scale = scene, width, fit
 		v.scroll.X, v.scroll.Y, v.y = 0, 0, 0
@@ -251,6 +269,9 @@ func drawDiagramScene(p *ui.Painter, r ui.Rect, pal theme.Palette, v diagramView
 
 func drawDiagramLayer(p *ui.Painter, r ui.Rect, colors [diagram.PurpleSoft + 1]ui.Color, accent ui.Color, v diagramViewport, hover string) {
 	k := v.scale
+	if k <= 0 || v.scene == nil {
+		return
+	}
 	p.Clip(r, 0, func() {
 		visible := p.Visible()
 		left, top := (visible.X-v.x)/k, (visible.Y-v.y)/k
