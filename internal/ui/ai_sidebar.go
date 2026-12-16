@@ -2150,17 +2150,21 @@ func (a *App) aiSidebarView(c *ui.Context, p theme.Palette) {
 				a.aiPendingQuestionCard(c, p, pendingQ)
 			}
 
-			// 5. Sticky Live Task Progress Bar (Claude Code style: pinned above composer while running!)
+			// Live activity stays visible even when the transcript is scrolled up.
 			if running {
 				liveSteps := sess.PlanSteps
-				if len(liveSteps) == 0 && len(sess.Messages) > 0 {
-					last := sess.Messages[len(sess.Messages)-1]
-					if last.Role == "assistant" {
+				var last ai.Message
+				if n := len(sess.Messages); n > 0 && sess.Messages[n-1].Role == "assistant" {
+					last = sess.Messages[n-1]
+					if len(liveSteps) == 0 {
 						liveSteps = last.PlanSteps
 					}
 				}
 				if len(liveSteps) > 0 {
 					a.aiStickyLivePlanBar(c, p, liveSteps)
+				}
+				if len(last.BackgroundTasks) > 0 || len(liveSteps) == 0 && pending == nil && pendingQ == nil {
+					a.aiTurnActivity(c, p, last)
 				}
 			}
 
@@ -2768,6 +2772,10 @@ func (a *App) aiAssistantMessageCard(c *ui.Context, p theme.Palette, sess ai.Ses
 						a.tr("复制整条回复 (Markdown)", "Copy full reply (Markdown)"),
 						a.tr("已复制 AI 回复", "Copied AI reply"),
 					)
+					if !sessRunning && msgIdx == len(sess.Messages)-1 && msg.Error == "" && a.ai.popover != "schedules" {
+						ui.Text(c, a.tr("本轮已结束", "Turn ended")).FontSize(10.5).TextColor(p.TextDim).
+							Tooltip(a.tr("当前对话没有正在跟踪的任务。", "No tasks are being tracked in this conversation."))
+					}
 				})
 			}
 		}
@@ -2890,6 +2898,8 @@ func (a *App) aiSideEffectToolCard(c *ui.Context, p theme.Palette, key string, t
 		hdr.Children(func() {
 			if t.Running {
 				loading.Arc(c, loading.Options{Size: 11, Color: p.AIViolet})
+			} else if t.BackgroundStatus == "cancelled" || t.BackgroundStatus == "interrupted" {
+				theme.DrawIcon(c, theme.IconStop, 11, p.TextMuted)
 			} else if t.IsError {
 				theme.DrawIcon(c, theme.IconErrorCircle, 11, p.Error)
 			} else {
@@ -2901,6 +2911,13 @@ func (a *App) aiSideEffectToolCard(c *ui.Context, p theme.Palette, key string, t
 				target = t.Name
 			}
 			ui.Text(c, target).FontSize(11).TextColor(p.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+			if t.BackgroundStatus != "" {
+				label := a.progressStatus(t.BackgroundStatus, t.Running)
+				if t.Running {
+					label = a.tr("后台运行中", "In background")
+				}
+				ui.Text(c, label).FontSize(10.5).TextColor(p.TextMuted).Shrink(0).SingleLine()
+			}
 
 			if t.AddedLines > 0 {
 				ui.Textf(c, "+%d", t.AddedLines).FontSize(10.5).Bold().TextColor(p.GitAdd).Shrink(0)

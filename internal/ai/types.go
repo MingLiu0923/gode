@@ -87,6 +87,14 @@ type SubagentRun struct {
 	Result string `json:"result,omitempty"`
 }
 
+// BackgroundTask is an observed, finite job owned by a live provider turn.
+// Keep it local to that turn. Reopening history must not revive a spinner.
+type BackgroundTask struct {
+	ID, ToolID, Kind      string
+	Title, Status, Detail string
+	runID                 string
+}
+
 // QuestionOption is one clickable choice in an interactive AI follow-up question card.
 type QuestionOption struct {
 	Label       string `json:"label"`
@@ -117,6 +125,7 @@ const (
 	EventPlanUpdate       EventKind = "plan_update"
 	EventPlanProposal     EventKind = "plan_proposal"
 	EventSubagentUpdate   EventKind = "subagent_update"
+	EventBackgroundUpdate EventKind = "background_update"
 	EventPromptSuggestion EventKind = "prompt_suggestion"
 	EventUserInjected     EventKind = "user_injected"
 	EventUsage            EventKind = "usage"
@@ -171,9 +180,10 @@ type Event struct {
 	DeletedLines      int    `json:"deleted_lines,omitempty"`
 
 	// PlanUpdate / PlanProposal
-	PlanSteps    []PlanStep    `json:"plan_steps,omitempty"`
-	PlanProposal *PlanProposal `json:"plan_proposal,omitempty"`
-	Subagent     *SubagentRun  `json:"subagent,omitempty"`
+	PlanSteps       []PlanStep       `json:"plan_steps,omitempty"`
+	PlanProposal    *PlanProposal    `json:"plan_proposal,omitempty"`
+	Subagent        *SubagentRun     `json:"subagent,omitempty"`
+	BackgroundTasks []BackgroundTask `json:"-"`
 
 	// Usage & Context Window
 	InputTokens     int     `json:"input_tokens,omitempty"`
@@ -249,19 +259,20 @@ type ToolCallBlock struct {
 	// Only live turns may offer recovery. Restored logs stay read-only.
 	BlockedCommand *CommandContext `json:"-"`
 
-	ID           string `json:"id"`
-	Name         string `json:"name"`
-	DisplayVerb  string `json:"display_verb"`
-	Target       string `json:"target,omitempty"`
-	InputJSON    string `json:"input_json,omitempty"`
-	Output       string `json:"output,omitempty"`
-	ReadOnly     bool   `json:"read_only,omitempty"`
-	Running      bool   `json:"running,omitempty"`
-	IsError      bool   `json:"is_error,omitempty"`
-	DurationMs   int64  `json:"duration_ms,omitempty"`
-	FilePath     string `json:"file_path,omitempty"`
-	AddedLines   int    `json:"added_lines,omitempty"`
-	DeletedLines int    `json:"deleted_lines,omitempty"`
+	ID               string `json:"id"`
+	Name             string `json:"name"`
+	DisplayVerb      string `json:"display_verb"`
+	Target           string `json:"target,omitempty"`
+	InputJSON        string `json:"input_json,omitempty"`
+	Output           string `json:"output,omitempty"`
+	ReadOnly         bool   `json:"read_only,omitempty"`
+	Running          bool   `json:"running,omitempty"`
+	BackgroundStatus string `json:"background_status,omitempty"`
+	IsError          bool   `json:"is_error,omitempty"`
+	DurationMs       int64  `json:"duration_ms,omitempty"`
+	FilePath         string `json:"file_path,omitempty"`
+	AddedLines       int    `json:"added_lines,omitempty"`
+	DeletedLines     int    `json:"deleted_lines,omitempty"`
 }
 
 // ContentBlock represents one ordered segment of an assistant turn (thinking,
@@ -284,6 +295,7 @@ type Message struct {
 	Blocks           []ContentBlock      `json:"blocks,omitempty"`        // ordered assistant blocks
 	PlanSteps        []PlanStep          `json:"plan_steps,omitempty"`
 	Subagents        []SubagentRun       `json:"subagents,omitempty"`
+	BackgroundTasks  []BackgroundTask    `json:"-"`
 	Error            string              `json:"error,omitempty"`
 	Done             bool                `json:"done,omitempty"`
 	CreatedAt        time.Time           `json:"created_at"`

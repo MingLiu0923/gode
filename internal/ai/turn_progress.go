@@ -48,6 +48,30 @@ func (m *Message) updateSubagent(change SubagentRun) {
 	}
 }
 
+// Background command lifecycle events can follow the Bash tool result.
+// Keep the tool row in sync, including the final state in saved history.
+func (m *Message) updateBackgroundTasks(tasks []BackgroundTask) {
+	m.BackgroundTasks = slices.Clone(tasks)
+	for _, job := range tasks {
+		if job.ToolID == "" {
+			continue
+		}
+		for i := len(m.Blocks) - 1; i >= 0; i-- {
+			t := m.Blocks[i].Tool
+			if t == nil || t.ID != job.ToolID {
+				continue
+			}
+			t.BackgroundStatus = job.Status
+			t.Running = job.Status == "in_progress"
+			t.IsError = job.Status == "failed"
+			if !t.Running && job.Detail != "" {
+				t.Output = job.Detail
+			}
+			break
+		}
+	}
+}
+
 // Ending a stream doesn't prove that an active step or child succeeded.
 func (m *Message) finishProgress(cancelled, failed bool) {
 	status := "interrupted"
@@ -66,4 +90,11 @@ func (m *Message) finishProgress(cancelled, failed bool) {
 			m.Subagents[i].Status = status
 		}
 	}
+	for _, block := range m.Blocks {
+		if tool := block.Tool; tool != nil && tool.BackgroundStatus == "in_progress" {
+			tool.BackgroundStatus, tool.Running = status, false
+			tool.IsError = status == "failed"
+		}
+	}
+	m.BackgroundTasks = nil
 }

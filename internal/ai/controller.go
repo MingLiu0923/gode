@@ -986,7 +986,8 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 			m.mu.Lock()
 			if curAsstIdx < len(session.Messages) {
 				session.Messages[curAsstIdx].Done = true
-				session.Messages[curAsstIdx].finishProgress(ctx.Err() != nil, turnErr != nil || session.Messages[curAsstIdx].Error != "")
+				failed := turnErr != nil || session.Messages[curAsstIdx].Error != ""
+				session.Messages[curAsstIdx].finishProgress(ctx.Err() != nil, failed && !errors.Is(turnErr, errClaudeBackgroundDisconnected))
 				if curAsstIdx == len(session.Messages)-1 {
 					session.PlanSteps = slices.Clone(session.Messages[curAsstIdx].PlanSteps)
 				}
@@ -1145,6 +1146,11 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 				}
 				t.IsError = ev.IsError
 				t.DurationMs = ev.DurationMs
+				// A background launch acknowledgement is not a completed command.
+				if t.BackgroundStatus != "" && !ev.IsError {
+					t.Running = t.BackgroundStatus == "in_progress"
+					t.IsError = t.BackgroundStatus == "failed"
+				}
 				if ev.AddedLines > 0 || ev.DeletedLines > 0 {
 					t.AddedLines = ev.AddedLines
 					t.DeletedLines = ev.DeletedLines
@@ -1192,6 +1198,9 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 		if ev.Subagent != nil {
 			msg.updateSubagent(*ev.Subagent)
 		}
+
+	case EventBackgroundUpdate:
+		msg.updateBackgroundTasks(ev.BackgroundTasks)
 
 	case EventPromptSuggestion:
 		rt.SuggestedPrompt = strings.TrimSpace(ev.Text)
@@ -1542,6 +1551,7 @@ func cloneSession(s *Session) Session {
 			mc := msg
 			mc.PlanSteps = slices.Clone(msg.PlanSteps)
 			mc.Subagents = slices.Clone(msg.Subagents)
+			mc.BackgroundTasks = slices.Clone(msg.BackgroundTasks)
 			if msg.ScheduleProposal != nil {
 				proposal := *msg.ScheduleProposal
 				mc.ScheduleProposal = &proposal

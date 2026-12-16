@@ -1188,9 +1188,17 @@ func (b *ClaudeCLIBackend) runPersistentTurn(ctx context.Context, bin string, re
 	defer permissions.cancelAll()
 	parser := newClaudeStreamParser(emit)
 	parser.permissions = permissions
+	if !req.interactiveAt.IsZero() {
+		parser.background = &claudeBackground{}
+	}
 	parser.observeModel(b.ResolveContextModel(req.Model))
+	var resumeDeadline <-chan time.Time
 	for {
 		select {
+		case <-resumeDeadline:
+			// A late answer must not be mistaken for the next user prompt.
+			b.dropSessionProc(req.SessionID, proc)
+			return errClaudeNoSummary
 		case <-ctx.Done():
 			// Try graceful stream-json interrupt before terminating the process group.
 			intLine, _ := json.Marshal(map[string]any{
@@ -1226,6 +1234,14 @@ func (b *ClaudeCLIBackend) runPersistentTurn(ctx context.Context, bin string, re
 					emit(Event{Kind: EventError, Err: scanErr.Error()})
 					return scanErr
 				}
+				if bg := parser.background; bg != nil && len(bg.tasks) > 0 {
+					if bg.running() {
+						return errClaudeBackgroundDisconnected
+					}
+					if bg.paused {
+						return errClaudeNoSummary
+					}
+				}
 				if waitErr != nil && !parser.sawError && !parser.sawDone {
 					msg := stderrMsg
 					if msg == "" {
@@ -1240,6 +1256,13 @@ func (b *ClaudeCLIBackend) runPersistentTurn(ctx context.Context, bin string, re
 				return nil
 			}
 			parser.FeedLine(line)
+			if bg := parser.background; bg != nil && bg.paused && !bg.running() {
+				if resumeDeadline == nil {
+					resumeDeadline = time.After(claudeResumeGrace)
+				}
+			} else {
+				resumeDeadline = nil
+			}
 			if parser.lastSessionID != "" {
 				proc.setCLISessionID(parser.lastSessionID)
 			}
@@ -1352,6 +1375,8 @@ func (b *ClaudeCLIBackend) runOneShotTurn(ctx context.Context, bin string, req T
 
 type claudeStreamParser struct {
 	permissions *claudePermissions
+	background  *claudeBackground
+	lastCost    float64
 	emit        func(Event)
 	progress    claudeProgress
 	answer      claudeAnswer
@@ -1445,11 +1470,13 @@ func (p *claudeStreamParser) FeedLine(line string) {
 	var env struct {
 		Type          string                             `json:"type"`
 		Subtype       string                             `json:"subtype"`
+		Status        string                             `json:"status"`
 		UUID          string                             `json:"uuid"`
 		Supersedes    []string                           `json:"supersedes"`
 		ParentID      string                             `json:"parent_tool_use_id"`
 		AgentID       string                             `json:"agent_id"`
 		ToolUseResult json.RawMessage                    `json:"tool_use_result"`
+		Tasks         []claudeTaskEvent                  `json:"tasks"`
 		SessionID     string                             `json:"session_id"`
 		Model         string                             `json:"model"`
 		SlashCommands []string                           `json:"slash_commands"`
@@ -1470,6 +1497,9 @@ func (p *claudeStreamParser) FeedLine(line string) {
 		return
 	}
 	if env.Type == "control_request" || env.Type == "control_cancel_request" {
+		if env.Type == "control_request" && p.background != nil && p.background.paused {
+			p.background.resume()
+		}
 		if p.permissions != nil {
 			p.permissions.control(line)
 		}
@@ -1490,6 +1520,13 @@ func (p *claudeStreamParser) FeedLine(line string) {
 
 	switch env.Type {
 	case "system":
+		if env.Subtype == "background_tasks_changed" {
+			p.backgroundSnapshot(env.Tasks)
+			return
+		}
+		if p.background != nil && (env.Subtype == "init" || p.background.paused && env.Subtype == "status" && env.Status == "requesting") {
+			p.background.resume()
+		}
 		if strings.HasPrefix(env.Subtype, "task_") {
 			p.handleClaudeProgress(env.Subtype, line)
 			return
@@ -1523,6 +1560,9 @@ func (p *claudeStreamParser) FeedLine(line string) {
 		p.handleStreamEvent(env.Event)
 
 	case "assistant":
+		if p.background != nil && p.background.paused {
+			p.background.resume()
+		}
 		if p.beginEnvelope(env.UUID, env.Supersedes) {
 			p.handleAssistantMessage(env.Message, env.UUID)
 		}
@@ -1551,6 +1591,13 @@ func (p *claudeStreamParser) FeedLine(line string) {
 			ctxUsed = env.Usage.contextTokens()
 		}
 		if env.Usage.InputTokens > 0 || env.Usage.OutputTokens > 0 || ctxUsed > 0 || env.TotalCost > 0 || !estimated {
+			cost := env.TotalCost
+			if cost >= p.lastCost {
+				cost -= p.lastCost
+			}
+			if env.TotalCost > 0 {
+				p.lastCost = env.TotalCost
+			}
 			p.emit(Event{
 				Kind:            EventUsage,
 				InputTokens:     env.Usage.InputTokens,
@@ -1558,7 +1605,7 @@ func (p *claudeStreamParser) FeedLine(line string) {
 				ContextUsed:     ctxUsed,
 				ContextWindow:   ctxWin,
 				WindowEstimated: estimated,
-				CostUSD:         env.TotalCost,
+				CostUSD:         cost,
 				ManagedByCLI:    true,
 			})
 		}
@@ -1574,6 +1621,9 @@ func (p *claudeStreamParser) FeedLine(line string) {
 			p.emit(Event{Kind: EventError, Err: msg})
 		} else {
 			p.finalAnswer(env.Result)
+			if p.holdBackgroundResult(env.StopReason) {
+				return
+			}
 		}
 		p.sawDone = true
 		reason := env.StopReason
@@ -1614,6 +1664,9 @@ func (p *claudeStreamParser) handleStreamEvent(raw json.RawMessage) {
 
 	switch ev.Type {
 	case "message_start":
+		if p.background != nil && p.background.paused {
+			p.background.resume()
+		}
 		if ev.Message.Model != "" && !strings.HasPrefix(ev.Message.Model, "<") {
 			p.observeModel(ev.Message.Model)
 		}
@@ -1782,6 +1835,9 @@ func (p *claudeStreamParser) handleUserToolResults(raw, result json.RawMessage) 
 		}
 		st.finished = true
 		p.startedTools[blk.ToolUseID] = st
+		if !blk.IsError {
+			p.backgroundLaunch(blk.ToolUseID, st, result)
+		}
 		if st.name == "Agent" || st.name == "Task" {
 			p.finishClaudeAgent(blk.ToolUseID, blk.Content, result, blk.IsError)
 			continue

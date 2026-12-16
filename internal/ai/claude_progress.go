@@ -140,24 +140,26 @@ func (c *claudeProgress) bindTask(id, taskID, runID string) {
 	}
 }
 
-func (p *claudeStreamParser) handleClaudeProgress(kind, line string) {
-	var ev struct {
-		TaskID                       string `json:"task_id"`
-		RunID                        string `json:"run_id"`
-		ToolID                       string `json:"tool_use_id"`
-		Parent                       string `json:"parent_tool_use_id"`
-		TaskType                     string `json:"task_type"`
-		AgentType                    string `json:"subagent_type"`
-		Background                   bool   `json:"is_backgrounded"`
-		LastTool                     string `json:"last_tool_name"`
-		Tool                         string `json:"tool_name"`
-		Status, Description, Summary string
-		Ambient                      bool
-		Patch                        struct {
-			Status, Description, Error string
-			Background                 bool `json:"is_backgrounded"`
-		}
+type claudeTaskEvent struct {
+	TaskID                       string `json:"task_id"`
+	RunID                        string `json:"run_id"`
+	ToolID                       string `json:"tool_use_id"`
+	Parent                       string `json:"parent_tool_use_id"`
+	TaskType                     string `json:"task_type"`
+	AgentType                    string `json:"subagent_type"`
+	Background                   bool   `json:"is_backgrounded"`
+	LastTool                     string `json:"last_tool_name"`
+	Tool                         string `json:"tool_name"`
+	Status, Description, Summary string
+	Ambient                      bool
+	Patch                        struct {
+		Status, Description, Error string
+		Background                 bool `json:"is_backgrounded"`
 	}
+}
+
+func (p *claudeStreamParser) handleClaudeProgress(kind, line string) {
+	var ev claudeTaskEvent
 	if json.Unmarshal([]byte(line), &ev) != nil || ev.Ambient {
 		return
 	}
@@ -169,6 +171,7 @@ func (p *claudeStreamParser) handleClaudeProgress(kind, line string) {
 		}
 		return
 	}
+	p.trackBackground(ev, ev.Background || ev.Patch.Background)
 	// Shell, watch and MCP tasks also use these notifications. Require a
 	// known Agent tool call or explicit agent metadata before showing a row.
 	if ev.TaskType != "" && ev.TaskType != "local_agent" && ev.TaskType != "remote_agent" {
