@@ -998,6 +998,7 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 				for bi := range session.Messages[curAsstIdx].Blocks {
 					if tb := session.Messages[curAsstIdx].Blocks[bi].Tool; tb != nil {
 						tb.Running = false
+						tb.LiveOutput = ""
 					}
 				}
 			}
@@ -1108,9 +1109,10 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 			msg.Blocks[n-1].Duration = time.Since(rt.thinkStart).Milliseconds()
 		} else {
 			msg.Blocks = append(msg.Blocks, ContentBlock{
-				Type:     "thinking",
-				Text:     ev.Text,
-				Duration: time.Since(rt.thinkStart).Milliseconds(),
+				Type:      "thinking",
+				StartedAt: rt.thinkStart,
+				Text:      ev.Text,
+				Duration:  time.Since(rt.thinkStart).Milliseconds(),
 			})
 		}
 
@@ -1121,10 +1123,12 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 	case EventToolStart:
 		rt.thinkStart = time.Time{}
 		msg.Blocks = append(msg.Blocks, ContentBlock{
-			Type: "tool",
+			Type:      "tool",
+			StartedAt: time.Now(),
 			Tool: &ToolCallBlock{
 				ID:          ev.ToolCallID,
 				Name:        ev.ToolName,
+				ToolKind:    ev.toolKind,
 				DisplayVerb: ev.DisplayVerb,
 				Target:      ev.Target,
 				InputJSON:   ev.InputJSON,
@@ -1134,16 +1138,34 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 			},
 		})
 
-	case EventToolDone:
+	case EventToolProgress, EventToolDone:
 		for i := len(msg.Blocks) - 1; i >= 0; i-- {
 			if msg.Blocks[i].Type == "tool" && msg.Blocks[i].Tool != nil && msg.Blocks[i].Tool.ID == ev.ToolCallID {
 				t := msg.Blocks[i].Tool
-				t.Running = false
-				t.Output = ev.Output
-				t.BlockedCommand = ev.blocked
+				if ev.Kind == EventToolProgress && !t.Running {
+					break
+				}
 				if ev.InputJSON != "" {
 					t.InputJSON = ev.InputJSON
 				}
+				if ev.toolKind != "" {
+					t.ToolKind = ev.toolKind
+				}
+				if ev.Kind == EventToolProgress {
+					if ev.Output != "" {
+						t.LiveOutput = ev.Output
+					}
+					break
+				}
+				t.Running = false
+				t.Output = ev.Output
+				// A status-only completion follows the last ACP output snapshot.
+				// Keep that output visible without treating the call as still live.
+				if t.Output == "" {
+					t.Output = t.LiveOutput
+				}
+				t.LiveOutput = ""
+				t.BlockedCommand = ev.blocked
 				t.IsError = ev.IsError
 				t.DurationMs = ev.DurationMs
 				// A background launch acknowledgement is not a completed command.
@@ -1219,6 +1241,7 @@ func (m *Manager) applyEvent(rt *SessionRuntime, asstIdx int, ev Event, turnEngi
 		for bi := range msg.Blocks {
 			if tb := msg.Blocks[bi].Tool; tb != nil {
 				tb.Running = false
+				tb.LiveOutput = ""
 			}
 		}
 		now := time.Now()

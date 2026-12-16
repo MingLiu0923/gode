@@ -1300,12 +1300,13 @@ func (t *acpTurnState) handleToolUpdate(raw json.RawMessage) {
 		meta.ReadOnly = true
 	}
 
-	var startEv, doneEv *Event
+	var startEv, progressEv, doneEv *Event
 	if !tr.started {
 		tr.started = true
 		ev := Event{
 			Kind:        EventToolStart,
 			ToolCallID:  p.ToolCallID,
+			toolKind:    tr.kind,
 			ToolName:    meta.CanonicalName,
 			DisplayVerb: meta.Verb,
 			Target:      meta.Target,
@@ -1338,6 +1339,14 @@ func (t *acpTurnState) handleToolUpdate(raw json.RawMessage) {
 			FilePath:          meta.FilePath,
 		}
 		doneEv = &ev
+	} else if !tr.done && isCommandTool(toolName, tr.kind) {
+		// ACP tool_call_update replaces the previous content. Only expose a
+		// provider's own snapshot, never interpret a terminal ID as a file.
+		out := extractACPToolOutput(p.RawOutput, p.Content)
+		if out != "" || (startEv == nil && len(p.RawInput) > 0) {
+			progressEv = &Event{Kind: EventToolProgress, ToolCallID: p.ToolCallID,
+				toolKind: tr.kind, InputJSON: tr.inputJSON, Output: out}
+		}
 	}
 	inputJSON := tr.inputJSON
 	t.mu.Unlock()
@@ -1347,6 +1356,9 @@ func (t *acpTurnState) handleToolUpdate(raw json.RawMessage) {
 	}
 	if startEv != nil {
 		t.emit(*startEv)
+	}
+	if progressEv != nil {
+		t.emit(*progressEv)
 	}
 	if doneEv != nil {
 		t.emit(*doneEv)

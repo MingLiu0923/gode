@@ -121,6 +121,7 @@ const (
 	EventThinkingDelta    EventKind = "thinking_delta"
 	EventTextDelta        EventKind = "text_delta"
 	EventToolStart        EventKind = "tool_start"
+	EventToolProgress     EventKind = "tool_progress"
 	EventToolDone         EventKind = "tool_done"
 	EventPlanUpdate       EventKind = "plan_update"
 	EventPlanProposal     EventKind = "plan_proposal"
@@ -259,9 +260,11 @@ type CLIStatus struct {
 type ToolCallBlock struct {
 	// Only live turns may offer recovery. Restored logs stay read-only.
 	BlockedCommand *CommandContext `json:"-"`
+	LiveOutput     string          `json:"-"` // latest provider snapshot, never a launch acknowledgement
 
 	ID               string `json:"id"`
 	Name             string `json:"name"`
+	ToolKind         string `json:"tool_kind,omitempty"` // ACP may supply a human title instead of a tool name
 	DisplayVerb      string `json:"display_verb"`
 	Target           string `json:"target,omitempty"`
 	InputJSON        string `json:"input_json,omitempty"`
@@ -280,6 +283,7 @@ type ToolCallBlock struct {
 // tool call, or Markdown prose) so UI renders interleaved steps faithfully.
 type ContentBlock struct {
 	textBlock int            // turn-local, never serialized
+	StartedAt time.Time      `json:"-"`    // measure active work only, never restart timers on history
 	Type      string         `json:"type"` // "thinking", "tool", "text"
 	Text      string         `json:"text,omitempty"`
 	Duration  int64          `json:"duration_ms,omitempty"` // for thinking block

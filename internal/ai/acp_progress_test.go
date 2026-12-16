@@ -5,6 +5,74 @@ import (
 	"testing"
 )
 
+func TestCommandTextUsesOnlySuppliedArguments(t *testing.T) {
+	for _, tc := range []struct {
+		name, input, want string
+		shell             bool
+	}{
+		{"Bash", `{"command":"  echo 42\n","description":"brief","env":{"secret":"hidden"}}`, "  echo 42\n", true},
+		{"exec_command", `{"cmd":"git","args":["show","a b"],"env":{"secret":"hidden"}}`, `{"command":"git","args":["show","a b"]}`, false},
+		{"Read", `{"command":"echo 42"}`, "", false},
+		{"Bash", `{"command":`, "", false},
+		{"Bash", `{"description":"echo 42"}`, "", false},
+	} {
+		tool := ToolCallBlock{Name: tc.name, InputJSON: tc.input, Target: "short preview…"}
+		if text, shell := tool.CommandText(); text != tc.want || shell != tc.shell {
+			t.Errorf("unexpected %q shell=%v for %s", text, shell, tc.name)
+		}
+	}
+}
+
+func TestACPCommandOutputDuringTurn(t *testing.T) {
+	m := &Manager{}
+	rt := &SessionRuntime{Session: &Session{Messages: []Message{{Role: "assistant"}}}}
+	msg := &rt.Session.Messages[0]
+	turn := acpTurnState{tools: make(map[string]*acpToolTracker), emit: func(e Event) {
+		m.applyEvent(rt, 0, e, nil)
+	}}
+	feed := func(s string) { turn.handleToolUpdate(json.RawMessage(s)) }
+	feed(`{"toolCallId":"a","kind":"execute","title":"Run checks","status":"in_progress"}`)
+	feed(`{"toolCallId":"a","rawInput":{"cmd":"go test ./..."},"content":[{"type":"content","content":{"type":"text","text":"first"}}]}`)
+	feed(`{"toolCallId":"b","name":"Bash","rawInput":{"command":["echo","hi"]},"status":"in_progress","rawOutput":"other"}`)
+	if len(msg.Blocks) != 2 || msg.Blocks[0].StartedAt.IsZero() {
+		t.Fatalf("blocks: %+v", msg.Blocks)
+	}
+	a, b := msg.Blocks[0].Tool, msg.Blocks[1].Tool
+	script, literal := a.CommandText()
+	vector, shell := b.CommandText()
+	if !a.Running || !literal || script != "go test ./..." || a.LiveOutput != "first" || b.LiveOutput != "other" || shell || vector != `["echo","hi"]` {
+		t.Fatalf("tools: %+v %+v", a, b)
+	}
+	feed(`{"toolCallId":"a","status":"in_progress","rawOutput":"first and second"}`)
+	if a.LiveOutput != "first and second" || b.LiveOutput != "other" {
+		t.Fatal("live snapshots should not duplicate or cross streams")
+	}
+	feed(`{"toolCallId":"a","status":"completed","rawOutput":"done"}`)
+	feed(`{"toolCallId":"a","status":"in_progress","rawOutput":"late"}`)
+	if a.Running || a.Output != "done" || a.LiveOutput != "" || !b.Running {
+		t.Fatalf("wrong terminal states: %+v %+v", a, b)
+	}
+	m.applyEvent(rt, 0, Event{Kind: EventThinkingDelta, Text: "next"}, nil)
+	if msg.Blocks[2].StartedAt.IsZero() {
+		t.Fatal("thinking timer has no start time")
+	}
+	data, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var restored Message
+	if err := json.Unmarshal(data, &restored); err != nil {
+		t.Fatal(err)
+	}
+	if !restored.Blocks[0].StartedAt.IsZero() || restored.Blocks[1].Tool.LiveOutput != "" || !restored.Blocks[0].Tool.IsCommand() {
+		t.Fatal("history should preserve command metadata but not live events")
+	}
+	feed(`{"toolCallId":"b","status":"completed"}`)
+	if b.Running || b.Output != "other" || b.LiveOutput != "" {
+		t.Fatal("status-only completion should retain the last output")
+	}
+}
+
 func TestACPAgentActivity(t *testing.T) {
 	var msg Message
 	var other []Event
