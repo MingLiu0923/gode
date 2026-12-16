@@ -13,11 +13,13 @@ import (
 )
 
 type commandApprovalUI struct {
-	expanded  string
-	selected  string
-	dismissed map[string]string // session ID → most recently dismissed failure
-	addDir    string
-	announced string
+	dialog     *commandGrantDialog
+	checkingID string
+	expanded   string
+	selected   string
+	dismissed  map[string]string // session ID → most recently dismissed failure
+	addDir     string
+	announced  string
 }
 
 type commandFailure struct {
@@ -163,7 +165,22 @@ func (a *App) commandCard(c *ui.Context, p theme.Palette, key, title, source str
 func (a *App) aiCommandRequest(c *ui.Context, p theme.Palette, r *ai.PendingApproval) {
 	cmd := r.Command
 	paused := a.ai.mgr.CommandApprovalPaused(r.SessionID)
-	a.commandCard(c, p, r.ID, a.tr("允许执行这条命令吗？", "Allow this command?"), r.Provider, func() {
+	checking := a.ai.commands.checkingID == r.ID
+	title := a.tr("允许执行这条命令吗？", "Allow this command?")
+	if g := r.Grant; g != nil && g.IsGitWrite() {
+		n := len(g.Files)
+		files := a.tr("%d 个文件", "%d files")
+		if n == 1 {
+			files = a.tr("%d 个文件", "%d file")
+		}
+		count := fmt.Sprintf(files, n)
+		if g.Kind == ai.GrantGitAdd {
+			title = fmt.Sprintf(a.tr("允许暂存 %s吗？", "Allow staging %s?"), count)
+		} else {
+			title = fmt.Sprintf(a.tr("允许提交暂存区中的 %s吗？", "Allow committing %s from the staging area?"), count)
+		}
+	}
+	a.commandCard(c, p, r.ID, title, r.Provider, func() {
 		reason := r.Reason
 		if UILocale() == "en" && r.ReasonEN != "" {
 			reason = r.ReasonEN
@@ -172,8 +189,18 @@ func (a *App) aiCommandRequest(c *ui.Context, p theme.Palette, r *ai.PendingAppr
 			ui.Text(c, reason).FillWidth().Wrap().FontSize(11.5).TextColor(p.TextMuted)
 		}
 		a.commandMetadata(c, p, cmd)
+		if r.Grant != nil && r.Grant.Branch != "" {
+			ui.Text(c, a.tr("Git 分支  ", "Git branch  ")+r.Grant.Branch).FillWidth().Wrap().Selectable().FontSize(11).TextColor(p.Text)
+		}
 		if cmd.Complete() {
 			commandCode(c, p, cmd.Text)
+			if r.Grant != nil && r.Grant.Kind == ai.GrantGitCommit {
+				ui.Text(c, a.tr("当前暂存文件", "Currently staged files")).Bold().FontSize(11).TextColor(p.TextMuted)
+				commandCode(c, p, strings.Join(r.Grant.Files, "\n"))
+			}
+			if r.Grant == nil && !paused {
+				ui.Text(c, a.tr("此命令需要逐次确认。", "This command requires individual approval.")).FillWidth().Wrap().FontSize(11).TextColor(p.Warning)
+			}
 		} else {
 			ui.Text(c, a.tr("未提供完整命令", "Full command unavailable")).FontSize(11).TextColor(p.Warning)
 			commandCode(c, p, strings.TrimSpace(r.Target+"\n"+r.InputJSON))
@@ -184,7 +211,12 @@ func (a *App) aiCommandRequest(c *ui.Context, p theme.Palette, r *ai.PendingAppr
 			if paused {
 				status = a.tr("只读模式，命令审批已暂停", "Command approval paused in read-only mode")
 			}
-			ui.Text(c, status).FontSize(11).Bold().TextColor(p.Warning).Wrap()
+			if checking {
+				status = a.tr("正在核对授权范围…", "Checking scope…")
+			}
+			if checking || paused || r.Grant == nil || a.ai.width >= 380 {
+				ui.Text(c, status).FontSize(11).Bold().TextColor(p.Warning).Wrap()
+			}
 			if cmd.Complete() && wincIconBtn(c, p, "cmd-copy-"+r.ID, theme.IconCopy, 20, false, false, a.tr("复制完整命令", "Copy command")) {
 				c.WriteClipboard(cmd.Text)
 			}
@@ -192,8 +224,11 @@ func (a *App) aiCommandRequest(c *ui.Context, p theme.Palette, r *ai.PendingAppr
 			if wincPillBtn(c, p, "cmd-deny-"+r.ID, a.tr("拒绝", "Deny"), false) {
 				a.ai.mgr.ResolveApprovalRequest(r, ai.DecisionDeny)
 			}
-			if !paused && cmd.Complete() && wincPillBtn(c, p, "cmd-allow-"+r.ID, a.tr("仅允许本次", "Allow once"), true) {
-				a.ai.mgr.ResolveApprovalRequest(r, ai.DecisionAllowOnce)
+			if !paused && !checking && r.Grant != nil && wincPillBtn(c, p, "cmd-remember-"+r.ID, a.tr("本会话允许…", "Allow for session…"), false) {
+				a.ai.commands.dialog = &commandGrantDialog{session: r.SessionID, request: r.ID}
+			}
+			if !paused && !checking && cmd.Complete() && wincPillBtn(c, p, "cmd-allow-"+r.ID, a.tr("仅允许本次", "Allow once"), true) {
+				a.allowChatCommand(r, ai.DecisionAllowOnce, false)
 			}
 		})
 	})

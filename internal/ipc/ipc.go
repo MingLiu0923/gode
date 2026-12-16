@@ -72,8 +72,9 @@ func RemoveStaleSocket(rootDir string) error {
 }
 
 type rpcRequest struct {
-	Method string          `json:"method"`
-	Params json.RawMessage `json:"params,omitempty"`
+	ReviewSource string          `json:"review_source,omitempty"`
+	Method       string          `json:"method"`
+	Params       json.RawMessage `json:"params,omitempty"`
 }
 
 type rpcResponse struct {
@@ -169,7 +170,7 @@ func (s *Server) handleRPC(w http.ResponseWriter, r *http.Request) {
 		writeRPC(w, nil, err)
 		return
 	}
-	res, err := s.dispatch(r.Context(), req.Method, req.Params)
+	res, err := s.dispatch(engine.WithReviewSource(r.Context(), req.ReviewSource), req.Method, req.Params)
 	writeRPC(w, res, err)
 }
 
@@ -744,7 +745,7 @@ func (c *Client) call(ctx context.Context, method string, params any, out any) e
 		}
 		rawParams = b
 	}
-	body, err := json.Marshal(rpcRequest{Method: method, Params: rawParams})
+	body, err := json.Marshal(rpcRequest{Method: method, Params: rawParams, ReviewSource: engine.ReviewSource(ctx)})
 	if err != nil {
 		return err
 	}

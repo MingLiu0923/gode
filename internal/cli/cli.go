@@ -937,7 +937,7 @@ func runMCP(rootDir string, forceHeadless, requireAttach bool) error {
 		log.Printf("gode MCP running forced headless for %s", rootDir)
 	}
 
-	return mcpserver.New(svc).Run(ctx, &mcp.StdioTransport{})
+	return mcpserver.NewWithOptions(svc, mcpserver.ServerOptions{ReviewSource: os.Getenv(engine.ReviewSourceEnv)}).Run(ctx, &mcp.StdioTransport{})
 }
 
 func runAttachedMCP(ctx context.Context, rootDir string, transport mcp.Transport) error {

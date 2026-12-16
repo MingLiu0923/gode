@@ -21,6 +21,16 @@ After an answer, click a suggested question to edit it in the composer or press 
 
 The context ring shows the model's capacity separately from the auto-compaction window. In a Claude Code chat, click the ring to keep your CLI settings, choose **Auto**, or pick a fixed window up to the model's capacity. Gode remembers the choice per model and applies it to the next interactive turn without editing Claude's settings.
 
+### Chat snippets and command approvals
+
+Plain text and unlabelled blocks offer **Copy** only. For a proposed commit message, ask for a `gitcommit` block. **Fill commit message** shows the repository, branch and existing draft before replacing it. Filling a draft leaves the index and commit history unchanged.
+
+Use **Preview changes** on source code to insert at the cursor or replace the selection. Replacing the whole file takes a separate selection. **View diff** accepts matching unified patches for existing workspace text files. Confirmed changes go into editor buffers for review in the current conversation. For `bash`, `sh` and `shell`, **Run in Terminal** asks for confirmation each time.
+
+In review mode, choose **Allow once** or open **Allow for session…** to inspect a reusable command permission. Gode checks the chat, provider, working directory, repository and branch. A Git staging permission covers exactly the listed files. You can also allow regular commits when the entire staged file list matches. File contents and the commit message may change. Pushes, amendments, deletions and compound shell commands still require separate approval.
+
+Choose **Manage** above the composer to revoke one permission or all of them. Gode keeps these permissions in memory and clears them on restart, a backend change or a switch to read-only mode.
+
 ### Local skills and rules
 
 Gode checks both `.agents` and `.agent` under the selected workspace roots and your home directory. Put a skill in `skills/<name>/SKILL.md` or `skills/<name>.md`. Include a short YAML `description` so the agent can choose it. Use `/name arguments` to invoke it directly. Workspace skills take precedence over personal skills with the same name.

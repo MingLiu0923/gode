@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -433,8 +434,8 @@ func (e *Engine) RenamePath(oldRel, newRel string) (string, error) {
 		}
 	}
 	for _, pair := range aiRemap {
+		e.aiEdited[pair[1]] = e.aiEdited[pair[0]]
 		delete(e.aiEdited, pair[0])
-		e.aiEdited[pair[1]] = true
 		if snap := e.aiBaselines[pair[0]]; snap != nil {
 			delete(e.aiBaselines, pair[0])
 			updated := *snap
@@ -535,14 +536,22 @@ func (e *Engine) DeletePath(relPath string) error {
 
 // MarkAgentEdited flags absPath as modified by an MCP AI Agent for Passenger's review banner.
 func (e *Engine) MarkAgentEdited(absPath string) {
-	clean := filepath.Clean(absPath)
-	e.mu.Lock()
-	if e.aiEdited == nil {
-		e.aiEdited = make(map[string]bool)
+	e.MarkAgentEditedContext(context.Background(), absPath)
+}
+
+// MarkAgentEditedContext tracks LSP edits that pass through the tool service.
+func (e *Engine) MarkAgentEditedContext(ctx context.Context, absPath string) {
+	e.mu.RLock()
+	id := e.reviewTurnIDLocked(ctx)
+	var owner string
+	for _, cp := range e.checkpoints {
+		if cp.ID == id && cp.running {
+			owner = cp.SessionID
+			break
+		}
 	}
-	e.aiEdited[clean] = true
-	e.mu.Unlock()
-	e.scheduleCheckpointSave()
+	e.mu.RUnlock()
+	e.MarkAgentEditedForSession(absPath, owner)
 }
 
 // IsAgentEdited reports whether absPath has an unreviewed MCP AI edit.
@@ -550,7 +559,7 @@ func (e *Engine) IsAgentEdited(absPath string) bool {
 	clean := filepath.Clean(absPath)
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	return e.aiEdited[clean]
+	return e.aiEdited[clean] != nil
 }
 
 // ClearAgentEdited accepts/dismisses the AI edit review banner for absPath.
@@ -588,10 +597,23 @@ func (e *Engine) RevertAgentEdit(absPath string) error {
 
 // AgentEditedFiles returns all clean absolute paths currently awaiting AI review.
 func (e *Engine) AgentEditedFiles() []string {
+	return e.agentEditedFiles("")
+}
+
+// AgentReviewNavigation limits Next File to independently actionable edits
+// while a conversation is open. Shared files are reviewed from the workspace.
+func (e *Engine) AgentReviewNavigation(sessionID string) []string {
+	if sessionID == "" {
+		return nil
+	}
+	return e.agentEditedFiles(sessionID)
+}
+
+func (e *Engine) agentEditedFiles(sessionID string) []string {
 	e.mu.RLock()
 	out := make([]string, 0, len(e.aiEdited))
 	for k, v := range e.aiEdited {
-		if v {
+		if v != nil && (sessionID == "" || len(v.sessions) == 1 && v.sessions[0] == sessionID) {
 			out = append(out, k)
 		}
 	}
@@ -609,7 +631,7 @@ func (e *Engine) AcceptAllAgentEdits() int {
 			doc.agentDiff = nil
 		}
 	}
-	e.aiEdited = make(map[string]bool)
+	e.aiEdited = make(map[string]*agentReview)
 	e.aiBaselines = make(map[string]*FileSnapshot)
 	e.mu.Unlock()
 	if n > 0 {

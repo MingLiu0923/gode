@@ -109,6 +109,7 @@ func NewManager(eng *engine.Engine, store *SessionStore, onChange func()) *Manag
 		backends: make(map[string]Backend),
 	}
 	m.broker = NewApprovalBroker(m.notify)
+	m.broker.grantAllowed = m.commandGrantAllowed
 	return m
 }
 
@@ -503,7 +504,9 @@ func (m *Manager) Close() {
 	}
 	m.mu.Lock()
 	m.lastCfg.GenerateFollowUps = false
-	for _, rt := range m.sessions {
+	var closing []string
+	for id, rt := range m.sessions {
+		closing = append(closing, id)
 		rt.cancelFollowUps()
 	}
 	var acps []*ACPBackend
@@ -517,6 +520,9 @@ func (m *Manager) Close() {
 		}
 	}
 	m.mu.Unlock()
+	for _, id := range closing {
+		m.broker.ClearSession(id)
+	}
 	for _, ab := range acps {
 		ab.Close()
 	}
@@ -564,6 +570,16 @@ func (m *Manager) PutSession(s *Session) *SessionRuntime {
 	rt := &SessionRuntime{Session: s}
 	m.sessions[s.ID] = rt
 	return rt
+}
+
+// SessionTitle reads a live title without copying the conversation transcript.
+func (m *Manager) SessionTitle(id string) string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if rt := m.sessions[id]; rt != nil && rt.Session != nil {
+		return rt.Session.Title
+	}
+	return ""
 }
 
 // GetRuntime returns the live runtime for sessionID (loading from disk if needed).
@@ -887,20 +903,24 @@ func (m *Manager) sendPromptInternal(parent context.Context, session *Session, b
 	rt.thinkStart = time.Time{}
 
 	req := TurnRequest{
-		SessionID:      session.ID,
-		TurnID:         turnID,
-		CLISessionID:   session.CLISessionID,
-		ForkCLISession: forkCLI,
-		Prompt:         prompt,
-		Mode:           session.Mode,
-		Approval:       session.Approval,
-		Model:          session.Model,
-		Effort:         session.Effort,
-		ServiceTier:    session.ServiceTier,
-		PrimaryRoot:    session.WorkspaceRoot,
-		ScopeRoot:      session.ScopeRoot,
-		Attachments:    attachments,
-		History:        historyCopy,
+		approvalBackendID: backendID,
+		SessionID:         session.ID,
+		TurnID:            turnID,
+		CLISessionID:      session.CLISessionID,
+		ForkCLISession:    forkCLI,
+		Prompt:            prompt,
+		Mode:              session.Mode,
+		Approval:          session.Approval,
+		Model:             session.Model,
+		Effort:            session.Effort,
+		ServiceTier:       session.ServiceTier,
+		PrimaryRoot:       session.WorkspaceRoot,
+		ScopeRoot:         session.ScopeRoot,
+		Attachments:       attachments,
+		History:           historyCopy,
+	}
+	if env == nil && checkpointID != "" {
+		req.bindReviewSource = func(source string) { turnEngine.BindReviewSource(checkpointID, source) }
 	}
 	if finished == nil {
 		req.interactiveAt = now
@@ -1277,6 +1297,7 @@ func (m *Manager) UpdateSession(sessionID string, fn func(*Session)) {
 	}
 	previousModel, previousBackend := rt.Session.Model, rt.Session.BackendID
 	fn(rt.Session)
+	revoke := previousBackend != rt.Session.BackendID || rt.Session.Mode == ModePlan || rt.Session.Mode == ModeAsk || rt.Session.Approval == ApprovalReadOnly
 	if previousModel != rt.Session.Model || previousBackend != rt.Session.BackendID {
 		rt.Session.ContextUsed, rt.Session.ContextWindow = 0, 0
 		rt.Session.WindowEstimated = false
@@ -1288,6 +1309,9 @@ func (m *Manager) UpdateSession(sessionID string, fn func(*Session)) {
 		snap = cloneSession(rt.Session)
 	}
 	m.mu.Unlock()
+	if revoke {
+		m.broker.RevokeCommandGrants(sessionID)
+	}
 	if shouldSave {
 		_ = m.store.Save(&snap)
 	}

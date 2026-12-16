@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"gode/internal/engine"
 )
 
 const (
@@ -232,6 +235,10 @@ func (b *ACPBackend) RunTurn(ctx context.Context, req TurnRequest, emit func(Eve
 		return err
 	}
 
+	if req.bindReviewSource != nil {
+		req.bindReviewSource(proc.reviewSource)
+	}
+
 	// Emit init metadata (session ID + detected model + any cached commands).
 	cmds := proc.takePendingCommands()
 	if len(cmds) == 0 {
@@ -437,7 +444,11 @@ func (b *ACPBackend) dropSessionProc(sessionID string, proc *acpSessionProc) {
 }
 
 func (b *ACPBackend) spawnAndInitProc(ctx context.Context, req TurnRequest) (*acpSessionProc, error) {
+	if !req.requireMCPAttach && !req.DisableTools && !b.suggestionsOnly {
+		req.reviewSource = rand.Text()
+	}
 	proc := &acpSessionProc{
+		reviewSource:     req.reviewSource,
 		backend:          b,
 		primaryRoot:      req.PrimaryRoot,
 		requireMCPAttach: req.requireMCPAttach,
@@ -984,16 +995,23 @@ func buildACPMCPServers(godeBin, primaryRoot string, requireAttach bool) []map[s
 func buildACPMCPServerCandidates(godeBin string, req TurnRequest, gatewayURL, internalToken string) (primary []map[string]any, primaryKind string, stdio []map[string]any) {
 	primaryRoot := req.mcpToolRoot()
 	stdio = buildACPMCPServers(godeBin, primaryRoot, req.requireMCPAttach)
+	if req.reviewSource != "" && !req.requireMCPAttach && len(stdio) != 0 {
+		stdio[0]["env"] = []map[string]string{{"name": engine.ReviewSourceEnv, "value": req.reviewSource}}
+	}
 	if !req.requireMCPAttach && strings.TrimSpace(gatewayURL) != "" && strings.TrimSpace(internalToken) != "" {
+		headers := []map[string]string{
+			{"name": "X-Gode-Internal-Token", "value": internalToken},
+			{"name": "X-Gode-Source", "value": "builtin-acp"},
+		}
+		if req.reviewSource != "" {
+			headers = append(headers, map[string]string{"name": engine.ReviewSourceHeader, "value": req.reviewSource})
+		}
 		httpEntry := []map[string]any{
 			{
-				"type": "http",
-				"name": "gode",
-				"url":  buildGatewayWorkspaceURL(gatewayURL, primaryRoot),
-				"headers": []map[string]string{
-					{"name": "X-Gode-Internal-Token", "value": internalToken},
-					{"name": "X-Gode-Source", "value": "builtin-acp"},
-				},
+				"type":    "http",
+				"name":    "gode",
+				"url":     buildGatewayWorkspaceURL(gatewayURL, primaryRoot),
+				"headers": headers,
 			},
 		}
 		return httpEntry, "http", stdio
@@ -1007,6 +1025,7 @@ func buildACPMCPServerCandidates(godeBin string, req TurnRequest, gatewayURL, in
 // --- Active Session & Turn State ---
 
 type acpSessionProc struct {
+	reviewSource     string
 	requireMCPAttach bool
 	mcpRoot          string
 	supportsReadOnly bool

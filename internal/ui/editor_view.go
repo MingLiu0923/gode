@@ -866,8 +866,9 @@ func (a *App) editorPaneWithDebug(c *ui.Context, p theme.Palette, tab *editorTab
 		a.largeFileBanner(c, p, tab)
 	}
 	// Passenger AI-Native Edit Review Banner when an MCP Agent modified this file!
-	if a.eng.IsAgentEdited(tab.doc.AbsPath) {
-		a.aiEditReviewBanner(c, p, tab)
+	review, pendingReview := a.eng.PendingAgentReview(tab.doc.AbsPath)
+	if pendingReview {
+		a.aiEditReviewBanner(c, p, tab, review)
 	}
 	a.stickyScrollView(c, p, tab, pos.Line+1)
 
@@ -999,7 +1000,7 @@ func (a *App) editorPaneWithDebug(c *ui.Context, p theme.Palette, tab *editorTab
 			a.renderGoLandGutterRunnersForState(c, p, tab, st, "main")
 			a.renderInterfaceGutterMarksForState(c, p, tab, st, "main")
 			a.renderBreakpointGutterOverlays(c, p, tab, st, bps, "main")
-			if a.eng.IsAgentEdited(tab.doc.AbsPath) {
+			if pendingReview && a.canReviewInEditor(review) {
 				a.renderInlineAIHunkControls(c, p, tab, st, "main")
 			}
 			if a.gutterRunMenuOpen && a.gutterRunTarget.AbsPath == tab.doc.AbsPath && a.gutterRunTarget.PaneID == "main" {

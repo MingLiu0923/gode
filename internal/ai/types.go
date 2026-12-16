@@ -190,6 +190,9 @@ type Event struct {
 
 // TurnRequest holds all inputs for executing one conversational Agent turn.
 type TurnRequest struct {
+	approvalBackendID  string // local provider identity for temporary command rules
+	reviewSource       string // process-specific MCP identifier, including warmed ACP instances
+	bindReviewSource   func(string)
 	localSkills        []SlashCommand
 	skillCatalog       string
 	claudeAutoCompact  string

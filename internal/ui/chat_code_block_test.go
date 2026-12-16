@@ -145,7 +145,12 @@ func TestChatSourceBlockStillAppliesToEditor(t *testing.T) {
 	}
 	app.openFileTab(path)
 	tt := chatCodeBlock(t, app, "go", "package updated")
-	chatClick(t, tt, "应用")
+	chatClick(t, tt, "预览改动")
+	if !app.hasBlockingModal() || !tt.HasText("example.go") || app.currentTab().doc.Buffer.String() != "package original\n" || app.eng.IsAgentEdited(path) {
+		t.Fatal("code block wrote to the editor before confirmation")
+	}
+	chatClick(t, tt, "替换整个文件")
+	chatClick(t, tt, "确认替换整个文件")
 	if got := app.currentTab().doc.Buffer.String(); got != "package updated\n" || !app.eng.IsAgentEdited(path) || len(app.termSessions) != 0 {
 		t.Fatalf("source block lost its edit/review behavior: %q", got)
 	}
@@ -167,5 +172,192 @@ func TestChatShellBlockPreviewDoesNotOfferRun(t *testing.T) {
 		if !tt.HasText("复制") || tt.HasText("在终端运行") || tt.HasText("应用") {
 			t.Fatalf("scheduled=%v, unexpected actions: %v", scheduled, strings.Join(tt.Texts(), " "))
 		}
+	}
+}
+
+func TestChatPlainBlocksAreCopyOnly(t *testing.T) {
+	const text = "[YAAS-23497] reset disconnecting DSP record without binding IDs on sync"
+	for _, lang := range []string{"", "text", "plaintext", "txt", "code", "unknown-language", "console", "log", "output", "markdown"} {
+		t.Run("lang-"+lang, func(t *testing.T) {
+			a := chatTestApp(t)
+			file := filepath.Join(a.eng.RootDir(), "stream.go")
+			if err := os.WriteFile(file, []byte("package service\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			a.openFileTab(file)
+			tt := chatCodeBlock(t, a, lang, text)
+			for _, l := range []string{"应用", "预览改动", "在终端运行", "查看差异", "填入提交说明"} {
+				if tt.HasText(l) {
+					t.Fatalf("unsafe %q for %q", l, lang)
+				}
+			}
+			chatClick(t, tt, "复制")
+			if tt.Clipboard() != text+"\n" || a.currentTab().doc.Buffer.String() != "package service\n" || a.eng.IsAgentEdited(file) || a.gitCommitMsg != "" {
+				t.Fatal("copy caused side effects")
+			}
+		})
+	}
+}
+
+func TestChatPreviewSelectionCancelAndStale(t *testing.T) {
+	a := chatTestApp(t)
+	path := filepath.Join(a.eng.RootDir(), "sample.go")
+	if err := os.WriteFile(path, []byte("abc def\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.openFileTab(path)
+	tab := a.currentTab()
+	tab.editor.Select(4, 7)
+	tt := chatCodeBlock(t, a, "go", "update")
+	chatClick(t, tt, "预览改动")
+	if !tt.HasText("def") || !tt.HasText("update") || !tt.HasText("确认替换选区") {
+		t.Fatalf("no before and after: %v", tt.Texts())
+	}
+	chatClick(t, tt, "取消")
+	if a.eng.IsAgentEdited(path) || tab.doc.Buffer.String() != "abc def\n" {
+		t.Fatal("cancel mutated buffer")
+	}
+	chatClick(t, tt, "预览改动")
+	tab.doc.Buffer.Reset("other work\n")
+	chatClick(t, tt, "确认替换选区")
+	if a.eng.IsAgentEdited(path) || tab.doc.Buffer.String() != "other work\n" {
+		t.Fatal("stale preview replaced the new document")
+	}
+	tab.editor.Select(0, 5)
+	tt.Frame()
+	chatClick(t, tt, "预览改动")
+	chatClick(t, tt, "确认替换选区")
+	if tab.doc.Buffer.String() != "update work\n" || len(a.eng.AgentEditedReviewsForSession(a.ai.activeID)) != 1 {
+		t.Fatalf("selection edit = %q", tab.doc.Buffer.String())
+	}
+	if d, _ := os.ReadFile(path); string(d) != "abc def\n" {
+		t.Fatal("preview saved to disk")
+	}
+}
+
+func TestChatGitCommitDraftTargetsPinnedRepo(t *testing.T) {
+	a, left, right := workspacePair(t)
+	a.ai.show = true
+	a.ai.width = 424
+	a.chooseGitRoot(right)
+	a.gitCommitMsg = "previous draft"
+	const msg = "[YAAS-23497] handle missing binding IDs"
+	tt := chatCodeBlock(t, a, "gitcommit", msg)
+	chatClick(t, tt, "填入提交说明")
+	if !tt.HasText("dashboard") || a.gitCommitMsg != "previous draft" || !tt.HasText("previous draft") {
+		t.Fatal("draft was replaced before target confirmation")
+	}
+	chatClick(t, tt, "取消")
+	if a.gitCommitMsg != "previous draft" {
+		t.Fatal("cancel lost draft")
+	}
+	chatClick(t, tt, "填入提交说明")
+	chatClick(t, tt, "替换草稿")
+	if a.gitCommitMsg != msg || a.sidebarTab != sidebarGit || a.currentTab().doc.Buffer.String() != "sample project\n" || a.eng.PendingReviewCount() != 0 || len(a.termSessions) != 0 {
+		t.Fatal("commit block affected more than the Git composer")
+	}
+	a.chooseGitRoot(left)
+	if a.gitCommitMsg != "" {
+		t.Fatal("cross-repository commit message")
+	}
+}
+
+func TestChatPatchPreviewAndApply(t *testing.T) {
+	a := chatTestApp(t)
+	file := filepath.Join(a.eng.RootDir(), "lib.go")
+	if err := os.WriteFile(file, []byte("one\ntwo\nthree\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.openFileTab(file)
+	const patch = "diff --git a/lib.go b/lib.go\n--- a/lib.go\n+++ b/lib.go\n@@ -1,3 +1,3 @@\n one\n-two\n+new\n three"
+	tt := chatCodeBlock(t, a, "diff", patch)
+	chatClick(t, tt, "查看差异")
+	if !tt.HasText("应用补丁") || a.eng.PendingReviewCount() != 0 || !tt.HasText("lib.go") {
+		t.Fatal("missing patch preview")
+	}
+	chatClick(t, tt, "应用补丁")
+	if got := a.currentTab().doc.Buffer.String(); got != "one\nnew\nthree\n" || !a.eng.IsAgentEdited(file) {
+		t.Fatalf("patch output %q", got)
+	}
+	if got, _ := os.ReadFile(file); string(got) != "one\ntwo\nthree\n" {
+		t.Fatal("patch changed disk")
+	}
+}
+
+func TestChatPreviewTracksFocusedPaneAndConversation(t *testing.T) {
+	a, left, right := workspacePair(t)
+	a.ai.show = true
+	s := a.ensureActiveAISession()
+	mainPath, splitPath := filepath.Join(left, "harbor.txt"), filepath.Join(right, "dashboard.txt")
+	a.openFileTab(mainPath)
+	a.openInSplit(splitPath)
+	a.setEditingSplit(true)
+	a.splitEditor.Select(0, 6)
+	a.applyMarkdownCodeToActiveEditor("updated\n")
+	p := a.ai.blockPreview
+	if p == nil || p.edits[0].path != splitPath || p.edits[0].text != "updated" {
+		t.Fatal("preview did not target the active split selection")
+	}
+	a.setEditingSplit(false)
+	a.confirmChatBlock(p)
+	if a.eng.PendingReviewCount() != 0 {
+		t.Fatal("confirmed after changing editor")
+	}
+	a.setEditingSplit(true)
+	a.applyMarkdownCodeToActiveEditor("updated\n")
+	p = a.ai.blockPreview
+	a.newAIDraftSession()
+	a.confirmChatBlock(p)
+	if a.eng.PendingReviewCount() != 0 || a.ai.blockPreview != nil {
+		t.Fatal("preview survived switching conversations")
+	}
+	a.selectAIConversation(s.ID)
+	a.applyMarkdownCodeToActiveEditor("updated\n")
+	a.confirmChatBlock(a.ai.blockPreview)
+	if a.tabs[mainPath].doc.Buffer.String() != "sample project\n" || a.tabs[splitPath].doc.Buffer.String() != "updated project\n" || len(a.eng.AgentEditedReviewsForSession(s.ID)) != 1 {
+		t.Fatal("edit applied to wrong pane or conversation")
+	}
+}
+
+func TestChatGitCommitPreviewRejectsStaleTarget(t *testing.T) {
+	a, left, right := workspacePair(t)
+	a.ensureActiveAISession()
+	a.chooseGitRoot(right)
+	a.gitCommitMsg = "initial"
+	a.previewCommitMessage("proposal")
+	a.gitCommitMsg = "changes typed later"
+	a.confirmChatBlock(a.ai.blockPreview)
+	if a.gitCommitMsg != "changes typed later" {
+		t.Fatal("lost a newer draft")
+	}
+	a.previewCommitMessage("proposal")
+	a.chooseGitRoot(left)
+	a.confirmChatBlock(a.ai.blockPreview)
+	if a.gitCommitMsg != "" {
+		t.Fatal("draft moved to another repo")
+	}
+	a.previewCommitMessage("proposal")
+	a.gitStatus.Branch = "changed"
+	a.confirmChatBlock(a.ai.blockPreview)
+	if a.gitCommitMsg != "" || a.eng.PendingReviewCount() != 0 {
+		t.Fatal("draft followed a branch change")
+	}
+}
+
+func TestChatPreviewIdenticalSelectionCreatesNoReview(t *testing.T) {
+	a := chatTestApp(t)
+	a.ensureActiveAISession()
+	file := filepath.Join(a.eng.RootDir(), "example.go")
+	if err := os.WriteFile(file, []byte("package original\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	a.openFileTab(file)
+	tab := a.currentTab()
+	version := tab.doc.Buffer.Version()
+	tab.editor.Select(0, len("package original"))
+	a.applyMarkdownCodeToActiveEditor("package original\n")
+	a.confirmChatBlock(a.ai.blockPreview)
+	if a.eng.PendingReviewCount() != 0 || tab.doc.Buffer.Version() != version {
+		t.Fatal("identical replacement created a spurious pending change")
 	}
 }

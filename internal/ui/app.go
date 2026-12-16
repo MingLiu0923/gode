@@ -3526,7 +3526,7 @@ func (a *App) hasBlockingModal() bool {
 	gitLogStateMu.Unlock()
 	return a.quickOpen || a.cmdPaletteOpen || a.symbolPickerOpen || a.renameOpen || a.gitRepoPickerOpen ||
 		a.clearRecentsOpen || a.ai.renamingID != "" || a.ai.images.full != nil ||
-		a.ai.terminalCommand != nil || a.ai.commands.addDir != "" || a.toastDetail != nil ||
+		a.ai.terminalCommand != nil || a.ai.blockPreview != nil || a.ai.commands.dialog != nil || a.ai.commands.addDir != "" || a.toastDetail != nil ||
 		a.quickFixOpen || a.projectPickerOpen || a.searchDialogOpen || a.usagesOpen || a.navChoicesOpen ||
 		a.branchPickerOpen || a.newBranchOpen || a.branchRenameOpen || a.conflictsModalOpen || a.ideaMergeOpen ||
 		a.hasGitAdvancedModalOpen() || tagOpen || a.inlineAI.open ||
@@ -4891,11 +4891,17 @@ func (a *App) view(c *ui.Context) {
 	if a.ai.images.full != nil {
 		a.chatImageDialog(c, p)
 	}
+	if a.ai.commands.dialog != nil {
+		a.chatCommandGrantDialog(c, p)
+	}
 	if a.ai.commands.addDir != "" {
 		a.commandAddDialog(c, p)
 	}
 	if a.ai.terminalCommand != nil {
 		a.chatTerminalDialog(c, p)
+	}
+	if a.ai.blockPreview != nil {
+		a.chatBlockDialog(c, p)
 	}
 	if a.toastDetail != nil {
 		a.toastDetailDialog(c, p)

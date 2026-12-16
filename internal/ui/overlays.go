@@ -16,10 +16,35 @@ import (
 	"gode/internal/theme"
 )
 
+func (a *App) canReviewInEditor(r engine.AgentFileReview) bool {
+	return !r.Shared() && (!a.ai.show || r.ExclusiveTo(a.ai.activeID))
+}
+
 // aiEditReviewBanner renders the calm violet per-file & per-hunk review strip
 // when an AI Agent has modified the active file, with hunk jump, Diff, Accept, or Revert.
-func (a *App) aiEditReviewBanner(c *ui.Context, p theme.Palette, tab *editorTab) {
-	allEdited := a.eng.AgentEditedFiles()
+func (a *App) aiEditReviewBanner(c *ui.Context, p theme.Palette, tab *editorTab, review engine.AgentFileReview) {
+	if !a.canReviewInEditor(review) {
+		title := a.tr("来自其他对话的 AI 改动", "AI edits from another conversation")
+		if review.Shared() {
+			title = a.tr("多对话共同修改", "Shared across conversations")
+		} else if review.SessionIDs[0] == "" {
+			title = a.tr("未关联对话的 AI 改动", "Unassigned AI edits")
+		}
+		ui.Row(c.Key("workspace-file-review")).Height(34).Padding(0, 10).Gap(6).AlignItems(ui.Center).Background(p.AIViolet.Alpha(.1)).Children(func() {
+			theme.DrawIcon(c, theme.IconAI, 13, p.AIViolet)
+			ui.Text(c, title).FontSize(11.5).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+			if wincPillBtn(c, p, "open-review-for-file", a.tr("工作区审阅", "Workspace review"), false) {
+				a.openWorkspaceReview()
+			}
+		})
+		return
+	}
+	var allEdited []string
+	if a.ai.show {
+		allEdited = a.eng.AgentReviewNavigation(a.ai.activeID)
+	} else {
+		allEdited = a.eng.AgentEditedFiles()
+	}
 	hunks := a.eng.AgentFileHunks(tab.doc.AbsPath)
 	addedLines, deletedLines := 0, 0
 	for _, h := range hunks {
@@ -31,6 +56,7 @@ func (a *App) aiEditReviewBanner(c *ui.Context, p theme.Palette, tab *editorTab)
 		BorderWidth(0, 0, 1, 0).BorderColor(p.AIViolet.Alpha(0.28))
 	bannerW := banner.Bounds().W
 	compact := bannerW > 0 && bannerW < 760
+	narrow := bannerW > 0 && bannerW < 480
 	showHint := bannerW == 0 || bannerW >= 960
 	banner.Children(func() {
 		theme.DrawIcon(c, theme.IconAI, 13, p.AIViolet)
@@ -43,16 +69,19 @@ func (a *App) aiEditReviewBanner(c *ui.Context, p theme.Palette, tab *editorTab)
 					break
 				}
 			}
-			if compact {
-				title = fmt.Sprintf("AI 已改 %d 文件 (%d/%d)", len(allEdited), pos, len(allEdited))
+			if a.ai.show {
+				title = fmt.Sprintf(a.tr("本对话独立修改 (%d/%d)", "This chat only (%d/%d)"), pos, len(allEdited))
 			} else {
-				title = fmt.Sprintf("AI Agent 已修改 %d 个文件 (%d/%d)", len(allEdited), pos, len(allEdited))
+				title = fmt.Sprintf(a.tr("工作区 AI 改动 (%d/%d)", "Workspace edits (%d/%d)"), pos, len(allEdited))
 			}
 		} else if !compact {
 			title = "AI Agent 已修改此文件"
 		}
-		ui.Text(c, title).FontSize(11.5).Bold().TextColor(p.AIViolet).SingleLine().Ellipsis("…").Shrink(1).MinWidth(72)
-		if len(hunks) > 0 {
+		if narrow {
+			title = a.tr("AI 改动", "AI edits")
+		}
+		ui.Text(c, title).FontSize(11.5).Bold().TextColor(p.AIViolet).SingleLine().Ellipsis("…").Shrink(1).MinWidth(45)
+		if len(hunks) > 0 && !narrow {
 			if compact {
 				ui.Textf(c, "+%d -%d", addedLines, deletedLines).FontSize(10.5).TextColor(p.TextMuted).SingleLine().Shrink(0)
 			} else {
@@ -66,7 +95,7 @@ func (a *App) aiEditReviewBanner(c *ui.Context, p theme.Palette, tab *editorTab)
 			ui.Box(c).Grow(1)
 		}
 
-		if len(hunks) > 0 {
+		if len(hunks) > 0 && !narrow {
 			lbl := "下一改动块"
 			if compact {
 				lbl = "下一块"
@@ -84,7 +113,7 @@ func (a *App) aiEditReviewBanner(c *ui.Context, p theme.Palette, tab *editorTab)
 			}
 		}
 
-		if len(allEdited) > 1 {
+		if len(allEdited) > 1 && (!narrow || bannerW >= 340) {
 			if wincPillBtn(c, p, "ai-rev-next", "下一文件", false) {
 				nextIdx := 0
 				for i, f := range allEdited {
@@ -97,7 +126,7 @@ func (a *App) aiEditReviewBanner(c *ui.Context, p theme.Palette, tab *editorTab)
 			}
 			if !compact {
 				if wincPillBtn(c, p, "ai-rev-queue", "全部审阅", false) {
-					a.aiReviewOpen = true
+					a.openWorkspaceReview()
 				}
 			}
 		}
@@ -113,93 +142,11 @@ func (a *App) aiEditReviewBanner(c *ui.Context, p theme.Palette, tab *editorTab)
 			a.reviewWorkspaceFile(tab.doc.AbsPath)
 		}
 		if wincPillBtn(c, p, "ai-rev-accept", acceptLbl, true) {
-			a.eng.ClearAgentEdited(tab.doc.AbsPath)
-			a.statusMsg = "已接受 AI 对 " + tab.doc.RelPath + " 的修改"
+			a.resolveWorkspaceReview(&workspaceReviewDecision{file: review})
 		}
 		if wincDangerBtn(c, p, "ai-rev-revert", revertLbl) {
-			if err := a.eng.RevertAgentEdit(tab.doc.AbsPath); err != nil {
-				a.statusMsg = "撤销失败: " + err.Error()
-			} else {
-				a.statusMsg = "已还原 " + tab.doc.RelPath + " 至 AI 修改前"
-			}
+			a.resolveWorkspaceReview(&workspaceReviewDecision{file: review, revert: true})
 		}
-	})
-}
-
-// aiReviewModal renders Passenger's Multi-File AI Edit Review Queue for inspecting,
-// jumping between, accepting, or reverting all AI-modified files in one place.
-func (a *App) aiReviewModal(c *ui.Context, p theme.Palette) {
-	if !a.aiReviewOpen {
-		return
-	}
-	files := a.eng.AgentEditedFiles()
-	wincFloatingCard(c, p, &a.aiReviewOpen, 580, func() {
-		ui.Column(c).FillWidth().Children(func() {
-			ui.Row(c).Height(38).Padding(0, 14).Gap(8).AlignItems(ui.Center).
-				BorderWidth(0, 0, 1, 0).BorderColor(p.Border).Children(func() {
-				theme.DrawIcon(c, theme.IconAI, 14, p.AIViolet)
-				ui.Textf(c, "AI 改动审阅队列 (%d 个文件)", len(files)).FontSize(12.5).Bold().TextColor(p.Text).Grow(1)
-				if wincIconBtn(c, p, "airev-close", theme.IconClose, 22, false, false, "关闭") {
-					a.aiReviewOpen = false
-				}
-			})
-
-			if len(files) == 0 {
-				ui.Column(c).FillWidth().Padding(24).Center().Gap(6).Children(func() {
-					ui.Text(c, "所有 AI 改动已审阅完毕").FontSize(12.5).TextColor(p.TextMuted)
-				})
-				return
-			}
-
-			ui.Scroll(c).MaxHeight(300).FillWidth().Children(func() {
-				ui.Column(c).Padding(8).Gap(4).Children(func() {
-					for i, abs := range files {
-						fAbs := abs
-						rel := a.eng.VirtualRelPath(fAbs)
-						row := ui.Row(c.Key(fmt.Sprintf("airev-%d-%s", i, rel))).Height(32).Padding(0, 10).Gap(8).
-							AlignItems(ui.Center).Radius(theme.RadiusRow)
-						if row.Hovered() {
-							row.Background(p.Hover)
-						}
-						row.Children(func() {
-							theme.DrawFileIcon(c, filepath.Base(rel), p)
-							ui.Text(c, rel).FontSize(12).TextColor(p.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-							if wincPillBtn(c, p, fmt.Sprintf("airev-diff-%d", i), "差异", false) {
-								a.reviewWorkspaceFile(fAbs)
-								a.aiReviewOpen = false
-							}
-							if wincPillBtn(c, p, fmt.Sprintf("airev-acc-%d", i), "接受", false) {
-								a.eng.ClearAgentEdited(fAbs)
-								a.statusMsg = "已接受 AI 对 " + rel + " 的修改"
-							}
-							if wincDangerBtn(c, p, fmt.Sprintf("airev-rev-%d", i), "还原") {
-								_ = a.eng.RevertAgentEdit(fAbs)
-								a.statusMsg = "已还原 " + rel
-							}
-						})
-						if row.Clicked() {
-							a.openFileTab(fAbs)
-							a.aiReviewOpen = false
-						}
-					}
-				})
-			})
-
-			ui.Row(c).Height(46).Padding(0, 14).Gap(8).AlignItems(ui.Center).Background(p.GroupBg).
-				BorderWidth(1, 0, 0, 0).BorderColor(p.Border).Children(func() {
-				if wincDangerBtn(c, p, "airev-revert-all", "全部还原 (Revert All)") {
-					n, _ := a.eng.RevertAllAgentEdits()
-					a.aiReviewOpen = false
-					a.statusMsg = fmt.Sprintf("已还原 %d 个 AI 修改的文件", n)
-				}
-				ui.Box(c).Grow(1)
-				if wincPillBtn(c, p, "airev-accept-all", "全部接受 (Accept All)", true) {
-					n := a.eng.AcceptAllAgentEdits()
-					a.aiReviewOpen = false
-					a.statusMsg = fmt.Sprintf("已接受全部 %d 个 AI 修改的文件", n)
-				}
-			})
-		})
 	})
 }
 
@@ -800,9 +747,9 @@ func (a *App) buildPaletteCommands() []paletteCommand {
 			Run:      func() { a.openInlineAIEdit(nil) },
 		},
 		{
-			ID: "ai-review-queue", Category: "AI / MCP", Title: "打开多文件 AI 改动审阅队列",
+			ID: "ai-review-queue", Category: "AI / MCP", Title: a.tr("工作区审阅 · 按对话查看 AI 改动", "Workspace review · AI edits by conversation"),
 			Shortcut: "",
-			Run:      func() { a.aiReviewOpen = true },
+			Run:      func() { a.openWorkspaceReview() },
 		},
 		{
 			ID: "open-mcp", Category: "AI / MCP", Title: "打开 Passenger MCP 网关与审计日志",

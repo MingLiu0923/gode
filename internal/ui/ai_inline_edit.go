@@ -200,6 +200,7 @@ func (a *App) submitInlineAIEdit() {
 		WorkspaceRoots: roots,
 	}
 	backendID := a.activeUtilityAIBackendID()
+	sessionID := a.ai.activeID
 	mgr := a.ai.mgr
 
 	if a.inlineAI.cancel != nil {
@@ -237,14 +238,14 @@ func (a *App) submitInlineAIEdit() {
 		}
 		// Preserve Pre-Turn Checkpoint snapshot so the user can review hunks inline with ✓ / ✕!
 		if a.eng != nil {
-			if err := a.eng.CapturePreEditSnapshot(doc.AbsPath); err != nil {
+			if err := a.eng.CaptureChatEdit(doc.AbsPath); err != nil {
 				a.inlineAI.errMsg = err.Error()
 				return
 			}
 		}
 		doc.Buffer.Edit(editor.Edit{Start: sOff, End: eOff, Text: replacement})
 		if a.eng != nil {
-			a.eng.MarkAgentEdited(doc.AbsPath)
+			a.eng.MarkAgentEditedForSession(doc.AbsPath, sessionID)
 		}
 		a.scheduleLSPSync(doc)
 		a.inlineAI.open = false

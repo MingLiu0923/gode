@@ -34,19 +34,21 @@ type FileSnapshot struct {
 	diskBefore    *editor.Snapshot // saved version, distinct from a dirty buffer
 	savedHash     *[sha256.Size]byte
 	priorReview   *FileSnapshot
+	priorSessions []string
 }
 
 // TurnCheckpoint groups all pre-edit file snapshots taken during one AI turn,
 // enabling Cursor-style "Restore Checkpoint" without clobbering user edits.
 type TurnCheckpoint struct {
-	ID        string                   `json:"id"`
-	SessionID string                   `json:"session_id,omitempty"`
-	Label     string                   `json:"label,omitempty"`
-	CreatedAt time.Time                `json:"created_at"`
-	Files     map[string]*FileSnapshot `json:"files"` // clean absPath -> first pre-edit snapshot
-	running   bool
-	task      bool
-	claims    map[string]struct{} // canonical paths, protected by Engine.mu
+	ID           string                   `json:"id"`
+	SessionID    string                   `json:"session_id,omitempty"`
+	Label        string                   `json:"label,omitempty"`
+	CreatedAt    time.Time                `json:"created_at"`
+	Files        map[string]*FileSnapshot `json:"files"` // clean absPath -> first pre-edit snapshot
+	running      bool
+	reviewSource string // opaque MCP client ID valid only for this running turn
+	task         bool
+	claims       map[string]struct{} // canonical paths, protected by Engine.mu
 }
 
 // AgentHunk represents one contiguous changed block between the pre-AI snapshot
@@ -63,12 +65,14 @@ type AgentHunk struct {
 
 // AgentFileReview summarizes one AI-edited file for the Review Tray and Editor Hunk UI.
 type AgentFileReview struct {
-	AbsPath string      `json:"abs_path"`
-	RelPath string      `json:"rel_path"`
-	Added   int         `json:"added"`
-	Deleted int         `json:"deleted"`
-	Created bool        `json:"created,omitempty"`
-	Hunks   []AgentHunk `json:"hunks,omitempty"`
+	SessionIDs []string `json:"session_ids,omitempty"`
+	state      *agentReview
+	AbsPath    string      `json:"abs_path"`
+	RelPath    string      `json:"rel_path"`
+	Added      int         `json:"added"`
+	Deleted    int         `json:"deleted"`
+	Created    bool        `json:"created,omitempty"`
+	Hunks      []AgentHunk `json:"hunks,omitempty"`
 }
 
 // BeginCheckpointTurn starts a new Pre-Turn Checkpoint scope so every subsequent
@@ -128,6 +132,7 @@ func (e *Engine) EndCheckpointTurn(turnID string) {
 	for _, cp := range e.checkpoints {
 		if cp.ID == turnID {
 			cp.running = false
+			cp.reviewSource = ""
 			cp.claims = nil
 			hadFiles = len(cp.Files) > 0
 			break
@@ -172,15 +177,12 @@ func (e *Engine) reserveCheckpointPaths(ctx context.Context, paths ...string) (*
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	id, explicit := ctx.Value(checkpointTurnKey{}).(string)
-	if !explicit {
-		e.mu.RLock()
-		id = e.activeTurnID
-		idle := id == "" && len(e.restoring) == 0 && !slices.ContainsFunc(e.checkpoints, func(cp *TurnCheckpoint) bool { return cp.running })
-		e.mu.RUnlock()
-		if idle {
-			return nil, nil
-		}
+	e.mu.RLock()
+	id := e.reviewTurnIDLocked(ctx)
+	idle := id == "" && len(e.restoring) == 0 && !slices.ContainsFunc(e.checkpoints, func(cp *TurnCheckpoint) bool { return cp.running })
+	e.mu.RUnlock()
+	if idle {
+		return nil, nil
 	}
 	keys := make([]string, len(paths))
 	for i, path := range paths {
@@ -362,8 +364,9 @@ func (e *Engine) captureSnapshot(activeCP *TurnCheckpoint, clean string) {
 	}
 	if activeCP != nil && activeCP.Files[clean] == nil {
 		tCopy := snap
-		if hasBaseline && e.aiEdited[clean] {
+		if prev := e.aiEdited[clean]; hasBaseline && prev != nil {
 			tCopy.priorReview = e.aiBaselines[clean]
+			tCopy.priorSessions = prev.sessions
 		}
 		activeCP.Files[clean] = &tCopy
 	}
@@ -454,26 +457,34 @@ func (e *Engine) restoreFileSnapshot(snap *FileSnapshot) error {
 		}
 		e.syncDocToLSP(doc)
 	}
-	e.mu.RLock()
-	keepReview := snap.priorReview != nil && e.aiBaselines[clean] == snap.priorReview && e.aiEdited[clean]
-	e.mu.RUnlock()
-	if !keepReview {
-		e.clearAgentFileState(clean)
+	e.mu.Lock()
+	if snap.priorReview != nil && e.aiBaselines[clean] == snap.priorReview && e.aiEdited[clean] != nil {
+		if len(snap.priorSessions) > 0 {
+			e.aiEdited[clean] = &agentReview{sessions: snap.priorSessions}
+		}
+	} else {
+		e.clearAgentFileStateLocked(clean)
 	}
+	e.mu.Unlock()
+	e.scheduleCheckpointSave()
 	return nil
 }
 
 func (e *Engine) clearAgentFileState(cleanAbs string) {
 	e.mu.Lock()
-	changed := e.aiEdited[cleanAbs] || e.aiBaselines[cleanAbs] != nil
+	changed := e.aiEdited[cleanAbs] != nil || e.aiBaselines[cleanAbs] != nil
+	e.clearAgentFileStateLocked(cleanAbs)
+	e.mu.Unlock()
+	if changed {
+		e.scheduleCheckpointSave()
+	}
+}
+
+func (e *Engine) clearAgentFileStateLocked(cleanAbs string) {
 	delete(e.aiEdited, cleanAbs)
 	delete(e.aiBaselines, cleanAbs)
 	if doc := e.docs[cleanAbs]; doc != nil {
 		doc.agentDiff = nil
-	}
-	e.mu.Unlock()
-	if changed {
-		e.scheduleCheckpointSave()
 	}
 }
 
@@ -498,7 +509,7 @@ func (e *Engine) ReconcileAgentEditsOnDisk(paths ...string) bool {
 	var cands []candidate
 	for _, p := range paths {
 		clean := filepath.Clean(p)
-		if seen[clean] || !e.aiEdited[clean] {
+		if seen[clean] || e.aiEdited[clean] == nil {
 			continue
 		}
 		seen[clean] = true
@@ -697,7 +708,7 @@ type agentDiff struct {
 func (e *Engine) agentFileDiff(absPath string, allowDisk bool) *agentDiff {
 	clean := filepath.Clean(absPath)
 	e.mu.RLock()
-	if !e.aiEdited[clean] {
+	if e.aiEdited[clean] == nil {
 		e.mu.RUnlock()
 		return nil
 	}
@@ -751,7 +762,7 @@ func (e *Engine) agentFileDiff(absPath string, allowDisk bool) *agentDiff {
 	// Do the expensive work outside the engine lock. A competing refresh,
 	// close or acceptance must not be overwritten by this result.
 	e.mu.Lock()
-	if e.docs[clean] == doc && e.aiEdited[clean] && e.aiBaselines[clean] == snap && doc.agentDiff == cached {
+	if e.docs[clean] == doc && e.aiEdited[clean] != nil && e.aiBaselines[clean] == snap && doc.agentDiff == cached {
 		doc.agentDiff = d
 	}
 	e.mu.Unlock()
@@ -773,40 +784,14 @@ func (e *Engine) AgentFileHunks(absPath string) []AgentHunk {
 	return hunks
 }
 
-// AgentEditedReviews returns rich review summaries (with +N/-M line counts and hunks)
-// for every file currently awaiting AI review.
-func (e *Engine) AgentEditedReviews() []AgentFileReview {
-	files := e.AgentEditedFiles()
-	out := make([]AgentFileReview, 0, len(files))
-	for _, abs := range files {
-		clean := filepath.Clean(abs)
-		e.mu.RLock()
-		snap := e.aiBaselines[clean]
-		e.mu.RUnlock()
-		hunks := e.AgentFileHunks(clean)
-		added, deleted := 0, 0
-		for _, h := range hunks {
-			added += h.NewCount
-			deleted += h.OldCount
-		}
-		created := snap != nil && !snap.ExistedOnDisk && !snap.HadOpenBuffer
-		out = append(out, AgentFileReview{
-			AbsPath: clean,
-			RelPath: e.VirtualRelPath(clean),
-			Added:   added,
-			Deleted: deleted,
-			Created: created,
-			Hunks:   hunks,
-		})
-	}
-	return out
-}
-
 // AcceptAgentHunk accepts a single hunk (0-based index) by advancing the file's
 // pre-AI review baseline to include that hunk while keeping remaining hunks pending.
 // When the last remaining hunk is accepted, the file's AI review badge clears.
 func (e *Engine) AcceptAgentHunk(absPath string, hunkIndex int) error {
 	clean := filepath.Clean(absPath)
+	if e.IsSharedReview(clean) {
+		return ErrReviewChanged
+	}
 	hunks := e.AgentFileHunks(clean)
 	if hunkIndex < 0 || hunkIndex >= len(hunks) {
 		return fmt.Errorf("hunk index %d out of range (have %d)", hunkIndex, len(hunks))
@@ -854,6 +839,9 @@ func (e *Engine) AcceptAgentHunk(absPath string, hunkIndex int) error {
 // to its pre-AI OldLines while preserving all other hunks and user edits.
 func (e *Engine) RejectAgentHunk(absPath string, hunkIndex int) error {
 	clean := filepath.Clean(absPath)
+	if e.IsSharedReview(clean) {
+		return ErrReviewChanged
+	}
 	hunks := e.AgentFileHunks(clean)
 	if hunkIndex < 0 || hunkIndex >= len(hunks) {
 		return fmt.Errorf("hunk index %d out of range (have %d)", hunkIndex, len(hunks))

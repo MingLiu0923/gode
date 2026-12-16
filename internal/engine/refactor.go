@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -258,7 +259,11 @@ func (e *Engine) ApplyWorkspaceEdit(ctx context.Context, wsEdit *lsp.WorkspaceEd
 		e.mu.RUnlock()
 
 		if isOpen {
+			before := doc.Buffer.Version()
 			applyLSPEditsToBuffer(doc.Buffer, edits)
+			if cp != nil && doc.Buffer.Version() != before {
+				e.markTurnEdit(absPath, cp)
+			}
 			e.syncDocToLSP(doc)
 			touched = append(touched, doc.RelPath)
 			continue
@@ -276,6 +281,9 @@ func (e *Engine) ApplyWorkspaceEdit(ctx context.Context, wsEdit *lsp.WorkspaceEd
 			return touched, fmt.Errorf("write %s: %w", absPath, err)
 		}
 		e.recordCheckpointSave(cp, absPath, updated)
+		if cp != nil && !bytes.Equal(data, updated) {
+			e.markTurnEdit(absPath, cp)
+		}
 		touched = append(touched, e.VirtualRelPath(absPath))
 		if client := e.getLSPForPath(absPath); client != nil {
 			_ = client.DidChangeWatchedFiles([]lsp.FileEvent{{
