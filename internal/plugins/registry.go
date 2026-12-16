@@ -11,12 +11,14 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"gode/internal/config"
 	"gode/internal/secrets"
+	"gode/pkg/godeplugin"
 )
 
 const (
@@ -49,12 +51,13 @@ type RegistryPlugin struct {
 
 // RegistryVersion describes one downloadable release of a plugin.
 type RegistryVersion struct {
-	Version         string                      `json:"version"`
-	MinGodeVersion  string                      `json:"minGodeVersion,omitempty"`
-	ProtocolVersion int                         `json:"protocolVersion,omitempty"`
-	Changelog       string                      `json:"changelog,omitempty"`
-	Permissions     []string                    `json:"permissions,omitempty"`
-	Artifacts       map[string]RegistryArtifact `json:"artifacts"`
+	CapabilityProfile *godeplugin.CapabilityProfile `json:"capabilityProfile,omitempty"`
+	Version           string                        `json:"version"`
+	MinGodeVersion    string                        `json:"minGodeVersion,omitempty"`
+	ProtocolVersion   int                           `json:"protocolVersion,omitempty"`
+	Changelog         string                        `json:"changelog,omitempty"`
+	Permissions       []string                      `json:"permissions,omitempty"`
+	Artifacts         map[string]RegistryArtifact   `json:"artifacts"`
 }
 
 // RegistryArtifact points to one platform-specific compressed plugin archive + SHA-256 digest.
@@ -216,6 +219,14 @@ func (v RegistryVersion) ArtifactForPlatform(goos, goarch string) (RegistryArtif
 	return RegistryArtifact{}, false
 }
 
+func isExtensionPermission(perm string) bool {
+	switch strings.TrimSpace(perm) {
+	case godeplugin.PermissionDocumentRead, godeplugin.PermissionDocumentWrite, godeplugin.PermissionWebView, godeplugin.PermissionStorage:
+		return true
+	}
+	return false
+}
+
 // PermissionDiff returns permissions present in requested that are not yet in granted.
 func PermissionDiff(granted, requested []string) []string {
 	have := make(map[string]bool, len(granted))
@@ -373,7 +384,12 @@ func (c *RegistryClient) FetchAll(ctx context.Context, registries []config.Plugi
 					if CompareSemver(latest.Version, rec.Version) > 0 {
 						entry.UpdateAvailable = true
 					}
-					entry.NewPermissions = PermissionDiff(rec.GrantedPermissions, latest.Permissions)
+					granted := rec.GrantedPermissions
+					if !rec.ExtensionsApproved {
+						// Legacy direct installs copied declarations without confirming them.
+						granted = slices.DeleteFunc(slices.Clone(granted), isExtensionPermission)
+					}
+					entry.NewPermissions = PermissionDiff(granted, latest.Permissions)
 				}
 			} else if ver, ok := localVerMap[p.ID]; ok {
 				entry.Installed = true

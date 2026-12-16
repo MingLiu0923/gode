@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo/ui"
+
 	"gode/internal/theme"
 )
 
@@ -91,7 +92,7 @@ func (a *App) centerResults() []pluginTool {
 	if id, ok := strings.CutPrefix(n.page, "plugin:"); ok {
 		var items []pluginTool
 		for _, t := range cat.tools {
-			if t.ref.PluginID == id && (t.ref.ViewID != "" || t.ref.CommandID != "") {
+			if t.ref.PluginID == id && (t.ref.ViewID != "" || t.ref.CommandID != "" || t.ref.PanelID != "") {
 				items = append(items, t)
 			}
 		}
@@ -146,7 +147,19 @@ func (a *App) pluginCenter(c *ui.Context, p theme.Palette) {
 			a.centerHome(c, p, cat)
 		} else {
 			rows := a.centerResults()
-			if len(rows) == 0 {
+			if id, detail := strings.CutPrefix(n.page, "plugin:"); detail && strings.TrimSpace(n.query) == "" && len(cat.editorOnly[id]) != 0 {
+				ui.Scroll(c.Key("center-editors:" + id)).FillWidth().Grow(1).MinHeight(0).Clip().Children(func() {
+					ui.Column(c).FillWidth().Padding(8, 12).Gap(10).Children(func() {
+						ui.Text(c, a.tr("在文件树中右键点击文件，选择「打开方式」，再选择下方的编辑器。", "Right-click a file in the tree, choose Open With, then select an editor listed below.")).Wrap().FillWidth().FontSize(12).TextColor(p.TextMuted)
+						for _, editor := range cat.editorOnly[id] {
+							ui.Column(c.Key(editor.ID)).FillWidth().Gap(4).Padding(10).Radius(theme.RadiusCard).Background(p.GroupBg).Children(func() {
+								ui.Text(c, editor.Title).FillWidth().Wrap().Bold().FontSize(12).TextColor(p.Text)
+								ui.Text(c, strings.Join(editor.Extensions, ", ")).FillWidth().Wrap().FontSize(11.5).TextColor(p.TextMuted)
+							})
+						}
+					})
+				})
+			} else if len(rows) == 0 {
 				ui.Column(c).Grow(1).FillWidth().Padding(15, 12).Children(func() {
 					ui.Text(c, a.tr("没有匹配的插件或功能", "No matching plugins or tools")).FontSize(12).TextColor(p.TextMuted).Wrap()
 				})
@@ -287,13 +300,15 @@ func (a *App) toolPinButton(c *ui.Context, p theme.Palette, t pluginTool) {
 
 func (a *App) centerToolRow(c *ui.Context, p theme.Palette, t pluginTool, selected, manage bool) {
 	ref := t.ref
-	detail := ref.ViewID == "" && ref.CommandID == ""
+	detail := ref.ViewID == "" && ref.CommandID == "" && ref.PanelID == ""
 	height := float32(34)
 	caption := ""
 	if strings.TrimSpace(a.navigation.query) != "" || t.ref.CommandID != "" || t.ref.TabID != "" {
 		kind := a.tr("插件", "Plugin")
 		if t.ref.CommandID != "" {
 			kind = a.tr("命令", "Command")
+		} else if t.ref.PanelID != "" {
+			kind = a.tr("面板", "Panel")
 		} else if t.ref.TabID != "" {
 			kind = a.tr("标签", "Tab")
 		}

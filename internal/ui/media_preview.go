@@ -1167,7 +1167,7 @@ func (a *App) ensureMarkdownOptions(services ui.Services, p theme.Palette, baseD
 
 func (a *App) toggleMarkdownTaskLine(absPath string, line1Based int, checked bool) {
 	tab, ok := a.tabs[absPath]
-	if !ok || tab == nil || tab.doc == nil || line1Based < 1 {
+	if !ok || tab == nil || tab.doc == nil || line1Based < 1 || a.warnExternalReadOnly(tab.doc) {
 		return
 	}
 	lineIdx := line1Based - 1

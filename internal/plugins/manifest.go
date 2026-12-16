@@ -4,7 +4,6 @@
 package plugins
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -30,7 +29,7 @@ func LoadManifest(dir string) (godeplugin.Manifest, error) {
 		return godeplugin.Manifest{}, fmt.Errorf("read %s: %w", path, err)
 	}
 	var m godeplugin.Manifest
-	if err := json.Unmarshal(data, &m); err != nil {
+	if err := decodeManifest(data, &m); err != nil {
 		return godeplugin.Manifest{}, fmt.Errorf("parse %s: %w", path, err)
 	}
 	if err := ValidateManifest(m); err != nil {
@@ -51,7 +50,7 @@ func ValidateManifest(m godeplugin.Manifest) error {
 		return errors.New("version is required")
 	}
 	if m.Engines.Protocol != 0 && m.Engines.Protocol != godeplugin.ProtocolVersion {
-		return fmt.Errorf("unsupported protocol version %d (host supports %d)", m.Engines.Protocol, godeplugin.ProtocolVersion)
+		return fmt.Errorf("engines.protocol: unsupported protocol version %d (host supports %d)", m.Engines.Protocol, godeplugin.ProtocolVersion)
 	}
 	switch strings.TrimSpace(m.Runtime.Kind) {
 	case "stdio-rpc":
@@ -62,6 +61,9 @@ func ValidateManifest(m godeplugin.Manifest) error {
 		// Zero-process bundle.
 	default:
 		return fmt.Errorf("unsupported runtime.kind %q", m.Runtime.Kind)
+	}
+	if m.Contributes.HasExtensions() {
+		return validateExtensions(m)
 	}
 	return nil
 }
@@ -99,6 +101,12 @@ func ResolveEntry(m godeplugin.Manifest, pluginDir, goos, goarch string) (string
 		return "", err
 	}
 	joined := filepath.Clean(filepath.Join(absDir, rel))
+	if m.Contributes.HasExtensions() {
+		if err := checkExtensionFile(absDir, "", rel); err != nil {
+			return "", fmt.Errorf("plugin %s runtime.entry %q: %w", m.ID, rel, err)
+		}
+		return joined, nil
+	}
 	if joined != absDir && !strings.HasPrefix(joined, absDir+string(filepath.Separator)) {
 		return "", fmt.Errorf("plugin %s entry escapes plugin dir: %q", m.ID, rel)
 	}

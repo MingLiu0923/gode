@@ -15,7 +15,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -34,17 +36,32 @@ const (
 
 // InstalledRecord persists metadata and granted permissions for one installed plugin.
 type InstalledRecord struct {
+	WebDigest          string   `json:"webDigest,omitempty"`
 	ID                 string   `json:"id"`
 	Version            string   `json:"version"`
 	RegistryID         string   `json:"registryId,omitempty"`
 	SHA256             string   `json:"sha256,omitempty"`
 	GrantedPermissions []string `json:"grantedPermissions,omitempty"`
+	ExtensionsApproved bool     `json:"extensionsApproved,omitempty"`
 	InstalledAt        string   `json:"installedAt"`
 }
 
 // InstalledManifest is stored at ~/.config/gode/plugins/installed.json.
 type InstalledManifest struct {
 	Plugins []InstalledRecord `json:"plugins"`
+}
+
+// ExtensionApprovalRequired describes a verified direct archive. No plugin
+// was replaced. A retry must pin SHA256 to the archive the user reviewed.
+type ExtensionApprovalRequired struct {
+	PluginID    string
+	Version     string
+	SHA256      string
+	Permissions []string
+}
+
+func (e *ExtensionApprovalRequired) Error() string {
+	return fmt.Sprintf("安装扩展插件 %s v%s 前必须明确确认所需权限", e.PluginID, e.Version)
 }
 
 // InstallProgress reports live download/verification/extraction status to UI.
@@ -55,6 +72,10 @@ type InstallProgress struct {
 	Total    int64
 	Message  string
 }
+
+// InstallGuard is called after verification, before acquiring the directory
+// transaction. No installation lock is held while the UI checks live input.
+type InstallGuard func(context.Context, string) error
 
 // Installer safely downloads, SHA-256 verifies, extracts, atomically swaps,
 // and rolls back plugins inside UserPluginsDir.
@@ -86,37 +107,45 @@ func NewInstaller(baseDir string, mgr *Manager) *Installer {
 	}
 }
 
-func loadGrantedPermissionsMap(baseDir string) map[string][]string {
-	out := make(map[string][]string)
+func loadInstalledManifest(baseDir string) InstalledManifest {
+	im, _ := readInstalledManifest(baseDir)
+	return im
+}
+
+// A writer must not replace corrupt or temporarily inaccessible metadata
+// with a new manifest containing just the package being installed.
+func readInstalledManifest(baseDir string) (InstalledManifest, error) {
 	if baseDir == "" {
-		return out
+		return InstalledManifest{}, nil
 	}
 	data, err := os.ReadFile(filepath.Join(baseDir, installedFilename))
+	if errors.Is(err, os.ErrNotExist) {
+		return InstalledManifest{}, nil
+	}
 	if err != nil {
-		return out
+		return InstalledManifest{}, err
 	}
 	var m InstalledManifest
-	if json.Unmarshal(data, &m) != nil {
-		return out
+	if err := json.Unmarshal(data, &m); err != nil {
+		return InstalledManifest{}, fmt.Errorf("invalid installed.json: %w", err)
 	}
-	for _, r := range m.Plugins {
-		out[r.ID] = append([]string(nil), r.GrantedPermissions...)
+	return m, nil
+}
+
+func loadInstalledRecords(baseDir string) map[string]InstalledRecord {
+	out := make(map[string]InstalledRecord)
+	for _, r := range loadInstalledManifest(baseDir).Plugins {
+		out[r.ID] = r
 	}
 	return out
 }
 
 // LoadInstalled reads ~/.config/gode/plugins/installed.json (returning empty manifest if absent).
 func (ins *Installer) LoadInstalled() InstalledManifest {
-	if ins == nil || ins.baseDir == "" {
+	if ins == nil {
 		return InstalledManifest{}
 	}
-	data, err := os.ReadFile(filepath.Join(ins.baseDir, installedFilename))
-	if err != nil {
-		return InstalledManifest{}
-	}
-	var m InstalledManifest
-	_ = json.Unmarshal(data, &m)
-	return m
+	return loadInstalledManifest(ins.baseDir)
 }
 
 func (ins *Installer) saveInstalled(m InstalledManifest) error {
@@ -125,6 +154,40 @@ func (ins *Installer) saveInstalled(m InstalledManifest) error {
 		return err
 	}
 	return atomicWriteFile(filepath.Join(ins.baseDir, installedFilename), b, 0o644)
+}
+
+// RequiredPermissions recomputes the approval delta at action time rather
+// than trusting a stale registry listing from a previous scan or window.
+func (ins *Installer) RequiredPermissions(id string, requested []string) []string {
+	added, _ := ins.PermissionReview(id, requested)
+	return added
+}
+
+// PermissionReview reads the same installation record for the upgrade
+// label and delta, including a previous v1 install without v2 approval.
+func (ins *Installer) PermissionReview(id string, requested []string) ([]string, bool) {
+	rec, installed := loadInstalledRecords(ins.baseDir)[id]
+	have := rec.GrantedPermissions
+	if !rec.ExtensionsApproved {
+		have = slices.DeleteFunc(slices.Clone(have), isExtensionPermission)
+	}
+	return PermissionDiff(have, requested), installed
+}
+
+func (m *Manager) Compatibility(ver RegistryVersion) string {
+	if ver.ProtocolVersion != 0 && ver.ProtocolVersion != godeplugin.ProtocolVersion {
+		return "unsupported"
+	}
+	if m.cfgProvider != nil && !VersionSatisfies(m.cfgProvider.GodeVersion(), ver.MinGodeVersion) {
+		return "unsupported"
+	}
+	if _, ok := ver.ArtifactForPlatform("", ""); !ok {
+		return "unsupported"
+	}
+	if ver.CapabilityProfile == nil {
+		return "unspecified"
+	}
+	return ver.CapabilityProfile.Compatibility(m.hostCapabilities)
 }
 
 // InstallFromRegistry downloads, SHA-256 verifies, safely extracts, and hot-activates
@@ -136,6 +199,7 @@ func (ins *Installer) InstallFromRegistry(
 	grantedPerms []string,
 	currentGodeVersion string,
 	onProgress func(InstallProgress),
+	guards ...InstallGuard,
 ) (InstalledRecord, error) {
 	if ver.ProtocolVersion != 0 && ver.ProtocolVersion != godeplugin.ProtocolVersion {
 		return InstalledRecord{}, fmt.Errorf("插件协议版本 v%d 不兼容当前 Gode（仅支持 v%d）", ver.ProtocolVersion, godeplugin.ProtocolVersion)
@@ -150,49 +214,96 @@ func (ins *Installer) InstallFromRegistry(
 	if strings.TrimSpace(art.SHA256) == "" {
 		return InstalledRecord{}, fmt.Errorf("插件 %s %s 缺少 SHA-256 校验摘要，已拒绝安装", entry.Plugin.ID, ver.Version)
 	}
+	if ins.mgr != nil && ver.CapabilityProfile != nil && ver.CapabilityProfile.Compatibility(ins.mgr.hostCapabilities) == "unsupported" {
+		return InstalledRecord{}, ErrDevelopmentCompatibility
+	}
 	return ins.installArchive(ctx, installRequest{
-		ExpectedID:      entry.Plugin.ID,
-		ExpectedVersion: ver.Version,
-		RegistryID:      entry.RegistryID,
-		RegistryURL:     entry.RegistryURL,
-		EnforceGranted:  true,
-		ArchiveURL:      art.URL,
-		ExpectedSHA256:  art.SHA256,
-		TokenRef:        entry.RegistryTokenRef,
-		GrantedPerms:    grantedPerms,
-		OnProgress:      onProgress,
+		Guards:            guards,
+		CapabilityProfile: ver.CapabilityProfile,
+		ExpectedID:        entry.Plugin.ID,
+		ExpectedVersion:   ver.Version,
+		RegistryID:        entry.RegistryID,
+		RegistryURL:       entry.RegistryURL,
+		FromRegistry:      true,
+		RegistryPerms:     slices.Clone(ver.Permissions),
+		GodeVersion:       currentGodeVersion,
+		ArchiveURL:        art.URL,
+		ExpectedSHA256:    art.SHA256,
+		TokenRef:          entry.RegistryTokenRef,
+		GrantedPerms:      slices.Clone(grantedPerms),
+		OnProgress:        onProgress,
 	})
 }
 
 // InstallFromURL installs a plugin directly from an archive URL (with optional expectedSHA256).
+// Extensions require explicit grants. Pass a non-nil empty slice to approve
+// an extension that requests no permissions.
 func (ins *Installer) InstallFromURL(
 	ctx context.Context,
 	archiveURL, expectedSHA256, tokenRef string,
 	grantedPerms []string,
 	onProgress func(InstallProgress),
+	guards ...InstallGuard,
 ) (InstalledRecord, error) {
+	var godeVersion string
+	if ins.mgr != nil && ins.mgr.cfgProvider != nil {
+		godeVersion = ins.mgr.cfgProvider.GodeVersion()
+	}
 	return ins.installArchive(ctx, installRequest{
+		Guards:         guards,
+		GodeVersion:    godeVersion,
 		RegistryID:     "direct-url",
 		RegistryURL:    archiveURL,
 		ArchiveURL:     archiveURL,
 		ExpectedSHA256: expectedSHA256,
 		TokenRef:       tokenRef,
-		GrantedPerms:   grantedPerms,
+		GrantedPerms:   slices.Clone(grantedPerms),
 		OnProgress:     onProgress,
 	})
 }
 
 type installRequest struct {
-	ExpectedID      string
-	ExpectedVersion string
-	RegistryID      string
-	RegistryURL     string
-	EnforceGranted  bool
-	ArchiveURL      string
-	ExpectedSHA256  string
-	TokenRef        string
-	GrantedPerms    []string
-	OnProgress      func(InstallProgress)
+	Guards            []InstallGuard
+	CapabilityProfile *godeplugin.CapabilityProfile
+	ExpectedID        string
+	ExpectedVersion   string
+	RegistryID        string
+	RegistryURL       string
+	FromRegistry      bool
+	RegistryPerms     []string
+	GodeVersion       string
+	ArchiveURL        string
+	ExpectedSHA256    string
+	TokenRef          string
+	GrantedPerms      []string
+	OnProgress        func(InstallProgress)
+}
+
+func (req installRequest) approvedPermissions(mf godeplugin.Manifest, digest string) ([]string, error) {
+	if mf.Contributes.HasExtensions() {
+		if !req.FromRegistry && req.GrantedPerms == nil {
+			return nil, &ExtensionApprovalRequired{
+				PluginID: mf.ID, Version: mf.Version, SHA256: digest,
+				Permissions: slices.Clone(mf.Permissions),
+			}
+		}
+		for _, perm := range mf.Permissions {
+			if req.FromRegistry && !slices.Contains(req.RegistryPerms, perm) {
+				return nil, fmt.Errorf("插件包声明了市场未列出的权限 (%s)，已拒绝安装", perm)
+			}
+			if !slices.Contains(req.GrantedPerms, perm) {
+				return nil, fmt.Errorf("插件包声明了未经授权的权限 (%s)，已拒绝安装", perm)
+			}
+		}
+		// Every declaration was approved. Do not persist additional grants.
+		return slices.Clone(mf.Permissions), nil
+	}
+	if req.FromRegistry || req.GrantedPerms != nil {
+		if extra := PermissionDiff(req.GrantedPerms, mf.Permissions); len(extra) > 0 {
+			return nil, fmt.Errorf("插件包声明了未经授权的额外权限 (%s)，已拒绝安装", strings.Join(extra, ", "))
+		}
+	}
+	return slices.Clone(mf.Permissions), nil
 }
 
 func (ins *Installer) installArchive(ctx context.Context, req installRequest) (InstalledRecord, error) {
@@ -203,6 +314,12 @@ func (ins *Installer) installArchive(ctx context.Context, req installRequest) (I
 		return InstalledRecord{}, errors.New("plugin install directory is not configured")
 	}
 	if err := os.MkdirAll(ins.baseDir, 0o755); err != nil {
+		return InstalledRecord{}, err
+	}
+	// The approved delta belongs to one installed version. Pin it before
+	// the download, even for a direct archive whose ID is not known yet.
+	initial, err := readInstalledManifest(ins.baseDir)
+	if err != nil {
 		return InstalledRecord{}, err
 	}
 
@@ -253,16 +370,14 @@ func (ins *Installer) installArchive(ctx context.Context, req installRequest) (I
 	if err != nil {
 		return InstalledRecord{}, err
 	}
+	if req.FromRegistry && mf.Contributes.HasExtensions() && (req.ExpectedID == "" || req.ExpectedVersion == "") {
+		return InstalledRecord{}, errors.New("插件市场未声明扩展插件的 ID 或版本")
+	}
 	if req.ExpectedID != "" && mf.ID != req.ExpectedID {
 		return InstalledRecord{}, fmt.Errorf("插件清单 ID (%s) 与市场声明 (%s) 不一致", mf.ID, req.ExpectedID)
 	}
 	if req.ExpectedVersion != "" && mf.Version != req.ExpectedVersion {
 		return InstalledRecord{}, fmt.Errorf("插件清单版本 (%s) 与市场声明 (%s) 不一致", mf.Version, req.ExpectedVersion)
-	}
-	if req.EnforceGranted {
-		if extra := PermissionDiff(req.GrantedPerms, mf.Permissions); len(extra) > 0 {
-			return InstalledRecord{}, fmt.Errorf("插件包声明了未经授权的额外权限 (%s)，已拒绝安装", strings.Join(extra, ", "))
-		}
 	}
 	if mf.Runtime.Kind == "stdio-rpc" {
 		entryPath, err := ResolveEntry(mf, pluginRoot, runtime.GOOS, runtime.GOARCH)
@@ -273,6 +388,31 @@ func (ins *Installer) installArchive(ctx context.Context, req installRequest) (I
 			_ = os.Chmod(entryPath, 0o755)
 		}
 	}
+	webDigest, err := extensionPackageDigest(mf, pluginRoot, req.GodeVersion)
+	if err != nil {
+		return InstalledRecord{}, err
+	}
+	profile := mf.CapabilityProfile()
+	if req.CapabilityProfile != nil && !reflect.DeepEqual(profile, req.CapabilityProfile) {
+		return InstalledRecord{}, errors.New("插件能力摘要与安装包不符")
+	}
+	if ins.mgr != nil && len(ins.mgr.hostCapabilities) > 0 && profile.Compatibility(ins.mgr.hostCapabilities) == "unsupported" {
+		return InstalledRecord{}, ErrDevelopmentCompatibility
+	}
+	if !req.FromRegistry && !mf.Contributes.HasExtensions() {
+		if old, ok := loadInstalledRecords(ins.baseDir)[mf.ID]; ok {
+			if len(PermissionDiff(old.GrantedPermissions, mf.Permissions)) > 0 && req.GrantedPerms == nil {
+				return InstalledRecord{}, &ExtensionApprovalRequired{PluginID: mf.ID, Version: mf.Version, SHA256: actualSHA, Permissions: slices.Clone(mf.Permissions)}
+			}
+			if req.GrantedPerms != nil && len(PermissionDiff(req.GrantedPerms, mf.Permissions)) > 0 {
+				return InstalledRecord{}, errors.New("更新包含未授权的权限")
+			}
+		}
+	}
+	perms, err := req.approvedPermissions(mf, actualSHA)
+	if err != nil {
+		return InstalledRecord{}, err
+	}
 
 	if ins.verifyHook != nil {
 		if err := ins.verifyHook(pluginRoot, mf); err != nil {
@@ -280,18 +420,48 @@ func (ins *Installer) installArchive(ctx context.Context, req installRequest) (I
 		}
 	}
 
-	// Detach and stop existing instance before replacing binaries so no concurrent caller restarts it mid-swap.
-	emit("activating", "正在安装并热激活插件...", 0, 0)
-	if ins.mgr != nil {
-		_ = ins.mgr.DetachForSwap(mf.ID)
+	expected := initial.record(mf.ID)
+	if !reflect.DeepEqual(expected, ins.LoadInstalled().record(mf.ID)) {
+		return InstalledRecord{}, ErrInstallationChanged
 	}
+	for _, guard := range req.Guards {
+		if guard != nil {
+			if err := guard(ctx, mf.ID); err != nil {
+				return InstalledRecord{}, err
+			}
+		}
+	}
+	emit("activating", "正在安装并热激活插件...", 0, 0)
+	rec := InstalledRecord{
+		WebDigest:          webDigest,
+		ID:                 mf.ID,
+		Version:            mf.Version,
+		RegistryID:         req.RegistryID,
+		SHA256:             actualSHA,
+		GrantedPermissions: perms,
+		ExtensionsApproved: mf.Contributes.HasExtensions(),
+		InstalledAt:        time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	if err := ins.replacePackage(ctx, pluginRoot, mf, req.GodeVersion, rec, expected); err != nil {
+		return InstalledRecord{}, err
+	}
+	emit("done", fmt.Sprintf("插件 %s v%s 已安装就绪", mf.Name, mf.Version), 0, 0)
+	return rec, nil
+}
+
+func (ins *Installer) replacePackage(ctx context.Context, pluginRoot string, mf godeplugin.Manifest, godeVersion string, rec, expected InstalledRecord) error {
+	im, release, err := ins.beginChange(ctx, mf.ID, &expected)
+	if err != nil {
+		return err
+	}
+	defer release()
 
 	targetDir := filepath.Join(ins.baseDir, mf.ID)
 	backupDir := filepath.Join(ins.baseDir, ".backup-"+mf.ID+"-"+randomHex(4))
 	hadBackup := false
 	if _, err := os.Stat(targetDir); err == nil {
 		if err := os.Rename(targetDir, backupDir); err != nil {
-			return InstalledRecord{}, fmt.Errorf("备份旧版本插件失败: %w", err)
+			return fmt.Errorf("备份旧版本插件失败: %w", err)
 		}
 		hadBackup = true
 	}
@@ -300,32 +470,29 @@ func (ins *Installer) installArchive(ctx context.Context, req installRequest) (I
 		if hadBackup {
 			_ = os.Rename(backupDir, targetDir)
 		}
-		return InstalledRecord{}, fmt.Errorf("安装插件目录失败: %w", err)
+		return fmt.Errorf("安装插件目录失败: %w", err)
 	}
 
-	// Post-swap validation: ensure manifest is readable at final path; roll back on error.
-	if _, err := LoadManifest(targetDir); err != nil {
+	// The approved declarations must still match at the final location.
+	installed, err := LoadManifest(targetDir)
+	if err == nil && (rec.ExtensionsApproved || installed.Contributes.HasExtensions()) && !reflect.DeepEqual(installed, mf) {
+		err = errors.New("安装期间插件清单发生变化")
+	}
+	if err == nil {
+		var hash string
+		hash, err = extensionPackageDigest(installed, targetDir, godeVersion)
+		if err == nil && hash != rec.WebDigest {
+			err = errors.New("安装期间页面资源发生变化")
+		}
+	}
+	if err != nil {
 		_ = os.RemoveAll(targetDir)
 		if hadBackup {
 			_ = os.Rename(backupDir, targetDir)
 		}
-		return InstalledRecord{}, fmt.Errorf("安装后校验失败，已自动回滚: %w", err)
+		return fmt.Errorf("安装后校验失败，已自动回滚: %w", err)
 	}
 
-	perms := append([]string(nil), req.GrantedPerms...)
-	if !req.EnforceGranted && len(perms) == 0 {
-		perms = append([]string(nil), mf.Permissions...)
-	}
-	rec := InstalledRecord{
-		ID:                 mf.ID,
-		Version:            mf.Version,
-		RegistryID:         req.RegistryID,
-		SHA256:             actualSHA,
-		GrantedPermissions: perms,
-		InstalledAt:        time.Now().UTC().Format(time.RFC3339),
-	}
-
-	im := ins.LoadInstalled()
 	updated := false
 	for i := range im.Plugins {
 		if im.Plugins[i].ID == rec.ID {
@@ -342,17 +509,13 @@ func (ins *Installer) installArchive(ctx context.Context, req installRequest) (I
 		if hadBackup {
 			_ = os.Rename(backupDir, targetDir)
 		}
-		return InstalledRecord{}, fmt.Errorf("写入已安装清单失败，已回滚: %w", err)
+		return fmt.Errorf("写入已安装清单失败，已回滚: %w", err)
 	}
 
 	if hadBackup {
 		_ = os.RemoveAll(backupDir)
 	}
-	if ins.mgr != nil {
-		ins.mgr.Reload()
-	}
-	emit("done", fmt.Sprintf("插件 %s v%s 已安装就绪", mf.Name, mf.Version), 0, 0)
-	return rec, nil
+	return nil
 }
 
 // Uninstall stops a running plugin, deletes its directory under UserPluginsDir,
@@ -365,14 +528,21 @@ func (ins *Installer) Uninstall(pluginID string) error {
 	if !pluginIDRe.MatchString(pluginID) {
 		return fmt.Errorf("invalid plugin ID %q", pluginID)
 	}
-	if ins.mgr != nil {
-		_ = ins.mgr.DetachForSwap(pluginID)
-	}
-	targetDir := filepath.Join(ins.baseDir, pluginID)
-	if err := os.RemoveAll(targetDir); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	im, release, err := ins.beginChange(ctx, pluginID, nil)
+	if err != nil {
 		return err
 	}
-	im := ins.LoadInstalled()
+	defer release()
+	targetDir := filepath.Join(ins.baseDir, pluginID)
+	backup := filepath.Join(ins.baseDir, ".uninstall-"+randomHex(8))
+	moved := false
+	if err := os.Rename(targetDir, backup); err == nil {
+		moved = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	kept := im.Plugins[:0]
 	for _, r := range im.Plugins {
 		if r.ID != pluginID {
@@ -381,10 +551,13 @@ func (ins *Installer) Uninstall(pluginID string) error {
 	}
 	im.Plugins = kept
 	if err := ins.saveInstalled(im); err != nil {
+		if moved {
+			return errors.Join(err, os.Rename(backup, targetDir))
+		}
 		return err
 	}
-	if ins.mgr != nil {
-		ins.mgr.Reload()
+	if moved {
+		return os.RemoveAll(backup)
 	}
 	return nil
 }

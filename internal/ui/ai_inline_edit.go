@@ -59,7 +59,11 @@ func (a *App) openInlineAIEdit(c *ui.Context) {
 		a.statusMsg = a.tr("请先打开一个代码文件", "Open a code file first")
 		return
 	}
-	if tab.doc.BinaryFile {
+	if tab.surface != nil || a.eng != nil && a.eng.EditorFileOwned(tab.doc.AbsPath) {
+		a.statusMsg = a.tr("请先切换到内置编辑器。", "Switch to the built-in editor first.")
+		return
+	}
+	if tab.doc.Meta().BinaryFile {
 		a.statusMsg = a.tr("二进制文件不支持 AI 内联编辑", "Inline AI Edit is not available for binary files")
 		return
 	}
@@ -490,7 +494,7 @@ func (a *App) scheduleAIFIM(tab *editorTab) {
 		return
 	}
 	inlineHere := a.inlineAI.open && a.inlineAI.absPath == tab.doc.AbsPath
-	if tab.doc.BinaryFile || tab.doc.LargeFile || tab.doc.ExternalReadOnly || inlineHere || tab.compOpen {
+	if tab.doc.Meta().BinaryFile || tab.doc.Meta().LargeFile || tab.doc.ExternalReadOnly || inlineHere || tab.compOpen {
 		return
 	}
 	if _, ok := a.fimPreset(); !ok {

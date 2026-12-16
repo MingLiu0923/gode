@@ -1013,26 +1013,8 @@ func (e *Engine) WorkspaceReplace(ctx context.Context, req SearchRequest, replac
 			continue
 		}
 
-		e.mu.RLock()
-		doc, isOpen := e.docs[abs]
-		e.mu.RUnlock()
-		if isOpen && doc != nil {
-			wasDirty := doc.Buffer.Modified()
-			doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: updated})
-			if !wasDirty {
-				_ = e.saveDocument(doc)
-			}
-			e.syncDocToLSP(doc)
-		} else {
-			if wErr := os.WriteFile(abs, []byte(updated), 0o644); wErr != nil {
-				return filesChanged, totalReplaced, wErr
-			}
-			if client := e.getLSPForPath(abs); client != nil {
-				_ = client.DidChangeWatchedFiles([]lsp.FileEvent{{
-					URI:  lsp.PathToURI(abs),
-					Type: lsp.FileChanged,
-				}})
-			}
+		if err := e.applySearchReplacement(abs, content, updated); err != nil {
+			return filesChanged, totalReplaced, err
 		}
 		filesChanged++
 		totalReplaced += len(matches)
@@ -1043,12 +1025,51 @@ func (e *Engine) WorkspaceReplace(ctx context.Context, req SearchRequest, replac
 	return filesChanged, totalReplaced, nil
 }
 
+func (e *Engine) applySearchReplacement(abs, original, updated string) error {
+	if err := e.CheckWorkspaceFileWrite(abs); err != nil {
+		return err
+	}
+	release, err := e.reserveSourceWrite(abs)
+	if err != nil {
+		return err
+	}
+	defer release()
+	// A plugin may have committed and closed between matching and reservation.
+	if e.readFileTextForSearch(abs) != original {
+		return ErrEditorFileConflict
+	}
+	e.mu.RLock()
+	doc := e.docs[abs]
+	e.mu.RUnlock()
+	if doc != nil {
+		wasDirty := doc.Buffer.Modified()
+		doc.Buffer.EditRemote(editor.Edit{Start: 0, End: doc.Buffer.Len(), Text: updated})
+		if !wasDirty {
+			if err := e.saveDocument(doc); err != nil {
+				return err
+			}
+		}
+		e.syncDocToLSP(doc)
+		return nil
+	}
+	if err := os.WriteFile(abs, []byte(updated), 0o644); err != nil {
+		return err
+	}
+	if client := e.getLSPForPath(abs); client != nil {
+		_ = client.DidChangeWatchedFiles([]lsp.FileEvent{{
+			URI:  lsp.PathToURI(abs),
+			Type: lsp.FileChanged,
+		}})
+	}
+	return nil
+}
+
 func (e *Engine) readFileTextForSearch(absPath string) string {
 	e.mu.RLock()
 	doc, ok := e.docs[absPath]
 	e.mu.RUnlock()
 	if ok && doc != nil && doc.Buffer != nil {
-		if doc.BinaryFile {
+		if doc.Meta().BinaryFile {
 			return ""
 		}
 		return doc.Buffer.String()

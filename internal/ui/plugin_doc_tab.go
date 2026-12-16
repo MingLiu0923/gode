@@ -21,6 +21,10 @@ func (a *App) pluginDocTabView(c *ui.Context, p theme.Palette, pt *pluginDocTab)
 	if pt == nil {
 		return
 	}
+	if pt.panel != "" {
+		a.surfacePanelView(c, p, pt.panel)
+		return
+	}
 
 	if pt.stale && !pt.Loading {
 		a.openPluginDocument(pt.URI, true)

@@ -924,6 +924,28 @@ func (a *App) removeFolderFromWorkspace(dir string) {
 		primaryAlias = roots[0].Name
 	}
 
+	// Compute the full set before detaching. The engine closes leases by
+	// their physical mount, which may differ from the visible tab path.
+	prefix := cleanDir + string(filepath.Separator)
+	var toClose []string
+	for path, t := range a.tabs {
+		affected := path == cleanDir || strings.HasPrefix(path, prefix)
+		if e := t.surface; e != nil {
+			if e.busy && e.file == nil {
+				a.statusMsg = a.tr("请等待文件编辑器完成打开。", "Wait for the file editor to open.")
+				return
+			}
+			affected = affected || e.file.UsesMount(cleanDir)
+			if affected && (t.modified() || e.busy) {
+				a.projectPickerOpen = false
+				a.requestCloseTab(path)
+				return
+			}
+		}
+		if affected {
+			toClose = append(toClose, path)
+		}
+	}
 	if file := a.eng.UnsavedFileInDirectory(cleanDir); file != "" {
 		a.projectPickerOpen = false
 		a.openFileTab(file)
@@ -938,16 +960,13 @@ func (a *App) removeFolderFromWorkspace(dir string) {
 	}
 
 	// Close any open primary/split tabs rooted under the removed directory.
-	prefix := cleanDir + string(filepath.Separator)
-	var toClose []string
-	for abs := range a.tabs {
-		if abs == cleanDir || strings.HasPrefix(abs, prefix) {
-			toClose = append(toClose, abs)
-		}
-	}
 	for _, abs := range toClose {
 		a.closeTab(abs)
-		delete(a.tabs, abs)
+		// A split-only document has no entry in openOrder. closeTab
+		// removes its split but leaves the cached tab in that case.
+		if tab := a.tabs[abs]; tab != nil && tab.surface == nil {
+			delete(a.tabs, abs)
+		}
 	}
 	if len(a.splitOpenOrder) > 0 {
 		kept := a.splitOpenOrder[:0]
@@ -992,6 +1011,7 @@ func (a *App) removeFolderFromWorkspace(dir string) {
 	}
 	a.clearTreeSelection()
 	delete(a.gitStatusByRoot, cleanDir)
+	a.syncPluginConfigSnapshot()
 	if a.emptyProjectRoot == cleanDir {
 		a.emptyProjectRoot = ""
 	}
@@ -1106,6 +1126,9 @@ func (a *App) switchWorkspace(dir string) {
 		return
 	}
 
+	if a.preventFileEditorExit() {
+		return
+	}
 	newEng, err := engine.New(dir, "gui")
 	if err != nil {
 		a.statusMsg = "切换项目失败: " + err.Error()
@@ -1119,6 +1142,8 @@ func (a *App) switchWorkspace(dir string) {
 		a.plugins.wfRun.Active = false
 	}
 	a.saveSession()
+	a.releaseFileEditors("")
+	a.cancelDevelopment()
 	oldEng := a.eng
 	oldMgr := a.ai.mgr
 	oldSchedules := a.detachWorkspaceSchedules()
@@ -1137,6 +1162,7 @@ func (a *App) switchWorkspace(dir string) {
 	restoreWorkspace := navigationSession != nil && len(navigationSession.ExtraRoots) > 0
 	if !restoreWorkspace {
 		a.restorePluginNavigation(navigationSession)
+		a.restoreEditorDefaults(navigationSession)
 	}
 	a.syncPluginConfigSnapshot()
 	newEng.SetGUIAttached(true)
@@ -1330,7 +1356,7 @@ func (a *App) switchWorkspace(dir string) {
 		if initial := pickInitialFile(a.files); len(a.openOrder) == 0 && initial != "" {
 			a.openFileTab(initial)
 		}
-		if activeTab := a.currentTab(); activeTab != nil && activeTab.doc != nil && !activeTab.doc.LargeFile && !activeTab.doc.BinaryFile {
+		if activeTab := a.currentTab(); activeTab != nil && activeTab.doc != nil && !activeTab.doc.Meta().LargeFile && !activeTab.doc.Meta().BinaryFile {
 			newEng.EnsureLSPForDoc(activeTab.doc)
 		}
 	} else {
@@ -1352,7 +1378,7 @@ func (a *App) switchWorkspace(dir string) {
 				if len(a.openOrder) == 0 {
 					if initial := pickInitialFile(a.files); initial != "" {
 						a.openFileTab(initial)
-						if activeTab := a.currentTab(); activeTab != nil && activeTab.doc != nil && !activeTab.doc.LargeFile && !activeTab.doc.BinaryFile {
+						if activeTab := a.currentTab(); activeTab != nil && activeTab.doc != nil && !activeTab.doc.Meta().LargeFile && !activeTab.doc.Meta().BinaryFile {
 							newEng.EnsureLSPForDoc(activeTab.doc)
 						}
 					}

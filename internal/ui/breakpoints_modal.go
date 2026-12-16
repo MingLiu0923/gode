@@ -508,7 +508,7 @@ var bpPreviewCache bpPreviewCacheEntry
 
 func (a *App) breakpointPreviewLines(bp engine.Breakpoint, ctxRadius int) (lines []string, startLine1 int) {
 	var fullLines []string
-	if t, ok := a.tabs[bp.Path]; ok && t != nil && t.doc != nil && !t.doc.BinaryFile {
+	if t, ok := a.tabs[bp.Path]; ok && t != nil && t.doc != nil && !t.doc.Meta().BinaryFile {
 		n := t.doc.Buffer.LineCount()
 		start0 := max(0, bp.Line-1-ctxRadius)
 		end0 := min(n-1, bp.Line-1+ctxRadius)

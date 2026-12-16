@@ -429,6 +429,9 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 		Content:              ui.View(a.view),
 	})
 	a.win = win
+	if opts.PluginDevelopment != nil {
+		a.startDeveloper(*opts.PluginDevelopment)
+	}
 	a.deferWorkspaceInit = false
 	a.updateWindowWorkspaceTitle()
 	registerWindowApp(win, a)
@@ -436,6 +439,7 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 
 	win.OnFocus(func() {
 		markWindowFocused(win)
+		a.checkFileEditors()
 		if a.mcpGateway != nil && a.eng != nil {
 			a.mcpGateway.Registry().MarkFocused(a.eng)
 			a.syncPluginMCPBridge()
@@ -449,9 +453,18 @@ func openWorkspaceWindow(eng *engine.Engine, mcpLabel string, opts RunOptions) *
 		a.maybeAutoSaveOnFocusLeave("")
 	})
 
+	win.OnClose(func(event *mygo.CloseEvent) {
+		if a.preventFileEditorExit() {
+			event.PreventDefault()
+			clearAppQuitting()
+		}
+	})
+
 	win.OnClosed(func() {
 		a.stopAllTimers()
 		a.saveSession()
+		a.releaseFileEditors("")
+		a.cancelDevelopment()
 		terms := a.detachAllTerminals()
 		aiMgr := a.ai.mgr
 		pluginMgr := a.plugins.mgr

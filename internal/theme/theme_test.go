@@ -283,3 +283,22 @@ func TestCreateAndDeleteCustomThemeTemplate(t *testing.T) {
 		t.Fatalf("expected bamboo-mist to be removed after DeleteCustomTheme")
 	}
 }
+
+func TestBuiltinThemeLookupDuringFrames(t *testing.T) {
+	// Looking up the active palette is on the redraw path. It must not
+	// rebuild the picker or leak changes from a caller's list of themes.
+	all := AllThemes()
+	original := all[0]
+	all[0].Name = "mutated"
+	all[0].Palette.Accent.A = 0
+	if got, ok := LookupTheme(original.ID); !ok || got != original || AllThemes()[0] != original {
+		t.Fatal("picker changes affected a built-in theme")
+	}
+	if n := testing.AllocsPerRun(100, func() {
+		if got := Resolve(Tokyo, false); got.ID != Tokyo || !got.Dark {
+			t.Fatal("wrong active palette")
+		}
+	}); n != 0 {
+		t.Fatalf("resolving a built-in palette allocated %.0f objects per frame", n)
+	}
+}

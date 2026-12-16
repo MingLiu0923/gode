@@ -27,6 +27,7 @@ import (
 	"gode/internal/engine"
 	"gode/internal/ipc"
 	"gode/internal/mcpserver"
+	"gode/internal/plugins"
 	godeui "gode/internal/ui"
 )
 
@@ -112,6 +113,12 @@ func configureRuntimeMemory() {
 // Run parses command-line flags and launches Gode in GUI or MCP mode.
 func Run() {
 	configureRuntimeMemory()
+	if args := filterLaunchArgs(os.Args[1:]); len(args) > 0 && args[0] == "plugin" {
+		if status := runPlugin(context.Background(), args[1:], os.Stdin, os.Stdout, os.Stderr, launchPluginDevelopment); status != 0 {
+			os.Exit(status)
+		}
+		return
+	}
 	parsed, err := ParseCLIArgs(os.Args[1:])
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -208,6 +215,7 @@ func Run() {
 }
 
 func printUsage(w io.Writer) {
+	fmt.Fprintln(w, "  gode plugin <validate|test|dev> <dir> [options]    Plugin development tools")
 	fmt.Fprintln(w, "Usage: gode [flags] [path[:line[:col]] | gode://file/path[:line[:col]]]")
 	fmt.Fprintln(w, "  --diff <fileA> <fileB>  Compare two files side-by-side")
 	fmt.Fprintln(w, "  -n, --new-window        Always open a new window")
@@ -709,6 +717,10 @@ const (
 )
 
 func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []string, skipWindowSessionPersist bool) {
+	runGUIWithDevelopment(rootDir, initFile, initLine, initCol, extraWorkspaces, skipWindowSessionPersist, nil)
+}
+
+func runGUIWithDevelopment(rootDir, initFile string, initLine, initCol int, extraWorkspaces []string, skipWindowSessionPersist bool, dev *plugins.DevelopmentLaunch) {
 	// Finder delivers documents through AppKit. Gode already handled the CLI
 	// arguments above; otherwise MyGo replays them as file events on startup,
 	// including both operands of --diff.
@@ -722,7 +734,7 @@ func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []s
 
 	mcpReg := mcpserver.NewWindowRegistry()
 	var mcpGW *mcpserver.Gateway
-	if port := config.Load(config.DefaultPath()).EffectiveMCPPort(); port > 0 {
+	if port := config.Load(config.DefaultPath()).EffectiveMCPPort(); dev == nil && port > 0 {
 		gw, gwErr := mcpserver.StartGateway(mcpReg, port)
 		if gwErr != nil {
 			log.Printf("mcp http/sse gateway start warning: %v", gwErr)
@@ -860,6 +872,7 @@ func runGUI(rootDir, initFile string, initLine, initCol int, extraWorkspaces []s
 
 	diffL, diffR := PendingDiffFiles()
 	opts := godeui.RunOptions{
+		PluginDevelopment:        dev,
 		OnOpenDocument:           openDocument,
 		InitialFile:              initFile,
 		InitialLine:              initLine,

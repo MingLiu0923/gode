@@ -13,6 +13,7 @@ import (
 
 	"gode/internal/config"
 	"gode/internal/engine"
+	"gode/internal/plugins"
 	"gode/internal/theme"
 	"gode/pkg/godeplugin"
 )
@@ -28,6 +29,21 @@ func newRailTestApp(t *testing.T) (*App, *ui.Tester) {
 		t.Fatal(err)
 	}
 	app := NewApp(eng, "", filepath.Join(t.TempDir(), "settings.json"))
+	// Rail fixtures below simulate user-approved tools. Grant only their
+	// test declarations. The normal app must not implicitly trust DevDirs.
+	app.closePlugins()
+	base := t.TempDir()
+	app.plugins.mgr = plugins.NewManager(plugins.ManagerOptions{
+		UserPluginsDir: base, AssetCacheDir: t.TempDir(),
+		ConfigProvider: appPluginConfigProvider{st: &app.plugins},
+		ExtensionGrants: func(_ string, src plugins.PluginSource, mf godeplugin.Manifest) ([]string, bool) {
+			fixture := strings.HasPrefix(mf.ID, "demo.plug") && mf.Runtime.Kind == "declarative" ||
+				mf.ID == "gode.atlassian" && mf.Runtime.Entry["any"] == "dummy"
+			return nil, src == plugins.SourceDev && fixture && len(mf.Permissions) == 0
+		},
+	})
+	app.plugins.installer = plugins.NewInstaller(base, app.plugins.mgr)
+	app.syncPluginMCPBridge()
 	t.Cleanup(func() { app.stopAllTimers(); app.closePlugins(); app.ai.mgr.Close(); eng.Close() })
 	app.cfg.Theme = theme.Dark
 	app.ai.show = false

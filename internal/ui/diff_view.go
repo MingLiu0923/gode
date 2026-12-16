@@ -354,7 +354,7 @@ func (a *App) requestDiffFileLines(relPath string, staged bool) {
 	var hasOpenBuf bool
 	if a.eng != nil {
 		abs := filepath.Clean(filepath.Join(a.activeGitRootDir(), filepath.FromSlash(rel)))
-		if t, ok := a.tabs[abs]; ok && t != nil && t.doc != nil && !t.doc.BinaryFile {
+		if t, ok := a.tabs[abs]; ok && t != nil && t.doc != nil && !t.doc.Meta().BinaryFile {
 			openBufText = t.doc.Buffer.String()
 			hasOpenBuf = true
 		}
@@ -769,9 +769,9 @@ func (a *App) sourcePreviewLinesAndTokens(absPath, relPath string, targetLine, c
 	cleanAbs := filepath.Clean(absPath)
 	var openTab *editorTab
 	if a != nil && a.tabs != nil {
-		if t, ok := a.tabs[absPath]; ok && t != nil && t.doc != nil && !t.doc.BinaryFile {
+		if t, ok := a.tabs[absPath]; ok && t != nil && t.doc != nil && !t.doc.Meta().BinaryFile {
 			openTab = t
-		} else if t, ok := a.tabs[cleanAbs]; ok && t != nil && t.doc != nil && !t.doc.BinaryFile {
+		} else if t, ok := a.tabs[cleanAbs]; ok && t != nil && t.doc != nil && !t.doc.Meta().BinaryFile {
 			openTab = t
 		}
 	}
@@ -1250,9 +1250,12 @@ func (a *App) diffTargetHasUnsavedBuffer(relPath string) bool {
 		return false
 	}
 	for _, target := range a.diffTargetAbsPaths(relPath) {
+		if a.eng != nil && a.eng.EditorFileOwned(target) {
+			return true
+		}
 		prefix := target + string(filepath.Separator)
 		for abs, t := range a.tabs {
-			if t == nil || t.doc == nil || !t.doc.Buffer.Modified() {
+			if !t.modified() {
 				continue
 			}
 			if abs == target || strings.HasPrefix(abs, prefix) {
@@ -1352,15 +1355,18 @@ func (a *App) syncOpenBufferFromDisk(relPath string) {
 		return
 	}
 	abs := filepath.Clean(filepath.Join(a.activeGitRootDir(), filepath.FromSlash(relPath)))
+	if a.sourceLocked(abs) {
+		return
+	}
 	var docs []*engine.Document
 	seen := make(map[*engine.Document]bool, 2)
-	if t, ok := a.tabs[abs]; ok && t != nil && t.doc != nil && !t.doc.BinaryFile && !t.doc.Buffer.Modified() {
+	if t, ok := a.tabs[abs]; ok && t != nil && t.doc != nil && !t.doc.Meta().BinaryFile && !t.doc.Buffer.Modified() {
 		docs = append(docs, t.doc)
 		seen[t.doc] = true
 	}
 	for _, dt := range a.diffTabs {
 		if dt != nil && dt.EditDoc != nil && filepath.Clean(dt.EditDoc.AbsPath) == abs &&
-			!dt.EditDoc.BinaryFile && !dt.EditDoc.Buffer.Modified() && !seen[dt.EditDoc] {
+			!dt.EditDoc.Meta().BinaryFile && !dt.EditDoc.Buffer.Modified() && !seen[dt.EditDoc] {
 			docs = append(docs, dt.EditDoc)
 			seen[dt.EditDoc] = true
 		}
@@ -1701,13 +1707,13 @@ func (a *App) ensureEditableDiffState(dt *diffTab) bool {
 			return false
 		}
 		doc, err := a.eng.GetOrOpenDocument(abs)
-		if err != nil || doc == nil || doc.BinaryFile {
+		if err != nil || doc == nil || doc.Meta().BinaryFile {
 			return false
 		}
 		dt.EditDoc = doc
 		dt.EditLastVer = doc.Buffer.Version()
 	}
-	if dt.EditDoc.BinaryFile {
+	if dt.EditDoc.Meta().BinaryFile || a.sourceLocked(dt.EditDoc.AbsPath) {
 		return false
 	}
 	if dt.EditDiff == nil {

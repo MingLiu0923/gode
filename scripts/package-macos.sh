@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-APP_DIR="$ROOT_DIR/dist/Gode.app"
+APP_DIR="${GODE_MACOS_APP_DIR:-$ROOT_DIR/dist/Gode.app}"
 BIN_DIR="$APP_DIR/Contents/MacOS"
 RES_DIR="$APP_DIR/Contents/Resources"
 ASSETS_DIR="$ROOT_DIR/assets"

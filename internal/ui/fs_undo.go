@@ -690,10 +690,22 @@ func (a *App) saveAllTabs() {
 		return
 	}
 	saved := 0
+	queued := 0
 	var firstErr error
 	for _, abs := range a.openOrder {
 		tab := a.tabs[abs]
-		if tab == nil || tab.doc == nil || tab.doc.Buffer == nil || !tab.doc.Buffer.Modified() {
+		if !tab.modified() {
+			continue
+		}
+		if tab.surface != nil {
+			if tab.surface.hasPageDraft() {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("%s · %w", tab.doc.RelPath, a.pageInputPending())
+				}
+				continue
+			}
+			a.saveFileEditor(tab, "", false)
+			queued++
 			continue
 		}
 		if err := a.eng.SaveFile(context.Background(), tab.doc.AbsPath); err != nil {
@@ -712,8 +724,8 @@ func (a *App) saveAllTabs() {
 	if saved > 0 {
 		a.requestFilesRefresh()
 		a.refreshGit()
-		a.statusMsg = fmt.Sprintf(a.tr("已保存全部 %d 个修改的文件", "Saved all %d modified file(s)"), saved)
-	} else {
+		a.statusMsg = fmt.Sprintf(a.tr("已保存 %d 个修改的文件", "Saved %d modified file(s)"), saved)
+	} else if queued == 0 {
 		a.statusMsg = a.tr("所有已打开文件均已保存", "All open files are already saved")
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
@@ -140,6 +141,8 @@ type Document struct {
 
 	agentDiff *agentDiff // last pending review, protected by Engine.mu
 
+	metaMu        sync.RWMutex // FileMeta, independent of slow LSP callbacks.
+	sourceStale   atomic.Bool  // Source handoff could not safely reload a replacement.
 	mu            sync.Mutex
 	lspClient     *lsp.Client
 	lspVersion    int
@@ -151,11 +154,26 @@ func (d *Document) Meta() FileMeta {
 	if d == nil {
 		return FileMeta{}
 	}
+	d.metaMu.RLock()
+	defer d.metaMu.RUnlock()
 	return FileMeta{
 		SizeBytes:  d.SizeBytes,
 		LargeFile:  d.LargeFile,
 		BinaryFile: d.BinaryFile,
 	}
+}
+
+func (d *Document) setFileMeta(size int64, binary bool) {
+	d.metaMu.Lock()
+	d.SizeBytes = size
+	d.LargeFile = IsLargeFile(size)
+	d.BinaryFile = binary
+	d.metaMu.Unlock()
+}
+
+func (d *Document) smallText() bool {
+	m := d.Meta()
+	return !m.LargeFile && !m.BinaryFile
 }
 
 // LSPServerState summarizes one configured language server for statusbar & Settings UI.
@@ -316,6 +334,10 @@ func New(rootDir string, mode string) (*Engine, error) {
 	}
 	if !info.IsDir() {
 		absRoot = filepath.Dir(absRoot)
+		info, err = os.Stat(absRoot)
+		if err != nil {
+			return nil, err
+		}
 	}
 	absRoot = filepath.Clean(absRoot)
 	if mode == "" {
@@ -323,7 +345,7 @@ func New(rootDir string, mode string) (*Engine, error) {
 	}
 	eng := &Engine{
 		rootDir:              absRoot,
-		roots:                []WorkspaceRoot{{Name: workspaceRootBaseName(absRoot), Dir: absRoot}},
+		roots:                []WorkspaceRoot{{Name: workspaceRootBaseName(absRoot), Dir: absRoot, identity: info}},
 		mode:                 mode,
 		docs:                 make(map[string]*Document),
 		diags:                make(map[string][]lsp.Diagnostic),
@@ -378,6 +400,7 @@ func New(rootDir string, mode string) (*Engine, error) {
 		pythonProv,
 	)
 	eng.ConfigureLSPs(lsp.BuiltinServerConfigs(true))
+	trackEditorEngine(eng)
 	return eng, nil
 }
 
@@ -767,7 +790,7 @@ func (e *Engine) startLSPForEntry(ctx context.Context, cfg lsp.ServerConfig, roo
 	e.mu.RLock()
 	docs := make([]*Document, 0, len(e.docs))
 	for _, d := range e.docs {
-		if d == nil || d.LargeFile || d.BinaryFile || d.VirtualURI != "" {
+		if d == nil || !d.smallText() || d.VirtualURI != "" {
 			continue
 		}
 		if e.serverKeyForLang(d.LanguageID) == key &&
@@ -910,7 +933,7 @@ func (e *Engine) workspaceHasExt(ext string) bool {
 // EnsureLSPForDoc lazily starts the configured LSP server for doc's language
 // and owning workspace root in the background when auto-start is enabled.
 func (e *Engine) EnsureLSPForDoc(doc *Document) {
-	if doc == nil || doc.LargeFile || doc.BinaryFile || doc.VirtualURI != "" {
+	if doc == nil || !doc.smallText() || doc.VirtualURI != "" || editorOwnsBytes(doc) {
 		return
 	}
 	e.ensureLSPForLangInRootWithTags(doc.LanguageID, e.RootDirForPath(doc.AbsPath), e.docLSPBuildTags(doc))
@@ -1023,6 +1046,7 @@ func (e *Engine) StartBackgroundService(start func() func()) bool {
 }
 
 func (e *Engine) closeResources() error {
+	e.releaseEditorFiles(nil, "")
 	e.StopWatcher()
 	e.dapMu.Lock()
 	dc := e.dapClient
@@ -1513,7 +1537,7 @@ func (e *Engine) getOrOpenDocument(path string, deferLSP bool) (*Document, error
 	}
 	e.mu.Unlock()
 
-	if !deferLSP && !doc.LargeFile && !doc.BinaryFile {
+	if !deferLSP && doc.smallText() {
 		e.EnsureLSPForDoc(doc)
 		e.syncDocToLSP(doc)
 	}
@@ -1556,6 +1580,7 @@ func (e *Engine) CloseDocument(absPath string) {
 	if !ok || doc == nil {
 		return
 	}
+	e.releaseEditorFiles(doc, "")
 	if doc.VirtualURI != "" {
 		return
 	}
@@ -1566,7 +1591,7 @@ func (e *Engine) CloseDocument(absPath string) {
 	doc.lspClient = nil
 	doc.mu.Unlock()
 
-	if client == nil && !doc.LargeFile && !doc.BinaryFile {
+	if client == nil && doc.smallText() {
 		client = e.getLSPForDoc(doc)
 	}
 	if client != nil && uri != "" {
@@ -1628,7 +1653,7 @@ func (e *Engine) HibernateColdLSPDocs(pinnedAbs, mruAbs []string, maxHotClean in
 	hotSet := make(map[string]bool, maxHotClean+len(pinnedSet)+4)
 	cleanCount := 0
 	for p := range pinnedSet {
-		if d := docByPath[p]; d != nil && !d.LargeFile && !d.BinaryFile && d.VirtualURI == "" {
+		if d := docByPath[p]; d != nil && d.smallText() && d.VirtualURI == "" {
 			hotSet[p] = true
 			if d.Buffer == nil || !d.Buffer.Modified() {
 				cleanCount++
@@ -1637,7 +1662,7 @@ func (e *Engine) HibernateColdLSPDocs(pinnedAbs, mruAbs []string, maxHotClean in
 	}
 	// Dirty buffers are always kept hot so unsaved diagnostics and completions stay live.
 	for _, d := range docs {
-		if !d.LargeFile && !d.BinaryFile && d.VirtualURI == "" && d.Buffer != nil && d.Buffer.Modified() {
+		if d.smallText() && d.VirtualURI == "" && d.Buffer != nil && d.Buffer.Modified() {
 			hotSet[d.AbsPath] = true
 		}
 	}
@@ -1652,7 +1677,7 @@ func (e *Engine) HibernateColdLSPDocs(pinnedAbs, mruAbs []string, maxHotClean in
 			continue
 		}
 		d := docByPath[clean]
-		if d == nil || d.LargeFile || d.BinaryFile || d.VirtualURI != "" {
+		if d == nil || !d.smallText() || d.VirtualURI != "" {
 			continue
 		}
 		if e.docLSPBuildTags(d) != "" {
@@ -1668,7 +1693,7 @@ func (e *Engine) HibernateColdLSPDocs(pinnedAbs, mruAbs []string, maxHotClean in
 
 	// Ensure pinned docs are awake in their LSP.
 	for p := range pinnedSet {
-		if d := docByPath[p]; d != nil && !d.LargeFile && !d.BinaryFile && d.VirtualURI == "" {
+		if d := docByPath[p]; d != nil && d.smallText() && d.VirtualURI == "" {
 			e.EnsureLSPForDoc(d)
 			e.syncDocToLSP(d)
 		}
@@ -1685,7 +1710,7 @@ func (e *Engine) HibernateColdLSPDocs(pinnedAbs, mruAbs []string, maxHotClean in
 	seenReap := map[reapTarget]bool{}
 
 	for _, d := range docs {
-		if d.LargeFile || d.BinaryFile || hotSet[d.AbsPath] {
+		if !d.smallText() || hotSet[d.AbsPath] {
 			continue
 		}
 		d.mu.Lock()
@@ -1863,7 +1888,7 @@ func (e *Engine) RestartLSP(serverKey string) {
 		d.lspVersion = 0
 		d.mu.Unlock()
 		delete(e.diags, abs)
-		if !d.LargeFile && !d.BinaryFile && d.VirtualURI == "" {
+		if d.smallText() && d.VirtualURI == "" {
 			if abs == activeAbs || (hotSet != nil && hotSet[abs]) {
 				wakeDocs = append(wakeDocs, d)
 			}
@@ -1891,7 +1916,7 @@ func (e *Engine) ActiveLSPDocStats() (totalOpen, activeInLSP, hibernated, tagged
 	e.mu.RLock()
 	docs := make([]*Document, 0, len(e.docs))
 	for _, d := range e.docs {
-		if d != nil && !d.LargeFile && !d.BinaryFile && d.VirtualURI == "" {
+		if d != nil && d.smallText() && d.VirtualURI == "" {
 			docs = append(docs, d)
 		}
 	}
@@ -1939,7 +1964,7 @@ func (e *Engine) openDocsCountForEntry(serverKey, rootDir, buildTags string) int
 
 	count := 0
 	for _, d := range docs {
-		if d != nil && !d.LargeFile && !d.BinaryFile && d.VirtualURI == "" &&
+		if d != nil && d.smallText() && d.VirtualURI == "" &&
 			e.serverKeyForLang(d.LanguageID) == serverKey &&
 			sameDirPath(e.RootDirForPath(d.AbsPath), rootDir) &&
 			e.docLSPBuildTags(d) == buildTags {
@@ -2016,11 +2041,13 @@ func (e *Engine) SyncDocument(doc *Document) {
 }
 
 func (e *Engine) syncDocToLSP(doc *Document) {
-	if doc == nil || doc.LargeFile || doc.BinaryFile || doc.VirtualURI != "" {
+	if doc == nil || !doc.smallText() || doc.VirtualURI != "" || editorOwnsBytes(doc) {
 		return
 	}
 	if doc.Buffer != nil && int64(doc.Buffer.Len()) > MaxLSPFileBytes {
+		doc.metaMu.Lock()
 		doc.LargeFile = true
+		doc.metaMu.Unlock()
 		return
 	}
 	client := e.getLSPForDoc(doc)
@@ -2085,7 +2112,7 @@ func (e *Engine) EditorDiagnostics(doc *Document) []editor.Diagnostic {
 func (e *Engine) Complete(ctx context.Context, doc *Document, offset int) ([]editor.Completion, error) {
 	var postfixSrc []byte
 	var postfixCands []gogen.PostfixCandidate
-	if doc != nil && doc.Buffer != nil && doc.LanguageID == "go" && !doc.LargeFile && !doc.BinaryFile {
+	if doc != nil && doc.Buffer != nil && doc.LanguageID == "go" && doc.smallText() {
 		snap := doc.Buffer.Snapshot()
 		postfixSrc = []byte(snap.String())
 		postfixCands = gogen.MatchPostfix(postfixSrc, offset)
@@ -2601,19 +2628,7 @@ func (e *Engine) OpenFile(_ context.Context, path string, line, col int) (*ReadR
 	e.SetActiveCursor(doc.AbsPath, line, col)
 	e.notifyNavigate(doc.AbsPath, line, col)
 	e.notifyChange()
-	return &ReadResult{
-		Path:             doc.AbsPath,
-		RelPath:          doc.RelPath,
-		Content:          doc.Buffer.String(),
-		LineCount:        doc.Buffer.LineCount(),
-		Modified:         doc.Buffer.Modified(),
-		Version:          doc.Buffer.Version(),
-		LargeFile:        doc.LargeFile,
-		BinaryFile:       doc.BinaryFile,
-		SizeBytes:        doc.SizeBytes,
-		ExternalReadOnly: doc.ExternalReadOnly,
-		VirtualURI:       doc.VirtualURI,
-	}, nil
+	return e.readDocument(doc, 0, 0), nil
 }
 
 func (e *Engine) ReadFile(_ context.Context, path string, startLine, endLine int) (*ReadResult, error) {
@@ -2621,8 +2636,33 @@ func (e *Engine) ReadFile(_ context.Context, path string, startLine, endLine int
 	if err != nil {
 		return nil, err
 	}
-	total := doc.Buffer.LineCount()
-	content := doc.Buffer.String()
+	return e.readDocument(doc, startLine, endLine), nil
+}
+
+func (e *Engine) readDocument(doc *Document, startLine, endLine int) *ReadResult {
+	doc.mu.Lock()
+	owned := e.EditorFileOwned(doc.AbsPath)
+	buf := doc.Buffer
+	if owned {
+		buf = doc.Original
+	}
+	snapshot := buf.Snapshot()
+	meta := doc.Meta()
+	result := &ReadResult{
+		EditorSnapshot:   owned,
+		Path:             doc.AbsPath,
+		RelPath:          doc.RelPath,
+		LineCount:        snapshot.LineCount(),
+		Modified:         buf.Modified(),
+		Version:          snapshot.Version(),
+		LargeFile:        meta.LargeFile,
+		BinaryFile:       meta.BinaryFile,
+		SizeBytes:        meta.SizeBytes,
+		ExternalReadOnly: doc.ExternalReadOnly,
+		VirtualURI:       doc.VirtualURI,
+	}
+	doc.mu.Unlock()
+	total := result.LineCount
 	if startLine > 0 || endLine > 0 {
 		if startLine < 1 {
 			startLine = 1
@@ -2630,36 +2670,24 @@ func (e *Engine) ReadFile(_ context.Context, path string, startLine, endLine int
 		if endLine < 1 || endLine > total {
 			endLine = total
 		}
-		if startLine > endLine {
-			content = ""
-		} else {
+		if startLine <= endLine {
 			lines := make([]string, 0, endLine-startLine+1)
 			for i := startLine - 1; i < endLine && i < total; i++ {
-				lines = append(lines, doc.Buffer.Line(i))
+				lines = append(lines, snapshot.Line(i))
 			}
-			content = strings.Join(lines, "\n")
+			result.Content = strings.Join(lines, "\n")
 		}
+	} else {
+		result.Content = snapshot.String()
 	}
-	return &ReadResult{
-		Path:             doc.AbsPath,
-		RelPath:          doc.RelPath,
-		Content:          content,
-		LineCount:        total,
-		Modified:         doc.Buffer.Modified(),
-		Version:          doc.Buffer.Version(),
-		LargeFile:        doc.LargeFile,
-		BinaryFile:       doc.BinaryFile,
-		SizeBytes:        doc.SizeBytes,
-		ExternalReadOnly: doc.ExternalReadOnly,
-		VirtualURI:       doc.VirtualURI,
-	}, nil
+	return result
 }
 
 func (e *Engine) EditFile(ctx context.Context, req EditRequest) (*EditResult, error) {
 	if e.IsExternalPath(req.Path) {
 		return nil, ErrReadOnlyExternal
 	}
-	if _, _, err := e.ensureWithinRoot(req.Path); err != nil {
+	if err := e.CheckWorkspaceFileWrite(req.Path); err != nil {
 		return nil, err
 	}
 	doc, err := e.GetOrOpenDocument(req.Path)
@@ -2669,7 +2697,12 @@ func (e *Engine) EditFile(ctx context.Context, req EditRequest) (*EditResult, er
 	if doc.ExternalReadOnly {
 		return nil, ErrReadOnlyExternal
 	}
-	if doc.BinaryFile {
+	release, err := e.reserveSourceWrite(doc.AbsPath)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if doc.Meta().BinaryFile {
 		return nil, fmt.Errorf("cannot edit binary file %s", doc.RelPath)
 	}
 
@@ -2713,7 +2746,7 @@ func (e *Engine) SaveFile(ctx context.Context, path string) error {
 	if e.IsExternalPath(path) {
 		return ErrReadOnlyExternal
 	}
-	if _, _, err := e.ensureWithinRoot(path); err != nil {
+	if err := e.CheckWorkspaceFileWrite(path); err != nil {
 		return err
 	}
 	doc, err := e.GetOrOpenDocument(path)
@@ -2745,7 +2778,15 @@ func (e *Engine) saveDocumentInTurn(doc *Document, cp *TurnCheckpoint) error {
 	if doc.ExternalReadOnly {
 		return ErrReadOnlyExternal
 	}
-	if doc.BinaryFile {
+	release, err := e.reserveSourceWrite(doc.AbsPath)
+	if err != nil {
+		return err
+	}
+	defer release()
+	if doc.sourceStale.Load() {
+		return fmt.Errorf("%w: reopen the file before saving", ErrEditorFileConflict)
+	}
+	if doc.Meta().BinaryFile {
 		return fmt.Errorf("cannot save binary file %s as text", doc.RelPath)
 	}
 	var sb strings.Builder
@@ -2759,14 +2800,10 @@ func (e *Engine) saveDocumentInTurn(doc *Document, cp *TurnCheckpoint) error {
 	e.recordCheckpointSave(cp, doc.AbsPath, data)
 	doc.Buffer.MarkSaved()
 	doc.Original.Reset(sb.String())
-	doc.mu.Lock()
-	doc.SizeBytes = int64(sb.Len())
-	doc.LargeFile = IsLargeFile(doc.SizeBytes)
-	isLarge := doc.LargeFile
-	doc.mu.Unlock()
-	if !isLarge {
+	doc.setFileMeta(int64(len(data)), false)
+	if !IsLargeFile(int64(len(data))) {
 		if client := e.getLSPForDoc(doc); client != nil {
-			_ = client.DidSave(doc.URI, doc.Buffer.String())
+			_ = client.DidSave(doc.URI, sb.String())
 		}
 	}
 	return nil
@@ -3015,7 +3052,12 @@ func (e *Engine) formatDocument(ctx context.Context, doc *Document, fromTool boo
 	if doc.ExternalReadOnly {
 		return nil, ErrReadOnlyExternal
 	}
-	if doc.BinaryFile {
+	release, err := e.reserveSourceWrite(doc.AbsPath)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	if doc.Meta().BinaryFile {
 		return nil, fmt.Errorf("cannot format binary file %s", doc.RelPath)
 	}
 
@@ -3062,7 +3104,7 @@ func (e *Engine) formatDocument(ctx context.Context, doc *Document, fromTool boo
 
 	runLSPFormat := func() bool {
 		client := e.getLSPForDoc(doc)
-		if client == nil || doc.LargeFile {
+		if client == nil || doc.Meta().LargeFile {
 			return false
 		}
 		e.syncDocToLSP(doc)
@@ -3137,7 +3179,7 @@ func (e *Engine) formatDocument(ctx context.Context, doc *Document, fromTool boo
 	default:
 		// Explicit external CLI formatter or custom command chosen by user.
 		if fcfg.OrganizeImports && selectedLower != "goimports" {
-			if client := e.getLSPForDoc(doc); client != nil && !doc.LargeFile {
+			if client := e.getLSPForDoc(doc); client != nil && !doc.Meta().LargeFile {
 				e.syncDocToLSP(doc)
 				_, _ = e.OrganizeImports(ctx, doc)
 			}

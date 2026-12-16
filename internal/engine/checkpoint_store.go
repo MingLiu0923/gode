@@ -590,7 +590,7 @@ func (e *Engine) loadCheckpointStateFrom(path string, limits CheckpointStoreLimi
 			// Existing file: drop stale review if content already equals pre-AI baseline.
 			var curText string
 			var haveCur bool
-			if doc != nil && !doc.BinaryFile {
+			if doc != nil && !doc.Meta().BinaryFile {
 				curText = doc.Buffer.String()
 				haveCur = true
 			} else if diskBytes, err := os.ReadFile(clean); err == nil {

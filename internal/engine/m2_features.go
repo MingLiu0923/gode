@@ -161,7 +161,12 @@ func (e *Engine) EnsureImportForGoFile(ctx context.Context, doc *Document, impor
 	if doc.ExternalReadOnly {
 		return false, ErrReadOnlyExternal
 	}
-	if doc.BinaryFile {
+	release, err := e.reserveSourceWrite(doc.AbsPath)
+	if err != nil {
+		return false, err
+	}
+	defer release()
+	if doc.Meta().BinaryFile {
 		return false, fmt.Errorf("cannot edit binary file %s", doc.RelPath)
 	}
 	if doc.LanguageID != "go" {

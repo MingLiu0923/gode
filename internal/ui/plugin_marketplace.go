@@ -2,9 +2,12 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -39,7 +42,7 @@ func (a *App) settingsPluginsPage(c *ui.Context, p theme.Palette) {
 		}
 		installedCount := 0
 		if a.plugins.mgr != nil {
-			installedCount = len(a.plugins.mgr.List())
+			installedCount = a.plugins.mgr.PluginCount()
 		}
 		if wincPillBtn(c, p, "pmk-tab-installed", fmt.Sprintf(a.tr("已安装 (%d)", "Installed (%d)"), installedCount), mk.SubTab == "installed") {
 			mk.SubTab = "installed"
@@ -54,7 +57,7 @@ func (a *App) settingsPluginsPage(c *ui.Context, p theme.Palette) {
 				a.refreshMarketplaceAsync()
 			}
 		} else if mk.SubTab == "installed" {
-			if wincPillBtn(c, p, "pmk-rescan", a.tr("重新扫描", "Rescan"), false) && a.plugins.mgr != nil {
+			if wincPillBtn(c, p, "pmk-rescan", a.tr("重新扫描", "Rescan"), false) && a.plugins.mgr != nil && !a.blockFileEditorChange("") {
 				mgr := a.plugins.mgr
 				go func() {
 					mgr.Reload()
@@ -215,6 +218,10 @@ func (a *App) settingsPluginsDiscoverTab(c *ui.Context, p theme.Palette) {
 		// Right detail pane
 		if selected != nil {
 			sel := *selected
+			support := ""
+			if a.plugins.mgr != nil && sel.LatestVersion != nil && len(sel.LatestVersion.Artifacts) > 0 {
+				support = a.plugins.mgr.Compatibility(*sel.LatestVersion)
+			}
 			a.ensureMarketplaceReadmeLoaded(sel)
 			ui.Column(c).Grow(1).MinWidth(0).Padding(12, 14).Gap(10).Radius(theme.RadiusCard).
 				Background(p.GroupBg).BorderWidth(1).BorderColor(p.Border).Children(func() {
@@ -224,7 +231,9 @@ func (a *App) settingsPluginsDiscoverTab(c *ui.Context, p theme.Palette) {
 						ui.Textf(c, "%s · v%s · %s", sel.Plugin.ID, sel.Plugin.Latest, sel.Plugin.Publisher).
 							FontSize(10.5).TextColor(p.TextDim)
 					})
-					if sel.UpdateAvailable && sel.LatestVersion != nil {
+					if support == "unsupported" && (!sel.Installed || sel.UpdateAvailable) {
+						ui.Text(c, a.tr("此版本不兼容", "Incompatible version")).FontSize(11).TextColor(p.Warning)
+					} else if sel.UpdateAvailable && sel.LatestVersion != nil {
 						if wincPillBtn(c, p, "pmk-upgrade-btn", fmt.Sprintf(a.tr("更新至 v%s", "Update to v%s"), sel.LatestVersion.Version), true) && !mk.Installing {
 							a.requestInstallMarketplaceEntry(sel, true)
 						}
@@ -249,6 +258,17 @@ func (a *App) settingsPluginsDiscoverTab(c *ui.Context, p theme.Palette) {
 					}
 				})
 				ui.Text(c, sel.Plugin.Summary).FontSize(11.5).TextColor(p.TextMuted).Wrap()
+				if support != "" {
+					label := map[string]string{
+						"supported":   a.tr("当前宿主具备全部入口所需的能力", "All required providers supported"),
+						"fallback":    a.tr("当前平台使用备选渲染器", "An alternative renderer will be used"),
+						"partial":     a.tr("仅部分入口可用", "Some providers are unavailable"),
+						"legacy":      a.tr("使用原有协议入口", "Legacy entries available"),
+						"unspecified": a.tr("旧索引未列出能力，安装时检查清单", "Capabilities not listed. Checked during install."),
+						"unsupported": a.tr("请检查平台、最低宿主版本和渲染器要求", "Check platform, minimum host version and required renderers"),
+					}[support]
+					ui.Text(c, label).FontSize(11).TextColor(p.TextMuted).Wrap()
+				}
 
 				if sel.LatestVersion != nil && len(sel.LatestVersion.Permissions) > 0 {
 					ui.Column(c).FillWidth().Padding(8, 10).Gap(4).Radius(theme.RadiusRow).
@@ -283,7 +303,16 @@ func (a *App) settingsPluginsInstalledTab(c *ui.Context, p theme.Palette) {
 		return
 	}
 	mk := &a.plugins.market
-	snaps := a.plugins.mgr.List()
+	registry := a.plugins.mgr.Registry()
+	if issues := registry.Diagnostics(); len(issues) != 0 {
+		pluginSettingsCard(c, p, a.tr("未加载的插件", "Skipped plugins"), func() {
+			for _, issue := range issues {
+				ui.Text(c, issue.Dir).FontSize(11).Bold().TextColor(p.Text).Wrap()
+				ui.Text(c, issue.Message).FontSize(10.5).TextColor(p.Error).Wrap()
+			}
+		})
+	}
+	snaps := registry.List()
 	if len(snaps) == 0 {
 		pluginSettingsCard(c, p, a.tr("已安装插件", "Installed Plugins"), func() {
 			ui.Text(c, a.tr("当前尚未安装任何插件。可前往「发现市场」安装，或在「插件源与本地加载」添加本地开发目录。",
@@ -305,6 +334,36 @@ func (a *App) settingsPluginsInstalledTab(c *ui.Context, p theme.Palette) {
 						statusLine += " · " + snap.StatusText
 					}
 					ui.Text(c, statusLine).FontSize(10).TextColor(p.TextDim)
+					for _, editor := range snap.Manifest.Contributes.Editors {
+						ui.Textf(c, a.tr("编辑器 %s · %s", "Editor %s · %s"), editor.Title, strings.Join(editor.Extensions, ", ")).
+							FontSize(11).TextColor(p.TextMuted).Wrap()
+					}
+					for _, panel := range snap.Manifest.Contributes.Panels {
+						ui.Textf(c, a.tr("面板 %s · %s", "Panel %s · %s"), panel.Title, panel.Location).
+							FontSize(11).TextColor(p.TextMuted).Wrap()
+					}
+					if !snap.Trusted {
+						ui.Text(c, a.tr("尚未授权，此插件不会启动。", "This plugin cannot start until approved.")).
+							FontSize(11).TextColor(p.Warning).Wrap()
+					} else if snap.Manifest.Contributes.HasExtensions() {
+						if len(snap.Manifest.Contributes.Editors) > 0 {
+							ui.Text(c, a.tr("在文件或标签的右键菜单中选择「打开方式」。", "Use Open With from the file or tab context menu.")).
+								FontSize(11).TextColor(p.TextDim).Wrap()
+						}
+						if len(snap.Manifest.Contributes.Panels) > 0 {
+							ui.Text(c, a.tr("可在插件中心搜索或固定工具面板。", "Find or pin tool panels in Plugin Center.")).FontSize(11).TextColor(p.TextDim).Wrap()
+						}
+						ui.Text(c, a.tr("本机独立进程，未启用系统级沙箱。", "Local process running without an OS sandbox.")).FontSize(11).TextColor(p.TextMuted).Wrap()
+						if instance, ok := a.plugins.mgr.Instance(id); ok {
+							for _, permission := range a.plugins.mgr.EffectivePermissions(instance) {
+								description := describePluginPermission(a, permission)
+								if permission == godeplugin.PermissionWebView && !a.plugins.mgr.WebViewAvailable(id) {
+									description += a.tr("（当前不可用，优先使用原生备选）", " (currently unavailable, using a native alternative when provided)")
+								}
+								ui.Text(c, description).FontSize(11).TextColor(p.TextMuted).Wrap()
+							}
+						}
+					}
 					if snap.LastError != "" {
 						ui.Text(c, snap.LastError).FontSize(10.5).TextColor(p.Error).Wrap()
 					}
@@ -312,13 +371,14 @@ func (a *App) settingsPluginsInstalledTab(c *ui.Context, p theme.Palette) {
 				enabled := !a.cfg.Plugins.Disabled[id]
 				prev := enabled
 				ui.Switch(c.Key("pmk-en-"+id), &enabled)
-				if enabled != prev {
+				if enabled != prev && (enabled || !a.blockMarketplaceChange(id)) {
 					if a.cfg.Plugins.Disabled == nil {
 						a.cfg.Plugins.Disabled = map[string]bool{}
 					}
 					if enabled {
 						delete(a.cfg.Plugins.Disabled, id)
 					} else {
+						a.releaseFileEditors(id)
 						a.cfg.Plugins.Disabled[id] = true
 						a.clearPluginUIOnDisableOrUninstall(id, false)
 						mgr := a.plugins.mgr
@@ -334,7 +394,7 @@ func (a *App) settingsPluginsInstalledTab(c *ui.Context, p theme.Palette) {
 			})
 
 			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-				if len(snap.Manifest.Contributes.SettingsSchema) > 0 {
+				if snap.Trusted && len(snap.Manifest.Contributes.SettingsSchema) > 0 {
 					isOpen := mk.ConfigPluginID == id
 					if wincPillBtn(c, p, "pmk-open-cfg-"+id, a.tr("配置", "Configure"), isOpen) {
 						if isOpen {
@@ -366,7 +426,7 @@ func (a *App) settingsPluginsInstalledTab(c *ui.Context, p theme.Palette) {
 			})
 
 			// Dynamic JSON Schema Settings Form
-			if mk.ConfigPluginID == id {
+			if snap.Trusted && mk.ConfigPluginID == id {
 				ui.Column(c).FillWidth().Padding(10, 12).Gap(8).Radius(theme.RadiusRow).
 					Background(p.CardBg).BorderWidth(1).BorderColor(p.Border).Children(func() {
 					// Plugin-contributed Settings Actions (e.g. OAuth 2.0 1-Click Login / Switch Site / Logout)
@@ -627,16 +687,13 @@ func (a *App) settingsPluginsRegistriesTab(c *ui.Context, p theme.Palette) {
 				} else {
 					warnLines = append(warnLines, "SHA-256: "+sha)
 				}
-				warnLines = append(warnLines, a.tr("直装插件将授予其 gode-plugin.json 中声明的权限并启动独立子进程", "Direct install will grant permissions declared in the archive manifest"))
-				a.plugins.permConfirm = pluginPermConfirmState{
+				warnLines = append(warnLines, a.tr("旧版插件沿用清单权限。新扩展会在安装前单独请求授权。插件进程没有系统级沙箱。", "Legacy plugins receive their declared permissions. New extensions require a separate approval. Plugin processes have no OS sandbox."))
+				a.confirmDirectInstall(u, sha, nil, pluginPermConfirmState{
 					Open:        true,
 					Title:       a.tr("确认通过 URL 安装插件", "Confirm Direct URL Plugin Install"),
 					Subtitle:    a.tr("请确认安装包来源可信后再继续：", "Confirm this archive comes from a trusted source:"),
 					Permissions: warnLines,
-					OnConfirm: func() {
-						a.installDirectURLAsync(u, sha)
-					},
-				}
+				})
 			}
 		}
 	})
@@ -648,12 +705,15 @@ func (a *App) settingsPluginsRegistriesTab(c *ui.Context, p theme.Palette) {
 			idx := i
 			ui.Row(c.Key(fmt.Sprintf("pmk-devdir-%d", idx))).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, dir).FontSize(11).TextColor(p.TextMuted).Grow(1).SingleLine().Ellipsis("…")
+				if wincPillBtn(c, p, fmt.Sprintf("dev-review-%d", idx), a.tr("检查并调试", "Inspect and debug"), false) {
+					a.openDeveloperDirectory(dir)
+				}
 				if wincPillBtn(c, p, fmt.Sprintf("pmk-devdir-rm-%d", idx), a.tr("移除", "Remove"), false) {
 					pendingDeleteDevIdx = idx
 				}
 			})
 		}
-		if pendingDeleteDevIdx >= 0 && pendingDeleteDevIdx < len(a.cfg.Plugins.DevPluginDirs) {
+		if pendingDeleteDevIdx >= 0 && pendingDeleteDevIdx < len(a.cfg.Plugins.DevPluginDirs) && !a.blockFileEditorChange("") {
 			a.cfg.Plugins.DevPluginDirs = append(a.cfg.Plugins.DevPluginDirs[:pendingDeleteDevIdx], a.cfg.Plugins.DevPluginDirs[pendingDeleteDevIdx+1:]...)
 			a.persistSettings()
 			if a.plugins.mgr != nil {
@@ -669,10 +729,11 @@ func (a *App) settingsPluginsRegistriesTab(c *ui.Context, p theme.Palette) {
 			ui.TextInput(c.Key("pmk-devdir-in"), &mk.DevDirInput).Grow(1).Placeholder("/path/to/my-plugin-dir")
 			if wincPillBtn(c, p, "pmk-devdir-add", a.tr("加载目录", "Load Dir"), false) {
 				d := strings.TrimSpace(mk.DevDirInput)
-				if d != "" {
+				if d != "" && !a.blockFileEditorChange("") {
 					a.cfg.Plugins.DevPluginDirs = append(a.cfg.Plugins.DevPluginDirs, d)
 					mk.DevDirInput = ""
 					a.persistSettings()
+					a.openDeveloperDirectory(d)
 					if a.plugins.mgr != nil {
 						mgr := a.plugins.mgr
 						dirsCopy := append([]string(nil), a.cfg.Plugins.DevPluginDirs...)
@@ -717,16 +778,21 @@ func (a *App) pluginPermConfirmModal(c *ui.Context, p theme.Palette) {
 				if wincPillBtn(c, p, "pperm-cancel", a.tr("取消", "Cancel"), false) {
 					pc.Open = false
 				}
-				if wincPillBtn(c, p, "pperm-confirm", a.tr("授权并安装", "Grant & Install"), true) {
+				if wincPillBtn(c, p, "pperm-confirm", a.tr("授权并安装", "Grant & Install"), true) && pc.Open {
 					fn := pc.OnConfirm
-					pc.Open = false
+					pc.OnConfirm = nil
 					if fn != nil {
 						fn()
 					}
+					pc.Open = false
 				}
 			})
 		})
 	})
+	if !pc.Open && pc.OnConfirm != nil {
+		pc.OnConfirm = nil
+		a.plugins.market.directInstallSeq++
+	}
 }
 
 func (a *App) refreshMarketplaceAsync() {
@@ -799,15 +865,28 @@ func (a *App) ensureMarketplaceReadmeLoaded(e plugins.MarketplaceEntry) {
 }
 
 func (a *App) requestInstallMarketplaceEntry(entry plugins.MarketplaceEntry, isUpgrade bool) {
-	if entry.LatestVersion == nil {
+	if entry.LatestVersion == nil || a.plugins.installer == nil || a.plugins.permConfirm.Open {
 		return
 	}
 	ver := *entry.LatestVersion
-	permsToPrompt := entry.NewPermissions
-	if !isUpgrade {
-		permsToPrompt = ver.Permissions
+	ver.Permissions = slices.Clone(ver.Permissions)
+	ver.Artifacts = maps.Clone(ver.Artifacts)
+	ins, mgr, eng := a.plugins.installer, a.plugins.mgr, a.eng
+	permsToPrompt := slices.Clone(ver.Permissions)
+	if isUpgrade {
+		permsToPrompt = ins.RequiredPermissions(entry.Plugin.ID, ver.Permissions)
 	}
+	a.plugins.market.directInstallSeq++
+	seq := a.plugins.market.directInstallSeq
 	doInstall := func() {
+		if a.plugins.market.directInstallSeq != seq || a.plugins.mgr != mgr || a.eng != eng || a.plugins.installer != ins || a.plugins.market.Installing {
+			return
+		}
+		if len(plugins.PermissionDiff(permsToPrompt, ins.RequiredPermissions(entry.Plugin.ID, ver.Permissions))) != 0 {
+			a.plugins.market.InstallErr = a.tr("安装授权已变化，请重新核对权限。", "Installed permissions changed. Review the update again.")
+			return
+		}
+		a.plugins.market.directInstallSeq++
 		a.installMarketplaceEntryAsync(entry, ver)
 	}
 	// If upgrading with no newly added permissions, install directly.
@@ -821,36 +900,62 @@ func (a *App) requestInstallMarketplaceEntry(entry plugins.MarketplaceEntry, isU
 		title = fmt.Sprintf(a.tr("更新插件 %s 至 v%s", "Update %s to v%s"), entry.Plugin.Name, ver.Version)
 		sub = a.tr("新版本申请了以下新增权限，请确认后继续更新：", "This update requests newly added permissions:")
 	}
+	if art, ok := ver.ArtifactForPlatform("", ""); ok && art.SHA256 != "" {
+		sub += "\nSHA-256  " + art.SHA256
+	}
 	a.plugins.permConfirm = pluginPermConfirmState{
+		PluginID:    entry.Plugin.ID,
 		Open:        true,
 		Title:       title,
 		Subtitle:    sub,
 		Permissions: permsToPrompt,
 		IsUpgrade:   isUpgrade,
-		OnConfirm:   doInstall,
+		OnConfirm: func() {
+			if a.plugins.permConfirm.Open && a.plugins.permConfirm.PluginID == entry.Plugin.ID {
+				doInstall()
+			}
+		},
 	}
 }
 
+// The installer also checks the package lease. Check the development
+// overlay here first, before closing even a clean document or panel.
+func (a *App) blockMarketplaceChange(id string) bool {
+	if d := a.plugins.developer; d != nil && (d.active != nil || d.busy) && d.initial.Report.ID == id {
+		a.plugins.market.InstallErr = a.tr("请先在插件开发面板中停止此插件，再修改安装版本。", "Stop this plugin in Plugin Development before changing the installation.")
+		return true
+	}
+	return a.blockFileEditorChange(id)
+}
+
 func (a *App) installMarketplaceEntryAsync(entry plugins.MarketplaceEntry, ver plugins.RegistryVersion) {
-	if a.plugins.installer == nil {
+	if a.plugins.installer == nil || a.blockMarketplaceChange(entry.Plugin.ID) {
 		return
 	}
 	mk := &a.plugins.market
 	mk.Installing = true
 	mk.InstallErr = ""
-	ins := a.plugins.installer
+	ins, mgr, eng := a.plugins.installer, a.plugins.mgr, a.eng
+	current := func() bool { return a.plugins.installer == ins && a.plugins.mgr == mgr && a.eng == eng }
+	guard, restore := a.guardPluginUpgrade(current)
 	curVer := buildinfo.Current().Version
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 		rec, err := ins.InstallFromRegistry(ctx, entry, ver, ver.Permissions, curVer, func(prog plugins.InstallProgress) {
 			a.postUI(func() {
-				mk.InstallProgress = prog
+				if current() {
+					mk.InstallProgress = prog
+				}
 			})
-		})
+		}, guard)
 		a.postUI(func() {
 			mk.Installing = false
+			if !current() {
+				return
+			}
 			if err != nil {
+				restore()
 				mk.InstallErr = err.Error()
 				a.notifyToast(a.tr("插件安装失败", "Plugin Install Failed"), err.Error(), "error")
 				return
@@ -862,29 +967,115 @@ func (a *App) installMarketplaceEntryAsync(entry plugins.MarketplaceEntry, ver p
 	}()
 }
 
-func (a *App) installDirectURLAsync(archiveURL, sha256Hex string) {
-	if a.plugins.installer == nil {
+// Check the original form and catalog both when presenting a review and
+// when accepting it. An install itself changes the catalog on success.
+func (a *App) directInstallGuard(archiveURL string) func() bool {
+	mk := &a.plugins.market
+	ins, mgr, eng := a.plugins.installer, a.plugins.mgr, a.eng
+	inputSHA := strings.TrimSpace(mk.DirectSHA256)
+	var version uint64
+	if mgr != nil {
+		version = mgr.CatalogVersion()
+	}
+	return func() bool {
+		return a.plugins.installer == ins && a.plugins.mgr == mgr && a.eng == eng &&
+			a.settingsOpen && a.settingsPage == "plugins" && mk.SubTab == "registries" &&
+			strings.TrimSpace(mk.DirectArchive) == archiveURL && strings.TrimSpace(mk.DirectSHA256) == inputSHA &&
+			(mgr == nil || mgr.CatalogVersion() == version)
+	}
+}
+
+func (a *App) confirmDirectInstall(archiveURL, digest string, grants []string, prompt pluginPermConfirmState) {
+	mk := &a.plugins.market
+	mk.directInstallSeq++
+	seq := mk.directInstallSeq
+	current := a.directInstallGuard(archiveURL)
+	prompt.OnConfirm = func() {
+		if !a.plugins.permConfirm.Open || mk.directInstallSeq != seq || mk.Installing || !current() {
+			return
+		}
+		if prompt.PluginID != "" {
+			if len(plugins.PermissionDiff(prompt.Permissions, a.plugins.installer.RequiredPermissions(prompt.PluginID, grants))) > 0 {
+				mk.InstallErr = a.tr("安装授权已变化，请重新核对权限。", "Installed permissions changed. Review the update again.")
+				return
+			}
+			if a.blockMarketplaceChange(prompt.PluginID) {
+				return
+			}
+		}
+		a.installDirectURLAsync(archiveURL, digest, grants)
+	}
+	a.plugins.permConfirm = prompt
+}
+
+func (a *App) installDirectURLAsync(archiveURL, sha256Hex string, grants []string) {
+	ins, mgr, eng := a.plugins.installer, a.plugins.mgr, a.eng
+	if ins == nil || a.plugins.market.Installing {
 		return
 	}
 	mk := &a.plugins.market
 	mk.Installing = true
 	mk.InstallErr = ""
-	ins := a.plugins.installer
+	mk.InstallProgress = plugins.InstallProgress{}
+	mk.directInstallSeq++
+	seq := mk.directInstallSeq
+	canReview := a.directInstallGuard(archiveURL)
+	inputSHA := strings.TrimSpace(mk.DirectSHA256)
+	current := func() bool { return a.plugins.installer == ins && a.plugins.mgr == mgr && a.eng == eng }
+	guard, restore := a.guardPluginUpgrade(current)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
-		rec, err := ins.InstallFromURL(ctx, archiveURL, sha256Hex, "", nil, func(prog plugins.InstallProgress) {
+		rec, err := ins.InstallFromURL(ctx, archiveURL, sha256Hex, "", grants, func(prog plugins.InstallProgress) {
 			a.postUI(func() {
-				mk.InstallProgress = prog
+				if mk.directInstallSeq == seq && current() {
+					mk.InstallProgress = prog
+				}
 			})
-		})
+		}, guard)
 		a.postUI(func() {
+			if err != nil {
+				restore()
+			}
+			if mk.directInstallSeq != seq {
+				return
+			}
 			mk.Installing = false
+			if !current() {
+				return
+			}
+			var review *plugins.ExtensionApprovalRequired
+			if grants == nil && errors.As(err, &review) {
+				if !canReview() || a.plugins.permConfirm.Open {
+					return
+				}
+				// An explicitly approved panel may request zero permissions. nil
+				// would ask the installer to inspect the archive all over again.
+				approved := append([]string{}, review.Permissions...)
+				added, upgrade := ins.PermissionReview(review.PluginID, approved)
+				title := fmt.Sprintf(a.tr("安装扩展 %s v%s", "Install extension %s v%s"), review.PluginID, review.Version)
+				subtitle := a.tr("请确认以下权限。安装时将重新核对安装包摘要。", "Review these permissions. The installer will recheck the archive checksum.")
+				if upgrade {
+					title = fmt.Sprintf(a.tr("更新插件 %s 至 v%s", "Update %s to v%s"), review.PluginID, review.Version)
+					subtitle = a.tr("仅列出本次新增的权限。安装时将重新核对摘要。", "Only additional permissions are listed. The installer will recheck the checksum.")
+				}
+				a.confirmDirectInstall(archiveURL, review.SHA256, approved, pluginPermConfirmState{
+					PluginID:    review.PluginID,
+					Open:        true,
+					Title:       title,
+					Subtitle:    subtitle + "\nSHA-256  " + review.SHA256,
+					Permissions: added,
+					IsUpgrade:   upgrade,
+				})
+				return
+			}
 			if err != nil {
 				mk.InstallErr = err.Error()
 				return
 			}
-			mk.DirectArchive, mk.DirectSHA256 = "", ""
+			if strings.TrimSpace(mk.DirectArchive) == archiveURL && strings.TrimSpace(mk.DirectSHA256) == inputSHA {
+				mk.DirectArchive, mk.DirectSHA256 = "", ""
+			}
 			a.notifyToast(a.tr("插件已安装", "Plugin Installed"), fmt.Sprintf("%s v%s", rec.ID, rec.Version), "ok")
 			a.syncPluginMCPBridge()
 			a.refreshMarketplaceAsync()
@@ -893,9 +1084,10 @@ func (a *App) installDirectURLAsync(archiveURL, sha256Hex string) {
 }
 
 func (a *App) uninstallPluginAsync(pluginID string) {
-	if a.plugins.installer == nil {
+	if a.plugins.installer == nil || a.blockMarketplaceChange(pluginID) {
 		return
 	}
+	a.releaseFileEditors(pluginID)
 	a.clearPluginUIOnDisableOrUninstall(pluginID, true)
 	ins := a.plugins.installer
 	go func() {
@@ -939,6 +1131,14 @@ func describePluginPermission(a *App, perm string) string {
 		return fmt.Sprintf(a.tr("网络访问：连接 %s", "Network access: connect to %s"), target)
 	case perm == "secrets:read-write":
 		return a.tr("凭据存储：读写系统钥匙串中的本插件凭据", "Secrets: read/write this plugin's credentials in OS Keychain")
+	case perm == godeplugin.PermissionDocumentRead:
+		return a.tr("读取你选择用此扩展打开的文档", "Read documents you open with this extension")
+	case perm == godeplugin.PermissionDocumentWrite:
+		return a.tr("通过 Gode 保存你授权编辑的文档", "Save documents you allow this extension to edit through Gode")
+	case perm == godeplugin.PermissionWebView:
+		return a.tr("使用独立的离线页面显示插件界面", "Display the plugin in an isolated offline page")
+	case perm == godeplugin.PermissionStorage:
+		return a.tr("读写此插件在当前工作区的偏好设置，限 64 KiB", "Store up to 64 KiB of preferences per workspace for this plugin")
 	case perm == "workspace:read":
 		return a.tr("工作区读取：读取当前工作区目录与文件元信息", "Workspace read: inspect open workspace roots")
 	case perm == "workspace:write":

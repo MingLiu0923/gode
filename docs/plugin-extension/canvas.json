@@ -1,0 +1,18 @@
+{
+  "id": "example.canvas",
+  "name": "Diagram Canvas",
+  "version": "0.1.0",
+  "engines": { "protocol": 1 },
+  "runtime": { "kind": "stdio-rpc", "entry": { "any": "bin/canvas" } },
+  "permissions": ["document:read", "document:write", "ui:webview"],
+  "contributes": {
+    "editors": [{
+      "id": "canvas",
+      "title": "矢量画布",
+      "extensions": [".drawing"],
+      "source": "bytes",
+      "access": "edit",
+      "renderers": [{ "kind": "webview", "entry": "ui/index.html" }]
+    }]
+  }
+}
